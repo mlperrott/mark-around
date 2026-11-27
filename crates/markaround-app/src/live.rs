@@ -139,6 +139,15 @@ struct TableSpan {
     model: Option<Rc<TableModel>>,
 }
 
+/// A table drawn as a grid.
+pub(crate) struct GridTable {
+    /// From the start of its first line to the end of its last; the
+    /// model's offsets are from `span.start`.
+    pub span: Range<usize>,
+    pub lines: Range<usize>,
+    pub model: Rc<TableModel>,
+}
+
 pub(crate) struct LiveState {
     pub mode: ViewMode,
     blocks: BlockIndex,
@@ -272,13 +281,9 @@ impl Editor {
         }
     }
 
-    /// The grid table holding byte `offset` (its span, ends included), as
-    /// (index into `tables`, span, lines, model). None in Source Mode, or
-    /// when the table is shown as raw text.
-    pub(crate) fn grid_table_at(
-        &mut self,
-        offset: usize,
-    ) -> Option<(usize, Range<usize>, Range<usize>, Rc<TableModel>)> {
+    /// The grid table holding byte `offset` (its span, ends included).
+    /// None in Source Mode, or when the table is shown as raw text.
+    pub(crate) fn grid_table_at(&mut self, offset: usize) -> Option<GridTable> {
         if self.live.mode != ViewMode::Live {
             return None;
         }
@@ -289,12 +294,21 @@ impl Editor {
         if self.raw_tables().contains(&i) {
             return None;
         }
-        Some((i, t.span.clone(), t.lines.clone(), t.model.clone()?))
+        Some(GridTable {
+            span: t.span.clone(),
+            lines: t.lines.clone(),
+            model: t.model.clone()?,
+        })
     }
 
     /// The cell (row, column) a caret at `caret` in table `t` (whose first
     /// byte is at `start`) is in. None on the delimiter row.
-    pub(crate) fn cell_of(&self, m: &TableModel, start: usize, caret: usize) -> Option<(usize, usize)> {
+    pub(crate) fn cell_of(
+        &self,
+        m: &TableModel,
+        start: usize,
+        caret: usize,
+    ) -> Option<(usize, usize)> {
         let (row, col) = m.table.cell_at(caret.checked_sub(start)?)?;
         // A missing cell the offset can't name on its own.
         match self.live.cell_hint {
@@ -749,7 +763,13 @@ mod tests {
             // The caret anywhere in the table leaves it a grid, for Cell
             // Edits; it settles into a cell (off pipes and the delimiter).
             let a = TABLE.find("a |").unwrap();
-            for at in [6, 7, 8, TABLE.find(":--").unwrap(), TABLE.find("z |").unwrap() + 3] {
+            for at in [
+                6,
+                7,
+                8,
+                TABLE.find(":--").unwrap(),
+                TABLE.find("z |").unwrap() + 3,
+            ] {
                 e.move_to(at, false, false);
                 assert!(rendered(e), "caret at {at}");
                 assert_eq!(cells(e, 4).unwrap(), ["1", ""]);

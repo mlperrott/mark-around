@@ -80,7 +80,7 @@ impl CellCursor {
 impl Editor {
     /// The caret's cell, when it is in a table drawn as a grid.
     pub(crate) fn cell_cursor(&mut self) -> Option<CellCursor> {
-        let (_, span, lines, model) = self.grid_table_at(self.caret)?;
+        let crate::live::GridTable { span, lines, model } = self.grid_table_at(self.caret)?;
         let (row, col) = self.cell_of(&model, span.start, self.caret)?;
         Some(CellCursor {
             span,
@@ -101,7 +101,7 @@ impl Editor {
             Some(cur) => cur.extent().map(|x| self.caret.clamp(x.start, x.end)),
             None => match self.grid_table_at(self.caret) {
                 // The delimiter row: into the header's first cell.
-                Some((_, span, _, m)) => m.table.cell_range(0, 0).map(|r| span.start + r.end),
+                Some(g) => g.model.table.cell_range(0, 0).map(|r| g.span.start + r.end),
                 None => None,
             },
         };
@@ -130,7 +130,7 @@ impl Editor {
         text: &str,
         boundary: bool,
     ) -> Option<Option<Range<usize>>> {
-        let (_, span, _, model) = self.grid_table_at(r.start)?;
+        let crate::live::GridTable { span, model, .. } = self.grid_table_at(r.start)?;
         if r.end > span.end {
             return None;
         }
@@ -400,7 +400,8 @@ mod tests {
     }
 
     // Lines: 0 `para`, 2 header, 3 delimiter, 4-5 body, 7 `end`.
-    const DOC: &str = "para\r\n\r\n| a  | b |\r\n|----|---|\r\n| 1  | **2** |\r\n| x | y | z |\r\n\r\nend\r\n";
+    const DOC: &str =
+        "para\r\n\r\n| a  | b |\r\n|----|---|\r\n| 1  | **2** |\r\n| x | y | z |\r\n\r\nend\r\n";
 
     #[gpui_kit::test]
     fn typing_in_a_cell_rewrites_only_its_row(cx: &mut TestAppContext) {
@@ -440,7 +441,10 @@ mod tests {
             assert!(e.cell_tab(false));
             assert_eq!(cell(e), Some((0, 1)));
             e.insert("B", false);
-            assert_eq!(&text(e)[6..], &DOC.replace("| a  | b |", "| aA | bB |")[6..]);
+            assert_eq!(
+                &text(e)[6..],
+                &DOC.replace("| a  | b |", "| aA | bB |")[6..]
+            );
             e.undo();
             assert_eq!(text(e), DOC.replace("| a  |", "| aA |"));
             e.undo();
@@ -501,7 +505,7 @@ mod tests {
             // Left at the first cell leaves the table, to the line above.
             assert!(e.cell_key("left", false));
             assert_eq!(e.caret, header - 2);
-            assert!(e.cell_key("left", false) == false, "not in a table");
+            assert!(!e.cell_key("left", false), "not in a table");
             e.move_to(header + 2, false, false);
             assert!(e.cell_key("right", false));
             assert_eq!(e.caret, header + 3);
