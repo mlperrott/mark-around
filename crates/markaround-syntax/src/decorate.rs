@@ -260,6 +260,9 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                 if let FrameTag::Alert(kind) = f.tag {
                     alert_label(text, &f.range, kind, &mut d);
                 }
+                if let TagEnd::Table = end {
+                    pipe_escapes(text, &f.range, &mut d.marks);
+                }
                 if let TagEnd::BlockQuote(_) = end {
                     quote_depth = quote_depth.saturating_sub(1);
                     quotes.push(f.range.clone());
@@ -459,6 +462,27 @@ fn item_marks(text: &str, item: &Frame, d: &mut Decorations) {
     }
 }
 
+/// In a table, `\|` is a pipe inside a cell (code spans too): its backslash
+/// is hidden until the caret reaches it.
+fn pipe_escapes(text: &str, table: &Range<usize>, marks: &mut Vec<Mark>) {
+    let Some(s) = text.get(table.clone()) else {
+        return;
+    };
+    let mut slashes = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b == b'|' && slashes % 2 == 1 {
+            let at = table.start + i - 1;
+            marks.push(Mark {
+                range: at..at + 1,
+                reveal: Reveal::Token(at..at + 2),
+                hide: true,
+                glyph: None,
+            });
+        }
+        slashes = if b == b'\\' { slashes + 1 } else { 0 };
+    }
+}
+
 /// An alert's `[!KIND]` on its first line: the brackets are hidden and the
 /// kind is drawn as a label in the alert's colour.
 fn alert_label(text: &str, quote: &Range<usize>, kind: Alert, d: &mut Decorations) {
@@ -548,6 +572,31 @@ fn quote_marks(text: &str, r: &Range<usize>, quotes: &[Range<usize>], out: &mut 
 #[allow(clippy::string_slice)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_pipes_in_tables_hide_their_backslash() {
+        let t = "| a\\|b | `\\|` |\n|---|---|\n| \\\\ |\n";
+        let d = decorate(t, 10);
+        let hidden: Vec<_> = d
+            .marks
+            .iter()
+            .filter(|m| m.hide && m.range.len() == 1)
+            .map(|m| (m.range.start - 10, m.reveal.clone()))
+            .collect();
+        // The backticks (9, 12) are hidden as code delimiters.
+        let token = |a: usize| Reveal::Token(a + 10..a + 12);
+        assert_eq!(
+            hidden,
+            [
+                (3, token(3)),
+                (9, Reveal::Token(19..23)),
+                (10, token(10)),
+                (12, Reveal::Token(19..23))
+            ]
+        );
+        // Outside a table, `\|` is left alone.
+        assert!(decorate("a\\|b\n", 0).marks.is_empty());
+    }
 
     fn hidden(t: &str) -> Vec<&str> {
         decorate(t, 0)
