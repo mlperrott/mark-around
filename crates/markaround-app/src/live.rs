@@ -128,6 +128,8 @@ enum Pending {
 const DECO_CACHE: usize = 512;
 /// Column widths kept for at most this many tables.
 const WIDTH_CACHE: usize = 64;
+/// Cell widths kept for at most this many table rows.
+const ROW_WIDTH_CACHE: usize = 1 << 14;
 
 /// A top-level table block.
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +167,12 @@ pub(crate) struct LiveState {
     /// Measured column widths by table content key (`TableModel::key`).
     /// Keyed by content, so an edit can't make them stale.
     pub(crate) col_widths: HashMap<u64, Rc<Vec<f32>>>,
+    /// Measured cell widths of one table row, by what its shaping reads
+    /// (`canvas::row_key`), so an edit re-measures only the row it changed.
+    pub(crate) row_widths: HashMap<u64, Rc<Vec<f32>>>,
+    /// Table rows measured so far (for tests of the cache).
+    #[cfg(test)]
+    pub(crate) rows_measured: usize,
     /// The column a caret at this offset is in, when the offset alone
     /// can't say: a missing cell of a row without a closing pipe. Set by
     /// cell navigation; ignored once the caret is elsewhere, and dropped on
@@ -185,6 +193,9 @@ impl LiveState {
             geometry_raw: None,
             geometry: Rc::new(Geometry::uniform(LINE_H)),
             col_widths: HashMap::new(),
+            row_widths: HashMap::new(),
+            #[cfg(test)]
+            rows_measured: 0,
             cell_hint: None,
             fresh: false,
         }
@@ -208,6 +219,14 @@ impl LiveState {
             self.col_widths.clear();
         }
         self.col_widths.insert(key, w);
+    }
+
+    /// Remember a row's measured cell widths, keeping the cache bounded.
+    pub(crate) fn keep_row_widths(&mut self, key: u64, w: Rc<Vec<f32>>) {
+        if self.row_widths.len() >= ROW_WIDTH_CACHE {
+            self.row_widths.clear();
+        }
+        self.row_widths.insert(key, w);
     }
 
     /// The text changed in a way not described by one edit (undo, redo, a
@@ -466,13 +485,21 @@ impl Editor {
         let in_table = t.span.start <= caret && caret <= t.span.end;
         let caret_line = in_table.then(|| self.buffer.line_of(caret));
         // The caret's cell is drawn up to the caret, which may be in
-        // whitespace just typed after its text.
+        // whitespace just typed after its text, and up to the end of a
+        // selection or composition (which stay inside the cell, or the
+        // table is shown raw).
+        let reach = self
+            .sel()
+            .end
+            .max(self.marked.as_ref().map_or(0, |m| m.end))
+            .max(caret);
         let caret_cell = match self.cell_of(m, t.span.start, caret) {
             Some((row, col)) if in_table && caret_line == Some(line) => m
                 .table
                 .cell_extent(row, col)
-                .filter(|x| caret <= t.span.start + x.end)
-                .map(|_| col),
+                .map(|x| t.span.start + x.end)
+                .filter(|&end| caret <= end)
+                .map(|end| (col, reach.min(end))),
             _ => None,
         };
         let line_start = self.buffer.line_start(line);
@@ -485,8 +512,8 @@ impl Editor {
                 disp: match c {
                     Some(r) => {
                         let mut end = r.end;
-                        if caret_cell == Some(col) {
-                            end = end.max(caret.saturating_sub(line_start));
+                        if let Some((_, reach)) = caret_cell.filter(|c| c.0 == col) {
+                            end = end.max(reach.saturating_sub(line_start));
                         }
                         v.disp_of(r.start)..v.disp_of(end)
                     }
@@ -803,6 +830,24 @@ mod tests {
             e.toggle_view_mode();
             assert!(e.line_view(2).table.is_none());
             assert_eq!(e.geometry().height(3), LINE_H);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_cell_shows_a_selection_or_composition_into_its_padding(cx: &mut TestAppContext) {
+        let w = editor(cx, "| a   | b |\n|---|---|\n");
+        w.update(cx, |e, _, _| {
+            e.move_to(3, false, false);
+            assert_eq!(cells(e, 0).unwrap(), ["a", "b"]);
+            // Selected backwards from the padding: the caret is after `a`.
+            e.move_to(5, false, false);
+            e.move_to(3, true, false);
+            assert_eq!(cells(e, 0).unwrap(), ["a  ", "b"]);
+            e.move_to(3, false, false);
+            e.marked = Some(3..5);
+            assert_eq!(cells(e, 0).unwrap(), ["a  ", "b"]);
+            e.marked = None;
         })
         .unwrap();
     }
