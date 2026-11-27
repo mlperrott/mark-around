@@ -1,14 +1,30 @@
 name: ci
+# Cost (the repo is private: macOS minutes bill at 10x, Windows at 2x):
+# - PRs run on Ubuntu only. Add the `full-ci` label to a PR, or run this
+#   workflow by hand, to also test macOS and Windows. The weekly workflow
+#   runs all three on main.
+# - A push to main runs Ubuntu only: it checks the merged result and saves
+#   the build cache that PR runs start from.
+# - A newer push cancels the run it supersedes. Docs-only changes skip CI.
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "*.md", "packaging/**/*.md"]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths-ignore: ["docs/**", "*.md", "packaging/**/*.md"]
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
+    # Adding any other label is not a reason to rebuild.
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -18,10 +34,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      # Caches are saved from main only: PR branches read them but would
+      # otherwise fill the 10 GB cache quota with one-off copies.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Same script as local runs; cargo-deny is its own job below.
       - run: scripts/check --no-deny
         shell: bash
   deny:
+    if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
