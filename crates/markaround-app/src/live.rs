@@ -285,7 +285,8 @@ impl Editor {
                         self.rebuild_tables();
                     } else {
                         for t in self.live.tables.iter_mut().filter(|t| t.span.start > end) {
-                            t.span = t.span.start - removed.len() + len..t.span.end - removed.len() + len;
+                            t.span = t.span.start - removed.len() + len
+                                ..t.span.end - removed.len() + len;
                         }
                     }
                     return;
