@@ -106,7 +106,11 @@ pub(crate) fn path_from_url(url: &str) -> Option<PathBuf> {
         let s = String::from_utf8(bytes).ok()?;
         // file:///C:/dir/a.md names C:/dir/a.md.
         let drive = s.as_bytes().get(2) == Some(&b':');
-        let s = if drive { s.strip_prefix('/')? } else { s.as_str() };
+        let s = if drive {
+            s.strip_prefix('/')?
+        } else {
+            s.as_str()
+        };
         Some(PathBuf::from(s))
     }
 }
@@ -186,7 +190,10 @@ mod tests {
     fn loose_documents_get_a_window_each_and_open_once(cx: &mut TestAppContext) {
         let d = setup(cx);
         let (one, two) = (d.path().join("loose1.md"), d.path().join("loose2.md"));
-        os_open(cx, &[one.clone(), two, d.path().join(".").join("loose1.md")]);
+        os_open(
+            cx,
+            &[one.clone(), two, d.path().join(".").join("loose1.md")],
+        );
         assert_eq!(windows(cx), [["loose1.md"], ["loose2.md"]]);
         // Opened again later: shown where it is, not opened twice.
         os_open(cx, &[one]);
@@ -199,7 +206,10 @@ mod tests {
         os_open(cx, &[d.path().to_path_buf(), d.path().join("docs")]);
         assert_eq!(windows(cx).len(), 2);
         // The deepest Folder holding it wins; loose1.md is in the outer one.
-        os_open(cx, &[d.path().join("docs/deep/b.md"), d.path().join("loose1.md")]);
+        os_open(
+            cx,
+            &[d.path().join("docs/deep/b.md"), d.path().join("loose1.md")],
+        );
         assert_eq!(windows(cx), [vec!["loose1.md"], vec!["b.md"]]);
         // The same Folder again just shows its window.
         os_open(cx, &[d.path().join("docs/./")]);
