@@ -59,8 +59,10 @@ struct Editor {
     disk: Option<DiskStamp>,
     /// An external change waiting for the user (the banner).
     external: Option<External>,
-    /// The "Save changes?" prompt is up.
+    /// The "Save changes?" prompt, or the Save As it led to, is up.
     closing: bool,
+    /// A Save As dialog is up.
+    saving_as: bool,
     subscriptions: Vec<Subscription>,
 }
 
@@ -160,6 +162,7 @@ impl Editor {
             disk,
             external: None,
             closing: false,
+            saving_as: false,
             subscriptions: vec![],
         }
     }
@@ -320,55 +323,68 @@ impl Editor {
         let Some(path) = self.path.clone() else {
             return;
         };
-        if let Ok(bytes) = std::fs::read(&path) {
-            let hash = content_hash(&bytes);
-            if hash != self.base_hash {
-                self.disk = DiskStamp::of(&path).ok();
-                self.external = Some(External::Changed(hash));
-                self.status = Some(
-                    "Not saved: the file changed on disk. Reload, or Keep mine to overwrite it."
-                        .into(),
-                );
+        let stamp = DiskStamp::of(&path).ok();
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let hash = content_hash(&bytes);
+                if hash != self.base_hash {
+                    self.disk = stamp;
+                    self.external = Some(External::Changed(hash));
+                    self.status = Some(
+                        "Not saved: the file changed on disk. Reload, or Keep mine to overwrite it."
+                            .into(),
+                    );
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Never overwrite a file whose contents couldn't be checked.
+            Err(e) => {
+                self.status = Some(format!(
+                    "Not saved: cannot read the file to check it ({e})."
+                ));
                 return;
             }
         }
-        self.write_file();
+        self.write_to(&path);
     }
 
-    /// Write the buffer to its file. Returns true on success.
-    fn write_file(&mut self) -> bool {
+    /// Write the buffer to `path`, whatever it holds, and on success make it
+    /// the Document's file. Returns true on success.
+    fn write_to(&mut self, path: &std::path::Path) -> bool {
         if self.read_only.is_some() {
             return false;
         }
-        let Some(path) = self.path.clone() else {
-            return false;
-        };
         self.end_composition();
         self.buffer.commit_group();
         let bytes = self.buffer.save_bytes();
         // Write a sibling temp file, fsync, then rename over the original so a
         // crash mid-save cannot truncate the user's file.
         let tmp = path.with_extension(format!("mdsave.{}.tmp", std::process::id()));
-        let result = (|| -> std::io::Result<()> {
+        let result = (|| -> std::io::Result<DiskStamp> {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
-            if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(meta) = std::fs::metadata(path) {
                 let _ = std::fs::set_permissions(&tmp, meta.permissions());
             }
-            std::fs::rename(&tmp, &path)
+            // Stamp our own write before the rename: a later write by
+            // someone else then always looks different.
+            let stamp = DiskStamp::from_meta(&f.metadata()?);
+            std::fs::rename(&tmp, path)?;
+            Ok(stamp)
         })();
         match result {
-            Ok(()) => {
+            Ok(stamp) => {
                 self.buffer.mark_saved();
                 self.base_hash = content_hash(&bytes);
-                self.disk = DiskStamp::of(&path).ok();
+                self.disk = Some(stamp);
                 self.external = None;
                 self.status = None;
-                if let Some(j) = &self.journal {
-                    let _ = j.clear();
-                }
+                // Clears the old journal, and keys the new one by the
+                // canonical path now that the file exists.
+                self.adopt_path(path);
                 true
             }
             Err(e) => {

@@ -1,8 +1,8 @@
 //! A Document's life beside its file (PRD 4.1): noticing external changes,
 //! the Reload / Keep mine banner, Save As, and "Save changes?" on close.
 //!
-//! The file on disk is checked once a second and whenever the window becomes
-//! active. A clean Document follows the file silently, as one undoable step;
+//! The file on disk is checked once a second, off the UI thread, and whenever
+//! the window becomes active. A clean Document follows the file silently, as one undoable step;
 //! a Dirty one shows a banner and is never overwritten without the user's say:
 //! saving is refused while the file differs from the version it was based on.
 
@@ -10,7 +10,7 @@ use crate::{journal_dir, live, Editor};
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
 use markaround_text::{Buffer, Replaced};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 const POLL: Duration = Duration::from_secs(1);
@@ -24,11 +24,14 @@ pub(crate) struct DiskStamp {
 
 impl DiskStamp {
     pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
-        let m = std::fs::metadata(path)?;
-        Ok(Self {
+        Ok(Self::from_meta(&std::fs::metadata(path)?))
+    }
+
+    pub(crate) fn from_meta(m: &std::fs::Metadata) -> Self {
+        Self {
             modified: m.modified().ok(),
             len: m.len(),
-        })
+        }
     }
 }
 
@@ -39,6 +42,50 @@ pub(crate) enum External {
     Changed(u64),
     /// The file is gone.
     Deleted,
+}
+
+/// What a look at the file found.
+#[derive(Debug)]
+pub(crate) enum Probe {
+    /// Same stamp as last time: not re-read.
+    Same,
+    Missing,
+    /// Unreadable for now (permissions, a network blip): try again later.
+    Unreadable,
+    Read {
+        stamp: DiskStamp,
+        hash: u64,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Look at the file: `stat`, then read and hash it only if the stamp moved.
+/// Touches no Editor state, so it can run on a background thread.
+pub(crate) fn probe(path: &Path, last: Option<DiskStamp>) -> Probe {
+    let missing_or = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Probe::Missing
+        } else {
+            Probe::Unreadable
+        }
+    };
+    // Stamp first: a write landing between the stamp and the read is then
+    // seen again on the next check, never hidden behind a newer stamp.
+    let stamp = match DiskStamp::of(path) {
+        Ok(s) => s,
+        Err(e) => return missing_or(e),
+    };
+    if last == Some(stamp) {
+        return Probe::Same;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => Probe::Read {
+            stamp,
+            hash: content_hash(&bytes),
+            bytes,
+        },
+        Err(e) => missing_or(e),
+    }
 }
 
 /// What the user picked in the "Save changes?" prompt.
@@ -55,8 +102,20 @@ impl Editor {
         self.subscriptions.push(sub);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(POLL).await;
+            let Ok(target) = this.read_with(cx, |e, _| e.path.clone().map(|p| (p, e.disk))) else {
+                break; // the Editor is gone
+            };
+            let Some((path, last)) = target else {
+                continue;
+            };
+            let p = path.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move { probe(&p, last) })
+                .await;
             let alive = this.update(cx, |e, cx| {
-                if e.check_disk() {
+                // Apply only if nothing moved the Document meanwhile.
+                if e.path.as_ref() == Some(&path) && e.disk == last && e.apply_probe(found) {
                     cx.notify();
                 }
             });
@@ -73,39 +132,54 @@ impl Editor {
         let Some(path) = self.path.clone() else {
             return false;
         };
-        let stamp = match DiskStamp::of(&path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let found = probe(&path, self.disk);
+        self.apply_probe(found)
+    }
+
+    /// React to what `probe` found. Returns true if anything visible changed.
+    pub(crate) fn apply_probe(&mut self, found: Probe) -> bool {
+        match found {
+            Probe::Same | Probe::Unreadable => false,
+            Probe::Missing => {
                 if self.disk.take().is_none() {
                     return false; // never existed, or already reported
                 }
                 self.external = Some(External::Deleted);
                 // Nothing on disk holds this text any more: closing must ask.
-                self.buffer.mark_unsaved();
-                self.sync_journal();
-                return true;
+                // A read-only Document can't be saved, so it never asks.
+                if self.read_only.is_none() {
+                    self.buffer.mark_unsaved();
+                    self.sync_journal();
+                }
+                true
             }
-            // Unreadable for now (permissions, a network blip): try later.
-            Err(_) => return false,
-        };
-        if self.disk == Some(stamp) {
-            return false;
+            Probe::Read { stamp, hash, bytes } => {
+                self.disk = Some(stamp);
+                if hash == self.base_hash {
+                    // Touched, or changed back: nothing to reconcile.
+                    let was = self.external.take();
+                    if was == Some(External::Deleted)
+                        && self.read_only.is_none()
+                        && self.marked.is_none()
+                        && self.buffer.save_bytes() == bytes
+                    {
+                        // Briefly gone and back unchanged: clean again.
+                        self.buffer.mark_saved();
+                        self.sync_journal();
+                    }
+                    if was.is_some() {
+                        self.status = None;
+                    }
+                    return was.is_some();
+                }
+                if self.buffer.is_dirty() || self.marked.is_some() {
+                    self.external = Some(External::Changed(hash));
+                } else {
+                    self.apply_disk(&bytes);
+                }
+                true
+            }
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-            return false;
-        };
-        self.disk = Some(stamp);
-        let hash = content_hash(&bytes);
-        if hash == self.base_hash {
-            // Touched, or changed back: nothing to reconcile.
-            return self.external.take().is_some();
-        }
-        if self.buffer.is_dirty() || self.marked.is_some() {
-            self.external = Some(External::Changed(hash));
-        } else {
-            self.apply_disk(&bytes);
-        }
-        true
     }
 
     /// Banner action: replace the text with the file's, as one undo step.
@@ -113,10 +187,12 @@ impl Editor {
         let Some(path) = self.path.clone() else {
             return;
         };
+        let stamp = DiskStamp::of(&path).ok();
         match std::fs::read(&path) {
             Ok(bytes) => {
-                self.disk = DiskStamp::of(&path).ok();
-                self.apply_disk(&bytes);
+                if self.apply_disk(&bytes) {
+                    self.disk = stamp;
+                }
             }
             Err(e) => self.status = Some(format!("Cannot reload: {e}")),
         }
@@ -130,18 +206,33 @@ impl Editor {
             Some(External::Deleted) => self.base_hash = content_hash(b""),
             None => return,
         }
-        // Undoing back to the old saved state no longer matches the file.
-        self.buffer.mark_unsaved();
-        self.sync_journal();
+        self.status = None;
+        if self.read_only.is_none() {
+            // Undoing back to the old saved state no longer matches the file.
+            self.buffer.mark_unsaved();
+            self.sync_journal();
+        }
     }
 
     /// Make the Document match `bytes` from its file and mark it clean.
-    fn apply_disk(&mut self, bytes: &[u8]) {
+    /// Returns false, changing nothing, if that would lose unsaved work.
+    fn apply_disk(&mut self, bytes: &[u8]) -> bool {
         self.end_composition();
         let replaced = if self.read_only.is_some() {
             None // never edited, so there is no history to keep
         } else {
-            self.buffer.reload(bytes).ok()
+            match self.buffer.reload(bytes) {
+                Ok(r) => Some(r),
+                // Reopening read-only would drop the edits and their undo.
+                Err(_) if self.buffer.is_dirty() => {
+                    self.status = Some(
+                        "Not reloaded: the file is no longer UTF-8 text, and your unsaved changes would be lost."
+                            .into(),
+                    );
+                    return false;
+                }
+                Err(_) => None,
+            }
         };
         match replaced {
             Some(Some(r)) => self.follow_replace(r),
@@ -167,7 +258,9 @@ impl Editor {
         }
         self.base_hash = content_hash(bytes);
         self.external = None;
+        self.status = None;
         self.after_edit();
+        true
     }
 
     /// Carry the caret, selection and block index across a reload's edit.
@@ -209,9 +302,10 @@ impl Editor {
 
     /// Ask for a path, then save there. `close` closes the window once saved.
     pub(crate) fn save_as(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
+        if self.read_only.is_some() || self.saving_as {
             return;
         }
+        self.saving_as = true;
         let dir = self
             .path
             .as_ref()
@@ -222,13 +316,17 @@ impl Editor {
         let name = self.file_name();
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = chosen.await else {
-                return;
-            };
+            let chosen = chosen.await.ok().and_then(Result::ok).flatten();
             let _ = this.update_in(cx, |e, window, cx| {
+                e.saving_as = false;
+                if close {
+                    e.closing = false;
+                }
                 // The platform dialog already confirmed any overwrite.
-                if e.save_to(path) && close {
-                    window.remove_window();
+                if let Some(path) = chosen {
+                    if e.write_to(&path) && close {
+                        window.remove_window();
+                    }
                 }
                 cx.notify();
             });
@@ -236,20 +334,15 @@ impl Editor {
         .detach();
     }
 
-    /// Make `path` this Document's file and save to it, whatever it holds.
-    fn save_to(&mut self, path: PathBuf) -> bool {
-        if self.path.as_ref() != Some(&path) {
-            if let Some(j) = &self.journal {
-                let _ = j.clear();
-            }
-            self.journal = Some(Journal::new(
-                &journal_dir(),
-                &std::fs::canonicalize(&path).unwrap_or(path.clone()),
-            ));
-            self.path = Some(path);
+    /// After a successful write to `path`: make it the Document's file, with
+    /// a journal keyed by its canonical path (which exists only now).
+    pub(crate) fn adopt_path(&mut self, path: &Path) {
+        if let Some(j) = &self.journal {
+            let _ = j.clear();
         }
-        self.external = None;
-        self.write_file()
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.journal = Some(Journal::new(&journal_dir(), &key));
+        self.path = Some(path.to_path_buf());
     }
 
     pub(crate) fn file_name(&self) -> String {
@@ -282,7 +375,11 @@ impl Editor {
             let _ = this.update_in(cx, |e, window, cx| {
                 e.closing = false;
                 match answer.and_then(|i| CLOSE_ANSWERS.get(i).copied()) {
-                    Some("Save") if e.path.is_none() => e.save_as(true, window, cx),
+                    // Still closing until the Save As dialog is answered.
+                    Some("Save") if e.path.is_none() => {
+                        e.closing = true;
+                        e.save_as(true, window, cx);
+                    }
                     Some("Save") => {
                         e.save();
                         if !e.buffer.is_dirty() {
@@ -609,5 +706,181 @@ mod tests {
             assert!(e.disk.is_some());
         })
         .unwrap();
+    }
+
+    // Regression tests from the Neon review.
+
+    #[gpui_kit::test]
+    fn failed_save_as_keeps_the_path_and_the_journal(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "y");
+            let journal = e.journal.as_ref().unwrap().path().to_path_buf();
+            assert!(journal.exists());
+            let bad = d.path.parent().unwrap().join("no-such-dir").join("b.md");
+            assert!(!e.write_to(&bad));
+            assert_eq!(e.path.as_deref(), Some(d.path.as_path()));
+            assert!(journal.exists(), "unsaved work is still recoverable");
+            assert!(e.buffer.is_dirty());
+            assert!(!e.check_disk(), "still compared with the right file");
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_new_file_is_journaled_under_its_canonical_path(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let path = link.join("new.md");
+        let p = path.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        w.update(cx, |e, _, _| {
+            e.insert("a", true);
+            e.save();
+            e.insert("b", true);
+            let expected = markaround_text::journal::Journal::new(
+                &crate::journal_dir(),
+                &fs::canonicalize(&path).unwrap(),
+            );
+            // Reopening looks the journal up by the canonical path.
+            assert_eq!(e.journal.as_ref().unwrap().path(), expected.path());
+            assert!(expected.path().exists());
+        })
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn save_refuses_a_file_it_cannot_read(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = open(cx, b"x");
+        fs::set_permissions(&d.path, fs::Permissions::from_mode(0o200)).unwrap();
+        if fs::read(&d.path).is_ok() {
+            return; // running as root: nothing is unreadable
+        }
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "y");
+            e.save();
+            assert!(e.buffer.is_dirty());
+            assert!(e.status.as_deref().unwrap().starts_with("Not saved"));
+        });
+        fs::set_permissions(&d.path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&d.path).unwrap(), b"x");
+    }
+
+    #[gpui_kit::test]
+    fn reload_to_non_utf8_keeps_unsaved_work(cx: &mut TestAppContext) {
+        let d = open(cx, b"base\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "mine");
+            fs::write(&d.path, b"\xFF\xFEu\x00t\x00f\x00").unwrap();
+            e.check_disk();
+            e.reload();
+            assert_eq!(e.buffer.text(), "base\nmine");
+            assert!(e.buffer.is_dirty());
+            assert_eq!(e.read_only, None);
+            assert!(e.journal.as_ref().unwrap().path().exists());
+            assert!(e.status.is_some());
+            e.undo();
+            assert_eq!(e.buffer.text(), "base\n", "undo history kept");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_read_only_file_does_not_trap_the_window(cx: &mut TestAppContext) {
+        let d = open(cx, b"\xFFbad");
+        let closes = with(cx, &d, |e, win, cx| {
+            fs::remove_file(&d.path).unwrap();
+            assert!(e.check_disk());
+            assert_eq!(e.external, Some(External::Deleted));
+            assert!(!e.buffer.is_dirty());
+            e.keep_mine();
+            assert!(!e.buffer.is_dirty());
+            e.should_close(win, cx)
+        });
+        assert!(closes);
+    }
+
+    #[gpui_kit::test]
+    fn a_file_briefly_deleted_and_restored_leaves_the_document_clean(cx: &mut TestAppContext) {
+        let d = open(cx, b"same\n");
+        with(cx, &d, |e, _, _| {
+            fs::remove_file(&d.path).unwrap();
+            e.check_disk();
+            assert!(e.buffer.is_dirty());
+            fs::write(&d.path, b"same\n").unwrap();
+            e.check_disk();
+            assert_eq!(e.external, None);
+            assert!(!e.buffer.is_dirty());
+            assert!(!e.journal.as_ref().unwrap().path().exists());
+            // And it follows the file silently again.
+            fs::write(&d.path, b"theirs, longer\n").unwrap();
+            e.check_disk();
+            assert_eq!(e.buffer.text(), "theirs, longer\n");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_stays_guarded_while_save_as_is_up(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new.md");
+        let w = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        w.update(cx, |e, win, cx| {
+            e.insert("hello", true);
+            e.should_close(win, cx);
+        })
+        .unwrap();
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        // The Save As dialog is up: closing again neither prompts nor closes,
+        // and a second Save As doesn't stack a dialog.
+        let closes = w
+            .update(cx, |e, win, cx| {
+                e.save_as(false, win, cx);
+                e.should_close(win, cx)
+            })
+            .unwrap();
+        assert!(!closes);
+        assert!(!cx.has_pending_prompt());
+        let t = target.clone();
+        cx.simulate_new_path_selection(move |_| Some(t));
+        cx.run_until_parked();
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+        assert!(w.update(cx, |_, _, _| ()).is_err(), "window closed");
+    }
+
+    #[gpui_kit::test]
+    fn resolving_the_banner_clears_the_save_refusal(cx: &mut TestAppContext) {
+        let d = open(cx, b"base\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "mine");
+            fs::write(&d.path, b"theirs\n").unwrap();
+            e.save();
+            assert!(e.status.is_some());
+            e.keep_mine();
+            assert_eq!(e.status, None);
+            fs::write(&d.path, b"other!\n").unwrap();
+            e.save();
+            assert!(e.status.is_some());
+            e.reload();
+            assert_eq!(e.status, None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn probe_reads_only_when_the_stamp_moves(cx: &mut TestAppContext) {
+        let d = open(cx, b"abc");
+        let last = with(cx, &d, |e, _, _| e.disk);
+        assert!(matches!(super::probe(&d.path, last), super::Probe::Same));
+        fs::write(&d.path, b"abcd").unwrap();
+        assert!(matches!(
+            super::probe(&d.path, last),
+            super::Probe::Read { .. }
+        ));
+        fs::remove_file(&d.path).unwrap();
+        assert!(matches!(super::probe(&d.path, last), super::Probe::Missing));
     }
 }
