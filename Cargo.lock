@@ -4178,6 +4178,7 @@ dependencies = [
 name = "markaround-table"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "unicode-width",
 ]
 
