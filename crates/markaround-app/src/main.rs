@@ -23,6 +23,7 @@ mod preview;
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
 // key-down listeners, so Tab must be an action bound in the Editor context.
 actions!(markaround, [InsertTab]);
+mod folder;
 mod ime;
 mod lifecycle;
 mod workspace;
@@ -552,22 +553,28 @@ impl Render for Editor {
 }
 
 fn main() {
-    let paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    // Directories open as Folder windows, each with the given files inside
+    // it as tabs; the other files share one window.
+    let (dirs, mut files): (Vec<PathBuf>, Vec<PathBuf>) = std::env::args()
+        .skip(1)
+        .map(PathBuf::from)
+        .partition(|p| p.is_dir());
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys([KeyBinding::new("tab", InsertTab, Some("Editor"))]);
         workspace::bind_keys(cx);
-        let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            let ws = cx.new(|cx| workspace::Workspace::new(paths, window, cx));
-            let weak = ws.downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                weak.update(cx, |ws, cx| ws.should_close(window, cx))
-                    .unwrap_or(true)
-            });
-            ws
-        });
-        if let Err(e) = opened {
-            eprintln!("markaround: could not open a window: {e}");
+        for dir in dirs {
+            let root = lifecycle::canonical_path(&dir);
+            let (inside, rest) = files
+                .into_iter()
+                .partition(|f| lifecycle::canonical_path(f).starts_with(&root));
+            files = rest;
+            workspace::open_window(Some(dir), inside, cx);
+        }
+        if !files.is_empty() || cx.windows().is_empty() {
+            workspace::open_window(None, files, cx);
+        }
+        if cx.windows().is_empty() {
             cx.quit();
         }
     });

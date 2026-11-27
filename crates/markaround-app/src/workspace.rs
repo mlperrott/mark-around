@@ -5,23 +5,34 @@
 //! the first one the user keeps; closing the last tab closes the window.
 //! Only one tab asks at a time: other close requests wait for its answer.
 
+use crate::folder::{self, FolderTree};
 use crate::lifecycle::{canonical_path, CloseEvent};
 use crate::Editor;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-actions!(markaround, [OpenFile, NewFile, CloseTab, NextTab, PrevTab]);
+actions!(
+    markaround,
+    [OpenFile, OpenFolder, NewFile, CloseTab, NextTab, PrevTab]
+);
+
+/// How often an open Folder's visible directories are re-read.
+const FOLDER_POLL: Duration = Duration::from_secs(2);
+const TREE_ROW_H: f32 = 22.0;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere. (GPUI's `secondary-` needs the OS passed
     // in, which `KeyBinding::new` doesn't do.)
-    let (o, n, w) = if cfg!(target_os = "macos") {
-        ("cmd-o", "cmd-n", "cmd-w")
+    let (o, so, n, w) = if cfg!(target_os = "macos") {
+        ("cmd-o", "cmd-shift-o", "cmd-n", "cmd-w")
     } else {
-        ("ctrl-o", "ctrl-n", "ctrl-w")
+        ("ctrl-o", "ctrl-shift-o", "ctrl-n", "ctrl-w")
     };
     cx.bind_keys([
         KeyBinding::new(o, OpenFile, Some("Workspace")),
+        KeyBinding::new(so, OpenFolder, Some("Workspace")),
         KeyBinding::new(n, NewFile, Some("Workspace")),
         KeyBinding::new(w, CloseTab, Some("Workspace")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
@@ -50,6 +61,30 @@ pub(crate) struct Workspace {
     opening: bool,
     /// A problem to show under the tab strip.
     notice: Option<String>,
+    /// The Folder open in this window, if any.
+    folder: Option<FolderTree>,
+    /// Re-reads the Folder; dropping it stops.
+    folder_poll: Option<Task<()>>,
+    tree_scroll: UniformListScrollHandle,
+    /// Holds keyboard focus when no tab is open.
+    focus: FocusHandle,
+}
+
+/// Open a window on a Folder and/or files. A window closes only once its
+/// Dirty tabs agree.
+pub(crate) fn open_window(folder: Option<PathBuf>, paths: Vec<PathBuf>, cx: &mut App) {
+    let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let ws = cx.new(|cx| Workspace::new(folder, paths, window, cx));
+        let weak = ws.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |ws, cx| ws.should_close(window, cx))
+                .unwrap_or(true)
+        });
+        ws
+    });
+    if let Err(e) = opened {
+        eprintln!("markaround: could not open a window: {e}");
+    }
 }
 
 fn header(e: &Editor) -> (String, bool) {
@@ -57,8 +92,14 @@ fn header(e: &Editor) -> (String, bool) {
 }
 
 impl Workspace {
-    /// A window with a tab per path, or one untitled tab.
-    pub(crate) fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// A window with a tab per path. Without a Folder it always has a tab,
+    /// untitled if need be; a Folder window may have none.
+    pub(crate) fn new(
+        folder: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut ws = Self {
             tabs: vec![],
             active: 0,
@@ -66,14 +107,105 @@ impl Workspace {
             prompting: None,
             opening: false,
             notice: None,
+            folder: None,
+            folder_poll: None,
+            tree_scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
         };
+        if let Some(f) = folder {
+            ws.set_folder(&f, cx);
+        }
         for p in paths {
             ws.open_path(p, window, cx);
         }
         if ws.tabs.is_empty() {
-            ws.add_tab(None, window, cx);
+            if ws.folder.is_some() {
+                ws.focus.focus(window, cx);
+            } else {
+                ws.add_tab(None, window, cx);
+            }
         }
         ws
+    }
+
+    /// Show `dir` as this window's Folder and keep it current.
+    fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.folder = Some(FolderTree::open(canonical_path(dir)));
+        self.folder_poll = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(FOLDER_POLL).await;
+            let Ok(Some(dirs)) =
+                this.read_with(cx, |ws, _| ws.folder.as_ref().map(FolderTree::watched))
+            else {
+                break;
+            };
+            let fresh = cx
+                .background_executor()
+                .spawn(async move { folder::list_all(dirs) })
+                .await;
+            let alive = this.update(cx, |ws, cx| {
+                if ws.folder.as_mut().is_some_and(|f| f.apply(fresh)) {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        }));
+        cx.notify();
+    }
+
+    /// A click on a tree row: expand a directory, or open a Markdown file.
+    pub(crate) fn open_entry(
+        &mut self,
+        entry: &folder::Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.is_dir {
+            if let Some(f) = self.folder.as_mut() {
+                f.toggle(&entry.path);
+                cx.notify();
+            }
+        } else if entry.opens() {
+            self.open_path(entry.path.clone(), window, cx);
+        }
+    }
+
+    fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opening {
+            return;
+        }
+        self.opening = true;
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let chosen = chosen.await;
+            let _ = this.update_in(cx, |ws, _, cx| {
+                ws.opening = false;
+                ws.notice = None;
+                match chosen {
+                    Ok(Ok(Some(mut dirs))) => {
+                        if let Some(dir) = dirs.pop() {
+                            // One Folder per window: another opens its own.
+                            if ws.folder.is_none() {
+                                ws.set_folder(&dir, cx);
+                            } else {
+                                open_window(Some(dir), vec![], cx);
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => ws.notice = Some(format!("Cannot show the Open dialog: {e}")),
+                    Err(_) => ws.notice = Some("The Open dialog closed unexpectedly.".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[cfg(test)]
@@ -213,7 +345,14 @@ impl Workspace {
                 };
                 self.tabs.remove(i);
                 if self.tabs.is_empty() {
-                    window.remove_window();
+                    // A Folder window stays open on its tree.
+                    if self.folder.is_some() && !self.closing_window {
+                        self.active = 0;
+                        self.focus.focus(window, cx);
+                        cx.notify();
+                    } else {
+                        window.remove_window();
+                    }
                     return;
                 }
                 let next = if self.active > i {
@@ -348,20 +487,90 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    fn sidebar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let f = self.folder.as_ref()?;
+        let rows = f.rows();
+        let active = self
+            .active_editor()
+            .and_then(|e| e.read(cx).path.as_deref().map(canonical_path));
+        let ws = cx.entity().downgrade();
+        let list = uniform_list("tree", rows.len(), move |range, _, _| {
+            range
+                .filter_map(|ix| {
+                    let row = rows.get(ix)?.clone();
+                    let opens = row.entry.is_dir || row.entry.opens();
+                    let current = active.as_ref() == Some(&row.entry.path);
+                    let marker = match (row.entry.is_dir, row.expanded) {
+                        (true, true) => "▾",
+                        (true, false) => "▸",
+                        _ => "",
+                    };
+                    let label = match &row.error {
+                        Some(e) => format!("{} ({e})", row.entry.name),
+                        None => row.entry.name.clone(),
+                    };
+                    let ws = ws.clone();
+                    Some(
+                        div()
+                            .id(ix)
+                            .h(px(TREE_ROW_H))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .pl(px(8. + 14. * row.depth as f32))
+                            .pr_2()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .when(current, |d| d.bg(rgb(0xddf4ff)))
+                            // Every file is listed; only Markdown opens.
+                            .text_color(if opens { rgb(0x1f2328) } else { rgb(0x8c959f) })
+                            .when(opens, |d| d.cursor_pointer())
+                            .child(div().w(px(10.)).child(marker))
+                            .child(label)
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    ws.update(cx, |ws, cx| ws.open_entry(&row.entry, window, cx));
+                            }),
+                    )
+                })
+                .collect()
+        })
+        .track_scroll(&self.tree_scroll)
+        .flex_1();
+        Some(
+            div()
+                .w(px(240.))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .border_r_1()
+                .border_color(rgb(0xd0d7de))
+                .bg(rgb(0xf6f8fa))
+                .text_size(px(13.0))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(f.name()),
+                )
+                .children(
+                    f.root_error()
+                        .map(|e| div().px_2().text_color(rgb(0xb91c1c)).child(e.to_string())),
+                )
+                .child(list),
+        )
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .key_context("Workspace")
-            .size_full()
+        let main = div()
+            .flex_1()
+            .min_w(px(0.))
             .flex()
             .flex_col()
-            .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
-            .on_action(cx.listener(|ws, _: &NewFile, window, cx| ws.add_tab(None, window, cx)))
-            .on_action(
-                cx.listener(|ws, _: &CloseTab, window, cx| ws.close_tab(ws.active, window, cx)),
-            )
-            .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.cycle(1, window, cx)))
-            .on_action(cx.listener(|ws, _: &PrevTab, window, cx| ws.cycle(-1, window, cx)))
             .child(self.tab_strip(cx))
             .children(self.notice.clone().map(|n| {
                 div()
@@ -371,11 +580,34 @@ impl Render for Workspace {
                     .text_size(px(12.0))
                     .child(n)
             }))
-            .children(
-                self.active_editor()
-                    .cloned()
-                    .map(|e| div().flex_1().min_h(px(0.)).child(e)),
+            .child(match self.active_editor().cloned() {
+                Some(e) => div().flex_1().min_h(px(0.)).child(e),
+                None => div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(0x57606a))
+                    .child("Choose a Markdown file in the Folder, or press Ctrl+O."),
+            });
+        div()
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .bg(rgb(0xffffff))
+            .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
+            .on_action(
+                cx.listener(|ws, _: &OpenFolder, window, cx| ws.open_folder_dialog(window, cx)),
             )
+            .on_action(cx.listener(|ws, _: &NewFile, window, cx| ws.add_tab(None, window, cx)))
+            .on_action(
+                cx.listener(|ws, _: &CloseTab, window, cx| ws.close_tab(ws.active, window, cx)),
+            )
+            .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.cycle(1, window, cx)))
+            .on_action(cx.listener(|ws, _: &PrevTab, window, cx| ws.cycle(-1, window, cx)))
+            .children(self.sidebar(cx))
+            .child(main)
     }
 }
 
@@ -400,7 +632,7 @@ mod tests {
     }
 
     fn workspace(cx: &mut TestAppContext, paths: Vec<PathBuf>) -> WindowHandle<Workspace> {
-        cx.add_window(move |window, cx| Workspace::new(paths, window, cx))
+        cx.add_window(move |window, cx| Workspace::new(None, paths, window, cx))
     }
 
     fn names(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> Vec<String> {
@@ -681,5 +913,110 @@ mod tests {
         })
         .unwrap();
         assert_eq!(names(cx, w), ["Untitled.md", "a.md"]);
+    }
+
+    // Folder windows.
+
+    fn folder_window(cx: &mut TestAppContext, dir: PathBuf) -> WindowHandle<Workspace> {
+        cx.add_window(move |window, cx| Workspace::new(Some(dir), vec![], window, cx))
+    }
+
+    fn tree_names(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> Vec<String> {
+        w.update(cx, |ws, _, _| {
+            ws.folder
+                .as_ref()
+                .unwrap()
+                .rows()
+                .iter()
+                .map(|r| r.entry.name.clone())
+                .collect()
+        })
+        .unwrap()
+    }
+
+    fn click_row(cx: &mut TestAppContext, w: WindowHandle<Workspace>, name: &str) {
+        w.update(cx, |ws, window, cx| {
+            let rows = ws.folder.as_ref().unwrap().rows();
+            let row = rows.iter().find(|r| r.entry.name == name).unwrap().clone();
+            ws.open_entry(&row.entry, window, cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_window_opens_markdown_from_its_tree(cx: &mut TestAppContext) {
+        let (d, _) = files(&[("a.md", "a"), ("pic.png", "")]);
+        fs::create_dir(d.path().join("sub")).unwrap();
+        fs::write(d.path().join("sub/b.md"), "b").unwrap();
+        let w = folder_window(cx, d.path().to_path_buf());
+        assert_eq!(
+            names(cx, w),
+            Vec::<String>::new(),
+            "no tab until one is chosen"
+        );
+        assert_eq!(tree_names(cx, w), ["sub", "a.md", "pic.png"]);
+        click_row(cx, w, "pic.png");
+        assert_eq!(names(cx, w), Vec::<String>::new(), "only Markdown opens");
+        click_row(cx, w, "sub");
+        assert_eq!(tree_names(cx, w), ["sub", "b.md", "a.md", "pic.png"]);
+        click_row(cx, w, "b.md");
+        click_row(cx, w, "a.md");
+        click_row(cx, w, "b.md");
+        assert_eq!(names(cx, w), ["b.md", "a.md"]);
+        w.update(cx, |ws, _, _| assert_eq!(ws.active, 0)).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_last_tab_keeps_a_folder_window(cx: &mut TestAppContext) {
+        let (d, _) = files(&[("a.md", "a")]);
+        let w = folder_window(cx, d.path().to_path_buf());
+        click_row(cx, w, "a.md");
+        w.update(cx, |ws, window, cx| ws.close_tab(0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(names(cx, w), Vec::<String>::new());
+        // And the window itself still closes, asking nothing.
+        let closes = w
+            .update(cx, |ws, window, cx| ws.should_close(window, cx))
+            .unwrap();
+        assert!(closes);
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_folder_window_still_asks_about_dirty_tabs(cx: &mut TestAppContext) {
+        let (d, p) = files(&[("a.md", "a")]);
+        let w = folder_window(cx, d.path().to_path_buf());
+        click_row(cx, w, "a.md");
+        type_in(cx, w, 0, "x");
+        w.update(cx, |ws, window, cx| ws.should_close(window, cx))
+            .unwrap();
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(w.update(cx, |_, _, _| ()).is_err(), "window closed");
+        assert_eq!(fs::read(&p[0]).unwrap(), b"a");
+    }
+
+    #[gpui_kit::test]
+    fn the_tree_follows_the_disk(cx: &mut TestAppContext) {
+        let (d, _) = files(&[("a.md", "a")]);
+        let w = folder_window(cx, d.path().to_path_buf());
+        fs::write(d.path().join("new.md"), "").unwrap();
+        fs::remove_file(d.path().join("a.md")).unwrap();
+        cx.executor().advance_clock(super::FOLDER_POLL);
+        cx.run_until_parked();
+        assert_eq!(tree_names(cx, w), ["new.md"]);
+    }
+
+    #[gpui_kit::test]
+    fn open_folder_uses_this_window_when_it_has_none(cx: &mut TestAppContext) {
+        let (d, p) = files(&[("a.md", "a")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| ws.open_folder_dialog(window, cx))
+            .unwrap();
+        let dir = d.path().to_path_buf();
+        cx.simulate_path_prompt_response(move |_| Some(vec![dir]));
+        cx.run_until_parked();
+        assert_eq!(tree_names(cx, w), ["a.md"]);
+        assert_eq!(names(cx, w), ["a.md"], "open tabs stay");
     }
 }
