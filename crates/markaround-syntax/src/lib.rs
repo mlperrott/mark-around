@@ -273,15 +273,27 @@ impl BlockIndex {
             return false;
         };
         let b = &self.blocks[i];
+        // A whole whitespace-only line lies between new-text offsets `a`
+        // and `z`. Touching ranges, or only indentation between them, is
+        // not enough to keep two blocks apart.
+        let blank_between = |a: usize, z: usize| {
+            a <= z
+                && slice(a..z).is_some_and(|gap| {
+                    let mut lines: Vec<&str> = gap.split('\n').collect();
+                    lines.pop(); // the last piece is not a whole line
+                    lines.iter().any(|l| l.trim().is_empty())
+                })
+        };
         // A paragraph directly followed by another block can change what
         // that block is (e.g. it becomes a table header), so only take the
-        // fast path when something separates them.
+        // fast path when a blank line separates them.
         let adjacent = self
             .blocks
             .get(i + 1)
-            .is_some_and(|n| n.range.start <= b.range.end);
-        // Likewise a preceding block can absorb this one (list continuation).
-        let prev_adjacent = i > 0 && self.blocks[i - 1].range.end >= b.range.start;
+            .is_some_and(|n| !blank_between(shift(b.range.end), shift(n.range.start)));
+        // Likewise a preceding block can absorb this one (a list or footnote
+        // continuing into indented lines).
+        let prev_adjacent = i > 0 && !blank_between(self.blocks[i - 1].range.end, b.range.start);
         let leaf = !prev_adjacent
             && match b.kind {
                 BlockKind::Paragraph => !adjacent,
@@ -511,6 +523,17 @@ mod tests {
             let full = BlockIndex::parse(&new);
             prop_assert_eq!(idx.blocks(), full.blocks());
         }
+    }
+
+    #[test]
+    fn fast_path_needs_a_blank_line_before_the_block() {
+        // Found by the 3M soak: only indentation separates the footnote and
+        // the paragraph, so the edit lets the footnote absorb it.
+        let old = "[^1]: > \ttext w# h\n===\n  | a | b |\n    > |---|---|\n\n\n";
+        let mut idx = BlockIndex::parse(old);
+        let new = format!("{}{}", &old[..37], &old[45..]);
+        idx.reparse(&new, 37, &old[37..45], 0);
+        assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
     }
 
     #[test]
