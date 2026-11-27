@@ -427,13 +427,28 @@ impl Ribbon {
 
     /// The Ribbon as a cached view: laid out at a fixed height and only
     /// re-rendered when `sync` notifies it.
-    pub(crate) fn view(this: &Entity<Self>) -> impl IntoElement {
-        this.clone().cached(
-            StyleRefinement::default()
+    ///
+    /// Not cached while assistive technology is connected: GPUI does not
+    /// replay a reused view's accessibility nodes, so a cached Ribbon
+    /// would drop out of the tree on every frame it was not re-rendered
+    /// (found by the Neon review).
+    pub(crate) fn view(this: &Entity<Self>, window: &Window) -> AnyElement {
+        if window.is_a11y_active() {
+            return div()
                 .w_full()
                 .h(px(RIBBON_H))
-                .flex_shrink_0(),
-        )
+                .flex_shrink_0()
+                .child(this.clone())
+                .into_any_element();
+        }
+        this.clone()
+            .cached(
+                StyleRefinement::default()
+                    .w_full()
+                    .h(px(RIBBON_H))
+                    .flex_shrink_0(),
+            )
+            .into_any_element()
     }
 
     #[cfg(test)]
@@ -449,38 +464,143 @@ impl Ribbon {
         }
     }
 
-    fn button(
-        &self,
-        id: &'static str,
-        icon: assets::IconName,
-        label: &'static str,
-        action: impl Action + Clone,
-        active: Option<bool>,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let tip = action.clone();
-        Button::new(id)
+    fn button(&self, b: &HomeButton, f: F, cx: &mut Context<Self>) -> Button {
+        let action = (b.action)();
+        Button::new(b.id)
             .ghost()
-            .icon(Icon::new(icon))
-            .accessibility_label(label)
-            .tooltip_with_action(label, &tip, Some("Editor"))
-            .when_some(active, |b, on| b.selected(on).toggled(on))
+            .icon(Icon::new(b.icon))
+            .accessibility_label(b.label)
+            .tooltip_with_action(b.label, &*action, Some("Editor"))
+            .when_some((b.active)(f), |b, on| b.selected(on).toggled(on))
             .disabled(!self.enabled)
-            .on_click(cx.listener(move |r, _, window, cx| r.dispatch(&action, window, cx)))
+            .on_click(cx.listener(move |r, _, window, cx| r.dispatch(&*action, window, cx)))
     }
 }
+
+/// One Home-tab button: its Action is the one its shortcut runs.
+pub(crate) struct HomeButton {
+    id: &'static str,
+    icon: assets::IconName,
+    pub(crate) label: &'static str,
+    pub(crate) action: fn() -> Box<dyn Action>,
+    /// Shown pressed when this returns `Some(true)`; `None` for a plain button.
+    active: fn(F) -> Option<bool>,
+}
+
+const fn home(
+    id: &'static str,
+    icon: assets::IconName,
+    label: &'static str,
+    action: fn() -> Box<dyn Action>,
+    active: fn(F) -> Option<bool>,
+) -> HomeButton {
+    HomeButton {
+        id,
+        icon,
+        label,
+        action,
+        active,
+    }
+}
+
+/// The Font group, in order.
+pub(crate) const FONT_BUTTONS: &[HomeButton] = &[
+    home(
+        "bold",
+        assets::IconName::Bold,
+        "Bold",
+        || Box::new(Bold),
+        |f| Some(f.contains(F::BOLD)),
+    ),
+    home(
+        "italic",
+        assets::IconName::Italic,
+        "Italic",
+        || Box::new(Italic),
+        |f| Some(f.contains(F::ITALIC)),
+    ),
+    home(
+        "strike",
+        assets::IconName::Strikethrough,
+        "Strikethrough",
+        || Box::new(Strikethrough),
+        |f| Some(f.contains(F::STRIKETHROUGH)),
+    ),
+    home(
+        "code",
+        assets::IconName::Code,
+        "Inline Code",
+        || Box::new(InlineCode),
+        |f| Some(f.contains(F::CODE)),
+    ),
+    home(
+        "clear",
+        assets::IconName::RemoveFormatting,
+        "Clear Formatting",
+        || Box::new(ClearFormatting),
+        |_| None,
+    ),
+];
+
+/// The Paragraph group after the heading dropdown, in order.
+pub(crate) const PARAGRAPH_BUTTONS: &[HomeButton] = &[
+    home(
+        "quote",
+        assets::IconName::TextQuote,
+        "Blockquote",
+        || Box::new(Blockquote),
+        |f| Some(f.contains(F::BLOCKQUOTE)),
+    ),
+    home(
+        "bullets",
+        assets::IconName::List,
+        "Bulleted List",
+        || Box::new(BulletedList),
+        |f| Some(f.contains(F::BULLETED_LIST) && !f.contains(F::TASK_LIST)),
+    ),
+    home(
+        "numbers",
+        assets::IconName::ListOrdered,
+        "Numbered List",
+        || Box::new(NumberedList),
+        |f| Some(f.contains(F::NUMBERED_LIST) && !f.contains(F::TASK_LIST)),
+    ),
+    home(
+        "tasks",
+        assets::IconName::ListTodo,
+        "Task List",
+        || Box::new(TaskList),
+        |f| Some(f.contains(F::TASK_LIST)),
+    ),
+    home(
+        "outdent",
+        assets::IconName::ListIndentDecrease,
+        "Outdent",
+        || Box::new(Outdent),
+        |_| None,
+    ),
+    home(
+        "indent",
+        assets::IconName::ListIndentIncrease,
+        "Indent",
+        || Box::new(Indent),
+        |_| None,
+    ),
+];
+
+/// The heading dropdown's entries, in order: Paragraph, then Heading 1-6.
+pub(crate) const HEADING_LEVELS: std::ops::RangeInclusive<u8> = 0..=6;
 
 impl Render for Ribbon {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let f = self.flags;
-        let on = |x: F| Some(f.contains(x));
         let level = f.heading();
         let me = cx.entity().downgrade();
         let heading = Button::new("heading")
             .ghost()
             .label(heading_label(level))
             .dropdown_caret(true)
-            .accessibility_label("Heading level")
+            .accessibility_label(format!("Heading level: {}", heading_label(level)))
             .tooltip("Heading level")
             .disabled(!self.enabled)
             .dropdown_menu(move |mut menu, _, cx| {
@@ -494,104 +614,21 @@ impl Render for Ribbon {
                 if let Some(t) = target {
                     menu = menu.action_context(t);
                 }
-                for l in 0..=6u8 {
+                for l in HEADING_LEVELS {
                     menu = menu.menu_with_check(heading_label(l), l == level, heading_action(l));
                 }
                 menu
             });
-        let font = ToolbarGroup::new("font")
-            .label("Font")
-            .child(self.button(
-                "bold",
-                assets::IconName::Bold,
-                "Bold",
-                Bold,
-                on(F::BOLD),
-                cx,
-            ))
-            .child(self.button(
-                "italic",
-                assets::IconName::Italic,
-                "Italic",
-                Italic,
-                on(F::ITALIC),
-                cx,
-            ))
-            .child(self.button(
-                "strike",
-                assets::IconName::Strikethrough,
-                "Strikethrough",
-                Strikethrough,
-                on(F::STRIKETHROUGH),
-                cx,
-            ))
-            .child(self.button(
-                "code",
-                assets::IconName::Code,
-                "Inline Code",
-                InlineCode,
-                on(F::CODE),
-                cx,
-            ))
-            .child(self.button(
-                "clear",
-                assets::IconName::RemoveFormatting,
-                "Clear Formatting",
-                ClearFormatting,
-                None,
-                cx,
-            ));
-        let paragraph = ToolbarGroup::new("paragraph")
+        let mut font = ToolbarGroup::new("font").label("Font");
+        for b in FONT_BUTTONS {
+            font = font.child(self.button(b, f, cx));
+        }
+        let mut paragraph = ToolbarGroup::new("paragraph")
             .label("Paragraph")
-            .content(heading)
-            .child(self.button(
-                "quote",
-                assets::IconName::TextQuote,
-                "Blockquote",
-                Blockquote,
-                on(F::BLOCKQUOTE),
-                cx,
-            ))
-            .child(self.button(
-                "bullets",
-                assets::IconName::List,
-                "Bulleted List",
-                BulletedList,
-                Some(f.contains(F::BULLETED_LIST) && !f.contains(F::TASK_LIST)),
-                cx,
-            ))
-            .child(self.button(
-                "numbers",
-                assets::IconName::ListOrdered,
-                "Numbered List",
-                NumberedList,
-                Some(f.contains(F::NUMBERED_LIST) && !f.contains(F::TASK_LIST)),
-                cx,
-            ))
-            .child(self.button(
-                "tasks",
-                assets::IconName::ListTodo,
-                "Task List",
-                TaskList,
-                on(F::TASK_LIST),
-                cx,
-            ))
-            .child(self.button(
-                "outdent",
-                assets::IconName::ListIndentDecrease,
-                "Outdent",
-                Outdent,
-                None,
-                cx,
-            ))
-            .child(self.button(
-                "indent",
-                assets::IconName::ListIndentIncrease,
-                "Indent",
-                Indent,
-                None,
-                cx,
-            ));
+            .content(heading);
+        for b in PARAGRAPH_BUTTONS {
+            paragraph = paragraph.child(self.button(b, f, cx));
+        }
         div()
             .size_full()
             .flex()
@@ -860,6 +897,61 @@ mod tests {
         assert_eq!(text(cx, w), "## **word**\n");
         cx.simulate_keystrokes(&format!("{m}-0 {m}-b"));
         assert_eq!(text(cx, w), "word\n");
+    }
+
+    /// PRD 4.7: every Ribbon command is reachable from the keyboard. Each
+    /// Home button's Action, and each heading level in the dropdown, has a
+    /// binding that a focused Editor resolves to that same Action, with
+    /// the app's other bindings in place to shadow it.
+    #[gpui_kit::test]
+    fn every_ribbon_command_has_a_working_shortcut(cx: &mut TestAppContext) {
+        super::init_for_tests(cx);
+        cx.update(|cx| {
+            crate::workspace::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let w = editor(cx, "word\n");
+        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let fired: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let log = fired.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe_keystrokes(move |ev, _, _| {
+                if let Some(a) = &ev.action {
+                    log.borrow_mut().push(a.name());
+                }
+            })
+        });
+        let actions = super::FONT_BUTTONS
+            .iter()
+            .chain(super::PARAGRAPH_BUTTONS)
+            .map(|b| (b.label, (b.action)()))
+            .chain(
+                super::HEADING_LEVELS.map(|l| (super::heading_label(l), super::heading_action(l))),
+            );
+        let mut n = 0;
+        for (label, action) in actions {
+            let binding = w
+                .update(cx, |_, window, _| {
+                    window.highest_precedence_binding_for_action(&*action)
+                })
+                .unwrap();
+            let Some(binding) = binding else {
+                panic!("{label}: no key binding");
+            };
+            fired.borrow_mut().clear();
+            for k in binding.keystrokes() {
+                cx.dispatch_keystroke(w.into(), k.inner().clone());
+            }
+            assert_eq!(*fired.borrow(), [action.name()], "{label}");
+            n += 1;
+        }
+        assert_eq!(
+            n,
+            11 + 7,
+            "the Font and Paragraph buttons and 7 heading levels"
+        );
     }
 }
 

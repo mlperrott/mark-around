@@ -15,6 +15,7 @@ pub(crate) const PAD: f32 = 12.0;
 pub(crate) const FONT_SIZE: f32 = 14.0;
 pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
+mod a11y;
 mod canvas;
 mod geometry;
 mod live;
@@ -76,6 +77,12 @@ struct Editor {
     subscriptions: Vec<Subscription>,
     /// The Ribbon's flags and parsed block; dropped on edits.
     format_cache: ribbon::FormatCache,
+    /// The window of the Document as AccessKit text runs, for the
+    /// (`Buffer::revision`, first line) it was built from; kept only while
+    /// assistive technology is connected.
+    a11y_runs: Option<((u64, usize), std::rc::Rc<a11y::DocumentRuns>)>,
+    /// The runs' node ids as last sent, for selection requests.
+    a11y_ids: a11y::RunIds,
 }
 
 fn journal_dir() -> PathBuf {
@@ -179,7 +186,52 @@ impl Editor {
             poll: None,
             subscriptions: vec![],
             format_cache: Default::default(),
+            a11y_runs: None,
+            a11y_ids: Default::default(),
         }
+    }
+
+    /// The Document's AccessKit runs, rebuilt only when the text changed.
+    fn a11y_snapshot(&mut self) -> a11y::Snapshot {
+        let revision = self.buffer.revision();
+        let key = (revision, a11y::window_lines(&self.buffer, self.caret).0);
+        let runs = match &self.a11y_runs {
+            Some((k, runs)) if *k == key => runs.clone(),
+            _ => {
+                let runs = std::rc::Rc::new(a11y::DocumentRuns::window(&self.buffer, self.caret));
+                self.a11y_runs = Some((key, runs.clone()));
+                runs
+            }
+        };
+        a11y::Snapshot {
+            revision,
+            runs,
+            anchor: self.anchor,
+            caret: self.caret,
+            read_only: self.read_only.is_some(),
+        }
+    }
+
+    /// Select what assistive technology asked for (a screen reader moving
+    /// the caret). Refused unless it names positions in the current text.
+    fn a11y_select(&mut self, sel: &accesskit::TextSelection) -> bool {
+        let ids = self.a11y_ids.clone();
+        let ids = ids.borrow();
+        let (Some(((rev, _), runs)), (built, ids)) = (&self.a11y_runs, &*ids) else {
+            return false;
+        };
+        if *rev != self.buffer.revision() || built != rev {
+            return false; // sent for an older text
+        }
+        let Some((anchor, caret)) = a11y::requested_selection(runs, ids, sel) else {
+            return false;
+        };
+        if !self.buffer.is_caret_boundary(anchor) || !self.buffer.is_caret_boundary(caret) {
+            return false;
+        }
+        self.move_to(anchor, false, false);
+        self.move_to(caret, true, false);
+        true
     }
 
     fn page_lines(&self) -> isize {
@@ -512,7 +564,44 @@ impl Render for Editor {
             self.buffer.column_of(self.caret) + 1,
         );
         let canvas = canvas::EditorCanvas::new(cx.entity());
+        // The document node for assistive technology (`a11y.rs`). Focus
+        // stays on the Editor element; this node claims it.
+        let mut document = div()
+            .id("document")
+            .role(Role::MultilineTextInput)
+            .aria_label(format!("Document {name}"))
+            .aria_active_descendant()
+            .flex_1()
+            .min_h(px(0.))
+            .child(canvas);
+        if window.is_a11y_active() {
+            let snapshot = self.a11y_snapshot();
+            let ids = self.a11y_ids.clone();
+            let me = cx.entity().downgrade();
+            let focus = self.focus.clone();
+            document = document
+                // Focus lives on the Editor element, which holds this node.
+                .on_a11y_action(AccessibleAction::Focus, move |_, window, cx| {
+                    window.focus(&focus, cx);
+                })
+                .a11y_synthetic_children(move |b| snapshot.build(b, &ids))
+                .on_a11y_action(AccessibleAction::SetTextSelection, move |data, _, cx| {
+                    if let Some(accesskit::ActionData::SetTextSelection(sel)) = data {
+                        let _ = me.update(cx, |e, cx| {
+                            if e.a11y_select(sel) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+        } else if self.a11y_runs.is_some() {
+            // Assistive technology went away: don't keep a copy of the text.
+            self.a11y_runs = None;
+            *self.a11y_ids.borrow_mut() = Default::default();
+        }
         ribbon::on_actions(div().id("editor"), cx)
+            .role(Role::Group)
+            .aria_label("Editor")
             .key_context("Editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
@@ -543,19 +632,25 @@ impl Render for Editor {
                         },
                         self.live.mode.label()
                     ))
-                    .children(
-                        self.read_only
-                            .clone()
-                            .map(|n| div().text_color(rgb(0xb91c1c)).child(n)),
-                    )
-                    .children(
-                        self.status
-                            .clone()
-                            .map(|n| div().text_color(rgb(0x92400e)).child(n)),
-                    ),
+                    .children(self.read_only.clone().map(|n| {
+                        div()
+                            .id("read-only")
+                            .role(Role::Status)
+                            .aria_label(n.clone())
+                            .text_color(rgb(0xb91c1c))
+                            .child(n)
+                    }))
+                    .children(self.status.clone().map(|n| {
+                        div()
+                            .id("status")
+                            .role(Role::Status)
+                            .aria_label(n.clone())
+                            .text_color(rgb(0x92400e))
+                            .child(n)
+                    })),
             )
             .children(self.banner(cx))
-            .child(div().flex_1().min_h(px(0.)).child(canvas))
+            .child(document)
     }
 }
 
