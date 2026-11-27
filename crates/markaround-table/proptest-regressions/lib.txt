@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0b430c08df6e153c80f6c4eba9a7171f1603bf68d022206e54d6abc387b49434 # shrinks to head = "|", delim = "---", body = [""], crlf = false, pick = (0, 0, 0, 0), insert = ["é", " "]
+cc 257b7ba5d2a4d6508ffab8da921d42eed786c7fb8fa750a0172496c2c3aa9a3d # shrinks to head = "a|a", delim = "|-|-|", body = ["|"], crlf = false, pick = (11831392586351428579, 6033561069880913192, 0, 0), insert = ["x", " "]
+cc f20a4a5fe9fbc51cdbb7047f22242d8941c234364dbecde44c96f040ef2e4646 # shrinks to head = "|\t", delim = "---", body = [], crlf = false, pick = (0, 0, 0, 10154325906161688061), insert = []
+cc e7b32bc8e6175b7525aaa93ca0fa520478c4402cb86596bae3ea93ad1ec188ce # shrinks to head = "||a", delim = "|-|-|", body = ["\\", "|"], crlf = false, pick = (7216690956194695210, 14216063832807194047, 0, 0), insert = []
+cc 086e3af366f764f0d9dca1e7f8461156e729489420604720b296e54f545bd0fc # shrinks to head = "a|a", delim = "|-|-|", body = ["|", "a aa\t \\|a  "], crlf = false, pick = (10411390640156700497, 14532803999154630810, 4021729124311349068, 3953406680885207232), insert = []
+cc 7725a5ec491ee456baeb3a29c7a5e5415b189792b8412c4f2d56b185b0a05b27 # shrinks to cols = 2, rows = [((false, true), 0, ["a", "", "", ""]), ((false, false), 0, ["", "", "", ""])], crlf = false, pick = (0, 4179067189223201994, 0, 0), insert = ["# "]

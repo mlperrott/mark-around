@@ -17,6 +17,7 @@ pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
 mod a11y;
 mod canvas;
+mod cells;
 mod geometry;
 mod live;
 mod preview;
@@ -24,7 +25,8 @@ mod tables;
 
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
 // key-down listeners, so Tab must be an action bound in the Editor context.
-actions!(markaround, [InsertTab]);
+// Shift+Tab is one too, for moving back a table cell.
+actions!(markaround, [InsertTab, CellBack]);
 mod folder;
 mod icon;
 mod ime;
@@ -158,7 +160,7 @@ impl Editor {
         } else {
             live::ViewMode::Live
         };
-        Self {
+        let mut e = Self {
             path,
             buffer,
             caret: 0,
@@ -188,7 +190,10 @@ impl Editor {
             format_cache: Default::default(),
             a11y_runs: None,
             a11y_ids: Default::default(),
-        }
+        };
+        // A Document opening on a table: the caret goes into its first cell.
+        e.settle_in_cell();
+        e
     }
 
     /// The Document's AccessKit runs, rebuilt only when the text changed.
@@ -294,20 +299,54 @@ impl Editor {
     /// nothing changed (read-only, or a range the buffer rejects). Leaves
     /// `marked` to the caller; while it is set, edits share one undo group.
     fn replace_range(&mut self, r: std::ops::Range<usize>, text: &str, boundary: bool) -> bool {
+        self.splice(r, text, boundary).is_some()
+    }
+
+    /// `replace_range`, returning where the text landed. Inside a cell of a
+    /// table drawn as a grid, it is a Cell Edit (`cells.rs`): the text may
+    /// land escaped, and elsewhere than `r`.
+    fn splice(
+        &mut self,
+        r: std::ops::Range<usize>,
+        text: &str,
+        boundary: bool,
+    ) -> Option<std::ops::Range<usize>> {
         if self.read_only.is_some() {
-            return false;
+            return None;
+        }
+        if let Some(done) = self.cell_replace(r.clone(), text, boundary) {
+            return done;
+        }
+        self.replace_raw(r, text, boundary)
+    }
+
+    /// Before an edit: start a new undo group at a word boundary, or after
+    /// a pause in typing (never inside an IME composition).
+    fn group_boundary(&mut self, boundary: bool) {
+        if self.marked.is_none() && (boundary || self.last_edit.elapsed() > GROUP_PAUSE) {
+            self.buffer.commit_group();
+        }
+    }
+
+    /// Replace `r` with `text` as it is, and put the caret after it.
+    fn replace_raw(
+        &mut self,
+        r: std::ops::Range<usize>,
+        text: &str,
+        boundary: bool,
+    ) -> Option<std::ops::Range<usize>> {
+        if self.read_only.is_some() {
+            return None;
         }
         if r.is_empty() && text.is_empty() {
             // Nothing to change; don't record an empty edit (it would dirty
             // the buffer).
-            return false;
+            return None;
         }
-        if self.marked.is_none() && (boundary || self.last_edit.elapsed() > GROUP_PAUSE) {
-            self.buffer.commit_group();
-        }
+        self.group_boundary(boundary);
         let removed = self.buffer.slice(r.clone()).unwrap_or_default();
         if self.buffer.replace(r.clone(), text).is_err() {
-            return false;
+            return None;
         }
         self.live.note_edit(r.start, removed, text.len());
         self.caret = r.start + text.len();
@@ -315,11 +354,15 @@ impl Editor {
         self.goal_col = None;
         self.follow_caret = true;
         self.after_edit();
-        true
+        Some(r.start..self.caret)
     }
 
     fn delete(&mut self, forward: bool) {
         if self.read_only.is_some() {
+            return;
+        }
+        // In a table cell, only the cell's text.
+        if self.cell_delete(forward).is_some() {
             return;
         }
         if self.caret == self.anchor {
@@ -342,8 +385,10 @@ impl Editor {
         self.buffer.commit_group();
         self.follow_caret = true;
         self.caret = to;
+        self.live.cell_hint = None;
         if !extend {
             self.anchor = to;
+            self.settle_in_cell();
         }
         if !keep_goal {
             self.goal_col = None;
@@ -472,6 +517,15 @@ impl Editor {
         let m = k.modifiers;
         let cmd = (m.control || m.platform) && !m.alt;
         let shift = m.shift;
+        let table_key = matches!(
+            k.key.as_str(),
+            "left" | "right" | "up" | "down" | "home" | "end" | "enter"
+        );
+        if !cmd && !m.alt && table_key && self.cell_key(k.key.as_str(), shift) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         match (cmd, k.key.as_str()) {
             (true, "s") if shift => self.save_as(false, window, cx),
             (true, "s") => self.save_or_ask(window, cx),
@@ -606,8 +660,18 @@ impl Render for Editor {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
             .on_action(cx.listener(|this, _: &InsertTab, _, cx| {
-                this.insert("\t", true);
+                if !this.cell_tab(false) {
+                    this.insert("\t", true);
+                }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CellBack, _, cx| {
+                if this.cell_tab(true) {
+                    cx.notify();
+                } else {
+                    // Outside a table, Shift+Tab is focus navigation.
+                    cx.propagate();
+                }
             }))
             .size_full()
             .flex()
@@ -712,6 +776,14 @@ fn route(args: Vec<PathBuf>) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<PathBuf>) {
     (folders, files)
 }
 
+/// The Editor's own bindings (the Ribbon's are in `ribbon::bind_keys`).
+fn bind_editor_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", InsertTab, Some("Editor")),
+        KeyBinding::new("shift-tab", CellBack, Some("Editor")),
+    ]);
+}
+
 fn main() {
     let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let (folders, files) = route(args);
@@ -736,7 +808,7 @@ fn main() {
     });
     app.run(move |cx| {
         gpui_kit::init(cx);
-        cx.bind_keys([KeyBinding::new("tab", InsertTab, Some("Editor"))]);
+        bind_editor_keys(cx);
         workspace::bind_keys(cx);
         ribbon::bind_keys(cx);
         // Documents macOS sent with the launch count as named: no
