@@ -187,7 +187,7 @@ impl Workspace {
     }
 
     /// Show `dir` as this window's Folder and keep it current.
-    fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
+    pub(crate) fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
         self.folder = Some(FolderTree::new(canonical_path(dir)));
         self.load_missing(cx);
         self.folder_poll = Some(cx.spawn(async move |this, cx| loop {
@@ -332,8 +332,9 @@ impl Workspace {
 
     /// Nothing here but one untitled tab nobody typed in: a file opened
     /// into this window replaces it.
+    /// Not while an Open dialog is up: its answer is still coming here.
     pub(crate) fn is_pristine(&self, cx: &App) -> bool {
-        self.tabs.len() == 1 && {
+        !self.opening && self.tabs.len() == 1 && {
             let e = self.tabs[0].editor.read(cx);
             e.path.is_none()
                 && e.buffer.len_bytes() == 0
@@ -1055,6 +1056,18 @@ mod tests {
         })
         .unwrap();
         assert_eq!(names(cx, w), ["Untitled.md", "a.md"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_window_with_an_open_dialog_up_is_not_pristine(cx: &mut TestAppContext) {
+        let w = workspace(cx, vec![]);
+        w.update(cx, |ws, _, cx| {
+            assert!(ws.is_pristine(cx));
+            // The dialog's answer will land here; an OS-opened file must not.
+            ws.opening = true;
+            assert!(!ws.is_pristine(cx));
+        })
+        .unwrap();
     }
 
     // Folder windows.

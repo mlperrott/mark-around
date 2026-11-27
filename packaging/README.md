@@ -11,7 +11,7 @@ own window.
 
 ## macOS
 
-`cargo bundle --release -p markaround-app` (cargo-bundle) builds
+`cargo bundle --profile dist -p markaround-app` (cargo-bundle) builds
 `MarkAround.app` from `[package.metadata.bundle]` in
 `crates/markaround-app/Cargo.toml`. It merges
 [`macos/document-types.plist`](macos/document-types.plist) into the
