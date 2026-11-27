@@ -10,7 +10,8 @@ use crate::{journal_dir, live, Editor};
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
 use markaround_text::{Buffer, Replaced};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const POLL: Duration = Duration::from_secs(1);
@@ -100,46 +101,121 @@ pub(crate) enum CloseEvent {
 
 impl EventEmitter<CloseEvent> for Editor {}
 
+/// The canonical form of a Document's path, also for a file not created
+/// yet: its directory resolved, then its name. Two spellings of one file get
+/// the same key, so it is never open twice or journaled twice.
+pub(crate) fn canonical_path(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    match (abs.parent(), abs.file_name()) {
+        (Some(dir), Some(name)) => std::fs::canonicalize(dir)
+            .map(|d| d.join(name))
+            .unwrap_or(abs.clone()),
+        _ => abs,
+    }
+}
+
+/// Which Editor has each file open, app-wide: a file is open at most once,
+/// so two Editors never write the same file or share its journal.
+#[derive(Default)]
+struct OpenPaths(HashMap<PathBuf, EntityId>);
+
+impl Global for OpenPaths {}
+
+/// The Editor that has `path` open, if any.
+pub(crate) fn editor_for(path: &Path, cx: &App) -> Option<EntityId> {
+    cx.try_global::<OpenPaths>()?
+        .0
+        .get(&canonical_path(path))
+        .copied()
+}
+
 /// What the user picked in the "Save changes?" prompt.
 const CLOSE_ANSWERS: [&str; 3] = ["Save", "Don't Save", "Cancel"];
 
 impl Editor {
-    /// Start watching the file: a timer, plus a check on window activation.
+    /// Start watching the file (a timer, plus a check on window activation)
+    /// and claim it in the app-wide list of open files.
     pub(crate) fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.observe_window_activation(window, |e, window, cx| {
-            if window.is_window_active() && e.check_disk() {
-                cx.notify();
+            if window.is_window_active() {
+                e.spawn_check(cx);
             }
         });
         self.subscriptions.push(sub);
-        cx.spawn(async move |this, cx| loop {
+        // Dropped with the Editor, which cancels the loop at once.
+        self.poll = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(POLL).await;
-            let Ok(target) = this.read_with(cx, |e, _| e.path.clone().map(|p| (p, e.disk))) else {
-                break; // the Editor is gone
-            };
-            let Some((path, last)) = target else {
-                continue;
-            };
-            let p = path.clone();
-            let found = cx
-                .background_executor()
-                .spawn(async move { probe(&p, last) })
-                .await;
-            let alive = this.update(cx, |e, cx| {
+            if this.update(cx, |e, cx| e.spawn_check(cx)).is_err() {
+                break;
+            }
+        }));
+        self.claim_path(None, cx);
+        let id = cx.entity_id();
+        let release = cx.on_release(move |e, cx| {
+            if let (Some(p), Some(open)) = (&e.path, cx.try_global::<OpenPaths>()) {
+                let key = canonical_path(p);
+                if open.0.get(&key) == Some(&id) {
+                    cx.global_mut::<OpenPaths>().0.remove(&key);
+                }
+            }
+        });
+        self.subscriptions.push(release);
+    }
+
+    /// Record this Editor as the one with its file open, dropping `old`.
+    fn claim_path(&mut self, old: Option<PathBuf>, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        let open = &mut cx.default_global::<OpenPaths>().0;
+        if let Some(old) = old {
+            let key = canonical_path(&old);
+            if open.get(&key) == Some(&id) {
+                open.remove(&key);
+            }
+        }
+        if let Some(p) = &self.path {
+            open.insert(canonical_path(p), id);
+        }
+    }
+
+    /// Look at the file on a background thread, then react on this one. At
+    /// most one look is in flight.
+    pub(crate) fn spawn_check(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        let last = self.disk;
+        let p = path.clone();
+        let look = cx
+            .background_executor()
+            .spawn(async move { probe(&p, last) });
+        cx.spawn(async move |this, cx| {
+            let found = look.await;
+            let _ = this.update(cx, |e, cx| {
+                e.checking = false;
                 // Apply only if nothing moved the Document meanwhile.
                 if e.path.as_ref() == Some(&path) && e.disk == last && e.apply_probe(found) {
                     cx.notify();
                 }
             });
-            if alive.is_err() {
-                break;
-            }
         })
         .detach();
     }
 
-    /// Compare the file with the version this Document is based on and react.
-    /// Returns true if anything visible changed.
+    /// Compare the file with the version this Document is based on and react,
+    /// on this thread (tests; the app uses `spawn_check`). Returns true if
+    /// anything visible changed.
+    #[cfg(test)]
     pub(crate) fn check_disk(&mut self) -> bool {
         let Some(path) = self.path.clone() else {
             return false;
@@ -315,6 +391,11 @@ impl Editor {
     /// Ask for a path, then save there. `close` closes the window once saved.
     pub(crate) fn save_as(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only.is_some() || self.saving_as {
+            // A close waiting on this must not wait forever.
+            if close {
+                self.closing = false;
+                cx.emit(CloseEvent::Kept);
+            }
             return;
         }
         self.saving_as = true;
@@ -334,8 +415,7 @@ impl Editor {
                 if close {
                     e.closing = false;
                 }
-                // The platform dialog already confirmed any overwrite.
-                let saved = chosen.is_some_and(|path| e.write_to(&path));
+                let saved = chosen.is_some_and(|path| e.save_as_to(path, cx));
                 if close {
                     cx.emit(if saved {
                         CloseEvent::Closed
@@ -349,13 +429,32 @@ impl Editor {
         .detach();
     }
 
+    /// Save to a path the user chose. The platform dialog already confirmed
+    /// any overwrite, but a file open in another tab is refused: two Editors
+    /// would then write one file and share its journal.
+    fn save_as_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        if editor_for(&path, cx).is_some_and(|id| id != cx.entity_id()) {
+            self.status = Some(format!(
+                "Not saved: {} is open in another tab. Close it first.",
+                path.display()
+            ));
+            return false;
+        }
+        let old = self.path.clone();
+        let saved = self.write_to(&path);
+        if saved && old.as_ref() != Some(&path) {
+            self.claim_path(old, cx);
+        }
+        saved
+    }
+
     /// After a successful write to `path`: make it the Document's file, with
     /// a journal keyed by its canonical path (which exists only now).
     pub(crate) fn adopt_path(&mut self, path: &Path) {
         if let Some(j) = &self.journal {
             let _ = j.clear();
         }
-        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key = canonical_path(path);
         self.journal = Some(Journal::new(&journal_dir(), &key));
         self.path = Some(path.to_path_buf());
     }
@@ -371,18 +470,23 @@ impl Editor {
     /// The Document's tab wants to close. A clean Document closes at once; a
     /// Dirty one asks first. The answer comes back as a `CloseEvent`.
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return; // the prompt, or the Save As it led to, is already up
+        }
+        if self.saving_as {
+            // Its Save As dialog is up; closing waits for the user.
+            cx.emit(CloseEvent::Kept);
+            return;
+        }
         if !self.buffer.is_dirty() {
             cx.emit(CloseEvent::Closed);
             return;
-        }
-        if self.closing {
-            return; // the prompt is already up
         }
         self.closing = true;
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Save changes to {}?", self.file_name()),
-            Some("Your changes will be lost if you don't save them."),
+            Some("Unsaved changes will be lost."),
             &CLOSE_ANSWERS,
             cx,
         );
@@ -941,5 +1045,42 @@ mod tests {
         ));
         fs::remove_file(&d.path).unwrap();
         assert!(matches!(super::probe(&d.path, last), super::Probe::Missing));
+    }
+
+    #[gpui_kit::test]
+    fn closing_while_save_as_is_up_never_wedges(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new.md");
+        let w = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        let log = close_log(cx, w);
+        w.update(cx, |e, win, cx| {
+            e.insert("hello", true);
+            e.save_or_ask(win, cx); // Save As dialog up, not closing
+            e.request_close(win, cx);
+            // A Save As for a close, refused because one is up, says so too.
+            e.save_as(true, win, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "no prompt over the dialog");
+        assert_eq!(*log.borrow(), [CloseEvent::Kept, CloseEvent::Kept]);
+        w.update(cx, |e, _, _| assert!(!e.closing)).unwrap();
+        let t = target.clone();
+        cx.simulate_new_path_selection(move |_| Some(t));
+        cx.run_until_parked();
+        // Saved, so the next close goes straight through.
+        w.update(cx, |e, win, cx| e.request_close(win, cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(log.borrow().last(), Some(&CloseEvent::Closed));
+    }
+
+    #[test]
+    fn canonical_path_resolves_a_file_not_created_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = super::canonical_path(&dir.path().join("x.md"));
+        let b = super::canonical_path(&dir.path().join(".").join("x.md"));
+        assert_eq!(a, b);
+        fs::write(dir.path().join("x.md"), b"").unwrap();
+        assert_eq!(super::canonical_path(&dir.path().join("x.md")), a);
     }
 }
