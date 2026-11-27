@@ -75,6 +75,7 @@ impl Element for EditorCanvas {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let active = window.is_window_active();
         let (focused, scroll_y, max_scroll) = self.editor.update(cx, |e, _| {
+            let scroll_before = e.scroll_y;
             let total = px(e.buffer.len_lines() as f32 * LINE_H + 2.0 * PAD);
             let max_scroll = (total - bounds.size.height).max(px(0.));
             e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
@@ -90,6 +91,10 @@ impl Element for EditorCanvas {
                 }
                 e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
                 e.follow_caret = false;
+            }
+            // Keep the IME candidate window next to the text when it moves.
+            if e.marked.is_some() && e.scroll_y != scroll_before {
+                window.invalidate_character_coordinates();
             }
             (e.focus.is_focused(window) && active, e.scroll_y, max_scroll)
         });
@@ -152,7 +157,7 @@ impl Element for EditorCanvas {
                 ));
             }
             // IME composition: underline the marked text.
-            if let Some(m) = marked.as_ref().filter(|m| m.start <= end && m.end >= start) {
+            if let Some(m) = marked.as_ref().filter(|m| m.start < end && m.end > start) {
                 let a = sl.x_for_index(m.start.clamp(start, end) - start);
                 let b = sl.x_for_index(m.end.clamp(start, end) - start);
                 quads.push(fill(
@@ -257,6 +262,7 @@ impl Element for EditorCanvas {
                 // The button may have been released outside the window.
                 if ev.pressed_button != Some(MouseButton::Left) {
                     e.dragging = false;
+                    e.drag_unit = None;
                 } else if e.dragging {
                     e.drag_to(ev.position);
                     cx.notify();
@@ -266,7 +272,10 @@ impl Element for EditorCanvas {
         let editor = self.editor.clone();
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
-                editor.update(cx, |e, _| e.dragging = false);
+                editor.update(cx, |e, _| {
+                    e.dragging = false;
+                    e.drag_unit = None;
+                });
             }
         });
         let (editor, hitbox) = (self.editor.clone(), prepaint.hitbox.clone());
