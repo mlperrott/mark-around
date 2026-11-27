@@ -119,6 +119,7 @@ impl Editor {
                 if self.live.blocks.reparse_with(
                     |r| buffer.slice(r),
                     || buffer.text(),
+                    buffer.len_bytes(),
                     start,
                     &removed,
                     len,
