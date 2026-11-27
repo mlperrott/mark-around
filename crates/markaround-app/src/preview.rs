@@ -237,10 +237,17 @@ impl LineView {
             }
             let (da, db) = (start + a, start + b);
             let inside = |r: &Range<usize>| r.start <= da && db <= r.end;
+            // A mark inside a revealed, larger one (an escaped pipe's `\`
+            // in a link's URL) shows with it.
+            let revealed_around = |r: &Range<usize>| {
+                marks.iter().any(|(o, show)| {
+                    *show == Show::Dim && o.start <= r.start && r.end <= o.end && o.len() > r.len()
+                })
+            };
             let show = marks
                 .iter()
                 .filter(|(r, _)| inside(r))
-                .find(|m| m.1 != Show::Dim);
+                .find(|m| m.1 != Show::Dim && !revealed_around(&m.0));
             if show.is_some_and(|m| m.1 == Show::Hidden) {
                 continue;
             }
@@ -652,6 +659,29 @@ mod tests {
         let v = LineView::live("let x;", 4, &[&d], &cur);
         assert!(v.code_block);
         assert!(v.runs.iter().all(|(_, s)| s.mono));
+    }
+
+    #[test]
+    fn a_revealed_link_shows_the_escapes_in_its_url() {
+        let doc = "| [a](x\\|y) |\n|---|\n";
+        let line = doc.lines().next().unwrap();
+        let d = decorate(doc, 0);
+        let at = |caret: usize| {
+            LineView::live(
+                line,
+                0,
+                &[&d],
+                &Cursor {
+                    caret,
+                    sel: caret..caret,
+                },
+            )
+            .display
+        };
+        // Away from the link, its URL is hidden.
+        assert_eq!(at(doc.len()), "| a |");
+        // In it, the whole link shows as written, the `\` too.
+        assert_eq!(at(3), line);
     }
 
     #[test]
