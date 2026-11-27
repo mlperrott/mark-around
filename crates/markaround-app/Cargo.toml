@@ -24,7 +24,8 @@ short_description = "A fast native Markdown editor"
 
 [package.metadata.bundle.osx]
 minimum_system_version = "11.0"
-info_plist_exts = ["../../packaging/macos/document-types.plist"]
+# Relative to the repo root: run cargo bundle from there.
+info_plist_exts = ["packaging/macos/document-types.plist"]
 
 [package.metadata.bundle.linux]
 mime_types = ["text/markdown"]
