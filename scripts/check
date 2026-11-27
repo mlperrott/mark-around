@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs the same checks as CI. Run before pushing.
+#   scripts/check             everything, including cargo-deny
+#   scripts/check --no-deny   skip the licence check (CI runs it as its own job)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+if [[ "${1:-}" != "--no-deny" ]]; then
+  if ! command -v cargo-deny >/dev/null; then
+    echo "cargo-deny is not installed: cargo install cargo-deny --locked" >&2
+    exit 1
+  fi
+  cargo deny check
+fi

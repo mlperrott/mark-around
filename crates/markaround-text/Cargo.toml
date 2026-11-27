@@ -11,3 +11,6 @@ ropey = { version = "1", default-features = false, features = ["cr_lines", "simd
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
+
+[lints]
+workspace = true
