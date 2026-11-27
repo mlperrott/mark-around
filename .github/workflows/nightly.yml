@@ -38,7 +38,8 @@ jobs:
       # Process start to a mapped window, software rendering: a trend, not a
       # gate (the 150 ms budget is measured on reference hardware).
       - name: Startup smoke
-        if: runner.os == 'Linux'
+        # Still runs when the size gate fails: it has the binary to time.
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         continue-on-error: true
         run: |
           sudo apt-get install -y xvfb xdotool mesa-vulkan-drivers
