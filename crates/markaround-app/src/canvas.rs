@@ -2,15 +2,56 @@
 //! (ADR-0001). It shapes and paints just the visible lines, so cost does not
 //! grow with document length, and handles mouse placement and scrolling.
 
+use crate::live::heading_scale;
+use crate::preview::LineView;
 use crate::{Editor, FONT_FAMILY, FONT_SIZE, LINE_H, PAD};
 use gpui_kit::*;
+
+/// The proportional font for Live Preview prose. On Linux GPUI maps the
+/// system UI font to IBM Plex Sans, which is rarely installed, and the
+/// fallback may have no bold or italic faces; so name a common family.
+fn prose_family(window: &Window) -> SharedString {
+    static FAMILY: std::sync::OnceLock<SharedString> = std::sync::OnceLock::new();
+    FAMILY
+        .get_or_init(|| {
+            const SYSTEM: &str = ".SystemUIFont";
+            if !cfg!(target_os = "linux") {
+                return SYSTEM.into();
+            }
+            let names = window.text_system().all_font_names();
+            [
+                "Noto Sans",
+                "Cantarell",
+                "Liberation Sans",
+                "DejaVu Sans",
+                "Ubuntu",
+            ]
+            .into_iter()
+            .find(|c| names.iter().any(|n| n == c))
+            .unwrap_or(SYSTEM)
+            .into()
+        })
+        .clone()
+}
+const TEXT: u32 = 0x1f2328;
+const DIM: u32 = 0x8c959f;
+const LINK: u32 = 0x0969da;
+const QUOTE: u32 = 0x59636e;
+const CODE_BG: u32 = 0xeff1f3;
+const CODE_BLOCK_BG: u32 = 0xf6f8fa;
+
+/// One painted line, kept for hit-testing.
+struct PaintedLine {
+    line: usize,
+    shaped: ShapedLine,
+    view: LineView,
+}
 
 /// What the last paint produced, kept for mouse hit-testing. It is dropped
 /// whenever the text changes, because it no longer matches the buffer.
 pub(crate) struct CanvasLayout {
     bounds: Bounds<Pixels>,
-    first_line: usize,
-    lines: Vec<ShapedLine>,
+    lines: Vec<PaintedLine>,
     /// The scroll offset these lines were painted at.
     scroll_y: Pixels,
     max_scroll: Pixels,
@@ -28,8 +69,63 @@ impl EditorCanvas {
     }
 }
 
+/// Shape a line view: fonts, weights and colours from its runs, at its
+/// heading's size.
+pub(crate) fn shape(view: &LineView, window: &Window) -> ShapedLine {
+    if view.display.is_empty() {
+        return ShapedLine::default();
+    }
+    let size = px(FONT_SIZE * heading_scale(view.heading));
+    let prose = prose_family(window);
+    let runs: Vec<TextRun> = view
+        .runs
+        .iter()
+        .map(|&(len, st)| {
+            let family: SharedString = if view.prose && !st.code && !st.mono {
+                prose.clone()
+            } else {
+                FONT_FAMILY.into()
+            };
+            let mut f = font(family);
+            if st.bold {
+                f = f.bold();
+            }
+            if st.italic {
+                f = f.italic();
+            }
+            let color = if st.dim {
+                DIM
+            } else if st.link {
+                LINK
+            } else if st.quote {
+                QUOTE
+            } else {
+                TEXT
+            };
+            TextRun {
+                len,
+                font: f,
+                color: rgb(color).into(),
+                background_color: st.code.then(|| rgb(CODE_BG).into()),
+                underline: st.link.then(|| UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(rgb(LINK).into()),
+                    wavy: false,
+                }),
+                strikethrough: st.strike.then(|| StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: None,
+                }),
+            }
+        })
+        .collect();
+    window
+        .text_system()
+        .shape_line(view.display.clone().into(), size, &runs, None)
+}
+
 pub(crate) struct Prepaint {
-    lines: Vec<(Point<Pixels>, ShapedLine)>,
+    lines: Vec<(Point<Pixels>, Pixels, ShapedLine)>,
     quads: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
     layout: CanvasLayout,
@@ -74,20 +170,23 @@ impl Element for EditorCanvas {
         let pad = px(PAD);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let active = window.is_window_active();
-        let (focused, scroll_y, max_scroll) = self.editor.update(cx, |e, _| {
+        self.editor.update(cx, |e, _| {
             let scroll_before = e.scroll_y;
-            let total = px(e.buffer.len_lines() as f32 * LINE_H + 2.0 * PAD);
+            let n_lines = e.buffer.len_lines();
+            let caret_line = e.buffer.line_of(e.caret);
+            let g = e.geometry();
+            let total = px(g.y_of(n_lines) + 2.0 * PAD);
+            let (caret_top, caret_h) = (px(g.y_of(caret_line) + PAD), px(g.height(caret_line)));
             let max_scroll = (total - bounds.size.height).max(px(0.));
             e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
             // Wait for a real viewport before consuming the request.
             if e.follow_caret && bounds.size.height > px(0.) {
                 // Keep a margin, but never more than fits around one line.
-                let margin = pad.min(((bounds.size.height - line_h) / 2.).max(px(0.)));
-                let top = px(e.buffer.line_of(e.caret) as f32 * LINE_H + PAD);
-                if top - margin < e.scroll_y {
-                    e.scroll_y = top - margin;
-                } else if top + line_h + margin > e.scroll_y + bounds.size.height {
-                    e.scroll_y = top + line_h + margin - bounds.size.height;
+                let margin = pad.min(((bounds.size.height - caret_h) / 2.).max(px(0.)));
+                if caret_top - margin < e.scroll_y {
+                    e.scroll_y = caret_top - margin;
+                } else if caret_top + caret_h + margin > e.scroll_y + bounds.size.height {
+                    e.scroll_y = caret_top + caret_h + margin - bounds.size.height;
                 }
                 e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
                 e.follow_caret = false;
@@ -96,102 +195,97 @@ impl Element for EditorCanvas {
             if e.marked.is_some() && e.scroll_y != scroll_before {
                 window.invalidate_character_coordinates();
             }
-            (e.focus.is_focused(window) && active, e.scroll_y, max_scroll)
-        });
-        let e = self.editor.read(cx);
+            let focused = e.focus.is_focused(window) && active;
+            let scroll_y = e.scroll_y;
 
-        let n_lines = e.buffer.len_lines();
-        let last = (((scroll_y + bounds.size.height - pad).max(px(0.)) / line_h).ceil() as usize)
-            .min(n_lines);
-        let first = (((scroll_y - pad).max(px(0.)) / line_h).floor() as usize).min(last);
-        let font = font(FONT_FAMILY);
-        let color: Hsla = rgb(0x1f2328).into();
-        let sel_color: Hsla = rgba(0x2563eb55).into();
-        let sel = e.sel();
-        let marked = e.marked.clone();
+            let g = e.geometry();
+            let first = g.line_at(f32::from(scroll_y - pad), n_lines);
+            let last = (g.line_at(f32::from(scroll_y + bounds.size.height - pad), n_lines) + 1)
+                .min(n_lines);
+            let color: Hsla = rgb(TEXT).into();
+            let sel_color: Hsla = rgba(0x2563eb55).into();
+            let sel = e.sel();
+            let marked = e.marked.clone();
 
-        let mut lines = vec![];
-        let mut quads = vec![];
-        let mut shaped = vec![];
-        let mut caret = None;
-        for line in first..last {
-            let text = e.buffer.line_text(line);
-            let text_len = text.len();
-            let sl = if text_len == 0 {
-                ShapedLine::default()
-            } else {
-                let run = [TextRun {
-                    len: text_len,
-                    font: font.clone(),
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }];
-                window
-                    .text_system()
-                    .shape_line(text.into(), px(FONT_SIZE), &run, None)
-            };
-            let origin = point(
-                bounds.left() + pad,
-                bounds.top() + pad + px(line as f32 * LINE_H) - scroll_y,
-            );
-            let start = e.buffer.line_start(line);
-            let end = start + text_len;
-            // Selection: the part of this line inside the selection, plus a
-            // stub when the line break itself is selected.
-            if sel.start < sel.end && sel.start <= end && sel.end > start {
-                let a = sel.start.clamp(start, end) - start;
-                let b = sel.end.clamp(start, end) - start;
-                let (x0, mut x1) = (sl.x_for_index(a), sl.x_for_index(b));
-                if sel.end > end {
-                    x1 += px(6.0);
+            let mut lines = vec![];
+            let mut quads = vec![];
+            let mut painted = vec![];
+            let mut caret = None;
+            for line in first..last {
+                let (top, h) = {
+                    let g = e.geometry();
+                    (g.y_of(line), px(g.height(line)))
+                };
+                let view = e.line_view(line);
+                let sl = shape(&view, window);
+                let origin = point(bounds.left() + pad, bounds.top() + pad + px(top) - scroll_y);
+                let start = e.buffer.line_start(line);
+                let end = e.buffer.line_end(line);
+                let x_of = |o: usize| sl.x_for_index(view.disp_of(o.clamp(start, end) - start));
+                if view.code_block {
+                    quads.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + pad - px(6.0), origin.y),
+                            point(bounds.right() - pad, origin.y + h),
+                        ),
+                        rgb(CODE_BLOCK_BG),
+                    ));
                 }
-                let (left, right) = (x0.min(x1), x0.max(x1));
-                quads.push(fill(
-                    Bounds::from_corners(
-                        point(origin.x + left, origin.y),
-                        point(origin.x + right, origin.y + line_h),
-                    ),
-                    sel_color,
-                ));
+                // Selection: the part of this line inside the selection, plus
+                // a stub when the line break itself is selected.
+                if sel.start < sel.end && sel.start <= end && sel.end > start {
+                    let (x0, mut x1) = (x_of(sel.start), x_of(sel.end));
+                    if sel.end > end {
+                        x1 += px(6.0);
+                    }
+                    let (left, right) = (x0.min(x1), x0.max(x1));
+                    quads.push(fill(
+                        Bounds::from_corners(
+                            point(origin.x + left, origin.y),
+                            point(origin.x + right, origin.y + h),
+                        ),
+                        sel_color,
+                    ));
+                }
+                // IME composition: underline the marked text.
+                if let Some(m) = marked.as_ref().filter(|m| m.start < end && m.end > start) {
+                    let (a, b) = (x_of(m.start), x_of(m.end));
+                    quads.push(fill(
+                        Bounds::from_corners(
+                            point(origin.x + a, origin.y + h - px(3.0)),
+                            point(origin.x + b.max(a + px(1.0)), origin.y + h - px(2.0)),
+                        ),
+                        color,
+                    ));
+                }
+                if focused && e.caret >= start && e.caret <= end {
+                    let x = origin.x + x_of(e.caret);
+                    caret = Some(fill(
+                        Bounds::new(point(x, origin.y), size(px(2.0), h)),
+                        rgb(0x2563eb),
+                    ));
+                }
+                lines.push((origin, h, sl.clone()));
+                painted.push(PaintedLine {
+                    line,
+                    shaped: sl,
+                    view,
+                });
             }
-            // IME composition: underline the marked text.
-            if let Some(m) = marked.as_ref().filter(|m| m.start < end && m.end > start) {
-                let a = sl.x_for_index(m.start.clamp(start, end) - start);
-                let b = sl.x_for_index(m.end.clamp(start, end) - start);
-                quads.push(fill(
-                    Bounds::from_corners(
-                        point(origin.x + a, origin.y + line_h - px(3.0)),
-                        point(origin.x + b.max(a + px(1.0)), origin.y + line_h - px(2.0)),
-                    ),
-                    color,
-                ));
+            Prepaint {
+                lines,
+                quads,
+                caret,
+                layout: CanvasLayout {
+                    bounds,
+                    lines: painted,
+                    scroll_y,
+                    max_scroll,
+                    page_lines: ((bounds.size.height / line_h).floor() as usize).max(1),
+                },
+                hitbox,
             }
-            if focused && e.caret >= start && e.caret <= end {
-                let x = origin.x + sl.x_for_index(e.caret - start);
-                caret = Some(fill(
-                    Bounds::new(point(x, origin.y), size(px(2.0), line_h)),
-                    rgb(0x2563eb),
-                ));
-            }
-            shaped.push(sl.clone());
-            lines.push((origin, sl));
-        }
-        Prepaint {
-            lines,
-            quads,
-            caret,
-            layout: CanvasLayout {
-                bounds,
-                first_line: first,
-                lines: shaped,
-                scroll_y,
-                max_scroll,
-                page_lines: ((bounds.size.height / line_h).floor() as usize).max(1),
-            },
-            hitbox,
-        }
+        })
     }
 
     fn paint(
@@ -209,7 +303,6 @@ impl Element for EditorCanvas {
             &mut prepaint.layout,
             CanvasLayout {
                 bounds,
-                first_line: 0,
                 lines: vec![],
                 scroll_y: px(0.),
                 max_scroll: px(0.),
@@ -228,11 +321,15 @@ impl Element for EditorCanvas {
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, rgb(0xffffff)));
+            // Inline code backgrounds go under the selection.
+            for (origin, h, line) in &prepaint.lines {
+                let _ = line.paint_background(*origin, *h, TextAlign::Left, None, window, cx);
+            }
             for q in prepaint.quads.drain(..) {
                 window.paint_quad(q);
             }
-            for (origin, line) in &prepaint.lines {
-                let _ = line.paint(*origin, px(LINE_H), TextAlign::Left, None, window, cx);
+            for (origin, h, line) in &prepaint.lines {
+                let _ = line.paint(*origin, *h, TextAlign::Left, None, window, cx);
             }
             if let Some(c) = prepaint.caret.take() {
                 window.paint_quad(c);
@@ -297,28 +394,38 @@ impl Element for EditorCanvas {
 impl Editor {
     /// Map a window position to a byte offset using the last painted layout.
     /// Always returns a valid char boundary within the current buffer.
-    pub(crate) fn offset_at_point(&self, p: Point<Pixels>) -> Option<usize> {
-        let l = self.layout.as_ref()?;
+    pub(crate) fn offset_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
+        let (top, left, scroll_y) = {
+            let l = self.layout.as_ref()?;
+            (l.bounds.top(), l.bounds.left(), l.scroll_y)
+        };
         let n_lines = self.buffer.len_lines();
-        let y = p.y - l.bounds.top() - px(PAD) + l.scroll_y;
-        if y < px(0.) {
+        let y = f32::from(p.y - top - px(PAD) + scroll_y);
+        if y < 0.0 {
             return Some(0);
         }
-        let line = (y / px(LINE_H)).floor() as usize;
-        if line >= n_lines {
+        let g = self.geometry();
+        let line = g.line_at(y, n_lines);
+        if y >= g.y_of(n_lines) {
             return Some(self.buffer.len_bytes());
         }
-        let Some(shaped) = line.checked_sub(l.first_line).and_then(|i| l.lines.get(i)) else {
+        let l = self.layout.as_ref()?;
+        let Some(pl) = l.lines.iter().find(|pl| pl.line == line) else {
             // Outside the painted window (dragging past the viewport).
-            return Some(if line < l.first_line {
+            let before = l.lines.first().is_none_or(|pl| line < pl.line);
+            return Some(if before {
                 self.buffer.line_start(line)
             } else {
                 self.buffer.line_end(line)
             });
         };
+        let x = (p.x - left - px(PAD)).max(px(0.));
+        let mut disp = pl.shaped.closest_index_for_x(x).min(pl.view.display.len());
+        while !pl.view.display.is_char_boundary(disp) {
+            disp -= 1;
+        }
         let text = self.buffer.line_text(line);
-        let x = (p.x - l.bounds.left() - px(PAD)).max(px(0.));
-        let mut idx = shaped.closest_index_for_x(x).min(text.len());
+        let mut idx = pl.view.buf_of(disp).min(text.len());
         while !text.is_char_boundary(idx) {
             idx -= 1;
         }

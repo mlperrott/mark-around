@@ -15,6 +15,9 @@ pub(crate) const FONT_SIZE: f32 = 14.0;
 pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
 mod canvas;
+mod geometry;
+mod live;
+mod preview;
 
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
 // key-down listeners, so Tab must be an action bound in the Editor context.
@@ -46,7 +49,8 @@ struct Editor {
     /// IME composition text (byte range), drawn underlined until committed.
     marked: Option<std::ops::Range<usize>>,
     /// The last line shaped for IME bounds queries, which come in bursts.
-    ime_line: Option<(String, ShapedLine)>,
+    ime_line: Option<(preview::LineView, ShapedLine)>,
+    live: live::LiveState,
 }
 
 fn journal_dir() -> PathBuf {
@@ -111,6 +115,12 @@ impl Editor {
                 }
             }
         }
+        // Text that is not valid UTF-8 opens read-only in Source Mode.
+        let mode = if read_only.is_some() {
+            live::ViewMode::Source
+        } else {
+            live::ViewMode::Live
+        };
         Self {
             path,
             buffer,
@@ -130,6 +140,7 @@ impl Editor {
             layout: None,
             marked: None,
             ime_line: None,
+            live: live::LiveState::new(mode),
         }
     }
 
@@ -203,9 +214,11 @@ impl Editor {
         if self.marked.is_none() && (boundary || self.last_edit.elapsed() > GROUP_PAUSE) {
             self.buffer.commit_group();
         }
+        let removed = self.buffer.slice(r.clone()).unwrap_or_default();
         if self.buffer.replace(r.clone(), text).is_err() {
             return false;
         }
+        self.live.note_edit(r.start, removed, text.len());
         self.caret = r.start + text.len();
         self.anchor = self.caret;
         self.goal_col = None;
@@ -263,6 +276,7 @@ impl Editor {
     fn undo(&mut self) {
         self.end_composition();
         if let Some(c) = self.buffer.undo() {
+            self.live.reset();
             self.move_to(c, false, false);
             self.after_edit();
         }
@@ -271,6 +285,7 @@ impl Editor {
     fn redo(&mut self) {
         self.end_composition();
         if let Some(c) = self.buffer.redo() {
+            self.live.reset();
             self.move_to(c, false, false);
             self.after_edit();
         }
@@ -326,6 +341,7 @@ impl Editor {
         let shift = m.shift;
         match (cmd, k.key.as_str()) {
             (true, "s") => self.save(),
+            (true, "e") => self.toggle_view_mode(),
             (true, "z") if shift => self.redo(),
             (true, "z") => self.undo(),
             (true, "y") => self.redo(),
@@ -437,13 +453,14 @@ impl Render for Editor {
                     .bg(rgb(0xf3f4f6))
                     .text_size(px(12.0))
                     .child(format!(
-                        "{}{}   Ln {line}, Col {col}   Source Mode",
+                        "{}{}   Ln {line}, Col {col}   {}",
                         name,
                         if self.buffer.is_dirty() {
                             " (modified)"
                         } else {
                             ""
-                        }
+                        },
+                        self.live.mode.label()
                     ))
                     .children(
                         self.read_only
