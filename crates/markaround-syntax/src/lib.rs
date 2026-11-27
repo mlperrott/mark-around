@@ -148,10 +148,17 @@ impl BlockIndex {
     ) -> bool {
         const MAX_STEPS: usize = 8;
         let n = self.blocks.len();
-        let old_end = start + old_len;
-        let new_end = start + new_len;
-        let delta = new_len as isize - old_len as isize;
-        let shift = |o: usize| (o as isize + delta) as usize;
+        // Offsets come from the caller: refuse any that overflow or overrun.
+        let (Some(old_end), Some(new_end)) =
+            (start.checked_add(old_len), start.checked_add(new_len))
+        else {
+            return false;
+        };
+        if new_end > text_len {
+            return false;
+        }
+        // Only blocks at or after `old_end` are shifted, so `o >= old_len`.
+        let shift = |o: usize| (o - old_len) + new_len;
         // Blocks that close at a blank line and absorb nothing after it.
         let closes = |k: BlockKind| {
             matches!(
@@ -183,7 +190,7 @@ impl BlockIndex {
             let blank_first_line = gap
                 .find('\n')
                 .and_then(|p| gap.get(..p))
-                .is_some_and(|l| l.trim().is_empty());
+                .is_some_and(is_blank);
             if closes(prev.kind) && blank_first_line {
                 found = Some((keep, s));
                 break;
@@ -213,10 +220,12 @@ impl BlockIndex {
                 let blank_at = after_edit.strip_suffix('\n').and_then(|body| {
                     let p = body.rfind('\n')?;
                     let line = body.get(p + 1..)?;
-                    line.trim().is_empty().then_some(new_end + p + 1)
+                    is_blank(line).then_some(new_end + p + 1)
                 });
-                let next_starts_flush =
-                    slice(e..e + 1).is_some_and(|c| !c.starts_with([' ', '\t']));
+                // The first char at `e`, which may be up to 4 bytes long.
+                let next_starts_flush = (1..=4)
+                    .find_map(|len| e.checked_add(len).and_then(|end| slice(e..end)))
+                    .is_some_and(|c| !c.starts_with([' ', '\t']));
                 let last = fresh.last();
                 blank_at.is_some_and(|b| last.is_none_or(|l| s + l.range.end <= b))
                     && next_starts_flush
@@ -250,6 +259,9 @@ impl BlockIndex {
         new_len: usize,
     ) -> bool {
         let old_len = removed.len();
+        let Some(old_end) = start.checked_add(old_len) else {
+            return false;
+        };
         let global = |t: &str| t.contains(['`', '~', '$', '<']);
         let Some(inserted) = start.checked_add(new_len).and_then(|e| slice(start..e)) else {
             return false;
@@ -268,7 +280,7 @@ impl BlockIndex {
         let Some(i) = self
             .blocks
             .iter()
-            .position(|b| b.range.start < start && start + old_len < b.range.end)
+            .position(|b| b.range.start < start && old_end < b.range.end)
         else {
             return false;
         };
@@ -281,7 +293,7 @@ impl BlockIndex {
                 && slice(a..z).is_some_and(|gap| {
                     let mut lines: Vec<&str> = gap.split('\n').collect();
                     lines.pop(); // the last piece is not a whole line
-                    lines.iter().any(|l| l.trim().is_empty())
+                    lines.iter().any(|l| is_blank(l))
                 })
         };
         // A paragraph directly followed by another block can change what
@@ -326,6 +338,12 @@ impl BlockIndex {
         let i = self.blocks.partition_point(|b| b.range.end <= offset);
         self.blocks.get(i).filter(|b| b.range.start <= offset)
     }
+}
+
+/// A CommonMark blank line: only spaces and tabs (and a CR before the LF).
+/// Unicode whitespace such as NBSP is content, so `str::trim` won't do.
+fn is_blank(line: &str) -> bool {
+    line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
 }
 
 fn kind_of(tag: &Tag) -> BlockKind {
@@ -498,6 +516,10 @@ mod tests {
             "-->\n",
             "\t",
             "para\n\n",
+            "\u{a0}\n",
+            "[a]:\n",
+            "日本",
+            "é\n\n",
         ])
     }
 
@@ -512,9 +534,15 @@ mod tests {
             ins in prop::collection::vec(big_piece(), 0..4),
         ) {
             let old: String = parts.concat();
-            let start = a % (old.len() + 1);
-            let end = (start + b).min(old.len());
-            prop_assume!(old.is_char_boundary(start) && old.is_char_boundary(end));
+            // Snap to char boundaries: the pieces include multi-byte text.
+            let snap = |mut o: usize| {
+                while !old.is_char_boundary(o) {
+                    o -= 1;
+                }
+                o
+            };
+            let start = snap(a % (old.len() + 1));
+            let end = snap((start + b).min(old.len())).max(start);
             let ins: String = ins.concat();
             let mut idx = BlockIndex::parse(&old);
             let mut new = old.clone();
@@ -522,6 +550,51 @@ mod tests {
             idx.reparse(&new, start, &old[start..end], ins.len());
             let full = BlockIndex::parse(&new);
             prop_assert_eq!(idx.blocks(), full.blocks());
+        }
+    }
+
+    #[test]
+    fn unicode_whitespace_is_not_a_blank_line() {
+        // Found by the Neon review: an NBSP line is a link destination, so
+        // the list continues through it.
+        let old = "p\n\nx\n\n[a]:\n\u{a0}\nb\n";
+        let mut idx = BlockIndex::parse(old);
+        let new = old.replacen('x', "- a\n", 1);
+        idx.reparse(&new, 3, "x", 4);
+        assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+    }
+
+    #[test]
+    fn window_reparse_works_on_non_ascii_text() {
+        let mut doc = String::new();
+        for i in 0..30 {
+            doc.push_str(&format!("日本語パラグラフ {i}\n\n"));
+        }
+        let at = doc.find("パラグラフ 10").unwrap();
+        let (idx, new) = window_edit(&doc, at, at, "\n").expect("window declined");
+        assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+    }
+
+    #[test]
+    fn overflowing_offsets_are_refused() {
+        let s = "a\n\nb\n";
+        for (start, removed, len) in [
+            (usize::MAX, "\n", 0),
+            (usize::MAX, "", 1),
+            (usize::MAX, "x", 0),
+            (99, "", 1),
+        ] {
+            let mut idx = BlockIndex::parse(s);
+            // Falls back to a full parse rather than panicking.
+            idx.reparse_with(
+                |r| s.get(r).map(str::to_owned),
+                || s.into(),
+                s.len(),
+                start,
+                removed,
+                len,
+            );
+            assert_eq!(idx.blocks(), BlockIndex::parse(s).blocks());
         }
     }
 
