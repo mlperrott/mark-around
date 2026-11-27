@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MarkAround
+GenericName=Markdown Editor
+Comment=Open and edit Markdown files
+Exec=markaround-app %F
+Icon=markaround
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/markdown;text/x-markdown;
+Keywords=markdown;md;editor;
+StartupWMClass=markaround
