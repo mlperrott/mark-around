@@ -24,8 +24,10 @@ mod preview;
 // key-down listeners, so Tab must be an action bound in the Editor context.
 actions!(markaround, [InsertTab]);
 mod folder;
+mod icon;
 mod ime;
 mod lifecycle;
+mod os_open;
 mod ribbon;
 mod workspace;
 
@@ -617,27 +619,60 @@ fn route(args: Vec<PathBuf>) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<PathBuf>) {
 fn main() {
     let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let (folders, files) = route(args);
-    gpui_kit::application()
-        .with_assets(ribbon::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            cx.bind_keys([KeyBinding::new("tab", InsertTab, Some("Editor"))]);
-            workspace::bind_keys(cx);
-            ribbon::bind_keys(cx);
-            let mut wanted = Vec::new();
-            for (dir, inside) in folders {
-                wanted.push(workspace::open_window(Some(dir), inside, cx));
-            }
-            if !files.is_empty() || wanted.is_empty() {
-                wanted.push(workspace::open_window(None, files, cx));
-            }
-            for e in wanted.iter().filter_map(|r| r.as_ref().err()) {
+    let app = gpui_kit::application().with_assets(ribbon::Assets);
+    // macOS sends documents opened from Finder, at launch or later, as file
+    // URLs; they wait in the channel until the app is ready.
+    let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<PathBuf>>();
+    app.on_open_urls(move |urls| {
+        let paths = urls
+            .iter()
+            .filter_map(|u| os_open::path_from_url(u))
+            .collect();
+        let _ = urls_tx.try_send(paths); // fails only once the app is gone
+    });
+    app.on_reopen(|cx| {
+        // The Dock icon clicked with no window open.
+        if cx.windows().is_empty() {
+            if let Err(e) = workspace::open_window(None, vec![], cx) {
                 eprintln!("markaround: could not open a window: {e}");
             }
-            if cx.windows().is_empty() {
-                cx.quit();
+        }
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys([KeyBinding::new("tab", InsertTab, Some("Editor"))]);
+        workspace::bind_keys(cx);
+        ribbon::bind_keys(cx);
+        // Documents macOS sent with the launch count as named: no
+        // untitled window for them to leave behind.
+        let mut sent = vec![];
+        while let Ok(paths) = urls_rx.try_recv() {
+            sent.extend(paths);
+        }
+        let nothing_named = folders.is_empty() && files.is_empty() && sent.is_empty();
+        for (dir, inside) in folders {
+            if let Err(e) = workspace::open_window(Some(dir), inside, cx) {
+                eprintln!("markaround: could not open a window: {e}");
             }
-        });
+        }
+        // Each remaining file is a Loose Document in its own window.
+        os_open::open(files, cx);
+        os_open::open(sent, cx);
+        if nothing_named {
+            if let Err(e) = workspace::open_window(None, vec![], cx) {
+                eprintln!("markaround: could not open a window: {e}");
+            }
+        }
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+        cx.spawn(async move |cx| {
+            while let Ok(paths) = urls_rx.recv().await {
+                cx.update(|cx| os_open::open(paths, cx));
+            }
+        })
+        .detach();
+    });
 }
 
 #[cfg(test)]
