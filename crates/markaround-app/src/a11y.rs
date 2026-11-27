@@ -173,8 +173,7 @@ impl DocumentRuns {
                 .map(|&l| l as usize)
                 .sum::<usize>();
         // Past a line break is the next run's first position.
-        (index < r.char_lens.len() || !r.ends_line() || run + 1 == self.runs.len())
-            .then_some(off)
+        (index < r.char_lens.len() || !r.ends_line() || run + 1 == self.runs.len()).then_some(off)
     }
 
     /// The selection, as (anchor, focus) run positions.
@@ -329,14 +328,23 @@ mod tests {
             node: NodeId(node),
             character_index,
         };
-        let sel = |a, f| TextSelection { anchor: a, focus: f };
+        let sel = |a, f| TextSelection {
+            anchor: a,
+            focus: f,
+        };
         assert_eq!(
             requested_selection(&d, &ids, &sel(pos(10, 1), pos(11, 2))),
             Some((1, 5))
         );
         // An unknown node or a position past the run is refused.
-        assert_eq!(requested_selection(&d, &ids, &sel(pos(99, 0), pos(11, 0))), None);
-        assert_eq!(requested_selection(&d, &ids, &sel(pos(11, 3), pos(11, 0))), None);
+        assert_eq!(
+            requested_selection(&d, &ids, &sel(pos(99, 0), pos(11, 0))),
+            None
+        );
+        assert_eq!(
+            requested_selection(&d, &ids, &sel(pos(11, 3), pos(11, 0))),
+            None
+        );
     }
 
     proptest! {

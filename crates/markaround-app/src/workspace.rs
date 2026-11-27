@@ -617,7 +617,7 @@ impl Workspace {
                         ws.activate(i, window, cx)
                     }
                 }))
-                .child(name)
+                .child(name.clone())
                 .child(
                     div()
                         .id(("close", key))
