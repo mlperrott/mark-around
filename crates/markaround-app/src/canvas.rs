@@ -1047,14 +1047,18 @@ mod tests {
             assert_eq!(e.char_at_point(at(e, 2, Some(1), -2.0)), None);
             // Past a cell's text is no character.
             assert_eq!(e.char_at_point(at(e, 2, Some(0), 20.0)), None);
-            // The click puts the caret in the cell: the table turns to raw
-            // text, and the current geometry changes with it. Until the next
-            // paint, hit-tests still read the layout that is on screen.
+            // The click puts the caret in the cell, and the table stays a
+            // grid for Cell Edits.
             let p = at(e, 4, Some(0), 8.4);
             e.click(p, 1, false);
             assert_eq!(e.caret, DOC.find("1 |").unwrap() + 1);
+            assert!(e.line_view(2).table.is_some());
+            // A selection across cells turns it to raw text, and the
+            // current geometry changes with it. Until the next paint,
+            // hit-tests still read the layout that is on screen.
+            e.move_to(DOC.find("2 |").unwrap(), true, false);
             assert!(e.line_view(2).table.is_none());
-            assert_eq!(e.offset_at_point(p), Some(e.caret));
+            assert_eq!(e.offset_at_point(p), Some(DOC.find("1 |").unwrap() + 1));
             cx.notify();
         })
         .unwrap();
@@ -1063,6 +1067,31 @@ mod tests {
         w.update(&mut vcx, |e, _, _| {
             let l = e.layout.as_ref().unwrap();
             assert!(l.lines.iter().all(|pl| pl.cells.is_empty()));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_click_in_a_missing_cell_puts_the_caret_there(cx: &mut TestAppContext) {
+        let doc = "| a | b |\n|---|---|\n| 1\n\nend\n";
+        let (w, mut vcx) = painted(cx, doc);
+        w.update(&mut vcx, |e, _, cx| {
+            let p = at(e, 2, Some(1), 2.0);
+            e.click(p, 1, false);
+            let c = e.cell_cursor().unwrap();
+            assert_eq!((c.row, c.col), (1, 1));
+            e.insert("2", true);
+            assert_eq!(e.buffer.text(), "| a | b |\n|---|---|\n| 1| 2 \n\nend\n");
+            // A click in a cell that is there needs no help.
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            let p = at(e, 2, Some(0), 2.0);
+            e.click(p, 1, false);
+            let c = e.cell_cursor().unwrap();
+            assert_eq!((c.row, c.col), (1, 0));
         })
         .unwrap();
     }
