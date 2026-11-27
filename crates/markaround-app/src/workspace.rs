@@ -47,8 +47,19 @@ struct Tab {
     id: EntityId,
     /// What the tab strip shows (name, Dirty), to redraw only on change.
     header: (String, bool),
+    /// The Document's path as last seen, and its canonical form, so render
+    /// and open never canonicalize.
+    path: Option<PathBuf>,
+    key: Option<PathBuf>,
     _subscriptions: [Subscription; 2],
 }
+
+/// Every window's Workspace, so a file open in one window is shown there
+/// rather than opened twice.
+#[derive(Default)]
+struct Workspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
+
+impl Global for Workspaces {}
 
 pub(crate) struct Workspace {
     tabs: Vec<Tab>,
@@ -68,12 +79,18 @@ pub(crate) struct Workspace {
     tree_scroll: UniformListScrollHandle,
     /// Holds keyboard focus when no tab is open.
     focus: FocusHandle,
+    /// A background read of never-read Folder directories is in flight.
+    loading: bool,
 }
 
 /// Open a window on a Folder and/or files. A window closes only once its
 /// Dirty tabs agree.
-pub(crate) fn open_window(folder: Option<PathBuf>, paths: Vec<PathBuf>, cx: &mut App) {
-    let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+pub(crate) fn open_window(
+    folder: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+    cx: &mut App,
+) -> Result<()> {
+    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
         let ws = cx.new(|cx| Workspace::new(folder, paths, window, cx));
         let weak = ws.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -81,10 +98,8 @@ pub(crate) fn open_window(folder: Option<PathBuf>, paths: Vec<PathBuf>, cx: &mut
                 .unwrap_or(true)
         });
         ws
-    });
-    if let Err(e) = opened {
-        eprintln!("markaround: could not open a window: {e}");
-    }
+    })?;
+    Ok(())
 }
 
 fn header(e: &Editor) -> (String, bool) {
@@ -111,7 +126,12 @@ impl Workspace {
             folder_poll: None,
             tree_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            loading: false,
         };
+        let me = (window.window_handle(), cx.entity().downgrade());
+        let all = &mut cx.default_global::<Workspaces>().0;
+        all.retain(|(_, w)| w.upgrade().is_some());
+        all.push(me);
         if let Some(f) = folder {
             ws.set_folder(&f, cx);
         }
@@ -130,28 +150,61 @@ impl Workspace {
 
     /// Show `dir` as this window's Folder and keep it current.
     fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
-        self.folder = Some(FolderTree::open(canonical_path(dir)));
+        self.folder = Some(FolderTree::new(canonical_path(dir)));
+        self.load_missing(cx);
         self.folder_poll = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(FOLDER_POLL).await;
-            let Ok(Some(dirs)) =
-                this.read_with(cx, |ws, _| ws.folder.as_ref().map(FolderTree::watched))
-            else {
+            let Ok(Some((g, dirs))) = this.read_with(cx, |ws, _| {
+                ws.folder.as_ref().map(|f| (f.generation(), f.watched()))
+            }) else {
                 break;
             };
             let fresh = cx
                 .background_executor()
-                .spawn(async move { folder::list_all(dirs) })
+                .spawn(async move { folder::read_dirs(dirs) })
                 .await;
             let alive = this.update(cx, |ws, cx| {
-                if ws.folder.as_mut().is_some_and(|f| f.apply(fresh)) {
+                if ws.folder.as_mut().is_some_and(|f| f.apply(g, fresh)) {
                     cx.notify();
                 }
+                ws.load_missing(cx);
             });
             if alive.is_err() {
                 break;
             }
         }));
         cx.notify();
+    }
+
+    /// Read, off the UI thread, every shown directory never read yet, until
+    /// none is left (a read can reveal expanded directories inside it).
+    fn load_missing(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        let Some(f) = self.folder.as_ref() else {
+            return;
+        };
+        let missing = f.missing();
+        if missing.is_empty() {
+            return;
+        }
+        let g = f.generation();
+        self.loading = true;
+        let read = cx
+            .background_executor()
+            .spawn(async move { folder::read_dirs(missing) });
+        cx.spawn(async move |this, cx| {
+            let fresh = read.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.loading = false;
+                if ws.folder.as_mut().is_some_and(|f| f.apply(g, fresh)) {
+                    cx.notify();
+                }
+                ws.load_missing(cx);
+            });
+        })
+        .detach();
     }
 
     /// A click on a tree row: expand a directory, or open a Markdown file.
@@ -164,6 +217,7 @@ impl Workspace {
         if entry.is_dir {
             if let Some(f) = self.folder.as_mut() {
                 f.toggle(&entry.path);
+                self.load_missing(cx);
                 cx.notify();
             }
         } else if entry.opens() {
@@ -193,8 +247,8 @@ impl Workspace {
                             // One Folder per window: another opens its own.
                             if ws.folder.is_none() {
                                 ws.set_folder(&dir, cx);
-                            } else {
-                                open_window(Some(dir), vec![], cx);
+                            } else if let Err(e) = open_window(Some(dir), vec![], cx) {
+                                ws.notice = Some(format!("Cannot open a window: {e}"));
                             }
                         }
                     }
@@ -220,15 +274,16 @@ impl Workspace {
     /// Open `path` in a tab, or switch to the tab that already has it.
     pub(crate) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let key = canonical_path(&path);
-        if let Some(i) = self.tabs.iter().position(|t| {
-            t.editor
-                .read(cx)
-                .path
-                .as_deref()
-                .is_some_and(|p| canonical_path(p) == key)
-        }) {
+        if let Some(i) = self.tabs.iter().position(|t| t.key.as_ref() == Some(&key)) {
             self.activate(i, window, cx);
             return;
+        }
+        // Open in another window: show it there. A second Editor would share
+        // the file and its recovery journal.
+        if let Some(id) = crate::lifecycle::editor_for(&path, cx) {
+            if self.show_elsewhere(id, cx) {
+                return;
+            }
         }
         // A lone untitled tab nobody typed in gives way to the opened file.
         let pristine = self.tabs.len() == 1 && {
@@ -245,6 +300,34 @@ impl Workspace {
         self.add_tab(Some(path), window, cx);
     }
 
+    /// Bring forward the window and tab holding Editor `id`, if another
+    /// window has it.
+    fn show_elsewhere(&self, id: EntityId, cx: &mut Context<Self>) -> bool {
+        let me = cx.entity_id();
+        let owner = cx.try_global::<Workspaces>().and_then(|all| {
+            all.0.iter().find_map(|(handle, ws)| {
+                let ws = ws.upgrade()?;
+                (ws.entity_id() != me && ws.read(cx).index_of(id).is_some())
+                    .then_some((*handle, ws))
+            })
+        });
+        let Some((handle, ws)) = owner else {
+            return false;
+        };
+        // Another window can't be updated from inside this one's update.
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| {
+                    if let Some(i) = ws.index_of(id) {
+                        ws.activate(i, window, cx);
+                    }
+                });
+                window.activate_window();
+            });
+        });
+        true
+    }
+
     fn add_tab(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let editor = cx.new(|cx| {
             let mut e = Editor::open(path, cx.focus_handle());
@@ -257,19 +340,31 @@ impl Workspace {
         // Redraw the tab strip only when a tab's name or Dirty state changes,
         // not on every keystroke or scroll.
         let changed = cx.observe(&editor, |ws, editor, cx| {
-            let new = header(editor.read(cx));
+            let e = editor.read(cx);
+            let new = header(e);
+            let path = e.path.clone();
             if let Some(t) = ws.tabs.iter_mut().find(|t| t.editor == editor) {
+                if t.path != path {
+                    // Save As: a new file, maybe with the same name.
+                    t.key = path.as_deref().map(canonical_path);
+                    t.path = path;
+                    cx.notify();
+                }
                 if t.header != new {
                     t.header = new;
                     cx.notify();
                 }
             }
         });
-        let (id, head) = (editor.entity_id(), header(editor.read(cx)));
+        let e = editor.read(cx);
+        let (id, head, path) = (editor.entity_id(), header(e), e.path.clone());
+        let key = path.as_deref().map(canonical_path);
         self.tabs.push(Tab {
             editor,
             id,
             header: head,
+            path,
+            key,
             _subscriptions: [closed, changed],
         });
         self.activate(self.tabs.len() - 1, window, cx);
@@ -491,16 +586,14 @@ impl Workspace {
     fn sidebar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let f = self.folder.as_ref()?;
         let rows = f.rows();
-        let active = self
-            .active_editor()
-            .and_then(|e| e.read(cx).path.as_deref().map(canonical_path));
+        let active = self.tabs.get(self.active).and_then(|t| t.key.clone());
         let ws = cx.entity().downgrade();
         let list = uniform_list("tree", rows.len(), move |range, _, _| {
             range
                 .filter_map(|ix| {
                     let row = rows.get(ix)?.clone();
                     let opens = row.entry.is_dir || row.entry.opens();
-                    let current = active.as_ref() == Some(&row.entry.path);
+                    let current = active.as_ref() == Some(&row.entry.key);
                     let marker = match (row.entry.is_dir, row.expanded) {
                         (true, true) => "▾",
                         (true, false) => "▸",
@@ -565,7 +658,15 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.tabs.is_empty() {
+            // The Editor sets the title when there is one.
+            let title = match &self.folder {
+                Some(f) => format!("{} — MarkAround", f.name()),
+                None => "MarkAround".into(),
+            };
+            window.set_window_title(&title);
+        }
         let main = div()
             .flex_1()
             .min_w(px(0.))
@@ -588,7 +689,11 @@ impl Render for Workspace {
                     .items_center()
                     .justify_center()
                     .text_color(rgb(0x57606a))
-                    .child("Choose a Markdown file in the Folder, or press Ctrl+O."),
+                    .child(if cfg!(target_os = "macos") {
+                        "Choose a Markdown file in the Folder, or press Cmd+O."
+                    } else {
+                        "Choose a Markdown file in the Folder, or press Ctrl+O."
+                    }),
             });
         div()
             .key_context("Workspace")
@@ -918,7 +1023,9 @@ mod tests {
     // Folder windows.
 
     fn folder_window(cx: &mut TestAppContext, dir: PathBuf) -> WindowHandle<Workspace> {
-        cx.add_window(move |window, cx| Workspace::new(Some(dir), vec![], window, cx))
+        let w = cx.add_window(move |window, cx| Workspace::new(Some(dir), vec![], window, cx));
+        cx.run_until_parked(); // the tree is read in the background
+        w
     }
 
     fn tree_names(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> Vec<String> {
@@ -941,6 +1048,7 @@ mod tests {
             ws.open_entry(&row.entry, window, cx);
         })
         .unwrap();
+        cx.run_until_parked();
     }
 
     #[gpui_kit::test]
@@ -1018,5 +1126,43 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(tree_names(cx, w), ["a.md"]);
         assert_eq!(names(cx, w), ["a.md"], "open tabs stay");
+    }
+
+    #[gpui_kit::test]
+    fn a_file_open_in_another_window_is_shown_there(cx: &mut TestAppContext) {
+        let (d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
+        let one = workspace(cx, p.clone());
+        let two = folder_window(cx, d.path().to_path_buf());
+        click_row(cx, two, "a.md");
+        cx.run_until_parked();
+        assert_eq!(names(cx, two), Vec::<String>::new(), "not opened twice");
+        one.update(cx, |ws, _, _| {
+            assert_eq!(ws.active, 0, "a.md's tab is shown")
+        })
+        .unwrap();
+        // Once it is closed there, it opens here.
+        one.update(cx, |ws, window, cx| ws.close_tab(0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        click_row(cx, two, "a.md");
+        assert_eq!(names(cx, two), ["a.md"]);
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_file_opened_through_a_symlinked_directory_is_highlighted(cx: &mut TestAppContext) {
+        let (d, _) = files(&[]);
+        let real = tempfile::tempdir().unwrap();
+        fs::write(real.path().join("doc.md"), "x").unwrap();
+        std::os::unix::fs::symlink(real.path(), d.path().join("linked")).unwrap();
+        let w = folder_window(cx, d.path().to_path_buf());
+        click_row(cx, w, "linked");
+        click_row(cx, w, "doc.md");
+        w.update(cx, |ws, _, _| {
+            let rows = ws.folder.as_ref().unwrap().rows();
+            let row = rows.iter().find(|r| r.entry.name == "doc.md").unwrap();
+            assert_eq!(ws.tabs[ws.active].key.as_ref(), Some(&row.entry.key));
+        })
+        .unwrap();
     }
 }

@@ -1,18 +1,24 @@
 //! A Folder's file tree (PRD 4.2), without any UI.
 //!
-//! Directories are listed lazily: only the root and the directories the user
-//! has expanded are read, both when expanded and on every refresh. A Folder
-//! of thousands of files therefore costs only what is on screen. The tree
+//! `FolderTree` is in memory only: it never touches the disk. Directories
+//! are read by `read_dirs` on a background thread and handed in with
+//! `apply`. Only the root and the directories the user has expanded are
+//! read, and a refresh re-reads one only when its modification time moved,
+//! so a Folder of thousands of files costs only what is on screen. The tree
 //! shows every file; only `.md` files open in the editor.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub name: String,
+    /// The path as reached through the Folder (what opens).
     pub path: PathBuf,
+    /// The canonical path (symlinks resolved), to match open Documents.
+    pub key: PathBuf,
     pub is_dir: bool,
 }
 
@@ -30,6 +36,13 @@ pub(crate) fn is_markdown(p: &Path) -> bool {
 /// A directory's entries, or why it couldn't be read.
 pub(crate) type Listing = Result<Vec<Entry>, String>;
 
+/// A directory as last read: its modification time and entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Read {
+    pub modified: Option<SystemTime>,
+    pub listing: Listing,
+}
+
 /// One visible line of the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Row {
@@ -43,53 +56,99 @@ pub(crate) struct Row {
 pub(crate) struct FolderTree {
     root: PathBuf,
     expanded: BTreeSet<PathBuf>,
-    listings: HashMap<PathBuf, Listing>,
+    reads: HashMap<PathBuf, Read>,
     /// The visible rows, rebuilt only when the tree changes.
     rows: Rc<Vec<Row>>,
+    /// Bumped by every `toggle`, so a read started before one can't
+    /// overwrite what it showed.
+    generation: u64,
 }
 
+/// A directory to read, with the modification time it had when last read
+/// (`None`: read it whatever it says).
+pub(crate) type ReadRequest = (PathBuf, Option<SystemTime>);
+
 /// Read one directory: directories first, then files, each by name
-/// ignoring case.
-pub(crate) fn list_dir(dir: &Path) -> Listing {
-    let read = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
-    let mut entries: Vec<Entry> = read
-        .filter_map(Result::ok)
-        .map(|d| {
-            let path = d.path();
-            // The entry's own type needs no extra `stat` on most platforms;
-            // only a symlink is followed, so a linked directory expands too.
-            let is_dir = match d.file_type() {
-                Ok(t) if t.is_symlink() => std::fs::metadata(&path).is_ok_and(|m| m.is_dir()),
-                Ok(t) => t.is_dir(),
-                Err(_) => false,
-            };
-            Entry {
-                name: d.file_name().to_string_lossy().into_owned(),
-                path,
-                is_dir,
+/// ignoring case. Blocking: call it off the UI thread.
+pub(crate) fn read_dir(dir: &Path) -> Read {
+    let modified = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+    let listing = (|| {
+        let base = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+        let read = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+        let mut entries: Vec<Entry> = read
+            .filter_map(Result::ok)
+            .map(|d| {
+                let path = d.path();
+                let name = d.file_name();
+                // The entry's own type needs no extra `stat` on most
+                // platforms; only a symlink is followed and resolved.
+                let (is_dir, key) = match d.file_type() {
+                    Ok(t) if t.is_symlink() => (
+                        std::fs::metadata(&path).is_ok_and(|m| m.is_dir()),
+                        std::fs::canonicalize(&path).unwrap_or_else(|_| base.join(&name)),
+                    ),
+                    Ok(t) => (t.is_dir(), base.join(&name)),
+                    Err(_) => (false, base.join(&name)),
+                };
+                Entry {
+                    name: name.to_string_lossy().into_owned(),
+                    path,
+                    key,
+                    is_dir,
+                }
+            })
+            .collect();
+        // One lowercase copy per entry, not two per comparison; the path
+        // breaks ties between names that only differ in invalid UTF-8.
+        entries.sort_by_cached_key(|e| {
+            (
+                !e.is_dir,
+                e.name.to_lowercase(),
+                e.name.clone(),
+                e.path.clone(),
+            )
+        });
+        Ok(entries)
+    })();
+    Read { modified, listing }
+}
+
+/// How recently a directory must have changed for its modification time
+/// not to be trusted: a change within the same clock tick as our read
+/// would leave the time unmoved.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// Read each requested directory whose modification time moved (on a
+/// background thread). Unchanged ones are left out.
+pub(crate) fn read_dirs(requests: Vec<ReadRequest>) -> Vec<(PathBuf, Read)> {
+    let now = SystemTime::now();
+    requests
+        .into_iter()
+        .filter_map(|(dir, last)| {
+            if let Some(last) = last {
+                let now_mod = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+                let settled = now.duration_since(last).is_ok_and(|age| age > SETTLE);
+                if now_mod == Some(last) && settled {
+                    return None;
+                }
             }
+            let r = read_dir(&dir);
+            Some((dir, r))
         })
-        .collect();
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    Ok(entries)
+        .collect()
 }
 
 impl FolderTree {
-    /// A tree for `root`, which should already be canonical.
-    pub(crate) fn open(root: PathBuf) -> Self {
-        let mut t = Self {
-            listings: HashMap::from([(root.clone(), list_dir(&root))]),
+    /// A tree for `root`, which should already be canonical. Nothing is
+    /// read yet: `missing` asks for the root.
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self {
             root,
             expanded: BTreeSet::new(),
+            reads: HashMap::new(),
             rows: Rc::default(),
-        };
-        t.rebuild();
-        t
+            generation: 0,
+        }
     }
 
     #[cfg(test)]
@@ -104,10 +163,15 @@ impl FolderTree {
             .unwrap_or_else(|| self.root.display().to_string())
     }
 
-    /// The root's own listing error, if it couldn't be read.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The root's own error, if it couldn't be read.
     pub(crate) fn root_error(&self) -> Option<&str> {
-        self.listings
+        self.reads
             .get(&self.root)?
+            .listing
             .as_ref()
             .err()
             .map(String::as_str)
@@ -117,37 +181,52 @@ impl FolderTree {
         self.rows.clone()
     }
 
-    /// Expand or collapse a directory. Expanding reads it if it hasn't been.
+    /// Expand or collapse a directory. A newly shown directory is read by
+    /// the caller, via `missing`.
     pub(crate) fn toggle(&mut self, dir: &Path) {
         if !self.expanded.remove(dir) {
             self.expanded.insert(dir.to_path_buf());
-            self.listings
-                .entry(dir.to_path_buf())
-                .or_insert_with(|| list_dir(dir));
         }
+        self.generation += 1;
         self.rebuild();
     }
 
-    /// The directories a refresh should re-read: the root and every
-    /// expanded directory that is still reachable.
-    pub(crate) fn watched(&self) -> Vec<PathBuf> {
-        let mut dirs = vec![self.root.clone()];
-        dirs.extend(
+    fn shown_dirs(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.root.as_path()).chain(
             self.rows
                 .iter()
                 .filter(|r| r.expanded)
-                .map(|r| r.entry.path.clone()),
-        );
-        dirs
+                .map(|r| r.entry.path.as_path()),
+        )
     }
 
-    /// Take fresh listings from a refresh. Returns true if anything visible
-    /// changed.
-    pub(crate) fn apply(&mut self, fresh: Vec<(PathBuf, Listing)>) -> bool {
+    /// Shown directories that have never been read: read them now.
+    pub(crate) fn missing(&self) -> Vec<ReadRequest> {
+        self.shown_dirs()
+            .filter(|d| !self.reads.contains_key(*d))
+            .map(|d| (d.to_path_buf(), None))
+            .collect()
+    }
+
+    /// Every shown directory, for a refresh.
+    pub(crate) fn watched(&self) -> Vec<ReadRequest> {
+        self.shown_dirs()
+            .map(|d| (d.to_path_buf(), self.reads.get(d).and_then(|r| r.modified)))
+            .collect()
+    }
+
+    /// Take fresh reads started at `generation`. Reads of directories no
+    /// longer shown, or from before a `toggle`, are dropped. Returns true if
+    /// anything visible changed.
+    pub(crate) fn apply(&mut self, generation: u64, fresh: Vec<(PathBuf, Read)>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
         let mut changed = false;
-        for (dir, listing) in fresh {
-            if self.listings.get(&dir) != Some(&listing) {
-                self.listings.insert(dir, listing);
+        for (dir, read) in fresh {
+            let shown = dir == self.root || self.expanded.contains(&dir);
+            if shown && self.reads.get(&dir) != Some(&read) {
+                self.reads.insert(dir, read);
                 changed = true;
             }
         }
@@ -158,49 +237,30 @@ impl FolderTree {
     }
 
     fn rebuild(&mut self) {
-        loop {
-            let mut rows = vec![];
-            self.push_rows(&self.root, 0, &mut rows);
-            // An expanded directory shown again (its parent re-expanded, or
-            // it reappeared on disk) is read now rather than shown empty.
-            let missing: Vec<PathBuf> = rows
-                .iter()
-                .filter(|r| r.expanded && !self.listings.contains_key(&r.entry.path))
-                .map(|r| r.entry.path.clone())
-                .collect();
-            self.rows = Rc::new(rows);
-            if missing.is_empty() {
-                break;
-            }
-            for d in missing {
-                let l = list_dir(&d);
-                self.listings.insert(d, l);
-            }
-        }
-        // Forget listings nothing shows any more, so the cache can't grow
-        // without bound; an expanded directory keeps its state if it comes
-        // back.
-        let shown: BTreeSet<&Path> = std::iter::once(self.root.as_path())
-            .chain(
-                self.rows
-                    .iter()
-                    .filter(|r| r.expanded)
-                    .map(|r| r.entry.path.as_path()),
-            )
-            .collect();
-        self.listings.retain(|p, _| shown.contains(p.as_path()));
+        let mut rows = vec![];
+        self.push_rows(&self.root, 0, &mut rows);
+        self.rows = Rc::new(rows);
+        // Forget reads nothing shows any more, so the cache can't grow
+        // without bound. Expanded state is kept, so a directory shown again
+        // opens as it was.
+        let shown: BTreeSet<PathBuf> = self.shown_dirs().map(Path::to_path_buf).collect();
+        self.reads.retain(|p, _| shown.contains(p));
     }
 
     fn push_rows(&self, dir: &Path, depth: usize, rows: &mut Vec<Row>) {
-        let Some(Ok(entries)) = self.listings.get(dir) else {
+        let Some(Read {
+            listing: Ok(entries),
+            ..
+        }) = self.reads.get(dir)
+        else {
             return;
         };
         for e in entries {
             let expanded = e.is_dir && self.expanded.contains(&e.path);
             let error = expanded
-                .then(|| self.listings.get(&e.path))
+                .then(|| self.reads.get(&e.path))
                 .flatten()
-                .and_then(|l| l.as_ref().err().cloned());
+                .and_then(|r| r.listing.as_ref().err().cloned());
             rows.push(Row {
                 depth,
                 entry: e.clone(),
@@ -214,20 +274,35 @@ impl FolderTree {
     }
 }
 
-/// Read each directory (on a background thread, for a refresh).
-pub(crate) fn list_all(dirs: Vec<PathBuf>) -> Vec<(PathBuf, Listing)> {
-    dirs.into_iter()
-        .map(|d| {
-            let l = list_dir(&d);
-            (d, l)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Read what the tree is missing until it is complete, as the
+    /// Workspace does in the background.
+    fn load(t: &mut FolderTree) {
+        loop {
+            let m = t.missing();
+            if m.is_empty() {
+                return;
+            }
+            let g = t.generation();
+            t.apply(g, read_dirs(m));
+        }
+    }
+
+    fn refresh(t: &mut FolderTree) -> bool {
+        let g = t.generation();
+        let changed = t.apply(g, read_dirs(t.watched()));
+        load(t);
+        changed
+    }
+
+    fn toggle(t: &mut FolderTree, dir: &Path) {
+        t.toggle(dir);
+        load(t);
+    }
 
     fn tree() -> (tempfile::TempDir, FolderTree) {
         let dir = tempfile::tempdir().unwrap();
@@ -239,7 +314,9 @@ mod tests {
         fs::write(root.join("image.png"), "").unwrap();
         fs::write(root.join("docs/guide.md"), "").unwrap();
         fs::write(root.join("docs/deep/x.md"), "").unwrap();
-        (dir, FolderTree::open(root))
+        let mut t = FolderTree::new(root);
+        load(&mut t);
+        (dir, t)
     }
 
     fn names(t: &FolderTree) -> Vec<String> {
@@ -247,6 +324,13 @@ mod tests {
             .iter()
             .map(|r| format!("{}{}", "  ".repeat(r.depth), r.entry.name))
             .collect()
+    }
+
+    #[test]
+    fn a_new_tree_reads_nothing_until_asked() {
+        let t = FolderTree::new(PathBuf::from("/nowhere"));
+        assert!(t.rows().is_empty());
+        assert_eq!(t.missing(), [(PathBuf::from("/nowhere"), None)]);
     }
 
     #[test]
@@ -262,9 +346,10 @@ mod tests {
     #[test]
     fn expanding_and_collapsing_directories() {
         let (_d, mut t) = tree();
-        let docs = t.root().join("docs");
-        t.toggle(&docs);
-        t.toggle(&docs.join("deep"));
+        let root = t.root().to_path_buf();
+        let docs = root.join("docs");
+        toggle(&mut t, &docs);
+        toggle(&mut t, &docs.join("deep"));
         assert_eq!(
             names(&t),
             [
@@ -278,15 +363,13 @@ mod tests {
                 "image.png"
             ]
         );
-        assert_eq!(
-            t.watched(),
-            [t.root().to_path_buf(), docs.clone(), docs.join("deep")]
-        );
-        t.toggle(&docs);
+        let watched: Vec<PathBuf> = t.watched().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(watched, [root.clone(), docs.clone(), docs.join("deep")]);
+        toggle(&mut t, &docs);
         assert_eq!(names(&t), ["Assets", "docs", "A.MD", "b.md", "image.png"]);
-        assert_eq!(t.watched(), [t.root().to_path_buf()]);
+        assert_eq!(t.watched().len(), 1);
         // Expanding again remembers the nested directory was open.
-        t.toggle(&docs);
+        toggle(&mut t, &docs);
         assert_eq!(names(&t).len(), 8);
     }
 
@@ -294,10 +377,10 @@ mod tests {
     fn a_refresh_picks_up_new_and_removed_files() {
         let (_d, mut t) = tree();
         let docs = t.root().join("docs");
-        t.toggle(&docs);
+        toggle(&mut t, &docs);
         fs::write(docs.join("new.md"), "").unwrap();
         fs::remove_file(t.root().join("b.md")).unwrap();
-        assert!(t.apply(list_all(t.watched())));
+        assert!(refresh(&mut t));
         assert_eq!(
             names(&t),
             [
@@ -310,28 +393,78 @@ mod tests {
                 "image.png"
             ]
         );
-        assert!(!t.apply(list_all(t.watched())), "nothing changed");
+        assert!(!refresh(&mut t), "nothing changed");
+    }
+
+    #[test]
+    fn settled_unchanged_directories_are_not_reread() {
+        let (_d, t) = tree();
+        let root = t.root().to_path_buf();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        filetime_set(&root, old);
+        assert_eq!(read_dirs(vec![(root.clone(), Some(old))]).len(), 0);
+        // A recent modification time is never trusted.
+        let recent = SystemTime::now();
+        filetime_set(&root, recent);
+        assert_eq!(read_dirs(vec![(root, Some(recent))]).len(), 1);
+    }
+
+    fn filetime_set(p: &Path, t: SystemTime) {
+        fs::File::open(p).unwrap().set_modified(t).unwrap();
     }
 
     #[test]
     fn an_expanded_directory_that_vanishes_reports_and_recovers() {
         let (_d, mut t) = tree();
         let assets = t.root().join("Assets");
-        t.toggle(&assets);
+        toggle(&mut t, &assets);
         fs::remove_dir(&assets).unwrap();
-        t.apply(list_all(t.watched()));
+        refresh(&mut t);
         assert!(!names(&t).contains(&"Assets".to_string()));
         fs::create_dir(&assets).unwrap();
         fs::write(assets.join("back.md"), "").unwrap();
-        t.apply(list_all(t.watched()));
+        refresh(&mut t);
         assert!(names(&t).contains(&"  back.md".to_string()));
+    }
+
+    #[test]
+    fn reads_from_before_a_toggle_or_of_hidden_dirs_are_dropped() {
+        let (_d, mut t) = tree();
+        let docs = t.root().join("docs");
+        toggle(&mut t, &docs);
+        let g = t.generation();
+        let stale = read_dirs(t.watched().into_iter().map(|(p, _)| (p, None)).collect());
+        toggle(&mut t, &docs); // collapsed while the read was in flight
+        assert!(!t.apply(g, stale.clone()));
+        // Same generation, but docs is no longer shown: not re-added.
+        let g = t.generation();
+        assert!(!t.apply(g, stale.into_iter().filter(|(p, _)| *p == docs).collect()));
+        assert_eq!(t.watched().len(), 1);
     }
 
     #[test]
     fn an_unreadable_root_reports_its_error() {
         let dir = tempfile::tempdir().unwrap();
-        let t = FolderTree::open(dir.path().join("missing"));
+        let mut t = FolderTree::new(dir.path().join("missing"));
+        load(&mut t);
         assert!(t.root_error().is_some());
         assert!(t.rows().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_entry_is_keyed_by_its_target() {
+        let (_d, t) = tree();
+        let root = t.root().to_path_buf();
+        std::os::unix::fs::symlink(root.join("b.md"), root.join("link.md")).unwrap();
+        let r = read_dir(&root);
+        let link = r
+            .listing
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "link.md")
+            .unwrap();
+        assert_eq!(link.key, root.join("b.md"));
+        assert_eq!(link.path, root.join("link.md"));
     }
 }
