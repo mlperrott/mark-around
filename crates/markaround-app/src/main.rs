@@ -1,4 +1,4 @@
-//! MarkAround app shell (v0.1 step): one Document per window, with typing,
+//! MarkAround app shell (v0.1 step): Documents in tabs, with typing,
 //! caret, selection, undo/redo, clipboard, explicit save, the crash-recovery
 //! journal and external-change handling.
 
@@ -25,6 +25,7 @@ mod preview;
 actions!(markaround, [InsertTab]);
 mod ime;
 mod lifecycle;
+mod workspace;
 
 use lifecycle::{DiskStamp, External};
 
@@ -545,24 +546,19 @@ impl Render for Editor {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).map(PathBuf::from);
+    let paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys([KeyBinding::new("tab", InsertTab, Some("Editor"))]);
+        workspace::bind_keys(cx);
         let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            let focus = cx.focus_handle();
-            focus.focus(window, cx);
-            let editor = cx.new(|cx| {
-                let mut e = Editor::open(path, focus);
-                e.watch(window, cx);
-                e
-            });
-            let weak = editor.downgrade();
+            let ws = cx.new(|cx| workspace::Workspace::new(paths, window, cx));
+            let weak = ws.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                weak.update(cx, |e, cx| e.should_close(window, cx))
+                weak.update(cx, |ws, cx| ws.should_close(window, cx))
                     .unwrap_or(true)
             });
-            editor
+            ws
         });
         if let Err(e) = opened {
             eprintln!("markaround: could not open a window: {e}");
