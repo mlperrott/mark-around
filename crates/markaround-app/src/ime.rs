@@ -428,14 +428,14 @@ mod tests {
                 prefer_character_input: prefer,
             }
         }
-        with(cx, w, |e, _, cx| {
+        with(cx, w, |e, win, cx| {
             // AltGr+A on a Polish layout: Ctrl+Alt with character input.
-            e.on_key(&key("ctrl-alt-a", true), cx);
+            e.on_key(&key("ctrl-alt-a", true), win, cx);
             assert!(e.sel().is_empty());
             // Ctrl+Alt is never Ctrl, even without the platform's hint.
-            e.on_key(&key("ctrl-alt-a", false), cx);
+            e.on_key(&key("ctrl-alt-a", false), win, cx);
             assert!(e.sel().is_empty());
-            e.on_key(&key("ctrl-a", false), cx);
+            e.on_key(&key("ctrl-a", false), win, cx);
             assert_eq!(e.sel(), 0..3);
         });
     }
@@ -448,6 +448,7 @@ mod tests {
         let w = editor(cx, "ab");
         with(cx, w, |e, win, cx| {
             e.path = Some(path.clone());
+            e.base_hash = markaround_text::journal::content_hash(b"ab");
             at_end(e);
             e.replace_and_mark_text_in_range(None, "k", None, win, cx);
             e.save();

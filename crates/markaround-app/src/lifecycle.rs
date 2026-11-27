@@ -1,0 +1,886 @@
+//! A Document's life beside its file (PRD 4.1): noticing external changes,
+//! the Reload / Keep mine banner, Save As, and "Save changes?" on close.
+//!
+//! The file on disk is checked once a second, off the UI thread, and whenever
+//! the window becomes active. A clean Document follows the file silently, as one undoable step;
+//! a Dirty one shows a banner and is never overwritten without the user's say:
+//! saving is refused while the file differs from the version it was based on.
+
+use crate::{journal_dir, live, Editor};
+use gpui_kit::*;
+use markaround_text::journal::{content_hash, Journal};
+use markaround_text::{Buffer, Replaced};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+const POLL: Duration = Duration::from_secs(1);
+
+/// What a cheap `stat` says about the file, to skip re-reading it unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl DiskStamp {
+    pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
+        Ok(Self::from_meta(&std::fs::metadata(path)?))
+    }
+
+    pub(crate) fn from_meta(m: &std::fs::Metadata) -> Self {
+        Self {
+            modified: m.modified().ok(),
+            len: m.len(),
+        }
+    }
+}
+
+/// The file changed under a Document that can't simply follow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum External {
+    /// The file now holds other bytes (their hash).
+    Changed(u64),
+    /// The file is gone.
+    Deleted,
+}
+
+/// What a look at the file found.
+#[derive(Debug)]
+pub(crate) enum Probe {
+    /// Same stamp as last time: not re-read.
+    Same,
+    Missing,
+    /// Unreadable for now (permissions, a network blip): try again later.
+    Unreadable,
+    Read {
+        stamp: DiskStamp,
+        hash: u64,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Look at the file: `stat`, then read and hash it only if the stamp moved.
+/// Touches no Editor state, so it can run on a background thread.
+pub(crate) fn probe(path: &Path, last: Option<DiskStamp>) -> Probe {
+    let missing_or = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Probe::Missing
+        } else {
+            Probe::Unreadable
+        }
+    };
+    // Stamp first: a write landing between the stamp and the read is then
+    // seen again on the next check, never hidden behind a newer stamp.
+    let stamp = match DiskStamp::of(path) {
+        Ok(s) => s,
+        Err(e) => return missing_or(e),
+    };
+    if last == Some(stamp) {
+        return Probe::Same;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => Probe::Read {
+            stamp,
+            hash: content_hash(&bytes),
+            bytes,
+        },
+        Err(e) => missing_or(e),
+    }
+}
+
+/// What the user picked in the "Save changes?" prompt.
+const CLOSE_ANSWERS: [&str; 3] = ["Save", "Don't Save", "Cancel"];
+
+impl Editor {
+    /// Start watching the file: a timer, plus a check on window activation.
+    pub(crate) fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sub = cx.observe_window_activation(window, |e, window, cx| {
+            if window.is_window_active() && e.check_disk() {
+                cx.notify();
+            }
+        });
+        self.subscriptions.push(sub);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(POLL).await;
+            let Ok(target) = this.read_with(cx, |e, _| e.path.clone().map(|p| (p, e.disk))) else {
+                break; // the Editor is gone
+            };
+            let Some((path, last)) = target else {
+                continue;
+            };
+            let p = path.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move { probe(&p, last) })
+                .await;
+            let alive = this.update(cx, |e, cx| {
+                // Apply only if nothing moved the Document meanwhile.
+                if e.path.as_ref() == Some(&path) && e.disk == last && e.apply_probe(found) {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Compare the file with the version this Document is based on and react.
+    /// Returns true if anything visible changed.
+    pub(crate) fn check_disk(&mut self) -> bool {
+        let Some(path) = self.path.clone() else {
+            return false;
+        };
+        let found = probe(&path, self.disk);
+        self.apply_probe(found)
+    }
+
+    /// React to what `probe` found. Returns true if anything visible changed.
+    pub(crate) fn apply_probe(&mut self, found: Probe) -> bool {
+        match found {
+            Probe::Same | Probe::Unreadable => false,
+            Probe::Missing => {
+                if self.disk.take().is_none() {
+                    return false; // never existed, or already reported
+                }
+                self.external = Some(External::Deleted);
+                // Nothing on disk holds this text any more: closing must ask.
+                // A read-only Document can't be saved, so it never asks.
+                if self.read_only.is_none() {
+                    self.buffer.mark_unsaved();
+                    self.sync_journal();
+                }
+                true
+            }
+            Probe::Read { stamp, hash, bytes } => {
+                self.disk = Some(stamp);
+                if hash == self.base_hash {
+                    // Touched, or changed back: nothing to reconcile.
+                    let was = self.external.take();
+                    if was == Some(External::Deleted)
+                        && self.read_only.is_none()
+                        && self.marked.is_none()
+                        && self.buffer.save_bytes() == bytes
+                    {
+                        // Briefly gone and back unchanged: clean again.
+                        self.buffer.mark_saved();
+                        self.sync_journal();
+                    }
+                    if was.is_some() {
+                        self.status = None;
+                    }
+                    return was.is_some();
+                }
+                if self.buffer.is_dirty() || self.marked.is_some() {
+                    self.external = Some(External::Changed(hash));
+                } else {
+                    self.apply_disk(&bytes);
+                }
+                true
+            }
+        }
+    }
+
+    /// Banner action: replace the text with the file's, as one undo step.
+    pub(crate) fn reload(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let stamp = DiskStamp::of(&path).ok();
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                if self.apply_disk(&bytes) {
+                    self.disk = stamp;
+                }
+            }
+            Err(e) => self.status = Some(format!("Cannot reload: {e}")),
+        }
+    }
+
+    /// Banner action: keep this text, and let the next save replace the
+    /// file as it is now.
+    pub(crate) fn keep_mine(&mut self) {
+        match self.external.take() {
+            Some(External::Changed(hash)) => self.base_hash = hash,
+            Some(External::Deleted) => self.base_hash = content_hash(b""),
+            None => return,
+        }
+        self.status = None;
+        if self.read_only.is_none() {
+            // Undoing back to the old saved state no longer matches the file.
+            self.buffer.mark_unsaved();
+            self.sync_journal();
+        }
+    }
+
+    /// Make the Document match `bytes` from its file and mark it clean.
+    /// Returns false, changing nothing, if that would lose unsaved work.
+    fn apply_disk(&mut self, bytes: &[u8]) -> bool {
+        self.end_composition();
+        let replaced = if self.read_only.is_some() {
+            None // never edited, so there is no history to keep
+        } else {
+            match self.buffer.reload(bytes) {
+                Ok(r) => Some(r),
+                // Reopening read-only would drop the edits and their undo.
+                Err(_) if self.buffer.is_dirty() => {
+                    self.status = Some(
+                        "Not reloaded: the file is no longer UTF-8 text, and your unsaved changes would be lost."
+                            .into(),
+                    );
+                    return false;
+                }
+                Err(_) => None,
+            }
+        };
+        match replaced {
+            Some(Some(r)) => self.follow_replace(r),
+            Some(None) => {}
+            None => {
+                // Read-only before or after: start over from the bytes.
+                let (buffer, read_only) = match Buffer::open(bytes) {
+                    Ok(b) => (b, None),
+                    Err(_) => (
+                        Buffer::open(String::from_utf8_lossy(bytes).as_bytes()).unwrap_or_default(),
+                        Some("Not UTF-8 text: opened read-only.".to_string()),
+                    ),
+                };
+                if read_only.is_some() {
+                    self.live.mode = live::ViewMode::Source;
+                }
+                self.buffer = buffer;
+                self.read_only = read_only;
+                self.live.reset();
+                self.caret = self.clamp_caret(self.caret);
+                self.anchor = self.clamp_caret(self.anchor);
+            }
+        }
+        self.base_hash = content_hash(bytes);
+        self.external = None;
+        self.status = None;
+        self.after_edit();
+        true
+    }
+
+    /// Carry the caret, selection and block index across a reload's edit.
+    fn follow_replace(&mut self, r: Replaced) {
+        let old_end = r.start + r.removed.len();
+        let new_end = r.start + r.inserted_len;
+        let map = |o: usize| {
+            if o <= r.start {
+                o
+            } else if o >= old_end {
+                o - old_end + new_end
+            } else {
+                new_end
+            }
+        };
+        self.caret = map(self.caret);
+        self.anchor = map(self.anchor);
+        self.live.note_edit(r.start, r.removed, r.inserted_len);
+        self.caret = self.clamp_caret(self.caret);
+        self.anchor = self.clamp_caret(self.anchor);
+    }
+
+    fn clamp_caret(&self, o: usize) -> usize {
+        let mut o = o.min(self.buffer.len_bytes());
+        while !self.buffer.is_caret_boundary(o) {
+            o -= 1;
+        }
+        o
+    }
+
+    /// Cmd/Ctrl+S: save, asking for a path first if the Document has none.
+    pub(crate) fn save_or_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.path.is_some() {
+            self.save();
+        } else {
+            self.save_as(false, window, cx);
+        }
+    }
+
+    /// Ask for a path, then save there. `close` closes the window once saved.
+    pub(crate) fn save_as(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only.is_some() || self.saving_as {
+            return;
+        }
+        self.saving_as = true;
+        let dir = self
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|d| !d.as_os_str().is_empty())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let name = self.file_name();
+        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let chosen = chosen.await.ok().and_then(Result::ok).flatten();
+            let _ = this.update_in(cx, |e, window, cx| {
+                e.saving_as = false;
+                if close {
+                    e.closing = false;
+                }
+                // The platform dialog already confirmed any overwrite.
+                if let Some(path) = chosen {
+                    if e.write_to(&path) && close {
+                        window.remove_window();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// After a successful write to `path`: make it the Document's file, with
+    /// a journal keyed by its canonical path (which exists only now).
+    pub(crate) fn adopt_path(&mut self, path: &Path) {
+        if let Some(j) = &self.journal {
+            let _ = j.clear();
+        }
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.journal = Some(Journal::new(&journal_dir(), &key));
+        self.path = Some(path.to_path_buf());
+    }
+
+    pub(crate) fn file_name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled.md".into())
+    }
+
+    /// The window wants to close. A Dirty Document asks first, and the
+    /// window then closes only once the user's answer allows it.
+    pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.buffer.is_dirty() {
+            return true;
+        }
+        if self.closing {
+            return false; // the prompt is already up
+        }
+        self.closing = true;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Save changes to {}?", self.file_name()),
+            Some("Your changes will be lost if you don't save them."),
+            &CLOSE_ANSWERS,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await.ok();
+            let _ = this.update_in(cx, |e, window, cx| {
+                e.closing = false;
+                match answer.and_then(|i| CLOSE_ANSWERS.get(i).copied()) {
+                    // Still closing until the Save As dialog is answered.
+                    Some("Save") if e.path.is_none() => {
+                        e.closing = true;
+                        e.save_as(true, window, cx);
+                    }
+                    Some("Save") => {
+                        e.save();
+                        if !e.buffer.is_dirty() {
+                            window.remove_window();
+                        }
+                    }
+                    Some("Don't Save") => {
+                        // The user discarded the work: no recovery for it.
+                        if let Some(j) = &e.journal {
+                            let _ = j.clear();
+                        }
+                        window.remove_window();
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        false
+    }
+
+    /// The banner for an external change, if one is pending.
+    pub(crate) fn banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (text, reload) = match self.external? {
+            External::Changed(_) => ("The file changed on disk.", true),
+            External::Deleted => ("The file was deleted on disk.", false),
+        };
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(0xd0a33a))
+                .bg(rgb(0xfffbeb))
+                .cursor_pointer()
+                .child(label)
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(rgb(0xfef3c7))
+                .text_size(px(12.0))
+                .child(text)
+                .children(reload.then(|| {
+                    button("reload", "Reload").on_click(cx.listener(|e, _, _, cx| {
+                        e.reload();
+                        cx.notify();
+                    }))
+                }))
+                .child(
+                    button("keep-mine", if reload { "Keep mine" } else { "Dismiss" }).on_click(
+                        cx.listener(|e, _, _, cx| {
+                            e.keep_mine();
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::External;
+    use crate::Editor;
+    use gpui_kit::{Context, TestAppContext, Window, WindowHandle};
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Doc {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        w: WindowHandle<Editor>,
+    }
+
+    fn open(cx: &mut TestAppContext, bytes: &[u8]) -> Doc {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        fs::write(&path, bytes).unwrap();
+        let p = path.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        Doc { _dir: dir, path, w }
+    }
+
+    fn with<R>(
+        cx: &mut TestAppContext,
+        d: &Doc,
+        f: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>) -> R,
+    ) -> R {
+        d.w.update(cx, f).unwrap()
+    }
+
+    fn type_at_end(e: &mut Editor, s: &str) {
+        let end = e.buffer.len_bytes();
+        e.move_to(end, false, false);
+        e.insert(s, true);
+    }
+
+    #[gpui_kit::test]
+    fn clean_document_follows_the_file_as_one_undo_step(cx: &mut TestAppContext) {
+        let d = open(cx, b"# Title\n\nbody\n");
+        with(cx, &d, |e, _, _| {
+            e.move_to(10, false, false); // in "body"
+            fs::write(&d.path, b"# New title\n\nbody\n").unwrap();
+            assert!(e.check_disk());
+            assert_eq!(e.buffer.text(), "# New title\n\nbody\n");
+            assert!(!e.buffer.is_dirty());
+            assert_eq!(e.external, None);
+            assert_eq!(e.caret, 14, "the caret stays in \"body\"");
+            assert!(!e.check_disk(), "an unchanged file is not re-read");
+            e.undo();
+            assert_eq!(e.buffer.text(), "# Title\n\nbody\n");
+            assert!(e.buffer.is_dirty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dirty_document_gets_the_banner_and_save_is_refused(cx: &mut TestAppContext) {
+        let d = open(cx, b"base\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "mine\n");
+            fs::write(&d.path, b"theirs, longer\n").unwrap();
+            assert!(e.check_disk());
+            assert_eq!(e.buffer.text(), "base\nmine\n");
+            assert!(matches!(e.external, Some(External::Changed(_))));
+            e.save();
+            assert_eq!(fs::read(&d.path).unwrap(), b"theirs, longer\n");
+            assert!(e.buffer.is_dirty());
+            // Keep mine: the next save replaces the file.
+            e.keep_mine();
+            assert_eq!(e.external, None);
+            e.save();
+            assert_eq!(fs::read(&d.path).unwrap(), b"base\nmine\n");
+            assert!(!e.buffer.is_dirty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn save_notices_a_change_the_poll_has_not_seen(cx: &mut TestAppContext) {
+        let d = open(cx, b"base\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "mine\n");
+            fs::write(&d.path, b"theirs\n").unwrap();
+            e.save();
+            assert_eq!(fs::read(&d.path).unwrap(), b"theirs\n");
+            assert!(e.external.is_some());
+            assert!(e.status.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reload_takes_the_file_and_undo_gives_mine_back(cx: &mut TestAppContext) {
+        let d = open(cx, b"base\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "mine\n");
+            fs::write(&d.path, b"theirs, longer\n").unwrap();
+            e.check_disk();
+            e.reload();
+            assert_eq!(e.buffer.text(), "theirs, longer\n");
+            assert!(!e.buffer.is_dirty());
+            assert_eq!(e.external, None);
+            e.undo();
+            assert_eq!(e.buffer.text(), "base\nmine\n");
+            // Mine no longer matches the file, so it is Dirty, and saving
+            // replaces the file that was reloaded.
+            assert!(e.buffer.is_dirty());
+            e.save();
+            assert_eq!(fs::read(&d.path).unwrap(), b"base\nmine\n");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn keep_mine_stays_dirty_even_after_undo(cx: &mut TestAppContext) {
+        let d = open(cx, b"base\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "x");
+            fs::write(&d.path, b"theirs, longer\n").unwrap();
+            e.check_disk();
+            e.keep_mine();
+            e.undo();
+            assert_eq!(e.buffer.text(), "base\n");
+            assert!(e.buffer.is_dirty(), "\"base\" is no longer on disk");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn touching_the_file_without_changing_it_is_ignored(cx: &mut TestAppContext) {
+        let d = open(cx, b"same\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "x");
+            fs::write(&d.path, b"same\n").unwrap();
+            e.disk = None; // as if the mtime moved
+            e.check_disk();
+            assert_eq!(e.external, None);
+            assert!(e.disk.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleted_file_makes_the_document_dirty_and_save_recreates_it(cx: &mut TestAppContext) {
+        let d = open(cx, b"keep me\n");
+        with(cx, &d, |e, _, _| {
+            fs::remove_file(&d.path).unwrap();
+            assert!(e.check_disk());
+            assert_eq!(e.external, Some(External::Deleted));
+            assert!(e.buffer.is_dirty());
+            assert!(!e.check_disk(), "reported once");
+            e.save();
+            assert_eq!(fs::read(&d.path).unwrap(), b"keep me\n");
+            assert_eq!(e.external, None);
+            assert!(!e.buffer.is_dirty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn read_only_document_becomes_editable_when_the_file_does(cx: &mut TestAppContext) {
+        let d = open(cx, b"\xFFbad");
+        with(cx, &d, |e, _, _| {
+            assert!(e.read_only.is_some());
+            fs::write(&d.path, b"good text").unwrap();
+            e.check_disk();
+            assert_eq!(e.read_only, None);
+            assert_eq!(e.buffer.save_bytes(), b"good text");
+            assert!(!e.buffer.is_dirty());
+            // And a reload that turns it back into bytes that aren't UTF-8.
+            fs::write(&d.path, b"\xFFworse!").unwrap();
+            e.check_disk();
+            assert!(e.read_only.is_some());
+            assert!(!e.buffer.is_dirty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn crlf_reload_keeps_the_caret_off_a_split_line_ending(cx: &mut TestAppContext) {
+        let d = open(cx, b"a\r\nb");
+        with(cx, &d, |e, _, _| {
+            e.move_to(4, false, false);
+            fs::write(&d.path, b"a\r").unwrap();
+            e.check_disk();
+            assert!(e.buffer.is_caret_boundary(e.caret));
+            assert!(e.caret <= e.buffer.len_bytes());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_clean_document_does_not_ask(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        assert!(with(cx, &d, |e, win, cx| e.should_close(win, cx)));
+        assert!(!cx.has_pending_prompt());
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_dirty_document_asks_and_cancel_keeps_it(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        let closes = with(cx, &d, |e, win, cx| {
+            type_at_end(e, "y");
+            e.should_close(win, cx)
+        });
+        assert!(!closes);
+        assert!(cx.has_pending_prompt());
+        // A second close request while asking doesn't stack prompts.
+        assert!(!with(cx, &d, |e, win, cx| e.should_close(win, cx)));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        with(cx, &d, |e, _, _| {
+            assert!(!e.closing);
+            assert!(e.buffer.is_dirty());
+        });
+        assert_eq!(fs::read(&d.path).unwrap(), b"x");
+    }
+
+    #[gpui_kit::test]
+    fn close_and_save_writes_then_closes(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        with(cx, &d, |e, win, cx| {
+            type_at_end(e, "y");
+            e.should_close(win, cx)
+        });
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        assert_eq!(fs::read(&d.path).unwrap(), b"xy");
+        assert!(d.w.update(cx, |_, _, _| ()).is_err(), "window closed");
+    }
+
+    #[gpui_kit::test]
+    fn close_without_saving_discards_the_journal(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        let journal = with(cx, &d, |e, win, cx| {
+            type_at_end(e, "y");
+            e.should_close(win, cx);
+            e.journal.as_ref().unwrap().path().to_path_buf()
+        });
+        assert!(journal.exists());
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(!journal.exists());
+        assert_eq!(fs::read(&d.path).unwrap(), b"x");
+        assert!(d.w.update(cx, |_, _, _| ()).is_err(), "window closed");
+    }
+
+    #[gpui_kit::test]
+    fn saving_an_untitled_document_asks_for_a_path(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new.md");
+        let w = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        w.update(cx, |e, win, cx| {
+            e.insert("hello", true);
+            e.save_or_ask(win, cx);
+        })
+        .unwrap();
+        let t = target.clone();
+        cx.simulate_new_path_selection(move |_| Some(t));
+        cx.run_until_parked();
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.path.as_deref(), Some(target.as_path()));
+            assert!(!e.buffer.is_dirty());
+            assert!(e.disk.is_some());
+        })
+        .unwrap();
+    }
+
+    // Regression tests from the Neon review.
+
+    #[gpui_kit::test]
+    fn failed_save_as_keeps_the_path_and_the_journal(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "y");
+            let journal = e.journal.as_ref().unwrap().path().to_path_buf();
+            assert!(journal.exists());
+            let bad = d.path.parent().unwrap().join("no-such-dir").join("b.md");
+            assert!(!e.write_to(&bad));
+            assert_eq!(e.path.as_deref(), Some(d.path.as_path()));
+            assert!(journal.exists(), "unsaved work is still recoverable");
+            assert!(e.buffer.is_dirty());
+            assert!(!e.check_disk(), "still compared with the right file");
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_new_file_is_journaled_under_its_canonical_path(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let path = link.join("new.md");
+        let p = path.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        w.update(cx, |e, _, _| {
+            e.insert("a", true);
+            e.save();
+            e.insert("b", true);
+            let expected = markaround_text::journal::Journal::new(
+                &crate::journal_dir(),
+                &fs::canonicalize(&path).unwrap(),
+            );
+            // Reopening looks the journal up by the canonical path.
+            assert_eq!(e.journal.as_ref().unwrap().path(), expected.path());
+            assert!(expected.path().exists());
+        })
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn save_refuses_a_file_it_cannot_read(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = open(cx, b"x");
+        fs::set_permissions(&d.path, fs::Permissions::from_mode(0o200)).unwrap();
+        if fs::read(&d.path).is_ok() {
+            return; // running as root: nothing is unreadable
+        }
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "y");
+            e.save();
+            assert!(e.buffer.is_dirty());
+            assert!(e.status.as_deref().unwrap().starts_with("Not saved"));
+        });
+        fs::set_permissions(&d.path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&d.path).unwrap(), b"x");
+    }
+
+    #[gpui_kit::test]
+    fn reload_to_non_utf8_keeps_unsaved_work(cx: &mut TestAppContext) {
+        let d = open(cx, b"base\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "mine");
+            fs::write(&d.path, b"\xFF\xFEu\x00t\x00f\x00").unwrap();
+            e.check_disk();
+            e.reload();
+            assert_eq!(e.buffer.text(), "base\nmine");
+            assert!(e.buffer.is_dirty());
+            assert_eq!(e.read_only, None);
+            assert!(e.journal.as_ref().unwrap().path().exists());
+            assert!(e.status.is_some());
+            e.undo();
+            assert_eq!(e.buffer.text(), "base\n", "undo history kept");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_read_only_file_does_not_trap_the_window(cx: &mut TestAppContext) {
+        let d = open(cx, b"\xFFbad");
+        let closes = with(cx, &d, |e, win, cx| {
+            fs::remove_file(&d.path).unwrap();
+            assert!(e.check_disk());
+            assert_eq!(e.external, Some(External::Deleted));
+            assert!(!e.buffer.is_dirty());
+            e.keep_mine();
+            assert!(!e.buffer.is_dirty());
+            e.should_close(win, cx)
+        });
+        assert!(closes);
+    }
+
+    #[gpui_kit::test]
+    fn a_file_briefly_deleted_and_restored_leaves_the_document_clean(cx: &mut TestAppContext) {
+        let d = open(cx, b"same\n");
+        with(cx, &d, |e, _, _| {
+            fs::remove_file(&d.path).unwrap();
+            e.check_disk();
+            assert!(e.buffer.is_dirty());
+            fs::write(&d.path, b"same\n").unwrap();
+            e.check_disk();
+            assert_eq!(e.external, None);
+            assert!(!e.buffer.is_dirty());
+            assert!(!e.journal.as_ref().unwrap().path().exists());
+            // And it follows the file silently again.
+            fs::write(&d.path, b"theirs, longer\n").unwrap();
+            e.check_disk();
+            assert_eq!(e.buffer.text(), "theirs, longer\n");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_stays_guarded_while_save_as_is_up(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new.md");
+        let w = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        w.update(cx, |e, win, cx| {
+            e.insert("hello", true);
+            e.should_close(win, cx);
+        })
+        .unwrap();
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        // The Save As dialog is up: closing again neither prompts nor closes,
+        // and a second Save As doesn't stack a dialog.
+        let closes = w
+            .update(cx, |e, win, cx| {
+                e.save_as(false, win, cx);
+                e.should_close(win, cx)
+            })
+            .unwrap();
+        assert!(!closes);
+        assert!(!cx.has_pending_prompt());
+        let t = target.clone();
+        cx.simulate_new_path_selection(move |_| Some(t));
+        cx.run_until_parked();
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+        assert!(w.update(cx, |_, _, _| ()).is_err(), "window closed");
+    }
+
+    #[gpui_kit::test]
+    fn resolving_the_banner_clears_the_save_refusal(cx: &mut TestAppContext) {
+        let d = open(cx, b"base\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "mine");
+            fs::write(&d.path, b"theirs\n").unwrap();
+            e.save();
+            assert!(e.status.is_some());
+            e.keep_mine();
+            assert_eq!(e.status, None);
+            fs::write(&d.path, b"other!\n").unwrap();
+            e.save();
+            assert!(e.status.is_some());
+            e.reload();
+            assert_eq!(e.status, None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn probe_reads_only_when_the_stamp_moves(cx: &mut TestAppContext) {
+        let d = open(cx, b"abc");
+        let last = with(cx, &d, |e, _, _| e.disk);
+        assert!(matches!(super::probe(&d.path, last), super::Probe::Same));
+        fs::write(&d.path, b"abcd").unwrap();
+        assert!(matches!(
+            super::probe(&d.path, last),
+            super::Probe::Read { .. }
+        ));
+        fs::remove_file(&d.path).unwrap();
+        assert!(matches!(super::probe(&d.path, last), super::Probe::Missing));
+    }
+}
