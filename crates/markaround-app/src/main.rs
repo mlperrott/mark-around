@@ -1,0 +1,447 @@
+//! MarkAround app shell. Source Mode editor (v0.1 step): typing, caret,
+//! selection, undo/redo, clipboard, explicit save and crash-recovery journal.
+
+use gpui_kit::*;
+use markaround_text::journal::{content_hash, Journal};
+use markaround_text::Buffer;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const GROUP_PAUSE: Duration = Duration::from_millis(300);
+const LINE_H: f32 = 22.0;
+
+struct Editor {
+    path: Option<PathBuf>,
+    buffer: Buffer,
+    /// Caret byte offset, and selection anchor (== caret when no selection).
+    caret: usize,
+    anchor: usize,
+    /// Preferred column for vertical movement.
+    goal_col: Option<usize>,
+    /// Hash of the file's bytes as last read or saved; ties a journal to its base.
+    base_hash: u64,
+    status: Option<String>,
+    read_only: Option<String>,
+    journal: Option<Journal>,
+    last_edit: Instant,
+    focus: FocusHandle,
+}
+
+fn journal_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("markaround").join("journal")
+}
+
+impl Editor {
+    fn open(path: Option<PathBuf>, focus: FocusHandle) -> Self {
+        let mut read_only = None;
+        let mut status = None;
+        let mut buffer = Buffer::new();
+        let mut base_hash = content_hash(b"");
+        let journal = path.as_ref().map(|p| {
+            Journal::new(
+                &journal_dir(),
+                &std::fs::canonicalize(p).unwrap_or(p.clone()),
+            )
+        });
+        if let Some(p) = &path {
+            match std::fs::read(p) {
+                Ok(bytes) => {
+                    base_hash = content_hash(&bytes);
+                    match Buffer::open(&bytes) {
+                        Ok(b) => {
+                            buffer = b;
+                            if let Some(Ok(Some(rec))) = journal.as_ref().map(|j| j.read()) {
+                                if rec.bytes == bytes {
+                                    // Nothing unsaved; the journal is redundant.
+                                } else if rec.base_hash == base_hash {
+                                    if let Ok(b) = Buffer::open(&rec.bytes) {
+                                        buffer = b;
+                                        buffer.mark_unsaved();
+                                        status = Some("Recovered unsaved changes.".to_string());
+                                    }
+                                } else if let Some(j) = &journal {
+                                    // The file changed on disk since the journal was
+                                    // written: keep the old work aside, never apply it.
+                                    let stale = j.path().with_extension("stale");
+                                    let _ = std::fs::rename(j.path(), &stale);
+                                    status = Some(format!(
+                                        "File changed on disk; older unsaved work kept in {}",
+                                        stale.display()
+                                    ));
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            buffer = Buffer::open(String::from_utf8_lossy(&bytes).as_bytes())
+                                .unwrap_or_default();
+                            read_only = Some("Not UTF-8 text: opened read-only.".to_string());
+                        }
+                    }
+                }
+                // A missing file is a new document to be created on save.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    read_only = Some(format!("Cannot read file ({e}); read-only."));
+                }
+            }
+        }
+        Self {
+            path,
+            buffer,
+            caret: 0,
+            anchor: 0,
+            goal_col: None,
+            base_hash,
+            status,
+            read_only,
+            journal,
+            last_edit: Instant::now(),
+            focus,
+        }
+    }
+
+    fn sel(&self) -> std::ops::Range<usize> {
+        self.caret.min(self.anchor)..self.caret.max(self.anchor)
+    }
+
+    fn selected_text(&self) -> String {
+        self.buffer.slice(self.sel()).unwrap_or_default()
+    }
+
+    /// Keep the recovery journal in step with the buffer: written while the
+    /// buffer differs from disk, removed once it matches again.
+    fn after_edit(&mut self) {
+        self.last_edit = Instant::now();
+        if let Some(j) = &self.journal {
+            let _ = if self.buffer.is_dirty() {
+                j.write(self.base_hash, &self.buffer.save_bytes())
+            } else {
+                j.clear()
+            };
+        }
+    }
+
+    /// Replace the selection with `text`. `boundary` closes the undo group first.
+    fn insert(&mut self, text: &str, boundary: bool) {
+        if self.read_only.is_some() {
+            return;
+        }
+        if boundary || self.last_edit.elapsed() > GROUP_PAUSE {
+            self.buffer.commit_group();
+        }
+        let r = self.sel();
+        if self.buffer.replace(r.clone(), text).is_err() {
+            return;
+        }
+        self.caret = r.start + text.len();
+        self.anchor = self.caret;
+        self.goal_col = None;
+        self.after_edit();
+    }
+
+    fn delete(&mut self, forward: bool) {
+        if self.read_only.is_some() {
+            return;
+        }
+        if self.caret == self.anchor {
+            let other = if forward {
+                self.buffer.next_char(self.caret)
+            } else {
+                self.buffer.prev_char(self.caret)
+            };
+            self.anchor = other;
+        }
+        if self.sel().is_empty() {
+            return;
+        }
+        self.insert("", false);
+    }
+
+    fn move_to(&mut self, to: usize, extend: bool, keep_goal: bool) {
+        // Moving the caret ends the current typing run.
+        self.buffer.commit_group();
+        self.caret = to;
+        if !extend {
+            self.anchor = to;
+        }
+        if !keep_goal {
+            self.goal_col = None;
+        }
+    }
+
+    fn vertical(&mut self, dir: isize, extend: bool) {
+        let line = self.buffer.line_of(self.caret) as isize + dir;
+        if line < 0 || line as usize >= self.buffer.len_lines() {
+            let to = if dir < 0 { 0 } else { self.buffer.len_bytes() };
+            self.move_to(to, extend, false);
+            return;
+        }
+        let col = *self
+            .goal_col
+            .get_or_insert_with(|| self.buffer.column_of(self.caret));
+        let to = self.buffer.offset_at(line as usize, col);
+        self.move_to(to, extend, true);
+    }
+
+    fn save(&mut self) {
+        if self.read_only.is_some() {
+            return;
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.buffer.commit_group();
+        let bytes = self.buffer.save_bytes();
+        // Write a sibling temp file, fsync, then rename over the original so a
+        // crash mid-save cannot truncate the user's file.
+        let tmp = path.with_extension(format!("mdsave.{}.tmp", std::process::id()));
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            }
+            std::fs::rename(&tmp, &path)
+        })();
+        match result {
+            Ok(()) => {
+                self.buffer.mark_saved();
+                self.base_hash = content_hash(&bytes);
+                self.status = None;
+                if let Some(j) = &self.journal {
+                    let _ = j.clear();
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                self.status = Some(format!("Save failed: {e}"));
+            }
+        }
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let m = k.modifiers;
+        let cmd = m.control || m.platform;
+        let shift = m.shift;
+        match (cmd, k.key.as_str()) {
+            (true, "s") => self.save(),
+            (true, "z") if shift => {
+                if let Some(c) = self.buffer.redo() {
+                    self.move_to(c, false, false);
+                    self.after_edit();
+                }
+            }
+            (true, "z") => {
+                if let Some(c) = self.buffer.undo() {
+                    self.move_to(c, false, false);
+                    self.after_edit();
+                }
+            }
+            (true, "y") => {
+                if let Some(c) = self.buffer.redo() {
+                    self.move_to(c, false, false);
+                    self.after_edit();
+                }
+            }
+            (true, "a") => {
+                self.anchor = 0;
+                self.caret = self.buffer.len_bytes();
+            }
+            (true, "c") => {
+                if !self.sel().is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
+                }
+            }
+            (true, "x") => {
+                if !self.sel().is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
+                    self.insert("", true);
+                }
+            }
+            (true, "v") => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.insert(&t, true);
+                }
+            }
+            (true, _) => return,
+            (false, "left") => {
+                let to = if !self.sel().is_empty() && !shift {
+                    self.sel().start
+                } else {
+                    self.buffer.prev_char(self.caret)
+                };
+                self.move_to(to, shift, false);
+            }
+            (false, "right") => {
+                let to = if !self.sel().is_empty() && !shift {
+                    self.sel().end
+                } else {
+                    self.buffer.next_char(self.caret)
+                };
+                self.move_to(to, shift, false);
+            }
+            (false, "up") => self.vertical(-1, shift),
+            (false, "down") => self.vertical(1, shift),
+            (false, "home") => {
+                let l = self.buffer.line_of(self.caret);
+                self.move_to(self.buffer.line_start(l), shift, false);
+            }
+            (false, "end") => {
+                let l = self.buffer.line_of(self.caret);
+                self.move_to(self.buffer.line_end(l), shift, false);
+            }
+            (false, "backspace") => self.delete(false),
+            (false, "delete") => self.delete(true),
+            (false, "enter") => {
+                let nl = self.buffer.line_ending().as_str();
+                self.insert(nl, true);
+            }
+            (false, "tab") => self.insert("\t", true),
+            (false, _) => match &k.key_char {
+                // Printable text only: no control characters, and no Alt
+                // chords (except where Option composes text on macOS).
+                Some(c)
+                    if !c.is_empty()
+                        && !c.chars().all(char::is_control)
+                        && (!m.alt || cfg!(target_os = "macos")) =>
+                {
+                    let boundary = c.chars().any(char::is_whitespace);
+                    self.insert(c, boundary);
+                }
+                _ => return,
+            },
+        }
+        cx.notify();
+    }
+
+    fn line_element(&self, line: usize) -> Div {
+        let text = self.buffer.line_text(line);
+        let start = self.buffer.line_start(line);
+        let end = start + text.len();
+        let sel = self.sel();
+        let (a, b) = (
+            sel.start.clamp(start, end) - start,
+            sel.end.clamp(start, end) - start,
+        );
+        let caret_here = self.caret >= start && self.caret <= end;
+        let caret_col = self.caret.clamp(start, end) - start;
+        // Cut the line at the selection edges and the caret.
+        let mut cuts = vec![0, a, b, text.len()];
+        if caret_here {
+            cuts.push(caret_col);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let caret_bar = || div().w(px(2.0)).h(px(LINE_H)).bg(rgb(0x2563eb));
+        let mut row = div().flex().flex_row().h(px(LINE_H));
+        for (i, &c) in cuts.iter().enumerate() {
+            if caret_here && c == caret_col {
+                row = row.child(caret_bar());
+            }
+            if let Some(&next) = cuts.get(i + 1) {
+                let mut seg = div().child(text[c..next].to_string()).whitespace_nowrap();
+                if c >= a && next <= b && a < b {
+                    seg = seg.bg(rgba(0x2563eb55));
+                }
+                row = row.child(seg);
+            }
+        }
+        // A selected line break shows as a small highlighted stub.
+        if sel.start <= end && sel.end > end {
+            row = row.child(div().w(px(6.0)).h(px(LINE_H)).bg(rgba(0x2563eb55)));
+        }
+        row
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Untitled".into());
+        let title = format!(
+            "{}{} — MarkAround",
+            name,
+            if self.buffer.is_dirty() { " •" } else { "" }
+        );
+        window.set_window_title(&title);
+        let (line, col) = (
+            self.buffer.line_of(self.caret) + 1,
+            self.buffer.column_of(self.caret) + 1,
+        );
+        let lines = (0..self.buffer.len_lines()).map(|l| self.line_element(l));
+        div()
+            .id("editor")
+            .key_context("Editor")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev, _, cx| this.on_key(ev, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0xffffff))
+            .text_color(rgb(0x1f2328))
+            .font_family("DejaVu Sans Mono")
+            .text_size(px(14.0))
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(0xf3f4f6))
+                    .text_size(px(12.0))
+                    .child(format!(
+                        "{}{}   Ln {line}, Col {col}   Source Mode",
+                        name,
+                        if self.buffer.is_dirty() {
+                            " (modified)"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .children(
+                        self.read_only
+                            .clone()
+                            .map(|n| div().text_color(rgb(0xb91c1c)).child(n)),
+                    )
+                    .children(
+                        self.status
+                            .clone()
+                            .map(|n| div().text_color(rgb(0x92400e)).child(n)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("text")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .children(lines),
+            )
+    }
+}
+
+fn main() {
+    let path = std::env::args().nth(1).map(PathBuf::from);
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            cx.new(|_| Editor::open(path, focus))
+        });
+        if let Err(e) = opened {
+            eprintln!("markaround: could not open a window: {e}");
+            cx.quit();
+        }
+    });
+}
