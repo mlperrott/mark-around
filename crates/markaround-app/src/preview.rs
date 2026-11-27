@@ -4,6 +4,7 @@
 //! drawn as it is. Pure logic, so it is tested without a window.
 
 use markaround_syntax::decorate::{Alert, Decorations, Glyph, Mark, Reveal, Span, Style};
+use crate::tables::TableRow;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -87,6 +88,9 @@ pub(crate) struct LineView {
     /// The line is a thematic break, drawn as a rule.
     pub rule: bool,
     pub tasks: Vec<Task>,
+    /// A line of a table drawn as a grid (Live Preview, away from the
+    /// caret): its cells, in display offsets.
+    pub table: Option<TableRow>,
 }
 
 /// The caret and selection, for deciding which syntax to reveal.
@@ -120,6 +124,7 @@ impl LineView {
             quotes: vec![],
             rule: false,
             tasks: vec![],
+            table: None,
         }
     }
 
@@ -223,6 +228,7 @@ impl LineView {
             quotes: quotes.into_iter().map(|q| q.1).collect(),
             rule,
             tasks: vec![],
+            table: None,
         };
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
@@ -306,6 +312,21 @@ impl LineView {
             Some((len, last)) if *last == st => *len += shown.len(),
             _ => self.runs.push((shown.len(), st)),
         }
+    }
+
+    /// The style runs covering display range `disp` (a table cell's text),
+    /// cut to it.
+    pub(crate) fn runs_in(&self, disp: Range<usize>) -> Vec<(usize, RunStyle)> {
+        let mut out = vec![];
+        let mut at = 0;
+        for &(len, st) in &self.runs {
+            let (a, b) = (at.max(disp.start), (at + len).min(disp.end));
+            if a < b {
+                out.push((b - a, st));
+            }
+            at += len;
+        }
+        out
     }
 
     /// Line offset of the character drawn at display offset `disp` (a
@@ -631,6 +652,18 @@ mod tests {
         let v = LineView::live("let x;", 4, &[&d], &cur);
         assert!(v.code_block);
         assert!(v.runs.iter().all(|(_, s)| s.mono));
+    }
+
+    #[test]
+    fn runs_in_cuts_runs_to_a_cell() {
+        let v = view("| a **b** c |", 0);
+        assert_eq!(v.display, "| a b c |");
+        let runs = v.runs_in(2..7);
+        assert_eq!(runs.iter().map(|r| r.0).sum::<usize>(), 5);
+        let bold: Vec<_> = runs.iter().map(|(l, s)| (*l, s.bold)).collect();
+        assert_eq!(bold, [(2, false), (1, true), (2, false)]);
+        assert!(v.runs_in(3..3).is_empty());
+        assert!(v.runs_in(50..60).is_empty());
     }
 
     #[test]
