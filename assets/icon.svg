@@ -1,4 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- MarkAround v0.1 app icon: a monoline, slightly tilted # (PRD 4.8). -->
   <rect width="64" height="64" rx="14" fill="#0891b2"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">MA</text>
+  <g fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M27 13 L22 51"/>
+    <path d="M43 13 L38 51"/>
+    <path d="M14 25 L51 25"/>
+    <path d="M12 39 L49 39"/>
+  </g>
 </svg>

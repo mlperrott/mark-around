@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Monochrome variant: strokes take the surrounding text colour, so it
+       follows light and dark appearance (PRD 4.8). -->
+  <g fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M27 13 L22 51"/>
+    <path d="M43 13 L38 51"/>
+    <path d="M14 25 L51 25"/>
+    <path d="M12 39 L49 39"/>
+  </g>
+</svg>

@@ -8,6 +8,21 @@ publish.workspace = true
 gpui-kit = "=0.11.0"
 markaround-text = { path = "../markaround-text" }
 markaround-syntax = { path = "../markaround-syntax" }
+# All three are already in GPUI's tree, at these versions: the window icon
+# and the open-documents channel add no new crates.
+async-channel = "2"
+image = { version = "0.25", default-features = false }
+resvg = { version = "0.46", default-features = false }
+
+# cargo-bundle (macOS .app; see packaging/README.md).
+[package.metadata.bundle]
+name = "MarkAround"
+identifier = "com.markaround.MarkAround"
+category = "public.app-category.productivity"
+short_description = "A fast native Markdown editor"
+osx_minimum_system_version = "11.0"
+osx_info_plist_exts = ["../../packaging/macos/document-types.plist"]
+linux_mime_types = ["text/markdown"]
 
 [dev-dependencies]
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
