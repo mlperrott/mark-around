@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8f6530f1d0bf8413b1e2fe2dbf5a615d3db1725abb4ed3222e3f5dd2fd12b30d # shrinks to parts = ["[x]: u\n", "- "], a = 1, b = 0, ins = []
+cc 509d357b0d2fb4f43ebf0c99a130a45731a21961228b9752bfd1295f38180b5a # shrinks to parts = ["\n", "*", "*", "\n\n", "    ", "```\n", "```\n", "```\n", "---\n", "    ", "# ", "| a | b |\n", "\n", "## ", "# ", "| a | b |\n", "| a | b |\n", " word", "1. "], a = 76, b = 0, ins = ["```\n"]
+cc ea2f332e8657cf218eb02c24681031f6acf51e870cf35e4130fc29c4fcc149fe # shrinks to parts = ["\n", "- ", "# ", "```\n", "[x]: u\n", "- ", "\n", "\n", "```\n", "# ", "| a | b |\n", "1. "], a = 23, b = 0, ins = []
+cc 0190a56ecdaae96e771a0a3abd61e06a579bcc623c9fbf9df901183b37eeeb2e # shrinks to parts = ["| a | b |\n", " word", "# ", "\n\n", "\n\n", "    ", "- ", "[x]: u\n", "$$\n", "\n\n", "\n", "\n\n", "# ", "# ", "| a | b |\n", " word", "---\n", "\n", "[x]: u\n", "\n\n", "# ", "| a | b |\n"], a = 193, b = 3, ins = []
+cc 8b6efb3e3b247dc092a1f67eb924f2f9ff1d53fd7f660d6ee0064b4150e7b562 # shrinks to parts = ["\n\n", "1. ", "---\n", "| a | b |\n", "\n", "- "], a = 6, b = 0, ins = ["# "]

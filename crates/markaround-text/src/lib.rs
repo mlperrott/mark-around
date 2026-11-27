@@ -4,6 +4,8 @@
 //! verbatim (including any `\r\n`). `save_bytes` reproduces the original bytes
 //! exactly when no edits were made.
 
+pub mod journal;
+
 use ropey::Rope;
 use std::ops::Range;
 
