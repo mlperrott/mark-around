@@ -115,7 +115,22 @@ impl BlockIndex {
             .position(|b| b.range.start < start && start + old_len < b.range.end);
         if let Some(i) = i {
             let b = &self.blocks[i];
-            if matches!(b.kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
+            // A paragraph directly followed by another block can change what
+            // that block is (e.g. it becomes a table header), so only take the
+            // fast path when something separates them.
+            let adjacent = self
+                .blocks
+                .get(i + 1)
+                .is_some_and(|n| n.range.start <= b.range.end);
+            // Likewise a preceding block can absorb this one (list continuation).
+            let prev_adjacent = i > 0 && self.blocks[i - 1].range.end >= b.range.start;
+            let leaf = !prev_adjacent
+                && match b.kind {
+                    BlockKind::Paragraph => !adjacent,
+                    BlockKind::Heading(_) => true,
+                    _ => false,
+                };
+            if leaf {
                 let (s0, e0) = (b.range.start, shift(b.range.end));
                 let fresh = text
                     .get(s0..e0)
@@ -194,8 +209,32 @@ mod tests {
         ])
     }
 
+    #[test]
+    fn paragraph_edit_can_turn_into_table_header() {
+        // Found by CI: removing "text" makes the paragraph the table header.
+        let old = "| a | b |\n| a | b |\n# | a | b |\ntext| a | b |\n|---|---|\n|---|---|\n";
+        let mut idx = BlockIndex::parse(old);
+        let start = old.find("text").unwrap();
+        let new = old.replacen("text", "", 1);
+        idx.reparse(&new, start, "text", 0);
+        assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+    }
+
+    #[test]
+    fn heading_after_list_is_not_fast_pathed() {
+        // Found by a 3M-case run: a list can absorb the following lines.
+        let old = "- | a | b |\n| a | b |\n    |---|---|\n---\n## ## x\n";
+        let mut idx = BlockIndex::parse(old);
+        let start = old.find("    |").unwrap() + 1;
+        let new = format!("{}{}", &old[..start], &old[start + 4..]);
+        idx.reparse(&new, start, &old[start..start + 4], 0);
+        assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+    }
+
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(5000))]
+        #![proptest_config(ProptestConfig::with_cases(
+            std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(5000)
+        ))]
         #[test]
         fn incremental_matches_full(
             parts in prop::collection::vec(piece(), 1..30),
