@@ -589,8 +589,26 @@ impl Workspace {
             let active = i == self.active;
             let id = t.id;
             let key = id.as_u64() as usize;
+            // Assistive technology's Click lands on an element's centre,
+            // which on a short tab name is the close button: each gets its
+            // own handler instead (found by the Neon review).
+            let (me, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
             div()
                 .id(("tab", key))
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    let _ = me.update(cx, |ws, cx| {
+                        if let Some(i) = ws.index_of(id) {
+                            ws.activate(i, window, cx)
+                        }
+                    });
+                })
+                .role(Role::Tab)
+                .aria_selected(active)
+                .aria_label(if dirty {
+                    format!("{name} (modified)")
+                } else {
+                    name.to_string()
+                })
                 .flex()
                 .items_center()
                 .gap_1()
@@ -610,10 +628,15 @@ impl Workspace {
                         ws.activate(i, window, cx)
                     }
                 }))
-                .child(name)
+                .child(name.clone())
                 .child(
                     div()
                         .id(("close", key))
+                        .role(Role::Button)
+                        .aria_label(format!("Close {name}"))
+                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                            let _ = me2.update(cx, |ws, cx| ws.close_tab_id(id, window, cx));
+                        })
                         .w(px(14.))
                         .text_color(rgb(0x57606a))
                         .cursor_pointer()
@@ -628,6 +651,8 @@ impl Workspace {
         });
         div()
             .id("tabs")
+            .role(Role::TabList)
+            .aria_label("Open Documents")
             .flex()
             .overflow_x_scroll()
             .bg(rgb(0xeaeef2))
@@ -663,6 +688,11 @@ impl Workspace {
                     Some(
                         div()
                             .id(ix)
+                            .role(Role::TreeItem)
+                            .aria_label(label.clone())
+                            .aria_level(row.depth + 1)
+                            .aria_selected(current)
+                            .when(row.entry.is_dir, |d| d.aria_expanded(row.expanded))
                             .h(px(TREE_ROW_H))
                             .flex()
                             .items_center()
@@ -708,7 +738,17 @@ impl Workspace {
                     f.root_error()
                         .map(|e| div().px_2().text_color(rgb(0xb91c1c)).child(e.to_string())),
                 )
-                .child(list),
+                .child(
+                    div()
+                        .id("folder-tree")
+                        .role(Role::Tree)
+                        .aria_label(f.name())
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(list),
+                ),
         )
     }
 }
@@ -730,9 +770,12 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .child(self.tab_strip(cx))
-            .child(crate::ribbon::Ribbon::view(&self.ribbon))
+            .child(crate::ribbon::Ribbon::view(&self.ribbon, window))
             .children(self.notice.clone().map(|n| {
                 div()
+                    .id("notice")
+                    .role(Role::Alert)
+                    .aria_label(n.clone())
                     .px_3()
                     .py_1()
                     .bg(rgb(0xfee2e2))
