@@ -59,7 +59,10 @@ mod tests {
         assert_eq!(mid, [255, 255, 255, 255]);
         // Legible at 16 px (PRD 4.8): the strokes still show as light pixels.
         let small = render(ICON_SVG, 16).unwrap();
-        let light = small.pixels().filter(|p| p.0[0] > 200 && p.0[3] > 200).count();
+        let light = small
+            .pixels()
+            .filter(|p| p.0[0] > 200 && p.0[3] > 200)
+            .count();
         assert!(light > 20, "only {light} stroke pixels at 16 px");
     }
 
