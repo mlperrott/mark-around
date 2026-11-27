@@ -6,7 +6,7 @@ Every code PR is reviewed by the Neon model before it is opened. The first PRs s
 
 1. Get the work green: `scripts/check`.
 2. Start the review with `delegate_task`: provider `antigravity`, model `gemini-4-neon`, `thought_level` `high`, role `review`, async. If the model id has changed, find it with `orchestrator_capabilities`.
-3. Use the prompt below, filling in the two gaps.
+3. Use the prompt below, filling in the three gaps.
 4. When it finishes, read the result with `task_status`. Verify each finding against the code, then fix the valid ones and add a regression test for each. Record what you decline or defer in the PR description.
 5. Re-run `scripts/check`, open the PR, and list the findings and what you did with each.
 

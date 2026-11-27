@@ -4,7 +4,7 @@
 #
 #   scripts/ui-drive <file.md> <out-dir> <<'STEPS'
 #   wait 2
-#   type hello
+#   type hello world
 #   key ctrl+End
 #   x mousemove 200 150 click 1     # any xdotool command
 #   shot after                      # writes <out-dir>/after.png
@@ -12,29 +12,54 @@
 #
 # Set APP to the binary (default target/debug/markaround-app) and DISPLAY_NUM
 # to change the display (default 99). Use a throwaway XDG_STATE_HOME so the
-# recovery journal does not leak between runs.
-set -uo pipefail
+# recovery journal does not leak between runs. Any failing step stops the run.
+set -euo pipefail
 file="${1:?usage: ui-drive <file.md> <out-dir>}"
 out="${2:?usage: ui-drive <file.md> <out-dir>}"
 APP="${APP:-target/debug/markaround-app}"
 num="${DISPLAY_NUM:-99}"
+[[ -x "$APP" ]] || { echo "ui-drive: $APP is not built (cargo build -p markaround-app)" >&2; exit 1; }
 mkdir -p "$out"
 export DISPLAY=":$num" VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
 
-Xvfb ":$num" -screen 0 900x500x24 >/dev/null 2>&1 &
+xvfb="" app=""
+# Registered before anything is spawned. Kills by PID (never `pkill -f`, which
+# can match this shell) and waits so back-to-back runs can reuse the display.
+cleanup() {
+  [[ -n "$app" ]] && kill "$app" 2>/dev/null || true
+  [[ -n "$xvfb" ]] && kill "$xvfb" 2>/dev/null || true
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT
+
+Xvfb ":$num" -screen 0 900x500x24 >"$out/xvfb.log" 2>&1 &
 xvfb=$!
+for _ in $(seq 50); do
+  [[ -S "/tmp/.X11-unix/X$num" ]] && break
+  kill -0 "$xvfb" 2>/dev/null || { echo "ui-drive: Xvfb exited (is display :$num in use?)" >&2; exit 1; }
+  sleep 0.1
+done
+[[ -S "/tmp/.X11-unix/X$num" ]] || { echo "ui-drive: Xvfb did not start" >&2; exit 1; }
+
 "$APP" "$file" >"$out/app.log" 2>&1 &
 app=$!
-trap 'kill "$app" "$xvfb" 2>/dev/null' EXIT   # by PID: never pkill -f, which can match this shell
 sleep 8
+kill -0 "$app" 2>/dev/null || { echo "ui-drive: the app exited early; see $out/app.log" >&2; exit 1; }
 
-while read -r cmd rest; do
-  case $cmd in
-    key) xdotool key --clearmodifiers $rest ;;
-    type) xdotool type --delay 40 "$rest" ;;
+# Split each line into a command word and the rest, keeping the rest verbatim.
+while IFS= read -r line || [[ -n "$line" ]]; do
+  [[ -z "$line" ]] && continue
+  cmd="${line%% *}"
+  rest=""
+  [[ "$line" == *" "* ]] && rest="${line#* }"
+  read -ra args <<<"$rest"   # word-splits without glob expansion
+  case "$cmd" in
+    key) xdotool key --clearmodifiers "${args[@]}" ;;
+    type) xdotool type --delay 40 -- "$rest" ;;
     shot) import -window root "$out/$rest.png" ;;
     wait) sleep "$rest" ;;
-    x) xdotool $rest ;;
+    x) xdotool "${args[@]}" ;;
+    *) echo "ui-drive: unknown step '$cmd'" >&2; exit 1 ;;
   esac
   sleep 0.3
 done
