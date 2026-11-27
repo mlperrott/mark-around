@@ -45,6 +45,8 @@ struct Editor {
     layout: Option<canvas::CanvasLayout>,
     /// IME composition text (byte range), drawn underlined until committed.
     marked: Option<std::ops::Range<usize>>,
+    /// The last line shaped for IME bounds queries, which come in bursts.
+    ime_line: Option<(String, ShapedLine)>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -127,6 +129,7 @@ impl Editor {
             drag_unit: None,
             layout: None,
             marked: None,
+            ime_line: None,
         }
     }
 
@@ -144,12 +147,23 @@ impl Editor {
         self.buffer.slice(self.sel()).unwrap_or_default()
     }
 
+    fn after_edit(&mut self) {
+        // The painted layout and any drag anchored to old offsets no longer
+        // match the text.
+        self.layout = None;
+        self.dragging = false;
+        self.drag_unit = None;
+        self.last_edit = Instant::now();
+        // Uncommitted IME preedit is not the user's text yet: don't journal
+        // it (and don't fsync on every composition keystroke).
+        if self.marked.is_none() {
+            self.sync_journal();
+        }
+    }
+
     /// Keep the recovery journal in step with the buffer: written while the
     /// buffer differs from disk, removed once it matches again.
-    fn after_edit(&mut self) {
-        // The painted layout no longer matches the text.
-        self.layout = None;
-        self.last_edit = Instant::now();
+    fn sync_journal(&mut self) {
         if let Some(j) = &self.journal {
             let _ = if self.buffer.is_dirty() {
                 j.write(self.base_hash, &self.buffer.save_bytes())
@@ -159,13 +173,24 @@ impl Editor {
         }
     }
 
+    /// End any IME composition, keeping its text as typed: it becomes its
+    /// own undo step and is journaled.
+    fn end_composition(&mut self) {
+        if self.marked.take().is_some() {
+            self.buffer.commit_group();
+            self.sync_journal();
+        }
+    }
+
     /// Replace the selection with `text`. `boundary` closes the undo group first.
     fn insert(&mut self, text: &str, boundary: bool) {
+        self.end_composition();
         self.replace_range(self.sel(), text, boundary);
     }
 
     /// Replace `r` with `text` and put the caret after it. Returns false if
-    /// nothing changed (read-only, or a range the buffer rejects).
+    /// nothing changed (read-only, or a range the buffer rejects). Leaves
+    /// `marked` to the caller; while it is set, edits share one undo group.
     fn replace_range(&mut self, r: std::ops::Range<usize>, text: &str, boundary: bool) -> bool {
         if self.read_only.is_some() {
             return false;
@@ -173,17 +198,14 @@ impl Editor {
         if r.is_empty() && text.is_empty() {
             // Nothing to change; don't record an empty edit (it would dirty
             // the buffer).
-            self.marked = None;
             return false;
         }
-        // A composition stays one undo step however long it takes.
-        if boundary || (self.marked.is_none() && self.last_edit.elapsed() > GROUP_PAUSE) {
+        if self.marked.is_none() && (boundary || self.last_edit.elapsed() > GROUP_PAUSE) {
             self.buffer.commit_group();
         }
         if self.buffer.replace(r.clone(), text).is_err() {
             return false;
         }
-        self.marked = None;
         self.caret = r.start + text.len();
         self.anchor = self.caret;
         self.goal_col = None;
@@ -212,8 +234,8 @@ impl Editor {
 
     fn move_to(&mut self, to: usize, extend: bool, keep_goal: bool) {
         // Moving the caret ends the current typing run and any composition.
+        self.end_composition();
         self.buffer.commit_group();
-        self.marked = None;
         self.follow_caret = true;
         self.caret = to;
         if !extend {
@@ -238,6 +260,22 @@ impl Editor {
         self.move_to(to, extend, true);
     }
 
+    fn undo(&mut self) {
+        self.end_composition();
+        if let Some(c) = self.buffer.undo() {
+            self.move_to(c, false, false);
+            self.after_edit();
+        }
+    }
+
+    fn redo(&mut self) {
+        self.end_composition();
+        if let Some(c) = self.buffer.redo() {
+            self.move_to(c, false, false);
+            self.after_edit();
+        }
+    }
+
     fn save(&mut self) {
         if self.read_only.is_some() {
             return;
@@ -245,6 +283,7 @@ impl Editor {
         let Some(path) = self.path.clone() else {
             return;
         };
+        self.end_composition();
         self.buffer.commit_group();
         let bytes = self.buffer.save_bytes();
         // Write a sibling temp file, fsync, then rename over the original so a
@@ -277,32 +316,21 @@ impl Editor {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        // AltGr arrives as Ctrl+Alt on Windows; it is text, not a shortcut.
+        if ev.prefer_character_input {
+            return;
+        }
         let k = &ev.keystroke;
         let m = k.modifiers;
-        let cmd = m.control || m.platform;
+        let cmd = (m.control || m.platform) && !m.alt;
         let shift = m.shift;
         match (cmd, k.key.as_str()) {
             (true, "s") => self.save(),
-            (true, "z") if shift => {
-                if let Some(c) = self.buffer.redo() {
-                    self.move_to(c, false, false);
-                    self.after_edit();
-                }
-            }
-            (true, "z") => {
-                if let Some(c) = self.buffer.undo() {
-                    self.move_to(c, false, false);
-                    self.after_edit();
-                }
-            }
-            (true, "y") => {
-                if let Some(c) = self.buffer.redo() {
-                    self.move_to(c, false, false);
-                    self.after_edit();
-                }
-            }
+            (true, "z") if shift => self.redo(),
+            (true, "z") => self.undo(),
+            (true, "y") => self.redo(),
             (true, "a") => {
-                self.marked = None;
+                self.end_composition();
                 self.anchor = 0;
                 self.caret = self.buffer.len_bytes();
             }

@@ -1,19 +1,24 @@
 //! The platform text-input handler: all typed text, including IME
 //! composition, reaches the buffer through here. Platforms count in UTF-16
 //! code units; the buffer counts in bytes, so every range is converted at
-//! this boundary.
+//! this boundary, and a range that doesn't name caret positions in the
+//! current text is refused rather than clamped.
+//!
+//! A composition (the `marked` range) is one undo group: it starts a fresh
+//! group, and committing closes it. Cancelling reverts the group so a clean
+//! Document stays clean. Preedit is never journaled.
 
 use crate::{Editor, FONT_FAMILY, FONT_SIZE, LINE_H, PAD};
 use gpui_kit::*;
 use std::ops::Range;
 
 impl Editor {
-    fn to_bytes(&self, r: &Range<usize>) -> Range<usize> {
-        let (a, b) = (
-            self.buffer.utf16_to_byte(r.start),
-            self.buffer.utf16_to_byte(r.end),
-        );
-        a.min(b)..a.max(b)
+    /// A UTF-16 range as bytes, or `None` if inverted, out of bounds, or
+    /// splitting a surrogate pair or a CRLF.
+    fn to_bytes_exact(&self, r: &Range<usize>) -> Option<Range<usize>> {
+        let a = self.buffer.utf16_to_byte_exact(r.start)?;
+        let b = self.buffer.utf16_to_byte_exact(r.end)?;
+        (a <= b).then_some(a..b)
     }
 
     fn to_utf16(&self, r: &Range<usize>) -> Range<usize> {
@@ -21,24 +26,37 @@ impl Editor {
     }
 
     /// The range an input event replaces: the one given, else the
-    /// composition, else the selection.
-    fn input_target(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
-        range_utf16
-            .map(|r| self.to_bytes(&r))
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.sel())
+    /// composition, else the selection. `None` for an invalid given range.
+    fn input_target(&self, range_utf16: Option<Range<usize>>) -> Option<Range<usize>> {
+        match range_utf16 {
+            Some(r) => self.to_bytes_exact(&r),
+            None => Some(self.marked.clone().unwrap_or_else(|| self.sel())),
+        }
     }
 
-    /// Window-space bounds of the character at byte `offset`. Shapes the
-    /// line afresh, because the painted layout is dropped on every edit and
-    /// the IME asks for bounds straight after one.
-    fn char_bounds(&self, offset: usize, origin: Point<Pixels>, window: &Window) -> Bounds<Pixels> {
-        let line = self.buffer.line_of(offset);
+    /// Drop the composition and every edit it made, restoring the caret to
+    /// where it began.
+    fn cancel_composition(&mut self) {
+        self.marked = None;
+        if let Some(start) = self.buffer.cancel_open_group() {
+            self.caret = start;
+            self.anchor = start;
+        }
+        self.after_edit();
+    }
+
+    /// Window-space x of byte `offset` on `line`. Reuses the last shaped
+    /// line, because the IME asks for many offsets on one line in a burst and
+    /// the painted layout is dropped on every edit.
+    fn x_at(&mut self, line: usize, offset: usize, window: &Window) -> Pixels {
         let text = self.buffer.line_text(line);
-        let col = (offset - self.buffer.line_start(line)).min(text.len());
-        let x = if text.is_empty() {
-            px(0.)
-        } else {
+        let col = offset
+            .saturating_sub(self.buffer.line_start(line))
+            .min(text.len());
+        if text.is_empty() {
+            return px(0.);
+        }
+        if self.ime_line.as_ref().is_none_or(|(t, _)| *t != text) {
             let run = [TextRun {
                 len: text.len(),
                 font: font(FONT_FAMILY),
@@ -47,16 +65,15 @@ impl Editor {
                 underline: None,
                 strikethrough: None,
             }];
-            window
-                .text_system()
-                .shape_line(text.into(), px(FONT_SIZE), &run, None)
-                .x_for_index(col)
-        };
-        let y = px(PAD + line as f32 * LINE_H) - self.scroll_y;
-        Bounds::new(
-            point(origin.x + px(PAD) + x, origin.y + y),
-            size(px(2.0), px(LINE_H)),
-        )
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line(text.clone().into(), px(FONT_SIZE), &run, None);
+            self.ime_line = Some((text, shaped));
+        }
+        self.ime_line
+            .as_ref()
+            .map_or(px(0.), |(_, s)| s.x_for_index(col))
     }
 }
 
@@ -68,7 +85,17 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let r = self.to_bytes(&range_utf16);
+        let len = self.buffer.byte_to_utf16(self.buffer.len_bytes());
+        if range_utf16.start > range_utf16.end || range_utf16.start > len {
+            return None;
+        }
+        // Widen to whole chars: the start rounds down, the end rounds up.
+        let a = self.buffer.utf16_to_byte(range_utf16.start);
+        let mut b = self.buffer.utf16_to_byte(range_utf16.end);
+        if self.buffer.byte_to_utf16(b) < range_utf16.end.min(len) {
+            b = self.buffer.next_char(b);
+        }
+        let r = a..b.max(a);
         *adjusted_range = Some(self.to_utf16(&r));
         self.buffer.slice(r)
     }
@@ -94,7 +121,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        self.end_composition();
         cx.notify();
     }
 
@@ -105,16 +132,32 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Keys like Enter and Tab are handled in `on_key`; never insert raw
-        // control characters that slip through from a platform.
-        if text.chars().any(char::is_control) {
+        // Line breaks and tabs are text (dictation, text replacements);
+        // other control characters never are.
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            self.end_composition();
+            cx.notify();
             return;
         }
-        let r = self.input_target(range_utf16);
-        let boundary = text.chars().any(char::is_whitespace);
-        if self.replace_range(r, text, boundary) {
-            cx.notify();
+        let Some(r) = self.input_target(range_utf16) else {
+            return;
+        };
+        if self.marked.is_some() {
+            if text.is_empty() && self.marked.as_ref() == Some(&r) {
+                self.cancel_composition();
+            } else {
+                self.replace_range(r, text, false);
+                // Commit: the composition becomes one undo step.
+                self.end_composition();
+            }
+        } else {
+            let boundary = text.chars().any(char::is_whitespace);
+            self.replace_range(r, text, boundary);
         }
+        cx.notify();
     }
 
     fn replace_and_mark_text_in_range(
@@ -125,13 +168,44 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let r = self.input_target(range_utf16);
-        let start = r.start;
-        if !self.replace_range(r, new_text, false) {
+        if self.read_only.is_some() {
             return;
         }
-        if !new_text.is_empty() {
-            self.marked = Some(start..start + new_text.len());
+        let Some(r) = self.input_target(range_utf16) else {
+            return;
+        };
+        let start = r.start;
+        match self.marked.clone() {
+            Some(m) if new_text.is_empty() && m == r => {
+                self.cancel_composition();
+                cx.notify();
+                return;
+            }
+            // Unchanged preedit (e.g. moving through candidates): only the
+            // selection below changes.
+            Some(m) if m == r && self.buffer.slice(m.clone()).as_deref() == Some(new_text) => {}
+            Some(_) => {
+                if !self.replace_range(r, new_text, false) {
+                    return;
+                }
+            }
+            None => {
+                if new_text.is_empty() {
+                    return;
+                }
+                // A new composition starts its own undo group. Mark first so
+                // the preedit is not journaled.
+                self.buffer.commit_group();
+                self.marked = Some(r.clone());
+                if !self.replace_range(r, new_text, false) {
+                    self.marked = None;
+                    return;
+                }
+            }
+        }
+        self.marked = (!new_text.is_empty()).then(|| start..start + new_text.len());
+        if self.marked.is_none() {
+            self.end_composition();
         }
         // The IME's selection is in UTF-16 units relative to the new text.
         if let Some(sel) = new_selected_range {
@@ -145,8 +219,15 @@ impl EntityInputHandler for Editor {
                 }
                 new_text.len()
             };
-            self.anchor = start + to_byte(sel.start);
-            self.caret = start + to_byte(sel.end);
+            let snap = |o: usize| {
+                if self.buffer.is_caret_boundary(o) {
+                    o
+                } else {
+                    self.buffer.next_char(o)
+                }
+            };
+            self.anchor = snap(start + to_byte(sel.start));
+            self.caret = snap(start + to_byte(sel.end));
         }
         cx.notify();
     }
@@ -158,8 +239,22 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let r = self.to_bytes(&range_utf16);
-        Some(self.char_bounds(r.start, element_bounds.origin, window))
+        let len = self.buffer.byte_to_utf16(self.buffer.len_bytes());
+        if range_utf16.start > range_utf16.end || range_utf16.start > len {
+            return None;
+        }
+        let a = self.buffer.utf16_to_byte(range_utf16.start);
+        let b = self.buffer.utf16_to_byte(range_utf16.end);
+        let line = self.buffer.line_of(a);
+        let x0 = self.x_at(line, a, window);
+        // The range's width on its first line (at least a caret's width).
+        let x1 = self.x_at(line, b.min(self.buffer.line_end(line)), window);
+        let o = element_bounds.origin;
+        let y = px(PAD + line as f32 * LINE_H) - self.scroll_y;
+        Some(Bounds::new(
+            point(o.x + px(PAD) + x0, o.y + y),
+            size((x1 - x0).max(px(2.0)), px(LINE_H)),
+        ))
     }
 
     fn character_index_for_point(
@@ -170,5 +265,204 @@ impl EntityInputHandler for Editor {
     ) -> Option<usize> {
         let o = self.offset_at_point(point)?;
         Some(self.buffer.byte_to_utf16(o))
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.read_only.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Editor;
+    use gpui_kit::{EntityInputHandler, TestAppContext, WindowHandle};
+    use markaround_text::journal::Journal;
+    use markaround_text::Buffer;
+
+    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
+        let text = text.to_string();
+        cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e
+        })
+    }
+
+    /// Run `f` on the editor with a window and context.
+    fn with<R>(
+        cx: &mut TestAppContext,
+        w: WindowHandle<Editor>,
+        f: impl FnOnce(&mut Editor, &mut gpui_kit::Window, &mut gpui_kit::Context<Editor>) -> R,
+    ) -> R {
+        w.update(cx, f).unwrap()
+    }
+
+    fn at_end(e: &mut Editor) {
+        let end = e.buffer.len_bytes();
+        e.move_to(end, false, false);
+    }
+
+    #[gpui_kit::test]
+    fn composition_is_one_undo_step(cx: &mut TestAppContext) {
+        let w = editor(cx, "ab");
+        with(cx, w, |e, win, cx| {
+            at_end(e);
+            e.replace_and_mark_text_in_range(None, "n", None, win, cx);
+            e.replace_and_mark_text_in_range(None, "ni", None, win, cx);
+            // A commit containing whitespace must not split the group.
+            e.replace_text_in_range(None, "日本 ", win, cx);
+            assert_eq!(e.buffer.text(), "ab日本 ");
+            assert!(e.marked.is_none());
+            e.undo();
+            assert_eq!(e.buffer.text(), "ab");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn composition_does_not_merge_with_adjacent_typing(cx: &mut TestAppContext) {
+        let w = editor(cx, "");
+        with(cx, w, |e, win, cx| {
+            e.replace_text_in_range(None, "x", win, cx);
+            e.replace_and_mark_text_in_range(None, "k", None, win, cx);
+            e.replace_text_in_range(None, "か", win, cx);
+            e.replace_text_in_range(None, "y", win, cx);
+            assert_eq!(e.buffer.text(), "xかy");
+            e.undo();
+            assert_eq!(e.buffer.text(), "xか");
+            e.undo();
+            assert_eq!(e.buffer.text(), "x");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cancelled_composition_leaves_document_clean(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let w = editor(cx, "hello");
+        with(cx, w, |e, win, cx| {
+            e.journal = Some(Journal::new(dir.path(), &dir.path().join("doc.md")));
+            at_end(e);
+            e.replace_and_mark_text_in_range(None, "k", None, win, cx);
+            e.replace_and_mark_text_in_range(None, "ka", None, win, cx);
+            // Preedit is never journaled.
+            assert!(e.journal.as_ref().unwrap().read().unwrap().is_none());
+            e.replace_and_mark_text_in_range(None, "", None, win, cx);
+            assert_eq!(e.buffer.text(), "hello");
+            assert!(!e.buffer.is_dirty());
+            assert_eq!(e.caret, 5);
+            assert_eq!(e.buffer.undo(), None);
+            assert!(e.journal.as_ref().unwrap().read().unwrap().is_none());
+            // X11/Wayland cancel by replacing the marked range with "".
+            e.replace_and_mark_text_in_range(None, "k", None, win, cx);
+            e.replace_text_in_range(Some(5..6), "", win, cx);
+            assert!(!e.buffer.is_dirty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn invalid_utf16_ranges_are_refused(cx: &mut TestAppContext) {
+        let w = editor(cx, "a😀\r\nb");
+        with(cx, w, |e, win, cx| {
+            #[allow(clippy::reversed_empty_ranges)]
+            let bad = [2..3, 4..4, 7..8, 3..1];
+            for r in bad {
+                e.replace_text_in_range(Some(r.clone()), "X", win, cx);
+                e.replace_and_mark_text_in_range(Some(r), "X", None, win, cx);
+            }
+            assert_eq!(e.buffer.text(), "a😀\r\nb");
+            let mut adj = None;
+            // A range ending inside the pair widens to the whole char.
+            assert_eq!(
+                e.text_for_range(1..2, &mut adj, win, cx).as_deref(),
+                Some("😀")
+            );
+            assert_eq!(adj, Some(1..3));
+            #[allow(clippy::reversed_empty_ranges)]
+            let inverted = 3..1;
+            assert_eq!(e.text_for_range(inverted, &mut adj, win, cx), None);
+            assert_eq!(e.text_for_range(99..100, &mut adj, win, cx), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn multiline_commit_is_inserted(cx: &mut TestAppContext) {
+        let w = editor(cx, "");
+        with(cx, w, |e, win, cx| {
+            e.replace_and_mark_text_in_range(None, "a", None, win, cx);
+            e.replace_text_in_range(None, "one\ntwo\tx", win, cx);
+            assert_eq!(e.buffer.text(), "one\ntwo\tx");
+            assert!(e.marked.is_none());
+            // Other control characters are refused, and end the composition.
+            e.replace_and_mark_text_in_range(None, "k", None, win, cx);
+            e.replace_text_in_range(None, "\u{7}", win, cx);
+            assert!(e.marked.is_none());
+            assert_eq!(e.buffer.text(), "one\ntwo\txk");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn read_only_refuses_input(cx: &mut TestAppContext) {
+        let w = editor(cx, "abc");
+        with(cx, w, |e, win, cx| {
+            e.read_only = Some("ro".into());
+            assert!(!e.accepts_text_input(win, cx));
+            e.replace_and_mark_text_in_range(None, "k", None, win, cx);
+            e.replace_text_in_range(None, "x", win, cx);
+            assert_eq!(e.buffer.text(), "abc");
+            assert!(e.marked.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn edit_drops_drag_unit(cx: &mut TestAppContext) {
+        let w = editor(cx, "hello");
+        with(cx, w, |e, win, cx| {
+            e.dragging = true;
+            e.drag_unit = Some((2, 0..5));
+            e.move_to(0, false, false);
+            e.move_to(5, true, false);
+            e.replace_text_in_range(None, "", win, cx);
+            assert_eq!(e.buffer.text(), "");
+            assert!(e.drag_unit.is_none() && !e.dragging);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn altgr_types_text_instead_of_running_shortcuts(cx: &mut TestAppContext) {
+        use gpui_kit::{KeyDownEvent, Keystroke};
+        let w = editor(cx, "abc");
+        fn key(s: &'static str, prefer: bool) -> KeyDownEvent {
+            KeyDownEvent {
+                keystroke: Keystroke::parse(s).unwrap(),
+                is_held: false,
+                prefer_character_input: prefer,
+            }
+        }
+        with(cx, w, |e, _, cx| {
+            // AltGr+A on a Polish layout: Ctrl+Alt with character input.
+            e.on_key(&key("ctrl-alt-a", true), cx);
+            assert!(e.sel().is_empty());
+            // Ctrl+Alt is never Ctrl, even without the platform's hint.
+            e.on_key(&key("ctrl-alt-a", false), cx);
+            assert!(e.sel().is_empty());
+            e.on_key(&key("ctrl-a", false), cx);
+            assert_eq!(e.sel(), 0..3);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn save_ends_composition(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        std::fs::write(&path, "ab").unwrap();
+        let w = editor(cx, "ab");
+        with(cx, w, |e, win, cx| {
+            e.path = Some(path.clone());
+            at_end(e);
+            e.replace_and_mark_text_in_range(None, "k", None, win, cx);
+            e.save();
+            assert!(e.marked.is_none());
+            assert!(!e.buffer.is_dirty());
+            assert_eq!(std::fs::read(&path).unwrap(), b"abk");
+        });
     }
 }
