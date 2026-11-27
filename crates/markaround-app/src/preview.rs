@@ -188,7 +188,8 @@ impl LineView {
                 Style::Heading(n) => heading = Some(n),
                 Style::CodeBlock => code_block = true,
                 // Only away from the caret: there the `---` is hidden.
-                Style::Rule => rule = !on_line,
+                // Selected, its `---` is revealed: no rule over the text.
+                Style::Rule => rule = !on_line && !selected(&s.range),
                 Style::Quote(kind) => quotes.push((s.range.start, kind)),
                 _ => {}
             }
@@ -305,6 +306,20 @@ impl LineView {
             Some((len, last)) if *last == st => *len += shown.len(),
             _ => self.runs.push((shown.len(), st)),
         }
+    }
+
+    /// Line offset of the character drawn at display offset `disp` (a
+    /// glyph: the start of its text). None past the end.
+    pub(crate) fn buf_at(&self, disp: usize) -> Option<usize> {
+        let s = self
+            .segs
+            .iter()
+            .find(|s| s.disp <= disp && disp < s.disp + s.disp_len)?;
+        Some(if s.glyph {
+            s.buf
+        } else {
+            s.buf + (disp - s.disp)
+        })
     }
 
     /// Display offset of line offset `buf`. Hidden text collapses to the
@@ -559,6 +574,39 @@ mod tests {
         assert_eq!(line_of(doc, 4, end).quotes, [Some(Alert::Caution)]);
         // The line after a quote has no bar.
         assert!(line_of(doc, 2, end).quotes.is_empty());
+    }
+
+    #[test]
+    fn buf_at_finds_the_character_not_the_gap() {
+        // Neon: adjacent links meet at hidden syntax; each visible char
+        // maps into its own link.
+        let doc = "[a](u)[b](v)\n\nx\n";
+        let v = line_of(doc, 0, doc.len());
+        assert_eq!(v.display, "ab");
+        assert_eq!(v.buf_at(0), Some(1));
+        assert_eq!(v.buf_at(1), Some(7));
+        assert_eq!(v.buf_at(2), None, "past the end is no character");
+        // A glyph maps to the start of its text.
+        let doc = "- [ ] t\n\nx\n";
+        let v = line_of(doc, 0, doc.len());
+        assert_eq!(v.buf_at(1), Some(2));
+    }
+
+    #[test]
+    fn a_selected_rule_shows_its_text_not_the_rule() {
+        let doc = "a\n\n---\n\nb\n";
+        let d = decorate(doc, 0);
+        let v = LineView::live(
+            "---",
+            3,
+            &[&d],
+            &Cursor {
+                caret: doc.len(),
+                sel: 0..doc.len(),
+            },
+        );
+        assert!(!v.rule);
+        assert_eq!(v.display, "---");
     }
 
     #[test]
