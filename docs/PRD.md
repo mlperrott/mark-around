@@ -1,0 +1,265 @@
+# Product Requirements Document: MarkAround
+
+**A lightning-fast native Markdown editor built with Rust and GPUI**
+
+| Metadata | Details |
+| --- | --- |
+| **Application name** | MarkAround |
+| **Document status** | Draft v1.2 (post-design review) |
+| **Release platforms** | macOS (Apple Silicon and Intel), Windows (x64 and ARM64) |
+| **Development platforms** | macOS, Windows, Linux (Linux builds and runs, but is not a release target) |
+| **Core stack** | Rust, GPUI, gpui-kit |
+| **Brand mascot** | The Bouncy Hash (`#`) Critter (monoline vector style) |
+| **Distribution** | Native binaries working on plain-text `.md` files; licence undecided |
+
+Vocabulary is defined in [GLOSSARY.md](../GLOSSARY.md). Key decisions are recorded in [docs/adr/](./adr/).
+
+### Changes from v1.1
+
+- The audience is reframed around quickly opening and editing Markdown files. The PKM/vault persona and Obsidian-vault compatibility are removed, and **Vault** is replaced by **Folder**.
+- The **Dialect** is "what GitHub renders", and the Highlight command is removed.
+- Saving is **explicit**, with a crash-recovery journal. Autosave is opt-in.
+- "Lossless" is defined precisely ([ADR-0002](./adr/0002-lossless-save-policy.md)).
+- The parser is pulldown-cmark for structure, with tree-sitter for code highlighting only ([ADR-0003](./adr/0003-pulldown-cmark-for-structure.md)).
+- The UI uses gpui-kit for the shell and a custom canvas on core GPUI ([ADR-0001](./adr/0001-gpui-kit-shell-custom-canvas.md)).
+- The default Ribbon Display Mode is **Compact**.
+- The roadmap is restructured around a small **v0.1**.
+
+---
+
+## 1. Product vision
+
+MarkAround is a local, native Markdown editor for macOS and Windows. It opens instantly, edits in a clean rendered view, and never changes bytes the user didn't touch. Electron editors are slow to start and heavy on memory. Fast native text editors make users read raw syntax and hand-align table pipes. MarkAround combines:
+
+1. **Instant startup and 120 fps rendering** with a small memory footprint.
+2. **Live Preview**: editing in a rendered view, with raw syntax revealed only at the cursor.
+3. **Word-like table editing** that saves as standard GFM pipe tables.
+4. **A Word-style Ribbon**, so formatting is easy to discover without slowing keyboard users.
+
+## 2. Users
+
+**Primary: the quick editor.** Someone who double-clicks a `.md` file (a README, a doc, a note someone sent them), wants it open now, edits it, saves it and closes it.
+
+**Secondary: the folder editor.** Someone working with several Markdown files in a folder tree, such as a docs directory or a repo, who wants to browse and switch between them quickly.
+
+Most files these users open belong to other tools and people, often under Git. Unrequested changes to a file are unacceptable.
+
+## 3. Non-functional requirements
+
+| Metric | Budget (v1.0) | How it is enforced |
+| --- | --- | --- |
+| Cold startup | < 150 ms to an interactive cursor | Reference hardware, before each release |
+| Input-to-photon latency | < 8 ms | Reference hardware, before each release |
+| Large-file scrolling | 120 fps steady, 50,000 lines / 5 MB | Reference hardware, before each release |
+| Idle memory | < 40 MB RSS, one Document open | CI gate (headless) |
+| Folder responsiveness | Tree stays responsive with 5,000 files | CI gate (headless) |
+| Incremental parse and layout | Per-edit and per-frame budgets (defined in Phase 1) | CI gate (headless benchmarks) |
+| Binary size | < 20 MB uncompressed | CI gate |
+| Fidelity | Untouched Text is byte-identical on save | CI gate (property and round-trip tests) |
+
+## 4. Functional requirements
+
+### 4.1 Documents, saving and files
+
+- **Dialect:** CommonMark + GFM (tables, task lists, strikethrough, autolinks), plus GitHub alerts (`> [!NOTE]`), footnotes and math (`$…$`, `$$…$$`). Anything outside the Dialect is kept as literal text and never rewritten.
+- **Lossless save ([ADR-0002](./adr/0002-lossless-save-policy.md)):**
+  - Opening and saving with no edits produces an identical file.
+  - Line endings, BOM, trailing whitespace and the final newline are preserved.
+  - Pressing Enter inserts the file's predominant line ending.
+- **Encoding:**
+  - UTF-8 with or without a BOM is fully supported.
+  - UTF-16 and invalid-UTF-8 files open **read-only** in Source Mode, with an explanatory banner.
+  - New files are UTF-8 with LF line endings.
+- **Saving:**
+  - Explicit `Cmd/Ctrl+S`.
+  - A Dirty indicator on the tab.
+  - "Save changes?" on close.
+  - A crash-recovery journal keeps unsaved work without touching the real file.
+  - Autosave is an optional setting.
+- **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner with *Reload / Keep mine / Compare*.
+- **Undo:**
+  - Undo history survives saves within a session.
+  - An external reload is one undoable step.
+  - History is not kept across restarts.
+  - Typing is grouped by word and by pauses of about 300 ms.
+  - Each Cell Edit or Structural Table Edit is one undo step.
+
+### 4.2 Windows, Folders and opening files
+
+- **Open Folder** gives a live-watched file tree. It shows all files, but only `.md` files open in the editor.
+- **Quick Switcher** (`Cmd/Ctrl+O`): fuzzy search over filenames in the Folder.
+- **Command Palette** (`Cmd/Ctrl+P`): fuzzy search over commands.
+- **Full-text search** (`Cmd/Ctrl+Shift+F`): across the Folder's `.md` files, with match previews.
+- **OS file open:** if the file is inside a Folder already open in a window, it opens as a tab there. Otherwise it opens as a **Loose Document** in its own window.
+- Documents open in tabs. Split panes and the Outline panel come later.
+
+### 4.3 Live Preview engine
+
+- **Syntax reveal:**
+  - Inline syntax (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `[label](url)`) renders styled, with delimiters hidden. The delimiters appear when the cursor enters the token or a selection crosses it.
+  - Block prefixes (`# `, `> `, `- [ ] `) are hidden or dimmed except on the cursor's line.
+- **Block rendering:**
+  - Headings H1–H6 at variable heights.
+  - Clickable task checkboxes, which toggle the character in the text.
+  - Fenced code blocks with a language badge, a copy button and highlighting.
+  - Blockquotes, alerts, horizontal rules, footnotes and math.
+- **Links:**
+  - In Live Preview, a click places the cursor and **Cmd/Ctrl+Click** follows the link, with a tooltip saying so.
+  - In Reading Mode, a click follows the link.
+  - Relative `.md` links open as tabs.
+- **Images:**
+  - Local relative images render automatically.
+  - **Remote images stay blocked** behind a "Load remote images" placeholder until the user allows them, once or always for that file or Folder. There is also a global setting.
+  - Images are cached on disk with a size cap.
+- **View Modes:** Live Preview (default), Source Mode (`Cmd/Ctrl+E`) and Reading Mode.
+
+### 4.4 Table editor
+
+- **Rendering:**
+  - Valid GFM tables render as a styled grid.
+  - Missing cells render empty.
+  - **Overflow Cells** are hidden but kept in the text.
+- **Keyboard:**
+  - `Tab` / `Shift+Tab` moves between cells. `Tab` in the last cell appends a row.
+  - Arrow keys cross cell boundaries.
+  - `Enter` moves down a row. `Shift+Enter` inserts `<br>`; this is configurable.
+- **Live Preview inside cells:** bold, links and inline code render inside cells.
+- **Structure:** row and column grips, `+` buttons to append, drag to reorder, and rectangular multi-cell selection.
+- **Smart paste:** TSV/CSV copied from spreadsheets creates or fills a table.
+- **Serialization ([ADR-0002](./adr/0002-lossless-save-policy.md)):**
+  - A **Cell Edit** rewrites only its row and keeps that row's pipe style, padding and Overflow Cells.
+  - A **Structural Table Edit** rewrites the whole table in padded, rectangular form. It asks for confirmation before dropping any Overflow Cells.
+  - A typed `|` is written as `\|`.
+
+### 4.5 Ribbon
+
+- **Tabs:**
+  - **Home:** Bold, Italic, Strikethrough, Inline Code and Clear Formatting; a heading dropdown; Blockquote; Alert; bulleted, numbered and task lists; Indent and Outdent.
+  - **Insert:** a table grid picker; Link; Image; Horizontal Rule; Footnote; Code Block (with a language picker); inline and block Math.
+  - **View:** View Modes; file tree; Outline; Focus mode; Split pane.
+  - **Table Tools (Contextual Tab):** insert or delete rows and columns, delete the table, alignment, sorting, and CSV/TSV to table. It sits in a reserved slot, so other tabs never shift.
+- **Ribbon Display Modes:** **Compact (default)**, Classic and Collapsed. The choice is remembered per user.
+- **Live state:** buttons show the formatting at the cursor in the same frame. The Ribbon re-renders only when that state changes.
+- **Parity:** every Ribbon button dispatches the same GPUI Action as its shortcut and Command Palette entry. Tooltips show the shortcut.
+- **KeyTips:** `Alt` on Windows, or a configurable shortcut, shows key badges for mouse-free use.
+
+### 4.6 OS integration
+
+- Native text shaping (Core Text, DirectWrite) and IME, including CJK input, macOS press-and-hold accents and the Windows emoji picker.
+- Rich HTML paste converts to Markdown as minimal text inserts. `Cmd/Ctrl+Shift+V` pastes plain text.
+- Dropping an image copies it to a configurable attachments folder and inserts a link.
+- The app follows the system's light and dark appearance, and supports themes.
+- MarkAround registers as a handler for `.md` files.
+
+### 4.7 Accessibility
+
+- **v0.1:**
+  - The shell (tabs, tree, Ribbon, dialogs) is accessible through gpui-kit.
+  - The canvas exposes the Document text, caret and selection to AccessKit.
+  - Every Ribbon command is reachable from the keyboard.
+- **v0.2:** per-block roles (heading levels, list items, table cells).
+- **Before v1.0:** an audit with VoiceOver, Narrator and NVDA.
+
+### 4.8 Branding
+
+- The **Bouncy Hash Critter** is a rounded, slightly tilted `#` with dot eyes and a small smile.
+- **Drawing rules:**
+  - Monoline SVG with round caps and joins, and no gradients or shadows.
+  - Legible at 16 px and 1024 px.
+  - At most 2–3 colours, plus a monochrome variant that adapts to light and dark modes.
+- **v0.1** ships a simple monoline `#` glyph icon. The full Critter, empty-state art, the About dialog and the `.icns`/`.ico` pipeline arrive with signed installers.
+
+## 5. Technical architecture
+
+- **UI ([ADR-0001](./adr/0001-gpui-kit-shell-custom-canvas.md)):**
+  - gpui-kit is pinned to an exact version and upgraded deliberately. It provides windows, tabs, tree, dialogs, palettes and Ribbon widgets.
+  - The document canvas is a custom GPUI `Element` that uses only core GPUI APIs. `gpui-kit-markdown-editor` is reference code only.
+- **Text:**
+  - The buffer is a rope (`ropey`).
+  - The file's bytes are the Document. The editor edits text in place and never re-serializes from a tree.
+- **Structure ([ADR-0003](./adr/0003-pulldown-cmark-for-structure.md)):**
+  - pulldown-cmark provides byte ranges.
+  - It reparses from the edited top-level block to the next stable boundary, and a full reparse runs in the background as a safety net.
+  - tree-sitter highlights code blocks only, with grammars loaded lazily.
+- **Layout:**
+  - Block layout is virtualized over a sum tree of block heights. Off-screen blocks use estimated heights and are shaped lazily inside the overscan window.
+  - A two-way `byte offset ↔ visual point` mapping accounts for hidden syntax, for caret movement and hit-testing.
+- **Tables:**
+  - The text stays the single source of truth.
+  - A table range mounts a grid model. Edits update the grid immediately and emit one transactional text patch, which is one undo entry.
+- **Ribbon state:** on a selection change, the app queries the block index at the cursor to build an `ActiveFormatFlags` bitmask. The Ribbon re-renders only when the bitmask changes.
+- **Background services:**
+  - `notify` watches the file system, with debouncing.
+  - Full-text search uses `ignore` + `grep-searcher`.
+  - `nucleo` does fuzzy matching.
+- **Assets:** SVG icons are embedded through GPUI's `AssetSource`. Platform icon bundles are generated in CI from the master SVG.
+- **Workspace crates:**
+
+| Crate | Responsibility | Depends on GPUI? |
+| --- | --- | --- |
+| `markaround-text` | Buffer, edits, undo, line endings and BOM | No |
+| `markaround-syntax` | Dialect parser wrapper, block index | No |
+| `markaround-table` | Grid model, row and whole-table serialization | No |
+| `markaround-app` | Shell, Ribbon, canvas `Element` | Yes |
+
+- **Testing:**
+  - Core crates use `cargo test`, plus property-based round-trip tests for lossless saving.
+  - The UI uses gpui-kit's headless test harness, with 100+ scenarios covering the caret, selection, IME and undo around hidden syntax and table boundaries.
+- **Licensing:** permissive dependencies only, with no GPL or AGPL, enforced in CI with `cargo-deny`.
+
+## 6. Roadmap
+
+### v0.1: Daily-drivable quick editor
+
+- The Cargo workspace above, with CI on macOS, Windows and Linux, and the headless budget gates.
+- Cold start under 150 ms and `.md` file association.
+- Tabs, Open Folder (tree only) and Loose Document windows.
+- A rope-backed canvas with virtualized scrolling, selection, undo, clipboard and IME.
+- **Live Preview** and **Source Mode**.
+- Explicit save, the crash-recovery journal, the external-change banner and lossless round-trips.
+- A Home-tab Ribbon in Compact mode, with live state.
+- Tables render, and switch to raw text editing when the cursor enters them.
+- The baseline accessibility listed in section 4.7, and a simple `#` glyph icon.
+
+### v0.2: Table editor
+
+- The grid model, Cell Edit and Structural Table Edit serialization, and Overflow Cell handling.
+- Cell navigation, grips, `+` buttons, reordering, multi-cell selection and TSV/CSV smart paste.
+- The Table Tools Contextual Tab and the Insert-tab grid picker.
+- Per-block accessibility roles.
+
+### v0.3: Ribbon and navigation
+
+- The Insert and View tabs, Reading Mode, Classic and Collapsed display modes, and KeyTips.
+- Quick Switcher, Command Palette and full-text Folder search.
+- Local images and the remote-image consent flow.
+
+### v1.0: Polish and launch
+
+- HTML-to-Markdown paste, image drag-and-drop, split panes and the Outline panel.
+- The full Hash Critter, empty states and the About dialog.
+- The accessibility audit, and the release checks on reference hardware.
+- Signed and notarized `.dmg`, plus Authenticode-signed `.msi`/`.exe`, with generated `.icns`/`.ico`.
+
+## 7. Risks and mitigations
+
+| Risk | Severity | Mitigation |
+| --- | --- | --- |
+| GPUI is pre-1.0 and changes often; the crates.io release is stale | High | Use GPUI through gpui-kit's pinned snapshot; keep the canvas on core GPUI APIs only; keep the core crates UI-free |
+| gpui-kit churn or abandonment | Medium | Only the shell depends on it ([ADR-0001](./adr/0001-gpui-kit-shell-custom-canvas.md)); upgrade deliberately, not weekly |
+| Live Preview disagrees with GitHub's rendering | Medium | Use a spec-compliant parser ([ADR-0003](./adr/0003-pulldown-cmark-for-structure.md)); run conformance tests against the CommonMark and GFM spec suites |
+| Unrequested changes to users' files | High | ADR-0002; property-based round-trip tests as a CI gate |
+| Caret and selection edge cases around hidden syntax and tables | High | A headless scenario suite of 100+ cases |
+| Accessibility of the custom canvas | High | Text, caret and selection in v0.1; block roles in v0.2; an audit before v1.0 |
+| IME bugs in GPUI (Windows IMM32 composition, candidate placement) | Medium | Track upstream issues; add IME cases to the scenario suite |
+| Differences between Windows and macOS | Medium | CI on both platforms from week 1; layout regression tests |
+
+## 8. Out of scope for v1.0
+
+- Mobile apps.
+- Plugins and extensions.
+- Cloud sync and real-time collaboration. Files work with iCloud, Dropbox, OneDrive, Syncthing or Git.
+- Vault semantics: wikilinks, backlinks, graph view and canvas.
+- Syntax outside the Dialect, such as `==highlight==`, `[[links]]` and `%%comments%%`. It is kept as literal text.
+- PDF and DOCX export. v1.0 supports HTML copy and export.
+- Linux release packaging.
