@@ -5,9 +5,9 @@
 use crate::geometry::Geometry;
 use crate::preview::{Cursor, LineView};
 use crate::{Editor, LINE_H};
+use gpui_kit::{Context, Window};
 use markaround_syntax::decorate::{decorate, Decorations};
 use markaround_syntax::{BlockIndex, BlockKind};
-use gpui_kit::{Context, Window};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -59,8 +59,7 @@ pub(crate) fn link_target(dest: &str, doc: Option<&Path>) -> LinkTarget {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
         if is_scheme {
-            return if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-            {
+            return if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
                 LinkTarget::Web(dest.to_string())
             } else {
                 LinkTarget::Unsupported(format!("Only web and .md links can be followed: {dest}"))

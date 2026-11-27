@@ -48,11 +48,15 @@ struct Seg {
     disp: usize,
     len: usize,
     disp_len: usize,
+    /// Drawn as a glyph, which maps as one unit. (A glyph's length may
+    /// equal its text's: `[ ]` and the checkbox placeholder are both three
+    /// bytes.)
+    glyph: bool,
 }
 
 impl Seg {
     fn glyph(&self) -> bool {
-        self.disp_len != self.len
+        self.glyph
     }
 }
 
@@ -107,6 +111,7 @@ impl LineView {
                 disp: 0,
                 len: text.len(),
                 disp_len: text.len(),
+                glyph: false,
             }],
             buf_len: text.len(),
             heading: None,
@@ -257,7 +262,7 @@ impl LineView {
                         (CHECKBOX_TEXT, RunStyle::default())
                     }
                 };
-                v.push(a, b, glyph, st);
+                v.push(a, b, glyph, st, true);
                 continue;
             }
             let mut st = RunStyle {
@@ -281,18 +286,19 @@ impl LineView {
                     Style::Rule => {}
                 }
             }
-            v.push(a, b, text.get(a..b).unwrap_or(""), st);
+            v.push(a, b, text.get(a..b).unwrap_or(""), st, false);
         }
         v
     }
 
-    /// Draw line bytes `a..b` as `shown`.
-    fn push(&mut self, a: usize, b: usize, shown: &str, st: RunStyle) {
+    /// Draw line bytes `a..b` as `shown`, a glyph or the bytes themselves.
+    fn push(&mut self, a: usize, b: usize, shown: &str, st: RunStyle, glyph: bool) {
         self.segs.push(Seg {
             buf: a,
             disp: self.display.len(),
             len: b - a,
             disp_len: shown.len(),
+            glyph,
         });
         self.display.push_str(shown);
         match self.runs.last_mut() {
@@ -300,8 +306,6 @@ impl LineView {
             _ => self.runs.push((shown.len(), st)),
         }
     }
-
-
 
     /// Display offset of line offset `buf`. Hidden text collapses to the
     /// point where it was.
@@ -531,6 +535,11 @@ mod tests {
         let v = line_of(doc, 0, end);
         assert_eq!(v.disp_of(6), CHECKBOX_TEXT.len() + 1);
         assert_eq!(v.buf_of(CHECKBOX_TEXT.len() + 1), 6);
+        // The placeholder is as long as `[ ]` but still maps as one unit:
+        // no offset inside the box is reachable.
+        assert_eq!(v.disp_of(3), 0);
+        assert_eq!(v.disp_of(5), CHECKBOX_TEXT.len());
+        assert_eq!(v.buf_of(1), 2);
     }
 
     #[test]
@@ -543,7 +552,10 @@ mod tests {
         let v = line_of(doc, 3, end);
         assert_eq!(v.display, "CAUTION");
         assert_eq!(v.quotes, [Some(Alert::Caution)]);
-        assert!(v.runs.iter().all(|(_, s)| s.bold && s.alert == Some(Alert::Caution)));
+        assert!(v
+            .runs
+            .iter()
+            .all(|(_, s)| s.bold && s.alert == Some(Alert::Caution)));
         assert_eq!(line_of(doc, 4, end).quotes, [Some(Alert::Caution)]);
         // The line after a quote has no bar.
         assert!(line_of(doc, 2, end).quotes.is_empty());
@@ -598,9 +610,35 @@ mod tests {
 
     fn piece() -> impl Strategy<Value = &'static str> {
         prop::sample::select(vec![
-            "# ", "text", " ", "é", "😀", "\n", "\r\n", "\n\n", "- ", "> ", "**", "*", "_", "~~",
-            "`", "```\n", "[", "](u)", "<", ">", "$", "===\n", "    ", "[ ] ", "[x] ", "* ",
-            "1. ", "> [!NOTE]\n", "---\n",
+            "# ",
+            "text",
+            " ",
+            "é",
+            "😀",
+            "\n",
+            "\r\n",
+            "\n\n",
+            "- ",
+            "> ",
+            "**",
+            "*",
+            "_",
+            "~~",
+            "`",
+            "```\n",
+            "[",
+            "](u)",
+            "<",
+            ">",
+            "$",
+            "===\n",
+            "    ",
+            "[ ] ",
+            "[x] ",
+            "* ",
+            "1. ",
+            "> [!NOTE]\n",
+            "---\n",
         ])
     }
 
@@ -625,8 +663,9 @@ mod tests {
                 let text = line.trim_end_matches(['\r', '\n']);
                 let v = LineView::live(text, start, &[&d], &cur);
                 prop_assert_eq!(v.runs.iter().map(|r| r.0).sum::<usize>(), v.display.len());
-                // Visible text is the line's text with whole pieces removed.
-                prop_assert!(v.display.len() <= text.len());
+                // Visible text is the line's text with whole pieces removed
+                // or replaced by a one-char glyph.
+                prop_assert!(v.display.len() <= text.len() + 2 * v.display.matches(BULLET_TEXT).count());
                 for di in (0..=v.display.len()).filter(|&i| v.display.is_char_boundary(i)) {
                     let b = v.buf_of(di);
                     prop_assert!(text.is_char_boundary(b), "{:?} {}", text, b);

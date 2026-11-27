@@ -279,6 +279,9 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                     (TagEnd::Heading(_), Some(inner)) if is_setext(text, inner, &r) => {
                         r.start..inner.end
                     }
+                    // A quote's bar stops at its last line, not on the
+                    // empty line its trailing break leads to.
+                    (TagEnd::BlockQuote(_), _) => trim_newlines(text, r.clone()),
                     _ => r.clone(),
                 };
                 if let Some(style) = style {
@@ -338,9 +341,10 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
             }),
             Event::TaskListMarker(checked) => {
                 // In a loose list the checkbox is inside the item's paragraph.
-                let item = stack.iter_mut().rev().find(|f| {
-                    matches!(f.tag, FrameTag::BulletItem | FrameTag::NumberedItem)
-                });
+                let item = stack
+                    .iter_mut()
+                    .rev()
+                    .find(|f| matches!(f.tag, FrameTag::BulletItem | FrameTag::NumberedItem));
                 if let Some(item) = item {
                     item.task = Some(r.clone());
                 }
@@ -444,7 +448,11 @@ fn alert_label(text: &str, quote: &Range<usize>, kind: Alert, d: &mut Decoration
     };
     let first = s.split(['\n', '\r']).next().unwrap_or("");
     let Some(open) = first.find("[!") else { return };
-    let Some(close) = first.get(open..).and_then(|t| t.find(']')).map(|c| open + c) else {
+    let Some(close) = first
+        .get(open..)
+        .and_then(|t| t.find(']'))
+        .map(|c| open + c)
+    else {
         return;
     };
     let at = quote.start;
@@ -716,7 +724,7 @@ mod tests {
         assert!(d
             .spans
             .iter()
-            .any(|s| s.style == Style::Quote(Some(Alert::Warning)) && s.range == (0..t.len())));
+            .any(|s| s.style == Style::Quote(Some(Alert::Warning)) && s.range == (0..t.len() - 1)));
         assert!(styles(t).contains(&(Style::AlertLabel(Alert::Warning), "WARNING")));
         assert_eq!(hidden(t), ["> ", "[!", "]", "> "]);
         let t = "> [!tip]\r\n> x\r\n";
@@ -761,7 +769,16 @@ mod tests {
     #[test]
     fn marks_never_split_chars() {
         for t in [
-            "**é**", "`é`", "# é", "> é", "[é](é)", "~~é~~", "$é$", "- é", "- [ ] é", "> [!NOTE]é",
+            "**é**",
+            "`é`",
+            "# é",
+            "> é",
+            "[é](é)",
+            "~~é~~",
+            "$é$",
+            "- é",
+            "- [ ] é",
+            "> [!NOTE]é",
         ] {
             for m in decorate(t, 0).marks {
                 assert!(t.is_char_boundary(m.range.start) && t.is_char_boundary(m.range.end));
@@ -773,10 +790,49 @@ mod tests {
 
     fn piece() -> impl Strategy<Value = &'static str> {
         prop::sample::select(vec![
-            "# ", "## ", "text", " ", "é", "😀", "\n", "\r\n", "\n\n", "- ", "> ", "1. ", "**",
-            "*", "_", "__", "~~", "`", "``", "```\n", "~~~\n", "[", "]", "(", ")", "<", ">", "$",
-            "$$", "\\", "===\n", "---\n", "    ", "|", "!", "http://x", "[ ] ", "[x] ", "* ",
-            "+ ", "> [!NOTE]\n", "[!TIP]", "***\n",
+            "# ",
+            "## ",
+            "text",
+            " ",
+            "é",
+            "😀",
+            "\n",
+            "\r\n",
+            "\n\n",
+            "- ",
+            "> ",
+            "1. ",
+            "**",
+            "*",
+            "_",
+            "__",
+            "~~",
+            "`",
+            "``",
+            "```\n",
+            "~~~\n",
+            "[",
+            "]",
+            "(",
+            ")",
+            "<",
+            ">",
+            "$",
+            "$$",
+            "\\",
+            "===\n",
+            "---\n",
+            "    ",
+            "|",
+            "!",
+            "http://x",
+            "[ ] ",
+            "[x] ",
+            "* ",
+            "+ ",
+            "> [!NOTE]\n",
+            "[!TIP]",
+            "***\n",
         ])
     }
 
