@@ -3984,6 +3984,9 @@ dependencies = [
 [[package]]
 name = "markaround-table"
 version = "0.0.1"
+dependencies = [
+ "unicode-width",
+]
 
 [[package]]
 name = "markaround-text"

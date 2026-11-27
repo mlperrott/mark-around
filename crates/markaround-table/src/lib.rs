@@ -6,6 +6,7 @@
 //!   (`Table::serialize_padded`), refusing to drop Overflow Cells unless told.
 
 use std::ops::Range;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
@@ -23,6 +24,9 @@ struct Row {
     segs: Vec<String>,
     lead: bool,
     trail: bool,
+    /// Whitespace before the first pipe and after the last, kept on edit.
+    indent: String,
+    trailing_ws: String,
 }
 
 #[derive(Debug, Clone)]
@@ -45,10 +49,23 @@ fn split_row(text: &str, line: Range<usize>) -> Row {
     let s = &text[line.clone()];
     let t = s.trim_end();
     let body_start = s.len() - s.trim_start().len();
-    let inner = &s[body_start..t.len()];
+    let (indent, trailing_ws) = if t.is_empty() {
+        (s.to_string(), String::new())
+    } else {
+        (s[..body_start].to_string(), s[t.len()..].to_string())
+    };
+    let inner = if t.is_empty() {
+        ""
+    } else {
+        &s[body_start..t.len()]
+    };
     let lead = inner.starts_with('|');
     let mut body = if lead { &inner[1..] } else { inner };
-    let trail = body.ends_with('|') && !body.ends_with("\\|");
+    // A trailing pipe closes the row unless an odd number of backslashes escapes it.
+    let before_pipe = body
+        .strip_suffix('|')
+        .map_or(0, |b| b.len() - b.trim_end_matches('\\').len());
+    let trail = body.ends_with('|') && before_pipe % 2 == 0;
     if trail {
         body = &body[..body.len() - 1];
     }
@@ -69,13 +86,16 @@ fn split_row(text: &str, line: Range<usize>) -> Row {
         segs,
         lead,
         trail,
+        indent,
+        trailing_ws,
     }
 }
 
 fn parse_align(seg: &str) -> Option<Align> {
     let t = seg.trim();
     let (l, r) = (t.starts_with(':'), t.ends_with(':'));
-    let core = t.trim_start_matches(':').trim_end_matches(':');
+    let core = t.strip_prefix(':').unwrap_or(t);
+    let core = core.strip_suffix(':').unwrap_or(core);
     if core.is_empty() || !core.bytes().all(|b| b == b'-') {
         return None;
     }
@@ -101,7 +121,7 @@ fn escape(s: &str) -> String {
 }
 
 fn width(s: &str) -> usize {
-    s.chars().count()
+    UnicodeWidthStr::width(s)
 }
 
 impl Table {
@@ -118,6 +138,9 @@ impl Table {
             return None;
         }
         let header = split_row(text, lines[0].clone());
+        if !header.lead && !header.trail && header.segs.len() < 2 {
+            return None; // a lone pipe-less line is not a table row
+        }
         let delim = split_row(text, lines[1].clone());
         let aligns: Option<Vec<_>> = delim.segs.iter().map(|s| parse_align(s)).collect();
         let aligns = aligns?;
@@ -192,11 +215,12 @@ impl Table {
         } else {
             &old[..old.len() - old.trim_start().len()]
         };
-        let content = escape(new);
-        let used = lead_ws.len() + width(&content);
+        // A raw newline would split the table; GFM uses <br> inside cells.
+        let content = escape(&new.replace("\r\n", "<br>").replace(['\n', '\r'], "<br>"));
+        let used = width(lead_ws) + width(&content);
         let pad = width(old).saturating_sub(used).max(1);
         segs[col] = format!("{lead_ws}{content}{}", " ".repeat(pad));
-        let mut line = String::new();
+        let mut line = r.indent.clone();
         if r.lead {
             line.push('|');
         }
@@ -204,6 +228,7 @@ impl Table {
         if r.trail {
             line.push('|');
         }
+        line.push_str(&r.trailing_ws);
         Ok((r.line.clone(), line))
     }
 
@@ -272,34 +297,55 @@ impl Table {
     }
 
     /// Structural edit helpers: each returns the new padded table text.
-    pub fn set_align(&self, col: usize, a: Align, eol: &str) -> Result<String, EditError> {
+    pub fn set_align(
+        &self,
+        col: usize,
+        a: Align,
+        eol: &str,
+        drop_overflow: bool,
+    ) -> Result<String, EditError> {
         if col >= self.cols {
             return Err(EditError::OutOfRange);
         }
         let mut al = self.aligns.clone();
         al[col] = a;
-        self.structural(self.grid(), al, eol)
+        self.structural(self.grid(), al, eol, drop_overflow)
     }
 
-    pub fn insert_row(&self, at: usize, eol: &str) -> Result<String, EditError> {
+    pub fn insert_row(
+        &self,
+        at: usize,
+        eol: &str,
+        drop_overflow: bool,
+    ) -> Result<String, EditError> {
         if at < 1 || at > self.rows.len() {
             return Err(EditError::OutOfRange);
         }
         let mut g = self.grid();
         g.insert(at, vec![String::new(); self.cols]);
-        self.structural(g, self.aligns.clone(), eol)
+        self.structural(g, self.aligns.clone(), eol, drop_overflow)
     }
 
-    pub fn delete_row(&self, at: usize, eol: &str) -> Result<String, EditError> {
+    pub fn delete_row(
+        &self,
+        at: usize,
+        eol: &str,
+        drop_overflow: bool,
+    ) -> Result<String, EditError> {
         if at < 1 || at >= self.rows.len() {
             return Err(EditError::OutOfRange);
         }
         let mut g = self.grid();
         g.remove(at);
-        self.structural(g, self.aligns.clone(), eol)
+        self.structural(g, self.aligns.clone(), eol, drop_overflow)
     }
 
-    pub fn insert_col(&self, at: usize, eol: &str) -> Result<String, EditError> {
+    pub fn insert_col(
+        &self,
+        at: usize,
+        eol: &str,
+        drop_overflow: bool,
+    ) -> Result<String, EditError> {
         if at > self.cols {
             return Err(EditError::OutOfRange);
         }
@@ -307,10 +353,15 @@ impl Table {
         g.iter_mut().for_each(|r| r.insert(at, String::new()));
         let mut al = self.aligns.clone();
         al.insert(at, Align::None);
-        self.structural(g, al, eol)
+        self.structural(g, al, eol, drop_overflow)
     }
 
-    pub fn delete_col(&self, at: usize, eol: &str) -> Result<String, EditError> {
+    pub fn delete_col(
+        &self,
+        at: usize,
+        eol: &str,
+        drop_overflow: bool,
+    ) -> Result<String, EditError> {
         if at >= self.cols || self.cols == 1 {
             return Err(EditError::OutOfRange);
         }
@@ -320,7 +371,7 @@ impl Table {
         });
         let mut al = self.aligns.clone();
         al.remove(at);
-        self.structural(g, al, eol)
+        self.structural(g, al, eol, drop_overflow)
     }
 
     fn structural(
@@ -328,8 +379,9 @@ impl Table {
         g: Vec<Vec<String>>,
         al: Vec<Align>,
         eol: &str,
+        drop_overflow: bool,
     ) -> Result<String, EditError> {
-        if self.overflow_cells() > 0 {
+        if self.overflow_cells() > 0 && !drop_overflow {
             return Err(EditError::DropsOverflow);
         }
         Ok(Self::pad_all(&g, &al, eol))
@@ -368,21 +420,45 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_lines_and_escapes_do_not_panic_or_misparse() {
+        assert!(Table::parse("| a |\n|---|\n   \n").is_some());
+        assert!(Table::parse("   \n|---|\n").is_none());
+        let t = Table::parse("| h |\n|---|\n| a\\\\|\n").unwrap();
+        assert_eq!(t.overflow_cells(), 0);
+        assert!(Table::parse("Heading\n---\n").is_none());
+        assert!(Table::parse("| a |\n|:::---:::|\n").is_none());
+    }
+
+    #[test]
+    fn cell_edit_keeps_indent_trailing_ws_and_turns_newlines_into_br() {
+        let t = Table::parse("  | a | b |  \n|---|---|\n  | 1 | 2 |  \n").unwrap();
+        let (_, s) = t.cell_edit(1, 0, "x\ny").unwrap();
+        assert_eq!(s, "  | x<br>y | 2 |  ");
+    }
+
+    #[test]
+    fn structural_edits_can_drop_overflow_once_confirmed() {
+        let t = Table::parse(T).unwrap();
+        let out = t.insert_row(1, "\n", true).unwrap();
+        assert!(!out.contains('z'));
+    }
+
+    #[test]
     fn structural_edits_are_padded_and_guard_overflow() {
         let t = Table::parse(T).unwrap();
-        assert_eq!(t.insert_row(1, "\n"), Err(EditError::DropsOverflow));
+        assert_eq!(t.insert_row(1, "\n", false), Err(EditError::DropsOverflow));
         assert!(t
             .serialize_padded("\n", true)
             .unwrap()
             .contains("| x   |  y  |"));
         let clean = Table::parse("a|b\n-|-\n1|2\n").unwrap();
         assert_eq!(
-            clean.set_align(1, Align::Right, "\n").unwrap(),
+            clean.set_align(1, Align::Right, "\n", false).unwrap(),
             "| a   |   b |\n| --- | --: |\n| 1   |   2 |"
         );
-        let added = clean.insert_col(1, "\n").unwrap();
+        let added = clean.insert_col(1, "\n", false).unwrap();
         assert_eq!(added.lines().count(), 3);
         assert_eq!(Table::parse(&added).unwrap().cols(), 3);
-        assert_eq!(clean.delete_row(1, "\n").unwrap().lines().count(), 2);
+        assert_eq!(clean.delete_row(1, "\n", false).unwrap().lines().count(), 2);
     }
 }

@@ -57,10 +57,24 @@ pub struct Buffer {
     rope: Rope,
     bom: bool,
     line_ending: LineEnding,
-    undo: Vec<Vec<Edit>>,
-    redo: Vec<Vec<Edit>>,
+    undo: Vec<Group>,
+    redo: Vec<Group>,
     open_group: Vec<Edit>,
+    /// Ids are unique and never reused, so "dirty" is exact across undo/redo.
+    next_id: u64,
+    saved_id: u64,
 }
+
+/// One undo step.
+#[derive(Debug, Clone)]
+struct Group {
+    id: u64,
+    edits: Vec<Edit>,
+}
+
+/// A byte range that is out of bounds, inverted, or not on a char boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeError;
 
 /// One applied text change, stored so it can be inverted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +113,8 @@ impl Buffer {
             undo: vec![],
             redo: vec![],
             open_group: vec![],
+            next_id: 1,
+            saved_id: 0,
         }
     }
 
@@ -129,9 +145,21 @@ impl Buffer {
         self.rope.to_string()
     }
 
-    /// Replace a byte range, recording it in the open undo group.
-    /// Both ends must be char boundaries.
-    pub fn replace(&mut self, range: Range<usize>, with: &str) {
+    fn check_range(&self, range: &Range<usize>) -> Result<(), RangeError> {
+        let ok = |o: usize| {
+            o <= self.rope.len_bytes() && self.rope.char_to_byte(self.rope.byte_to_char(o)) == o
+        };
+        if range.start <= range.end && ok(range.start) && ok(range.end) {
+            Ok(())
+        } else {
+            Err(RangeError)
+        }
+    }
+
+    /// Replace a byte range, recording it in the open undo group. Both ends
+    /// must be in bounds and on char boundaries, otherwise nothing changes.
+    pub fn replace(&mut self, range: Range<usize>, with: &str) -> Result<(), RangeError> {
+        self.check_range(&range)?;
         let removed = self.raw_replace(range.clone(), with);
         self.redo.clear();
         self.open_group.push(Edit {
@@ -139,6 +167,7 @@ impl Buffer {
             removed,
             inserted: with.to_string(),
         });
+        Ok(())
     }
 
     fn raw_replace(&mut self, range: Range<usize>, with: &str) -> String {
@@ -150,12 +179,47 @@ impl Buffer {
         removed
     }
 
-    /// Close the current undo group (word boundary, ~300 ms pause, or a
-    /// table edit). Each group is one undo step.
+    /// Text in a byte range, without copying the whole document.
+    pub fn slice(&self, range: Range<usize>) -> Option<String> {
+        self.check_range(&range).ok()?;
+        Some(self.rope.byte_slice(range).to_string())
+    }
+
+    /// Close the current undo group (word boundary, ~300 ms pause, a caret
+    /// move, a save, or a table edit). Each group is one undo step.
     pub fn commit_group(&mut self) {
         if !self.open_group.is_empty() {
-            self.undo.push(std::mem::take(&mut self.open_group));
+            let id = self.next_id;
+            self.next_id += 1;
+            self.undo.push(Group {
+                id,
+                edits: std::mem::take(&mut self.open_group),
+            });
         }
+    }
+
+    fn current_id(&self) -> u64 {
+        if !self.open_group.is_empty() {
+            return u64::MAX;
+        }
+        self.undo.last().map_or(0, |g| g.id)
+    }
+
+    /// Record that the current content is what is on disk.
+    pub fn mark_saved(&mut self) {
+        self.commit_group();
+        self.saved_id = self.current_id();
+    }
+
+    /// Record that the content differs from disk (e.g. recovered from a journal).
+    pub fn mark_unsaved(&mut self) {
+        self.saved_id = u64::MAX - 1;
+    }
+
+    /// True when the content differs from what was last saved. Undoing back
+    /// to the saved state makes the buffer clean again.
+    pub fn is_dirty(&self) -> bool {
+        self.current_id() != self.saved_id
     }
 
     /// Undo one group. Returns the byte offset to place the caret at.
@@ -163,7 +227,7 @@ impl Buffer {
         self.commit_group();
         let group = self.undo.pop()?;
         let mut caret = 0;
-        for e in group.iter().rev() {
+        for e in group.edits.iter().rev() {
             self.raw_replace(e.start..e.start + e.inserted.len(), &e.removed);
             caret = e.start + e.removed.len();
         }
@@ -172,10 +236,13 @@ impl Buffer {
     }
 
     pub fn redo(&mut self) -> Option<usize> {
+        if self.redo.is_empty() {
+            return None; // keep the open typing group intact
+        }
         self.commit_group();
         let group = self.redo.pop()?;
         let mut caret = 0;
-        for e in &group {
+        for e in &group.edits {
             self.raw_replace(e.start..e.start + e.removed.len(), &e.inserted);
             caret = e.start + e.inserted.len();
         }
@@ -252,9 +319,9 @@ impl Buffer {
     }
 
     /// Insert a newline using the file's predominant line ending.
-    pub fn insert_newline(&mut self, at: usize) {
+    pub fn insert_newline(&mut self, at: usize) -> Result<(), RangeError> {
         let nl = self.line_ending.as_str();
-        self.replace(at..at, nl);
+        self.replace(at..at, nl)
     }
 }
 
@@ -289,10 +356,10 @@ mod tests {
     #[test]
     fn undo_redo_groups() {
         let mut b = Buffer::open(b"hello").unwrap();
-        b.replace(5..5, " a");
-        b.replace(7..7, "b");
+        b.replace(5..5, " a").unwrap();
+        b.replace(7..7, "b").unwrap();
         b.commit_group();
-        b.replace(0..1, "J");
+        b.replace(0..1, "J").unwrap();
         b.commit_group();
         assert_eq!(b.text(), "Jello ab");
         assert_eq!(b.undo(), Some(1));
@@ -304,7 +371,7 @@ mod tests {
         b.redo();
         assert_eq!(b.text(), "Jello ab");
         b.undo();
-        b.replace(0..0, "x"); // new edit clears redo
+        b.replace(0..0, "x").unwrap(); // new edit clears redo
         assert_eq!(b.redo(), None);
     }
 
@@ -320,6 +387,50 @@ mod tests {
         assert_eq!(b.column_of(3), 2);
         assert_eq!(b.offset_at(2, 5), b.line_start(2));
         assert_eq!(b.next_char(b.len_bytes()), b.len_bytes());
+    }
+
+    #[test]
+    fn replace_rejects_bad_ranges() {
+        let mut b = Buffer::open("éab".as_bytes()).unwrap();
+        assert_eq!(b.replace(1..2, "x"), Err(RangeError)); // inside 'é'
+        assert_eq!(b.replace(0..9, "x"), Err(RangeError));
+        #[allow(clippy::reversed_empty_ranges)]
+        let inverted = 3..2;
+        assert_eq!(b.replace(inverted, "x"), Err(RangeError));
+        assert_eq!(b.text(), "éab");
+        assert_eq!(b.slice(0..2).as_deref(), Some("é"));
+        assert_eq!(b.slice(1..2), None);
+    }
+
+    #[test]
+    fn dirty_tracks_saved_state_through_undo() {
+        let mut b = Buffer::open(b"abc").unwrap();
+        assert!(!b.is_dirty());
+        b.replace(3..3, "d").unwrap();
+        assert!(b.is_dirty());
+        b.undo();
+        assert!(!b.is_dirty());
+        b.redo();
+        b.mark_saved();
+        assert!(!b.is_dirty());
+        b.replace(0..0, "x").unwrap();
+        assert!(b.is_dirty());
+        b.undo();
+        assert!(!b.is_dirty());
+        b.undo();
+        assert!(b.is_dirty());
+        b.mark_unsaved();
+        assert!(b.is_dirty());
+    }
+
+    #[test]
+    fn failed_redo_keeps_typing_group() {
+        let mut b = Buffer::open(b"").unwrap();
+        b.replace(0..0, "ab").unwrap();
+        assert_eq!(b.redo(), None);
+        b.replace(2..2, "c").unwrap();
+        b.undo();
+        assert_eq!(b.text(), "");
     }
 
     #[test]
@@ -339,9 +450,9 @@ mod tests {
     fn edit_preserves_untouched_text() {
         let src = b"\xEF\xBB\xBFone  \r\ntwo\r\nthree";
         let mut b = Buffer::open(src).unwrap();
-        b.replace(7..7, "X");
+        b.replace(7..7, "X").unwrap();
         assert_eq!(b.save_bytes(), b"\xEF\xBB\xBFone  \r\nXtwo\r\nthree");
-        b.insert_newline(0);
+        b.insert_newline(0).unwrap();
         assert!(b.text().starts_with("\r\n"));
     }
 }

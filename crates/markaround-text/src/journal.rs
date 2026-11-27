@@ -2,15 +2,25 @@
 //! real file (PRD 4.1). The journal is a snapshot of the buffer's bytes.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub struct Journal {
     path: PathBuf,
 }
 
-/// Stable FNV-1a hash so a document maps to the same journal across runs.
-fn fnv1a(bytes: &[u8]) -> u64 {
+const MAGIC: &[u8; 4] = b"MDJ1";
+
+/// Unsaved work recovered from a journal, with the hash of the file it was
+/// based on. Only offer it for recovery when that still matches the file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Recovered {
+    pub base_hash: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// Stable FNV-1a hash (journal file names and base-file fingerprints).
+pub fn content_hash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
         (h ^ b as u64).wrapping_mul(0x100000001b3)
     })
@@ -19,7 +29,10 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 impl Journal {
     /// Journal for `doc`, stored in `dir` (created on first write).
     pub fn new(dir: &Path, doc: &Path) -> Self {
-        let name = format!("{:016x}.mdj", fnv1a(doc.to_string_lossy().as_bytes()));
+        let name = format!(
+            "{:016x}.mdj",
+            content_hash(doc.to_string_lossy().as_bytes())
+        );
         Self {
             path: dir.join(name),
         }
@@ -29,26 +42,45 @@ impl Journal {
         &self.path
     }
 
-    /// Atomically replace the journal with `bytes` (write temp, then rename).
-    pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
+    /// Atomically replace the journal: write a unique temp file, fsync it,
+    /// then rename over the journal. `base_hash` is `content_hash` of the
+    /// file's bytes on disk when the edits started.
+    pub fn write(&self, base_hash: u64, bytes: &[u8]) -> io::Result<()> {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("tmp");
-        fs::write(&tmp, bytes)?;
+        let tmp = self
+            .path
+            .with_extension(format!("{}.tmp", std::process::id()));
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(MAGIC)?;
+            f.write_all(&base_hash.to_le_bytes())?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+        }
         fs::rename(&tmp, &self.path)
     }
 
-    /// Recovered bytes, if a journal exists.
-    pub fn read(&self) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(&self.path) {
-            Ok(b) => Ok(Some(b)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+    /// Recovered work, if a well-formed journal exists. A malformed journal
+    /// reads as absent.
+    pub fn read(&self) -> io::Result<Option<Recovered>> {
+        let raw = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if raw.len() < 12 || &raw[..4] != MAGIC {
+            return Ok(None);
         }
+        let base_hash = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+        Ok(Some(Recovered {
+            base_hash,
+            bytes: raw[12..].to_vec(),
+        }))
     }
 
-    /// Remove the journal (after a save or a clean close).
+    /// Remove the journal (after a save or a confirmed discard).
     pub fn clear(&self) -> io::Result<()> {
         match fs::remove_file(&self.path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -68,9 +100,13 @@ mod tests {
         fs::write(&doc, b"saved").unwrap();
         let j = Journal::new(&dir.path().join("journal"), &doc);
         assert_eq!(j.read().unwrap(), None);
-        j.write(b"unsaved \xEF\xBB\xBF\r\n").unwrap();
-        j.write(b"unsaved 2").unwrap();
-        assert_eq!(j.read().unwrap().unwrap(), b"unsaved 2");
+        let base = content_hash(b"saved");
+        j.write(base, b"unsaved \xEF\xBB\xBF\r\n").unwrap();
+        j.write(base, b"unsaved 2").unwrap();
+        let r = j.read().unwrap().unwrap();
+        assert_eq!((r.base_hash, r.bytes.as_slice()), (base, &b"unsaved 2"[..]));
+        fs::write(j.path(), b"garbage").unwrap();
+        assert_eq!(j.read().unwrap(), None);
         assert_eq!(fs::read(&doc).unwrap(), b"saved");
         j.clear().unwrap();
         j.clear().unwrap();
