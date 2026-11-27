@@ -293,7 +293,7 @@ mod tests {
         let docs = d.path().join("docs");
         // The link lives in docs/, its target outside it.
         std::os::unix::fs::symlink(d.path().join("loose1.md"), docs.join("link.md")).unwrap();
-        os_open(cx, &[docs.clone()]);
+        os_open(cx, std::slice::from_ref(&docs));
         os_open(cx, &[docs.join("link.md")]);
         let w = windows(cx);
         assert_eq!(w.len(), 1, "{w:?}");
