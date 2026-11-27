@@ -414,4 +414,109 @@ mod tests {
         })
         .unwrap();
     }
+
+    /// The `[ ]` / `[x]` of the task on line `n`, as `toggle_task` takes it.
+    fn task_range(e: &mut Editor, n: usize) -> std::ops::Range<usize> {
+        let caret = e.buffer.len_bytes();
+        e.move_to(caret, false, false);
+        let v = e.line_view(n);
+        let start = e.buffer.line_start(n);
+        let t = v.tasks.first().expect("a task checkbox");
+        start + t.buf.start..start + t.buf.end
+    }
+
+    #[gpui_kit::test]
+    fn toggling_a_task_changes_one_byte_as_one_undo_step(cx: &mut TestAppContext) {
+        // CRLF, a BOM, odd spacing and non-ASCII text all survive.
+        let bytes = "\u{feff}- [ ]  todo é\r\n-   [X] done\r\n\r\nend  \r\n".as_bytes();
+        let w = cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(bytes).unwrap();
+            e
+        });
+        w.update(cx, |e, _, _| {
+            let r = task_range(e, 0);
+            let caret = e.caret;
+            assert!(e.toggle_task(r.clone()));
+            assert_eq!(e.caret, caret, "the caret stays put");
+            assert!(e.buffer.is_dirty());
+            let saved = e.buffer.save_bytes();
+            let want = "\u{feff}- [x]  todo é\r\n-   [X] done\r\n\r\nend  \r\n";
+            assert_eq!(saved, want.as_bytes());
+            // Untouched Text: every other byte is the same.
+            let diff = saved.iter().zip(bytes).filter(|(a, b)| a != b).count();
+            assert_eq!((diff, saved.len()), (1, bytes.len()));
+            // And back, on the upper-case one.
+            let r2 = task_range(e, 1);
+            assert!(e.toggle_task(r2));
+            assert!(e.buffer.save_bytes().windows(3).any(|w| w == b"[ ]"));
+            // Each toggle is its own undo step; undoing both restores the file.
+            e.undo();
+            assert_eq!(e.buffer.save_bytes(), want.as_bytes());
+            e.undo();
+            assert_eq!(e.buffer.save_bytes(), bytes);
+            assert!(!e.buffer.is_dirty());
+            // A range that no longer holds a checkbox is refused.
+            assert!(!e.toggle_task(r.start + 1..r.end + 1));
+            assert!(!e.toggle_task(r.start..r.end + 99));
+            assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn links_are_found_only_in_live_preview(cx: &mut TestAppContext) {
+        let w = editor(cx, "see [x](https://e.com/a) now\n");
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.link_at(6).as_deref(), Some("https://e.com/a"));
+            assert_eq!(e.link_at(1), None);
+            e.toggle_view_mode();
+            assert_eq!(e.link_at(6), None);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn link_targets() {
+        use super::{link_target, LinkTarget};
+        use std::path::Path;
+        let doc = Path::new("/notes/a.md");
+        let web = |s: &str| LinkTarget::Web(s.into());
+        assert_eq!(
+            link_target("https://e.com", Some(doc)),
+            web("https://e.com")
+        );
+        assert_eq!(link_target(" HTTP://e.com ", None), web("HTTP://e.com"));
+        assert_eq!(
+            link_target("sub/my%20b.md#top", Some(doc)),
+            LinkTarget::File("/notes/sub/my b.md".into())
+        );
+        assert_eq!(
+            link_target("../c.MARKDOWN?x", Some(doc)),
+            LinkTarget::File("/notes/../c.MARKDOWN".into())
+        );
+        for bad in [
+            "mailto:a@b.c",
+            "file:///etc/x.md",
+            "javascript:x",
+            "/abs.md",
+            "img.png",
+            "#h",
+        ] {
+            assert!(
+                matches!(link_target(bad, Some(doc)), LinkTarget::Unsupported(_)),
+                "{bad}"
+            );
+        }
+        // An unsaved Document has no folder to resolve against.
+        assert!(matches!(
+            link_target("b.md", None),
+            LinkTarget::Unsupported(_)
+        ));
+        // Bad escapes are kept as written.
+        assert_eq!(
+            link_target("%zz%e9.md", Some(doc)),
+            LinkTarget::File("/notes/%zz%e9.md".into())
+        );
+    }
 }
