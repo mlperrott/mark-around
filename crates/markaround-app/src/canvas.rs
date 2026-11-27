@@ -6,6 +6,7 @@ use crate::live::heading_scale;
 use crate::preview::LineView;
 use crate::{Editor, FONT_FAMILY, FONT_SIZE, LINE_H, PAD};
 use gpui_kit::*;
+use markaround_syntax::decorate::Alert;
 
 /// The proportional font for Live Preview prose. On Linux GPUI maps the
 /// system UI font to IBM Plex Sans, which is rarely installed, and the
@@ -39,12 +40,37 @@ const LINK: u32 = 0x0969da;
 const QUOTE: u32 = 0x59636e;
 const CODE_BG: u32 = 0xeff1f3;
 const CODE_BLOCK_BG: u32 = 0xf6f8fa;
+const QUOTE_BAR: u32 = 0xd1d9e0;
+const RULE: u32 = 0xd1d9e0;
+const CHECKBOX_BORDER: u32 = 0x8c959f;
+/// Room for one block quote's bar, by which quoted text is indented.
+const QUOTE_STEP: f32 = 16.0;
+const QUOTE_BAR_W: f32 = 3.0;
+const CHECKBOX: f32 = 13.0;
+
+/// An alert's colour (GitHub's palette).
+fn alert_color(kind: Alert) -> u32 {
+    match kind {
+        Alert::Note => 0x0969da,
+        Alert::Tip => 0x1a7f37,
+        Alert::Important => 0x8250df,
+        Alert::Warning => 0x9a6700,
+        Alert::Caution => 0xcf222e,
+    }
+}
+
+/// How far a line's text is indented to make room for its quote bars.
+pub(crate) fn indent(view: &LineView) -> Pixels {
+    px(QUOTE_STEP * view.quotes.len() as f32)
+}
 
 /// One painted line, kept for hit-testing.
 struct PaintedLine {
     line: usize,
     shaped: ShapedLine,
     view: LineView,
+    /// Where the text starts, past any quote bars.
+    indent: Pixels,
 }
 
 /// What the last paint produced, kept for mouse hit-testing. It is dropped
@@ -93,7 +119,9 @@ pub(crate) fn shape(view: &LineView, window: &Window) -> ShapedLine {
             if st.italic {
                 f = f.italic();
             }
-            let color = if st.dim {
+            let color = if let Some(kind) = st.alert {
+                alert_color(kind)
+            } else if st.dim {
                 DIM
             } else if st.link {
                 LINK
@@ -127,6 +155,8 @@ pub(crate) fn shape(view: &LineView, window: &Window) -> ShapedLine {
 pub(crate) struct Prepaint {
     lines: Vec<(Point<Pixels>, Pixels, ShapedLine)>,
     quads: Vec<PaintQuad>,
+    /// Check marks in ticked task checkboxes, drawn over the text.
+    checks: Vec<Path>,
     caret: Option<PaintQuad>,
     layout: CanvasLayout,
     hitbox: Hitbox,
@@ -209,6 +239,7 @@ impl Element for EditorCanvas {
 
             let mut lines = vec![];
             let mut quads = vec![];
+            let mut checks = vec![];
             let mut painted = vec![];
             let mut caret = None;
             for line in first..last {
@@ -218,19 +249,25 @@ impl Element for EditorCanvas {
                 };
                 let view = e.line_view(line);
                 let sl = shape(&view, window);
-                let origin = point(bounds.left() + pad, bounds.top() + pad + px(top) - scroll_y);
+                let indent = indent(&view);
+                let origin = point(
+                    bounds.left() + pad + indent,
+                    bounds.top() + pad + px(top) - scroll_y,
+                );
                 let start = e.buffer.line_start(line);
                 let end = e.buffer.line_end(line);
                 let x_of = |o: usize| sl.x_for_index(view.disp_of(o.clamp(start, end) - start));
-                if view.code_block {
+                let right = bounds.right() - pad;
+                if view.code_block && right > origin.x - px(6.0) {
                     quads.push(fill(
                         Bounds::from_corners(
-                            point(bounds.left() + pad - px(6.0), origin.y),
-                            point(bounds.right() - pad, origin.y + h),
+                            point(origin.x - px(6.0), origin.y),
+                            point(right, origin.y + h),
                         ),
                         rgb(CODE_BLOCK_BG),
                     ));
                 }
+                block_quads(&view, &sl, bounds, origin, h, &mut quads, &mut checks);
                 // Selection: the part of this line inside the selection, plus
                 // a stub when the line break itself is selected.
                 if sel.start < sel.end && sel.start <= end && sel.end > start {
@@ -270,11 +307,13 @@ impl Element for EditorCanvas {
                     line,
                     shaped: sl,
                     view,
+                    indent,
                 });
             }
             Prepaint {
                 lines,
                 quads,
+                checks,
                 caret,
                 layout: CanvasLayout {
                     bounds,
@@ -331,6 +370,9 @@ impl Element for EditorCanvas {
             for (origin, h, line) in &prepaint.lines {
                 let _ = line.paint(*origin, *h, TextAlign::Left, None, window, cx);
             }
+            for p in prepaint.checks.drain(..) {
+                window.paint_path(p, rgb(0xffffff));
+            }
             if let Some(c) = prepaint.caret.take() {
                 window.paint_quad(c);
             }
@@ -344,6 +386,22 @@ impl Element for EditorCanvas {
             {
                 editor.update(cx, |e, cx| {
                     window.focus(&e.focus, cx);
+                    let plain = ev.click_count == 1 && !ev.modifiers.shift;
+                    if plain && !ev.modifiers.secondary(cx) {
+                        if let Some(r) = e.task_at_point(ev.position) {
+                            e.toggle_task(r);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    if plain && ev.modifiers.secondary(cx) {
+                        let dest = e.char_at_point(ev.position).and_then(|o| e.link_at(o));
+                        if let Some(dest) = dest {
+                            e.follow_link(&dest, window, cx);
+                            cx.notify();
+                            return;
+                        }
+                    }
                     e.dragging = true;
                     e.click(ev.position, ev.click_count, ev.modifiers.shift);
                     cx.notify();
@@ -391,7 +449,121 @@ impl Element for EditorCanvas {
     }
 }
 
+/// Quote bars, a rule, and task checkboxes for one line whose text is drawn
+/// at `origin`.
+fn block_quads(
+    view: &LineView,
+    sl: &ShapedLine,
+    bounds: Bounds<Pixels>,
+    origin: Point<Pixels>,
+    h: Pixels,
+    quads: &mut Vec<PaintQuad>,
+    checks: &mut Vec<Path>,
+) {
+    let left = bounds.left() + px(PAD);
+    for (i, kind) in view.quotes.iter().enumerate() {
+        let x = left + px(QUOTE_STEP * i as f32);
+        quads.push(fill(
+            Bounds::new(point(x, origin.y), size(px(QUOTE_BAR_W), h)),
+            rgb(kind.map_or(QUOTE_BAR, alert_color)),
+        ));
+    }
+    if view.rule && bounds.right() - px(PAD) > origin.x {
+        let y = origin.y + h / 2. - px(1.);
+        quads.push(fill(
+            Bounds::from_corners(
+                point(origin.x, y),
+                point(bounds.right() - px(PAD), y + px(2.)),
+            ),
+            rgb(RULE),
+        ));
+    }
+    for t in &view.tasks {
+        let (x0, x1) = (sl.x_for_index(t.disp.start), sl.x_for_index(t.disp.end));
+        let side = px(CHECKBOX);
+        let at = point(origin.x + (x0 + x1 - side) / 2., origin.y + (h - side) / 2.);
+        let b = Bounds::new(at, size(side, side));
+        quads.push(if t.checked {
+            quad(b, px(3.), rgb(LINK), px(0.), rgb(LINK), BorderStyle::Solid)
+        } else {
+            quad(
+                b,
+                px(3.),
+                rgb(0xffffff),
+                px(1.),
+                rgb(CHECKBOX_BORDER),
+                BorderStyle::Solid,
+            )
+        });
+        if t.checked {
+            let mut p = PathBuilder::stroke(px(1.8));
+            let s = f32::from(side);
+            let pt = |fx: f32, fy: f32| point(at.x + px(s * fx), at.y + px(s * fy));
+            p.move_to(pt(0.25, 0.52));
+            p.line_to(pt(0.43, 0.70));
+            p.line_to(pt(0.76, 0.32));
+            if let Ok(path) = p.build() {
+                checks.push(path);
+            }
+        }
+    }
+}
+
 impl Editor {
+    /// The painted line at window position `p`, if one is painted there.
+    fn painted_line_at(&mut self, p: Point<Pixels>) -> Option<&PaintedLine> {
+        let (top, scroll_y) = {
+            let l = self.layout.as_ref()?;
+            (l.bounds.top(), l.scroll_y)
+        };
+        let y = f32::from(p.y - top - px(PAD) + scroll_y);
+        let n_lines = self.buffer.len_lines();
+        let g = self.geometry();
+        if y < 0.0 || y >= g.y_of(n_lines) {
+            return None;
+        }
+        let line = g.line_at(y, n_lines);
+        self.layout
+            .as_ref()?
+            .lines
+            .iter()
+            .find(|pl| pl.line == line)
+    }
+
+    /// The `[ ]` of the task checkbox drawn at window position `p`.
+    fn task_at_point(&mut self, p: Point<Pixels>) -> Option<std::ops::Range<usize>> {
+        let left = self.layout.as_ref()?.bounds.left();
+        let pl = self.painted_line_at(p)?;
+        let x = p.x - left - px(PAD) - pl.indent;
+        let t = pl.view.tasks.iter().find(|t| {
+            let (x0, x1) = (
+                pl.shaped.x_for_index(t.disp.start),
+                pl.shaped.x_for_index(t.disp.end),
+            );
+            x >= x0 - px(2.) && x <= x1 + px(2.)
+        })?;
+        let (line, buf) = (pl.line, t.buf.clone());
+        let start = self.buffer.line_start(line);
+        Some(start + buf.start..start + buf.end)
+    }
+
+    /// The offset of the character drawn at window position `p`, or None
+    /// off the line's text (padding, quote bars, past its end). Unlike
+    /// `offset_at_point`, which places a caret between characters, this
+    /// finds the character itself, for following a link.
+    fn char_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
+        let left = self.layout.as_ref()?.bounds.left();
+        let pl = self.painted_line_at(p)?;
+        let x = p.x - left - px(PAD) - pl.indent;
+        if x < px(0.) {
+            return None;
+        }
+        let disp = pl.shaped.index_for_x(x)?;
+        let buf = pl.view.buf_at(disp)?;
+        let line = pl.line;
+        Some(self.buffer.line_start(line) + buf)
+    }
+
     /// Map a window position to a byte offset using the last painted layout.
     /// Always returns a valid char boundary within the current buffer.
     pub(crate) fn offset_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
@@ -419,7 +591,7 @@ impl Editor {
                 self.buffer.line_end(line)
             });
         };
-        let x = (p.x - left - px(PAD)).max(px(0.));
+        let x = (p.x - left - px(PAD) - pl.indent).max(px(0.));
         let mut disp = pl.shaped.closest_index_for_x(x).min(pl.view.display.len());
         while !pl.view.display.is_char_boundary(disp) {
             disp -= 1;

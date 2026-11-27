@@ -3,7 +3,7 @@
 //! syntax away from the caret is hidden or dimmed; in Source Mode a line is
 //! drawn as it is. Pure logic, so it is tested without a window.
 
-use markaround_syntax::decorate::{Decorations, Mark, Reveal, Span, Style};
+use markaround_syntax::decorate::{Alert, Decorations, Glyph, Mark, Reveal, Span, Style};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -19,15 +19,54 @@ pub(crate) struct RunStyle {
     /// Markdown syntax that is shown but de-emphasised.
     pub dim: bool,
     pub quote: bool,
+    /// A bullet glyph standing in for a list marker.
+    pub bullet: bool,
+    /// An alert's label, in the alert's colour.
+    pub alert: Option<Alert>,
+}
+
+/// What a task checkbox's `[ ]` is drawn as: a box over a placeholder.
+pub(crate) const CHECKBOX_TEXT: &str = "\u{2003}";
+pub(crate) const BULLET_TEXT: &str = "\u{2022}";
+
+/// A task checkbox drawn on the line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Task {
+    /// Where the box is drawn, in display offsets.
+    pub disp: Range<usize>,
+    /// The `[ ]` or `[x]`, in line offsets.
+    pub buf: Range<usize>,
+    pub checked: bool,
 }
 
 /// A visible piece of the line: `len` bytes at line offset `buf` are drawn
-/// at display offset `disp`.
+/// at display offset `disp`, as themselves, or as a glyph `disp_len` bytes
+/// long. A glyph is one char, so no display offset falls inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seg {
     buf: usize,
     disp: usize,
     len: usize,
+    disp_len: usize,
+    /// Drawn as a glyph, which maps as one unit. (A glyph's length may
+    /// equal its text's: `[ ]` and the checkbox placeholder are both three
+    /// bytes.)
+    glyph: bool,
+}
+
+impl Seg {
+    fn glyph(&self) -> bool {
+        self.glyph
+    }
+}
+
+/// How a mark is drawn on this line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Show {
+    /// As text, dimmed.
+    Dim,
+    Hidden,
+    Glyph(Glyph),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +82,11 @@ pub(crate) struct LineView {
     pub code_block: bool,
     /// Drawn in the proportional prose font (Live Preview), not monospace.
     pub prose: bool,
+    /// The block quotes holding the line, outermost first (a bar each).
+    pub quotes: Vec<Option<Alert>>,
+    /// The line is a thematic break, drawn as a rule.
+    pub rule: bool,
+    pub tasks: Vec<Task>,
 }
 
 /// The caret and selection, for deciding which syntax to reveal.
@@ -66,11 +110,16 @@ impl LineView {
                 buf: 0,
                 disp: 0,
                 len: text.len(),
+                disp_len: text.len(),
+                glyph: false,
             }],
             buf_len: text.len(),
             heading: None,
             code_block: false,
             prose: false,
+            quotes: vec![],
+            rule: false,
+            tasks: vec![],
         }
     }
 
@@ -89,7 +138,7 @@ impl LineView {
         let overlaps = |r: &Range<usize>| r.start < end && r.end > start;
         let covers = |r: &Range<usize>| overlaps(r) || (r.start <= start && r.end >= end);
         let mut spans: Vec<&Span> = vec![];
-        let mut marks: Vec<(Range<usize>, bool)> = vec![];
+        let mut marks: Vec<(Range<usize>, Show)> = vec![];
         for d in decos {
             // Inline spans are short: binary-search the ones that can
             // reach this line. Block spans are few and may be long.
@@ -118,19 +167,35 @@ impl LineView {
                     .get(lo..hi.max(lo))
                     .unwrap_or_default()
                     .iter()
-                    .map(|m| (m.range.clone(), m.hide && !revealed(m))),
+                    .map(|m| {
+                        let show = match (revealed(m), m.glyph) {
+                            (true, _) => Show::Dim,
+                            (false, Some(g)) => Show::Glyph(g),
+                            (false, None) if m.hide => Show::Hidden,
+                            (false, None) => Show::Dim,
+                        };
+                        (m.range.clone(), show)
+                    }),
             );
         }
 
         let mut heading = None;
         let mut code_block = false;
+        let mut rule = false;
+        let mut quotes: Vec<(usize, Option<Alert>)> = vec![];
         for s in &spans {
             match s.style {
                 Style::Heading(n) => heading = Some(n),
                 Style::CodeBlock => code_block = true,
+                // Only away from the caret: there the `---` is hidden.
+                // Selected, its `---` is revealed: no rule over the text.
+                Style::Rule => rule = !on_line && !selected(&s.range),
+                Style::Quote(kind) => quotes.push((s.range.start, kind)),
                 _ => {}
             }
         }
+        // Outer quotes start first (nested ones start later).
+        quotes.sort_by_key(|q| q.0);
 
         // Cut the line wherever a span or mark starts or ends.
         let mut cuts = vec![0, text.len()];
@@ -155,6 +220,9 @@ impl LineView {
             heading,
             code_block,
             prose: true,
+            quotes: quotes.into_iter().map(|q| q.1).collect(),
+            rule,
+            tasks: vec![],
         };
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
@@ -163,7 +231,39 @@ impl LineView {
             }
             let (da, db) = (start + a, start + b);
             let inside = |r: &Range<usize>| r.start <= da && db <= r.end;
-            if marks.iter().any(|(r, hidden)| *hidden && inside(r)) {
+            let show = marks
+                .iter()
+                .filter(|(r, _)| inside(r))
+                .find(|m| m.1 != Show::Dim);
+            if show.is_some_and(|m| m.1 == Show::Hidden) {
+                continue;
+            }
+            if let Some(&(ref r, Show::Glyph(g))) = show {
+                // A glyph stands for its whole mark, drawn from the mark's
+                // first piece; any later piece (should a span cut the
+                // mark) is part of it.
+                if da != r.start {
+                    continue;
+                }
+                let b = r.end.min(end) - start;
+                let (glyph, st) = match g {
+                    Glyph::Bullet => (
+                        BULLET_TEXT,
+                        RunStyle {
+                            bullet: true,
+                            ..RunStyle::default()
+                        },
+                    ),
+                    Glyph::Checkbox { checked } => {
+                        v.tasks.push(Task {
+                            disp: v.display.len()..v.display.len() + CHECKBOX_TEXT.len(),
+                            buf: a..b,
+                            checked,
+                        });
+                        (CHECKBOX_TEXT, RunStyle::default())
+                    }
+                };
+                v.push(a, b, glyph, st, true);
                 continue;
             }
             let mut st = RunStyle {
@@ -178,23 +278,48 @@ impl LineView {
                     Style::Link => st.link = true,
                     Style::Code => st.code = true,
                     Style::Math | Style::CodeBlock => st.mono = true,
-                    Style::Quote => st.quote = true,
+                    Style::Quote(_) => st.quote = true,
                     Style::Heading(_) => st.bold = true,
+                    Style::AlertLabel(kind) => {
+                        st.bold = true;
+                        st.alert = Some(kind);
+                    }
+                    Style::Rule => {}
                 }
             }
-            let piece = text.get(a..b).unwrap_or("");
-            v.segs.push(Seg {
-                buf: a,
-                disp: v.display.len(),
-                len: b - a,
-            });
-            v.display.push_str(piece);
-            match v.runs.last_mut() {
-                Some((len, last)) if *last == st => *len += b - a,
-                _ => v.runs.push((b - a, st)),
-            }
+            v.push(a, b, text.get(a..b).unwrap_or(""), st, false);
         }
         v
+    }
+
+    /// Draw line bytes `a..b` as `shown`, a glyph or the bytes themselves.
+    fn push(&mut self, a: usize, b: usize, shown: &str, st: RunStyle, glyph: bool) {
+        self.segs.push(Seg {
+            buf: a,
+            disp: self.display.len(),
+            len: b - a,
+            disp_len: shown.len(),
+            glyph,
+        });
+        self.display.push_str(shown);
+        match self.runs.last_mut() {
+            Some((len, last)) if *last == st => *len += shown.len(),
+            _ => self.runs.push((shown.len(), st)),
+        }
+    }
+
+    /// Line offset of the character drawn at display offset `disp` (a
+    /// glyph: the start of its text). None past the end.
+    pub(crate) fn buf_at(&self, disp: usize) -> Option<usize> {
+        let s = self
+            .segs
+            .iter()
+            .find(|s| s.disp <= disp && disp < s.disp + s.disp_len)?;
+        Some(if s.glyph {
+            s.buf
+        } else {
+            s.buf + (disp - s.disp)
+        })
     }
 
     /// Display offset of line offset `buf`. Hidden text collapses to the
@@ -202,6 +327,14 @@ impl LineView {
     pub(crate) fn disp_of(&self, buf: usize) -> usize {
         for s in &self.segs {
             if buf <= s.buf + s.len {
+                if s.glyph() {
+                    // Inside a glyph's text: before the glyph.
+                    return if buf == s.buf + s.len {
+                        s.disp + s.disp_len
+                    } else {
+                        s.disp
+                    };
+                }
                 return s.disp + buf.saturating_sub(s.buf);
             }
         }
@@ -215,7 +348,14 @@ impl LineView {
             return self.buf_len;
         }
         for s in &self.segs {
-            if disp <= s.disp + s.len {
+            if disp <= s.disp + s.disp_len {
+                if s.glyph() {
+                    return if disp == s.disp + s.disp_len {
+                        s.buf + s.len
+                    } else {
+                        s.buf
+                    };
+                }
                 return s.buf + disp.saturating_sub(s.disp);
             }
         }
@@ -331,8 +471,153 @@ mod tests {
         assert_eq!(v.heading, Some(1));
         assert_eq!(view("# Title", 3).display, "# Title");
         let q = first_line("> quoted\n\npara\n");
+        assert_eq!(q.display, "quoted");
+        assert_eq!(q.quotes, [None]);
+        let q = view("> quoted", 3);
         assert_eq!(q.display, "> quoted");
         assert!(q.runs[0].1.dim);
+        assert_eq!(q.quotes, [None], "the bar stays on the caret's line");
+    }
+
+    /// Line `n` (0-based) of `doc`, with the caret at `caret`.
+    fn line_of(doc: &str, n: usize, caret: usize) -> LineView {
+        let d = decorate(doc, 0);
+        let start: usize = doc.split_inclusive('\n').take(n).map(str::len).sum();
+        let line = doc
+            .get(start..)
+            .and_then(|r| r.lines().next())
+            .unwrap_or("");
+        LineView::live(
+            line,
+            start,
+            &[&d],
+            &Cursor {
+                caret,
+                sel: caret..caret,
+            },
+        )
+    }
+
+    #[test]
+    fn bullets_render_as_glyphs_away_from_the_caret() {
+        let doc = "- one\n  * two\n\nend\n";
+        let end = doc.len();
+        assert_eq!(line_of(doc, 0, end).display, "\u{2022} one");
+        assert_eq!(line_of(doc, 1, end).display, "  \u{2022} two");
+        assert!(line_of(doc, 0, end).runs[0].1.bullet);
+        // On the caret's line the marker is raw (dimmed).
+        let v = line_of(doc, 0, 2);
+        assert_eq!(v.display, "- one");
+        assert!(v.runs[0].1.dim);
+        // Numbers are kept.
+        assert_eq!(line_of("1. one\n\nx\n", 0, 9).display, "1. one");
+    }
+
+    #[test]
+    fn glyphs_map_as_one_unit() {
+        let doc = "- one\n\nend\n";
+        let v = line_of(doc, 0, doc.len());
+        let b = BULLET_TEXT.len();
+        assert_eq!(v.disp_of(0), 0);
+        assert_eq!(v.disp_of(1), b);
+        assert_eq!(v.disp_of(2), b + 1);
+        assert_eq!(v.buf_of(0), 0);
+        assert_eq!(v.buf_of(b), 1);
+        assert_eq!(v.buf_of(b + 1), 2);
+    }
+
+    #[test]
+    fn task_checkboxes_replace_the_marker() {
+        let doc = "- [ ] todo\n- [x] done\n\nend\n";
+        let end = doc.len();
+        let v = line_of(doc, 0, end);
+        assert_eq!(v.display, format!("{CHECKBOX_TEXT} todo"));
+        assert_eq!(
+            v.tasks,
+            [Task {
+                disp: 0..CHECKBOX_TEXT.len(),
+                buf: 2..5,
+                checked: false
+            }]
+        );
+        let v = line_of(doc, 1, end);
+        assert!(v.tasks[0].checked);
+        // The caret's line shows the raw syntax and no checkbox.
+        let v = line_of(doc, 0, 7);
+        assert_eq!(v.display, "- [ ] todo");
+        assert!(v.tasks.is_empty());
+        // Text after the checkbox maps across it.
+        let v = line_of(doc, 0, end);
+        assert_eq!(v.disp_of(6), CHECKBOX_TEXT.len() + 1);
+        assert_eq!(v.buf_of(CHECKBOX_TEXT.len() + 1), 6);
+        // The placeholder is as long as `[ ]` but still maps as one unit:
+        // no offset inside the box is reachable.
+        assert_eq!(v.disp_of(3), 0);
+        assert_eq!(v.disp_of(5), CHECKBOX_TEXT.len());
+        assert_eq!(v.buf_of(1), 2);
+    }
+
+    #[test]
+    fn nested_quotes_and_alerts_draw_bars() {
+        let doc = "> a\n> > b\n\n> [!CAUTION]\n> c\n\nend\n";
+        let end = doc.len();
+        let v = line_of(doc, 1, end);
+        assert_eq!(v.display, "b");
+        assert_eq!(v.quotes, [None, None]);
+        let v = line_of(doc, 3, end);
+        assert_eq!(v.display, "CAUTION");
+        assert_eq!(v.quotes, [Some(Alert::Caution)]);
+        assert!(v
+            .runs
+            .iter()
+            .all(|(_, s)| s.bold && s.alert == Some(Alert::Caution)));
+        assert_eq!(line_of(doc, 4, end).quotes, [Some(Alert::Caution)]);
+        // The line after a quote has no bar.
+        assert!(line_of(doc, 2, end).quotes.is_empty());
+    }
+
+    #[test]
+    fn buf_at_finds_the_character_not_the_gap() {
+        // Neon: adjacent links meet at hidden syntax; each visible char
+        // maps into its own link.
+        let doc = "[a](u)[b](v)\n\nx\n";
+        let v = line_of(doc, 0, doc.len());
+        assert_eq!(v.display, "ab");
+        assert_eq!(v.buf_at(0), Some(1));
+        assert_eq!(v.buf_at(1), Some(7));
+        assert_eq!(v.buf_at(2), None, "past the end is no character");
+        // A glyph maps to the start of its text.
+        let doc = "- [ ] t\n\nx\n";
+        let v = line_of(doc, 0, doc.len());
+        assert_eq!(v.buf_at(1), Some(2));
+    }
+
+    #[test]
+    fn a_selected_rule_shows_its_text_not_the_rule() {
+        let doc = "a\n\n---\n\nb\n";
+        let d = decorate(doc, 0);
+        let v = LineView::live(
+            "---",
+            3,
+            &[&d],
+            &Cursor {
+                caret: doc.len(),
+                sel: 0..doc.len(),
+            },
+        );
+        assert!(!v.rule);
+        assert_eq!(v.display, "---");
+    }
+
+    #[test]
+    fn rules_hide_their_text_away_from_the_caret() {
+        let doc = "a\n\n---\n\nb\n";
+        let v = line_of(doc, 2, 0);
+        assert!(v.rule);
+        assert_eq!(v.display, "");
+        let v = line_of(doc, 2, 3);
+        assert!(!v.rule);
+        assert_eq!(v.display, "---");
     }
 
     #[test]
@@ -373,8 +658,35 @@ mod tests {
 
     fn piece() -> impl Strategy<Value = &'static str> {
         prop::sample::select(vec![
-            "# ", "text", " ", "é", "😀", "\n", "\r\n", "\n\n", "- ", "> ", "**", "*", "_", "~~",
-            "`", "```\n", "[", "](u)", "<", ">", "$", "===\n", "    ",
+            "# ",
+            "text",
+            " ",
+            "é",
+            "😀",
+            "\n",
+            "\r\n",
+            "\n\n",
+            "- ",
+            "> ",
+            "**",
+            "*",
+            "_",
+            "~~",
+            "`",
+            "```\n",
+            "[",
+            "](u)",
+            "<",
+            ">",
+            "$",
+            "===\n",
+            "    ",
+            "[ ] ",
+            "[x] ",
+            "* ",
+            "1. ",
+            "> [!NOTE]\n",
+            "---\n",
         ])
     }
 
@@ -399,8 +711,9 @@ mod tests {
                 let text = line.trim_end_matches(['\r', '\n']);
                 let v = LineView::live(text, start, &[&d], &cur);
                 prop_assert_eq!(v.runs.iter().map(|r| r.0).sum::<usize>(), v.display.len());
-                // Visible text is the line's text with whole pieces removed.
-                prop_assert!(v.display.len() <= text.len());
+                // Visible text is the line's text with whole pieces removed
+                // or replaced by a one-char glyph.
+                prop_assert!(v.display.len() <= text.len() + 2 * v.display.matches(BULLET_TEXT).count());
                 for di in (0..=v.display.len()).filter(|&i| v.display.is_char_boundary(i)) {
                     let b = v.buf_of(di);
                     prop_assert!(text.is_char_boundary(b), "{:?} {}", text, b);
