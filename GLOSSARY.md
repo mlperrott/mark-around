@@ -1,0 +1,71 @@
+# MarkAround
+
+A fast native editor for opening and editing Markdown files, alone or a few at a time within a folder. The file on disk is plain Markdown and is the only record of the content.
+
+## Documents
+
+**Document**:
+A single Markdown file opened for editing. Its text is exactly the file's bytes; MarkAround adds nothing to the file.
+_Avoid_: Note, page, file (when meaning the open thing being edited)
+
+**Dialect**:
+The Markdown syntax MarkAround understands and renders, defined as "what GitHub renders": CommonMark, GitHub Flavored Markdown, alerts (`> [!NOTE]`), footnotes, and math. Anything outside the Dialect is kept as literal text, never rewritten.
+_Avoid_: Flavor, syntax mode
+
+**Dirty**:
+A Document with edits that have not been saved to its file. Content only reaches disk when the user saves.
+_Avoid_: Modified, unsaved (as a state name)
+
+**Folder**:
+A directory the user has opened in a window, so its Markdown files can be browsed and switched between. A Folder holds no settings or metadata of its own.
+_Avoid_: Vault, workspace, project
+
+**Loose Document**:
+A Document opened on its own, outside any open Folder, in its own window.
+_Avoid_: Standalone file, single-file mode
+
+**Untouched Text**:
+Every part of a Document the user has not edited since it was opened. Saving must reproduce Untouched Text byte for byte.
+_Avoid_: Unchanged region, original text
+
+## View Modes
+
+**View Mode**:
+How a Document is presented for editing. A Document is always in exactly one View Mode: Live Preview, Source Mode, or Reading Mode.
+
+**Live Preview**:
+The default View Mode. It shows the Document rendered, and reveals raw Markdown syntax only where the cursor or selection is.
+_Avoid_: WYSIWYG, rich mode, hybrid mode
+
+**Source Mode**:
+A View Mode showing the Document's raw Markdown text with syntax highlighting.
+_Avoid_: Raw mode, code view
+
+**Reading Mode**:
+A View Mode showing the Document fully rendered with editing locked.
+_Avoid_: Preview, view-only mode
+
+## Tables
+
+**Cell Edit**:
+A change to the text inside one table cell. A Cell Edit rewrites only that cell's row.
+
+**Structural Table Edit**:
+A change to a table's shape or column alignment: adding, deleting or moving a row or column, or changing alignment. A Structural Table Edit rewrites the whole table in padded form.
+_Avoid_: Table reformat
+
+**Overflow Cell**:
+A cell in a table row beyond the header's column count. GFM hides it from rendering, but it remains part of the Document's text and is never dropped without the user confirming.
+_Avoid_: Extra cell, hidden cell
+
+## Ribbon
+
+**Ribbon**:
+The tabbed command bar docked at the top of the window. Every Ribbon command is also reachable from the keyboard.
+_Avoid_: Toolbar, menu bar
+
+**Ribbon Display Mode**:
+How much of the Ribbon is shown: Compact (one row, the default), Classic (full labelled groups), or Collapsed (tab strip only, opening as an overlay). Chosen per user.
+
+**Contextual Tab**:
+A Ribbon tab that appears only while the cursor is in a particular kind of content. Table Tools is the first one.
