@@ -205,6 +205,18 @@ impl Buffer {
         self.undo.last().map_or(0, |g| g.id)
     }
 
+    /// Revert and drop the edits made since the last `commit_group`, as if
+    /// they never happened (a cancelled IME composition). Returns the offset
+    /// where the first of them started, or `None` if there were none. The
+    /// redo history those edits cleared is not restored.
+    pub fn cancel_open_group(&mut self) -> Option<usize> {
+        let edits = std::mem::take(&mut self.open_group);
+        for e in edits.iter().rev() {
+            self.raw_replace(e.start..e.start + e.inserted.len(), &e.removed);
+        }
+        edits.first().map(|e| e.start)
+    }
+
     /// Record that the current content is what is on disk.
     pub fn mark_saved(&mut self) {
         self.commit_group();
@@ -317,6 +329,106 @@ impl Buffer {
     pub fn column_of(&self, offset: usize) -> usize {
         let line = self.line_of(offset);
         self.rope.byte_to_char(offset) - self.rope.byte_to_char(self.line_start(line))
+    }
+
+    /// UTF-16 code-unit offset of a byte offset (platform text-input APIs
+    /// count in UTF-16). Clamped to the document.
+    pub fn byte_to_utf16(&self, offset: usize) -> usize {
+        let c = self.rope.byte_to_char(offset.min(self.rope.len_bytes()));
+        self.rope.char_to_utf16_cu(c)
+    }
+
+    /// Byte offset of a UTF-16 offset, clamped to the document. An offset
+    /// inside a surrogate pair rounds down to the start of its char.
+    pub fn utf16_to_byte(&self, utf16: usize) -> usize {
+        let u = utf16.min(self.rope.len_utf16_cu());
+        self.rope.char_to_byte(self.rope.utf16_cu_to_char(u))
+    }
+
+    /// Byte offset of a UTF-16 offset that must name a caret position:
+    /// `None` if it is past the end, inside a surrogate pair, or between
+    /// the `\r` and `\n` of a CRLF.
+    pub fn utf16_to_byte_exact(&self, utf16: usize) -> Option<usize> {
+        if utf16 > self.rope.len_utf16_cu() {
+            return None;
+        }
+        let c = self.rope.utf16_cu_to_char(utf16);
+        if self.rope.char_to_utf16_cu(c) != utf16 {
+            return None;
+        }
+        let b = self.rope.char_to_byte(c);
+        self.is_caret_boundary(b).then_some(b)
+    }
+
+    /// True if a caret may sit at byte `offset`: in bounds, on a char
+    /// boundary, and not between the `\r` and `\n` of a CRLF.
+    pub fn is_caret_boundary(&self, offset: usize) -> bool {
+        if self.check_range(&(offset..offset)).is_err() {
+            return false;
+        }
+        let c = self.rope.byte_to_char(offset);
+        !(c > 0
+            && c < self.rope.len_chars()
+            && self.rope.char(c - 1) == '\r'
+            && self.rope.char(c) == '\n')
+    }
+
+    /// The word around `offset`, for double-click selection: a run of word
+    /// characters (alphanumeric or `_`), a run of other non-space characters,
+    /// or a run of whitespace. Never crosses a line break. An offset at the
+    /// end of a line selects the run before it.
+    pub fn word_at(&self, offset: usize) -> Range<usize> {
+        let line = self.line_of(offset.min(self.rope.len_bytes()));
+        let start = self.line_start(line);
+        let text = self.line_text(line);
+        let mut at = offset.saturating_sub(start).min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        let class = |c: char| {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        // The char the offset sits on, or the one before it at line end.
+        let pivot = text
+            .get(at..)
+            .and_then(|t| t.chars().next())
+            .or_else(|| text.get(..at).and_then(|t| t.chars().next_back()));
+        let Some(pivot) = pivot else {
+            return start + at..start + at;
+        };
+        let k = class(pivot);
+        let before = text.get(..at).unwrap_or("");
+        let after = text.get(at..).unwrap_or("");
+        let left: usize = before
+            .chars()
+            .rev()
+            .take_while(|&c| class(c) == k)
+            .map(char::len_utf8)
+            .sum();
+        let right: usize = after
+            .chars()
+            .take_while(|&c| class(c) == k)
+            .map(char::len_utf8)
+            .sum();
+        start + at - left..start + at + right
+    }
+
+    /// The whole of `offset`'s line including its terminator, for
+    /// triple-click selection.
+    pub fn line_range(&self, offset: usize) -> Range<usize> {
+        let line = self.line_of(offset.min(self.rope.len_bytes()));
+        let end = if line + 1 < self.len_lines() {
+            self.line_start(line + 1)
+        } else {
+            self.rope.len_bytes()
+        };
+        self.line_start(line)..end
     }
 
     /// Insert a newline using the file's predominant line ending.
@@ -432,6 +544,67 @@ mod tests {
         b.replace(2..2, "c").unwrap();
         b.undo();
         assert_eq!(b.text(), "");
+    }
+
+    #[test]
+    fn utf16_offsets_round_trip() {
+        let b = Buffer::open("a😀é\r\nb".as_bytes()).unwrap();
+        // a=1 byte/1 cu, 😀=4 bytes/2 cu, é=2 bytes/1 cu
+        assert_eq!(b.byte_to_utf16(1), 1);
+        assert_eq!(b.byte_to_utf16(5), 3);
+        assert_eq!(b.byte_to_utf16(7), 4);
+        assert_eq!(b.utf16_to_byte(3), 5);
+        assert_eq!(b.utf16_to_byte(2), 1); // inside the pair rounds down
+        assert_eq!(b.utf16_to_byte(99), b.len_bytes());
+        assert_eq!(b.byte_to_utf16(99), b.byte_to_utf16(b.len_bytes()));
+    }
+
+    #[test]
+    fn exact_utf16_rejects_split_positions() {
+        let b = Buffer::open("a😀\r\nb".as_bytes()).unwrap();
+        assert_eq!(b.utf16_to_byte_exact(1), Some(1));
+        assert_eq!(b.utf16_to_byte_exact(2), None); // inside the pair
+        assert_eq!(b.utf16_to_byte_exact(3), Some(5));
+        assert_eq!(b.utf16_to_byte_exact(4), None); // inside CRLF
+        assert_eq!(b.utf16_to_byte_exact(6), Some(8));
+        assert_eq!(b.utf16_to_byte_exact(7), None); // past the end
+        assert!(!b.is_caret_boundary(2));
+        assert!(!b.is_caret_boundary(99));
+    }
+
+    #[test]
+    fn cancel_open_group_restores_clean_state() {
+        let mut b = Buffer::open(b"hello").unwrap();
+        b.replace(5..5, "k").unwrap();
+        b.replace(5..6, "ka").unwrap();
+        assert!(b.is_dirty());
+        assert_eq!(b.cancel_open_group(), Some(5));
+        assert_eq!(b.text(), "hello");
+        assert!(!b.is_dirty());
+        assert_eq!(b.undo(), None);
+        assert_eq!(b.cancel_open_group(), None);
+    }
+
+    #[test]
+    fn word_and_line_ranges() {
+        let b = Buffer::open("foo_bar  +=x\r\nnext\n".as_bytes()).unwrap();
+        assert_eq!(b.word_at(0), 0..7);
+        assert_eq!(b.word_at(4), 0..7);
+        assert_eq!(b.word_at(7), 7..9); // whitespace run
+        assert_eq!(b.word_at(9), 9..11); // punctuation run
+        assert_eq!(b.word_at(12), 11..12); // line end: the word before
+        assert_eq!(b.word_at(14), 14..18);
+        assert_eq!(b.word_at(b.len_bytes()), b.len_bytes()..b.len_bytes());
+        let u = Buffer::open("héllo wörld".as_bytes()).unwrap();
+        assert_eq!(u.word_at(8), 7..13);
+        assert_eq!(u.word_at(2), 0..6); // inside 'é' snaps to the char
+        assert_eq!(Buffer::new().word_at(5), 0..0);
+        assert_eq!(b.word_at(99), b.len_bytes()..b.len_bytes());
+        let crlf = Buffer::open(b"\r\n").unwrap();
+        assert_eq!(crlf.word_at(1), 0..0);
+        assert_eq!(b.line_range(3), 0..14);
+        assert_eq!(b.line_range(15), 14..19);
+        assert_eq!(b.line_range(b.len_bytes()), 19..19);
     }
 
     #[test]

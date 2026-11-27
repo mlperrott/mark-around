@@ -16,6 +16,11 @@ pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
 mod canvas;
 
+// gpui-kit's Root binds Tab to focus navigation, and bindings run before
+// key-down listeners, so Tab must be an action bound in the Editor context.
+actions!(markaround, [InsertTab]);
+mod ime;
+
 struct Editor {
     path: Option<PathBuf>,
     buffer: Buffer,
@@ -34,7 +39,14 @@ struct Editor {
     scroll_y: Pixels,
     follow_caret: bool,
     dragging: bool,
+    /// For a double- or triple-click drag: the click count and the word or
+    /// line first selected, so the drag extends by whole units.
+    drag_unit: Option<(usize, std::ops::Range<usize>)>,
     layout: Option<canvas::CanvasLayout>,
+    /// IME composition text (byte range), drawn underlined until committed.
+    marked: Option<std::ops::Range<usize>>,
+    /// The last line shaped for IME bounds queries, which come in bursts.
+    ime_line: Option<(String, ShapedLine)>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -114,7 +126,10 @@ impl Editor {
             scroll_y: px(0.),
             follow_caret: false,
             dragging: false,
+            drag_unit: None,
             layout: None,
+            marked: None,
+            ime_line: None,
         }
     }
 
@@ -132,12 +147,23 @@ impl Editor {
         self.buffer.slice(self.sel()).unwrap_or_default()
     }
 
+    fn after_edit(&mut self) {
+        // The painted layout and any drag anchored to old offsets no longer
+        // match the text.
+        self.layout = None;
+        self.dragging = false;
+        self.drag_unit = None;
+        self.last_edit = Instant::now();
+        // Uncommitted IME preedit is not the user's text yet: don't journal
+        // it (and don't fsync on every composition keystroke).
+        if self.marked.is_none() {
+            self.sync_journal();
+        }
+    }
+
     /// Keep the recovery journal in step with the buffer: written while the
     /// buffer differs from disk, removed once it matches again.
-    fn after_edit(&mut self) {
-        // The painted layout no longer matches the text.
-        self.layout = None;
-        self.last_edit = Instant::now();
+    fn sync_journal(&mut self) {
         if let Some(j) = &self.journal {
             let _ = if self.buffer.is_dirty() {
                 j.write(self.base_hash, &self.buffer.save_bytes())
@@ -147,23 +173,45 @@ impl Editor {
         }
     }
 
+    /// End any IME composition, keeping its text as typed: it becomes its
+    /// own undo step and is journaled.
+    fn end_composition(&mut self) {
+        if self.marked.take().is_some() {
+            self.buffer.commit_group();
+            self.sync_journal();
+        }
+    }
+
     /// Replace the selection with `text`. `boundary` closes the undo group first.
     fn insert(&mut self, text: &str, boundary: bool) {
+        self.end_composition();
+        self.replace_range(self.sel(), text, boundary);
+    }
+
+    /// Replace `r` with `text` and put the caret after it. Returns false if
+    /// nothing changed (read-only, or a range the buffer rejects). Leaves
+    /// `marked` to the caller; while it is set, edits share one undo group.
+    fn replace_range(&mut self, r: std::ops::Range<usize>, text: &str, boundary: bool) -> bool {
         if self.read_only.is_some() {
-            return;
+            return false;
         }
-        if boundary || self.last_edit.elapsed() > GROUP_PAUSE {
+        if r.is_empty() && text.is_empty() {
+            // Nothing to change; don't record an empty edit (it would dirty
+            // the buffer).
+            return false;
+        }
+        if self.marked.is_none() && (boundary || self.last_edit.elapsed() > GROUP_PAUSE) {
             self.buffer.commit_group();
         }
-        let r = self.sel();
         if self.buffer.replace(r.clone(), text).is_err() {
-            return;
+            return false;
         }
         self.caret = r.start + text.len();
         self.anchor = self.caret;
         self.goal_col = None;
         self.follow_caret = true;
         self.after_edit();
+        true
     }
 
     fn delete(&mut self, forward: bool) {
@@ -185,7 +233,8 @@ impl Editor {
     }
 
     fn move_to(&mut self, to: usize, extend: bool, keep_goal: bool) {
-        // Moving the caret ends the current typing run.
+        // Moving the caret ends the current typing run and any composition.
+        self.end_composition();
         self.buffer.commit_group();
         self.follow_caret = true;
         self.caret = to;
@@ -211,6 +260,22 @@ impl Editor {
         self.move_to(to, extend, true);
     }
 
+    fn undo(&mut self) {
+        self.end_composition();
+        if let Some(c) = self.buffer.undo() {
+            self.move_to(c, false, false);
+            self.after_edit();
+        }
+    }
+
+    fn redo(&mut self) {
+        self.end_composition();
+        if let Some(c) = self.buffer.redo() {
+            self.move_to(c, false, false);
+            self.after_edit();
+        }
+    }
+
     fn save(&mut self) {
         if self.read_only.is_some() {
             return;
@@ -218,6 +283,7 @@ impl Editor {
         let Some(path) = self.path.clone() else {
             return;
         };
+        self.end_composition();
         self.buffer.commit_group();
         let bytes = self.buffer.save_bytes();
         // Write a sibling temp file, fsync, then rename over the original so a
@@ -250,31 +316,21 @@ impl Editor {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        // AltGr arrives as Ctrl+Alt on Windows; it is text, not a shortcut.
+        if ev.prefer_character_input {
+            return;
+        }
         let k = &ev.keystroke;
         let m = k.modifiers;
-        let cmd = m.control || m.platform;
+        let cmd = (m.control || m.platform) && !m.alt;
         let shift = m.shift;
         match (cmd, k.key.as_str()) {
             (true, "s") => self.save(),
-            (true, "z") if shift => {
-                if let Some(c) = self.buffer.redo() {
-                    self.move_to(c, false, false);
-                    self.after_edit();
-                }
-            }
-            (true, "z") => {
-                if let Some(c) = self.buffer.undo() {
-                    self.move_to(c, false, false);
-                    self.after_edit();
-                }
-            }
-            (true, "y") => {
-                if let Some(c) = self.buffer.redo() {
-                    self.move_to(c, false, false);
-                    self.after_edit();
-                }
-            }
+            (true, "z") if shift => self.redo(),
+            (true, "z") => self.undo(),
+            (true, "y") => self.redo(),
             (true, "a") => {
+                self.end_composition();
                 self.anchor = 0;
                 self.caret = self.buffer.len_bytes();
             }
@@ -331,21 +387,11 @@ impl Editor {
                 let nl = self.buffer.line_ending().as_str();
                 self.insert(nl, true);
             }
-            (false, "tab") => self.insert("\t", true),
-            (false, _) => match &k.key_char {
-                // Printable text only: no control characters, and no Alt
-                // chords (except where Option composes text on macOS).
-                Some(c)
-                    if !c.is_empty()
-                        && !c.chars().all(char::is_control)
-                        && (!m.alt || cfg!(target_os = "macos")) =>
-                {
-                    let boundary = c.chars().any(char::is_whitespace);
-                    self.insert(c, boundary);
-                }
-                _ => return,
-            },
+            // Text arrives through the platform input handler (`ime.rs`),
+            // which also carries IME composition; let the key through to it.
+            (false, _) => return,
         }
+        cx.stop_propagation();
         cx.notify();
     }
 }
@@ -373,6 +419,10 @@ impl Render for Editor {
             .key_context("Editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev, _, cx| this.on_key(ev, cx)))
+            .on_action(cx.listener(|this, _: &InsertTab, _, cx| {
+                this.insert("\t", true);
+                cx.notify();
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -414,6 +464,7 @@ fn main() {
     let path = std::env::args().nth(1).map(PathBuf::from);
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        cx.bind_keys([KeyBinding::new("tab", InsertTab, Some("Editor"))]);
         let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             let focus = cx.focus_handle();
             focus.focus(window, cx);
