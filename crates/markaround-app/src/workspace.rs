@@ -83,6 +83,37 @@ pub(crate) struct Workspace {
     loading: bool,
 }
 
+/// Every live window's Workspace.
+pub(crate) fn all(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
+    cx.try_global::<Workspaces>().map_or(vec![], |all| {
+        all.0
+            .iter()
+            .filter_map(|(h, ws)| Some((*h, ws.upgrade()?)))
+            .collect()
+    })
+}
+
+/// Bring forward the window and tab holding Editor `id`. False if no
+/// window has it. Call it outside any Workspace update.
+pub(crate) fn reveal(id: EntityId, cx: &mut App) -> bool {
+    let Some((handle, ws)) = all(cx)
+        .into_iter()
+        .find(|(_, ws)| ws.read(cx).index_of(id).is_some())
+    else {
+        return false;
+    };
+    handle
+        .update(cx, |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                if let Some(i) = ws.index_of(id) {
+                    ws.activate(i, window, cx);
+                }
+            });
+            window.activate_window();
+        })
+        .is_ok()
+}
+
 /// Open a window on a Folder and/or files. A window closes only once its
 /// Dirty tabs agree.
 pub(crate) fn open_window(
@@ -90,7 +121,14 @@ pub(crate) fn open_window(
     paths: Vec<PathBuf>,
     cx: &mut App,
 ) -> Result<()> {
-    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+    let options = WindowOptions {
+        // Matches the .desktop file, so Linux desktops find the icon and
+        // file associations (packaging/linux).
+        app_id: Some(crate::os_open::APP_ID.into()),
+        icon: crate::icon::window_icon(),
+        ..WindowOptions::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
         let ws = cx.new(|cx| Workspace::new(folder, paths, window, cx));
         let weak = ws.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -286,44 +324,43 @@ impl Workspace {
             }
         }
         // A lone untitled tab nobody typed in gives way to the opened file.
-        let pristine = self.tabs.len() == 1 && {
+        if self.is_pristine(cx) {
+            self.tabs.clear();
+        }
+        self.add_tab(Some(path), window, cx);
+    }
+
+    /// Nothing here but one untitled tab nobody typed in: a file opened
+    /// into this window replaces it.
+    pub(crate) fn is_pristine(&self, cx: &App) -> bool {
+        self.tabs.len() == 1 && {
             let e = self.tabs[0].editor.read(cx);
             e.path.is_none()
                 && e.buffer.len_bytes() == 0
                 && !e.buffer.is_dirty()
                 && !e.saving_as
                 && !e.closing
-        };
-        if pristine {
-            self.tabs.clear();
         }
-        self.add_tab(Some(path), window, cx);
+    }
+
+    /// The Folder open in this window, as a canonical path.
+    pub(crate) fn folder_root(&self) -> Option<&Path> {
+        self.folder.as_ref().map(|f| f.root())
     }
 
     /// Bring forward the window and tab holding Editor `id`, if another
     /// window has it.
     fn show_elsewhere(&self, id: EntityId, cx: &mut Context<Self>) -> bool {
         let me = cx.entity_id();
-        let owner = cx.try_global::<Workspaces>().and_then(|all| {
-            all.0.iter().find_map(|(handle, ws)| {
-                let ws = ws.upgrade()?;
-                (ws.entity_id() != me && ws.read(cx).index_of(id).is_some())
-                    .then_some((*handle, ws))
-            })
-        });
-        let Some((handle, ws)) = owner else {
+        if !all(cx)
+            .iter()
+            .any(|(_, ws)| ws.entity_id() != me && ws.read(cx).index_of(id).is_some())
+        {
             return false;
-        };
+        }
         // Another window can't be updated from inside this one's update.
         cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, window, cx| {
-                ws.update(cx, |ws, cx| {
-                    if let Some(i) = ws.index_of(id) {
-                        ws.activate(i, window, cx);
-                    }
-                });
-                window.activate_window();
-            });
+            reveal(id, cx);
         });
         true
     }

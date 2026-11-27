@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Startup smoke measurement (Linux, under Xvfb). NOT the PRD 3 cold-start
+# gate: that is measured on reference hardware, with a real GPU. This times
+# process start to the window being mapped, with software Vulkan, so the
+# numbers only show trends and catch gross regressions.
+#   scripts/startup-time [runs]   default 5 runs; prints each and the median
+# Needs Xvfb, xdotool and Mesa lavapipe, like scripts/ui-drive. Set APP to
+# the binary (default target/release/markaround-app).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+runs="${1:-5}"
+APP="${APP:-target/release/markaround-app}"
+num="${DISPLAY_NUM:-98}"
+[[ -x "$APP" ]] || { echo "startup-time: $APP is not built" >&2; exit 1; }
+export DISPLAY=":$num" VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
+work="$(mktemp -d)"
+export XDG_STATE_HOME="$work/state"
+printf '# Startup\n\nSome *text*.\n' >"$work/doc.md"
+
+xvfb="" app=""
+cleanup() {
+  [[ -n "$app" ]] && kill "$app" 2>/dev/null || true
+  [[ -n "$xvfb" ]] && kill "$xvfb" 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+Xvfb ":$num" -screen 0 1024x768x24 >"$work/xvfb.log" 2>&1 &
+xvfb=$!
+for _ in $(seq 50); do
+  [[ -S "/tmp/.X11-unix/X$num" ]] && break
+  sleep 0.1
+done
+[[ -S "/tmp/.X11-unix/X$num" ]] || { echo "startup-time: Xvfb did not start" >&2; exit 1; }
+
+times=()
+for i in $(seq "$runs"); do
+  start=$(date +%s%N)
+  "$APP" "$work/doc.md" >"$work/app.log" 2>&1 &
+  app=$!
+  found=""
+  for _ in $(seq 1000); do
+    if xdotool search --onlyvisible --name 'MarkAround' >/dev/null 2>&1; then
+      found=1
+      break
+    fi
+    kill -0 "$app" 2>/dev/null || break
+    sleep 0.01
+  done
+  end=$(date +%s%N)
+  kill "$app" 2>/dev/null || true
+  wait "$app" 2>/dev/null || true
+  app=""
+  [[ -n "$found" ]] || { echo "startup-time: no window appeared; see the app log:" >&2; cat "$work/app.log" >&2; exit 1; }
+  ms=$(((end - start) / 1000000))
+  echo "run $i: ${ms} ms to a mapped window"
+  times+=("$ms")
+done
+median=$(printf '%s\n' "${times[@]}" | sort -n | sed -n "$(((runs + 1) / 2))p")
+echo "median: ${median} ms (software rendering; budget on reference hardware is 150 ms)"
