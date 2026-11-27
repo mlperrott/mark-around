@@ -4,6 +4,7 @@
 
 use crate::geometry::Geometry;
 use crate::preview::{Cursor, LineView};
+use crate::tables::{CellView, TableModel, TableRow};
 use crate::{Editor, LINE_H};
 use gpui_kit::{Context, Window};
 use markaround_syntax::decorate::{decorate, Decorations};
@@ -11,6 +12,10 @@ use markaround_syntax::{BlockIndex, BlockKind};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+
+/// Height of a rendered table's delimiter row: a rule under the header.
+pub(crate) const TABLE_RULE_H: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ViewMode {
@@ -121,6 +126,18 @@ enum Pending {
 /// Decorations kept for at most this many blocks; scrolling a long
 /// Document must not keep every block's decorations alive.
 const DECO_CACHE: usize = 512;
+/// Column widths kept for at most this many tables.
+const WIDTH_CACHE: usize = 64;
+
+/// A top-level table block.
+#[derive(Debug, Clone)]
+struct TableSpan {
+    /// From the start of its first line to the end of its last.
+    span: Range<usize>,
+    lines: Range<usize>,
+    /// None when it can't be drawn as a grid: it is shown as raw text.
+    model: Option<Rc<TableModel>>,
+}
 
 pub(crate) struct LiveState {
     pub mode: ViewMode,
@@ -128,7 +145,17 @@ pub(crate) struct LiveState {
     pending: Pending,
     /// Decorations by block start; cleared on every edit.
     decos: HashMap<usize, Decorations>,
-    geometry: Geometry,
+    /// Lines of their own height (headings), from the block index.
+    sized: Vec<(usize, f32)>,
+    /// Top-level tables, in order.
+    tables: Vec<TableSpan>,
+    /// The tables (indices into `tables`) shown as raw text when the
+    /// geometry was built; None when it must be rebuilt.
+    geometry_raw: Option<Range<usize>>,
+    geometry: Rc<Geometry>,
+    /// Measured column widths by table content key (`TableModel::key`).
+    /// Keyed by content, so an edit can't make them stale.
+    pub(crate) col_widths: HashMap<u64, Rc<Vec<f32>>>,
     fresh: bool,
 }
 
@@ -139,7 +166,11 @@ impl LiveState {
             blocks: BlockIndex::default(),
             pending: Pending::Full,
             decos: HashMap::new(),
-            geometry: Geometry::uniform(LINE_H),
+            sized: vec![],
+            tables: vec![],
+            geometry_raw: None,
+            geometry: Rc::new(Geometry::uniform(LINE_H)),
+            col_widths: HashMap::new(),
             fresh: false,
         }
     }
@@ -155,6 +186,14 @@ impl LiveState {
         self.fresh = false;
     }
 
+    /// Remember measured column widths, keeping the cache bounded.
+    pub(crate) fn keep_widths(&mut self, key: u64, w: Rc<Vec<f32>>) {
+        if self.col_widths.len() >= WIDTH_CACHE {
+            self.col_widths.clear();
+        }
+        self.col_widths.insert(key, w);
+    }
+
     /// The text changed in a way not described by one edit (undo, redo, a
     /// cancelled composition, a mode switch).
     pub(crate) fn reset(&mut self) {
@@ -166,11 +205,46 @@ impl LiveState {
 
 impl Editor {
     pub(crate) fn geometry(&mut self) -> &Geometry {
-        self.refresh_live();
+        self.geometry_rc();
         &self.live.geometry
     }
 
-    /// Bring the block index and geometry up to date with the buffer.
+    /// The current geometry, shared so a painted layout can keep the one
+    /// it was painted with.
+    pub(crate) fn geometry_rc(&mut self) -> Rc<Geometry> {
+        self.refresh_live();
+        let raw = self.raw_tables();
+        if self.live.geometry_raw.as_ref() != Some(&raw) {
+            let mut sized = self.live.sized.clone();
+            for (i, t) in self.live.tables.iter().enumerate() {
+                if t.model.is_some() && !raw.contains(&i) {
+                    // Line 1 of a table is its delimiter row.
+                    sized.push((t.lines.start + 1, TABLE_RULE_H));
+                }
+            }
+            self.live.geometry = Rc::new(Geometry::new(LINE_H, sized));
+            self.live.geometry_raw = Some(raw);
+        }
+        self.live.geometry.clone()
+    }
+
+    /// The tables (a range of indices into `tables`) shown as raw text:
+    /// those holding the caret, or touched by the selection or an IME
+    /// composition.
+    fn raw_tables(&self) -> Range<usize> {
+        let sel = self.sel();
+        let (lo, hi) = match &self.marked {
+            Some(m) => (sel.start.min(m.start), sel.end.max(m.end)),
+            None => (sel.start, sel.end),
+        };
+        let t = &self.live.tables;
+        let a = t.partition_point(|t| t.span.end < lo);
+        let b = t.partition_point(|t| t.span.start <= hi);
+        a..b.max(a)
+    }
+
+    /// Bring the block index, tables and line sizes up to date with the
+    /// buffer.
     fn refresh_live(&mut self) {
         if self.live.fresh {
             return;
@@ -180,7 +254,9 @@ impl Editor {
             // Nothing to maintain; parse from scratch on switching back.
             self.live.pending = Pending::Full;
             self.live.blocks = BlockIndex::default();
-            self.live.geometry = Geometry::uniform(LINE_H);
+            self.live.sized.clear();
+            self.live.tables.clear();
+            self.live.geometry_raw = None;
             return;
         }
         let pending = std::mem::replace(&mut self.live.pending, Pending::Clean);
@@ -189,7 +265,8 @@ impl Editor {
             Pending::Clean => return,
             Pending::One(start, removed, len) => {
                 // The fast path changes no line breaks and no block kinds,
-                // so the geometry still holds.
+                // so the line sizes still hold. Tables after the edit only
+                // move; one the edit touches is read again.
                 if self.live.blocks.reparse_with(
                     |r| buffer.slice(r),
                     || buffer.text(),
@@ -198,12 +275,25 @@ impl Editor {
                     &removed,
                     len,
                 ) {
+                    let end = start + removed.len();
+                    if self
+                        .live
+                        .tables
+                        .iter()
+                        .any(|t| t.span.start <= end && start <= t.span.end)
+                    {
+                        self.rebuild_tables();
+                    } else {
+                        for t in self.live.tables.iter_mut().filter(|t| t.span.start > end) {
+                            t.span = t.span.start - removed.len() + len..t.span.end - removed.len() + len;
+                        }
+                    }
                     return;
                 }
             }
             Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
         }
-        let mut tall = vec![];
+        let mut sized = vec![];
         for b in self.live.blocks.blocks() {
             let BlockKind::Heading(level) = b.kind else {
                 continue;
@@ -217,9 +307,69 @@ impl Editor {
             if last > first && self.buffer.line_text(last).trim().starts_with(['=', '-']) {
                 last -= 1;
             }
-            tall.extend((first..=last).map(|l| (l, h)));
+            sized.extend((first..=last).map(|l| (l, h)));
         }
-        self.live.geometry = Geometry::new(LINE_H, tall);
+        self.live.sized = sized;
+        self.rebuild_tables();
+    }
+
+    /// Read every top-level table block again.
+    fn rebuild_tables(&mut self) {
+        let buffer = &self.buffer;
+        self.live.tables = self
+            .live
+            .blocks
+            .blocks()
+            .iter()
+            .filter(|b| b.kind == BlockKind::Table)
+            .map(|b| {
+                let first = buffer.line_of(b.range.start);
+                let last = buffer.line_of(b.range.end.saturating_sub(1).max(b.range.start));
+                let span = buffer.line_start(first)..buffer.line_end(last);
+                let model = buffer
+                    .slice(span.clone())
+                    .and_then(|t| TableModel::build(&t))
+                    .filter(|m| m.lines.len() == last + 1 - first)
+                    .map(Rc::new);
+                TableSpan {
+                    span,
+                    lines: first..last + 1,
+                    model,
+                }
+            })
+            .collect();
+        self.live.geometry_raw = None;
+    }
+
+    /// The table row `line` is drawn as, if it is in a table shown as a
+    /// grid. `v` is the line's view.
+    fn table_row(&self, line: usize, v: &LineView) -> Option<TableRow> {
+        let tables = &self.live.tables;
+        let i = tables.partition_point(|t| t.lines.end <= line);
+        let t = tables.get(i).filter(|t| t.lines.start <= line)?;
+        if self.raw_tables().contains(&i) {
+            return None;
+        }
+        let m = t.model.as_ref()?;
+        let tl = m.lines.get(line - t.lines.start)?;
+        let cells = tl
+            .cells
+            .iter()
+            .zip(&m.aligns)
+            .map(|(c, &align)| CellView {
+                disp: match c {
+                    Some(r) => v.disp_of(r.start)..v.disp_of(r.end),
+                    None => v.display.len()..v.display.len(),
+                },
+                align,
+            })
+            .collect();
+        Some(TableRow {
+            kind: tl.kind,
+            cells,
+            key: m.key,
+            lines: t.lines.clone(),
+        })
     }
 
     /// How `line` is drawn in the current View Mode.
@@ -247,7 +397,9 @@ impl Editor {
             caret: self.caret,
             sel: self.sel(),
         };
-        LineView::live(&text, start, &decos, &cur)
+        let mut v = LineView::live(&text, start, &decos, &cur);
+        v.table = self.table_row(line, &v);
+        v
     }
 
     /// Fill the decoration cache for the blocks at `ranges`.

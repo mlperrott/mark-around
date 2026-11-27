@@ -19,6 +19,7 @@ mod canvas;
 mod geometry;
 mod live;
 mod preview;
+mod tables;
 
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
 // key-down listeners, so Tab must be an action bound in the Editor context.

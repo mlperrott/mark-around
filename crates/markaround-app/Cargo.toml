@@ -8,6 +8,7 @@ publish.workspace = true
 gpui-kit = "=0.11.0"
 markaround-text = { path = "../markaround-text" }
 markaround-syntax = { path = "../markaround-syntax" }
+markaround-table = { path = "../markaround-table" }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
