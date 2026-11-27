@@ -123,6 +123,115 @@ impl PaintedLine {
     }
 }
 
+/// A table's grips and `+` buttons, drawn around it while the pointer is
+/// over it or the caret is in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chrome {
+    /// The grip left of a body row: click selects the row, drag moves it.
+    RowGrip(usize),
+    /// The grip above a column: click selects the column, drag moves it.
+    ColGrip(usize),
+    /// The `+` under the table: append a row.
+    AddRow,
+    /// The `+` right of the table: append a column.
+    AddCol,
+}
+
+/// Room around a table that still counts as over it, for its chrome.
+const CHROME_MARGIN: f32 = 20.0;
+const GRIP: u32 = 0xd0d7de;
+const GRIP_HOVER: u32 = 0x8c959f;
+const ADD_BG: u32 = 0xf6f8fa;
+const ADD_HOVER: u32 = 0xeaeef2;
+const DROP_MARK: u32 = 0x2563eb;
+
+/// A grid table as painted: its painted rows and columns, in window
+/// coordinates, and its chrome when shown. Kept for hit-testing.
+pub(crate) struct TableBox {
+    pub lines: Range<usize>,
+    pub span_start: usize,
+    pub left: Pixels,
+    pub right: Pixels,
+    pub top: Pixels,
+    pub bottom: Pixels,
+    /// (row, top, bottom) of each painted row; row 0 is the header.
+    pub rows: Vec<(usize, Pixels, Pixels)>,
+    /// (left, right) of each column.
+    pub cols: Vec<(Pixels, Pixels)>,
+    pub chrome: Vec<(Chrome, Bounds<Pixels>)>,
+    caret_in: bool,
+}
+
+impl TableBox {
+    /// The table's row count (its lines, less the delimiter row).
+    fn row_count(&self) -> usize {
+        self.lines.len() - 1
+    }
+
+    /// The (row, column) of the cell painted at `p`.
+    fn cell_at(&self, p: Point<Pixels>) -> Option<(usize, usize)> {
+        if p.x < self.left || p.x >= self.right {
+            return None;
+        }
+        let row = self.rows.iter().find(|r| r.1 <= p.y && p.y < r.2)?.0;
+        let col = self.cols.iter().position(|c| p.x < c.1)?;
+        Some((row, col))
+    }
+
+    /// Where a dragged row or column grip at `p` would drop: the body row
+    /// or column under the pointer, or the nearest painted one.
+    fn drop_at(&self, axis: crate::structure::Axis, p: Point<Pixels>) -> Option<usize> {
+        match axis {
+            crate::structure::Axis::Row => {
+                let body: Vec<_> = self.rows.iter().filter(|r| r.0 >= 1).collect();
+                let hit = body.iter().find(|r| p.y < r.2).or(body.last())?;
+                Some(hit.0)
+            }
+            crate::structure::Axis::Col => {
+                let last = self.cols.len().checked_sub(1)?;
+                Some(self.cols.iter().position(|c| p.x < c.1).unwrap_or(last))
+            }
+        }
+    }
+
+    /// Lay out the grips and `+` buttons.
+    fn place_chrome(&mut self) {
+        let mut chrome = vec![];
+        let rows = self.row_count();
+        for &(r, y0, y1) in self.rows.iter().filter(|r| r.0 >= 1) {
+            let b = Bounds::from_corners(
+                point(self.left - px(10.), y0 + px(5.)),
+                point(self.left - px(4.), y1 - px(5.)),
+            );
+            chrome.push((Chrome::RowGrip(r), b));
+        }
+        if let Some(&(_, top, _)) = self.rows.iter().find(|r| r.0 == 0) {
+            for (c, &(x0, x1)) in self.cols.iter().enumerate() {
+                let w = (x1 - x0 - px(8.)).clamp(px(6.), px(24.));
+                let mid = (x0 + x1) / 2.;
+                let b = Bounds::from_corners(
+                    point(mid - w / 2., top - px(8.)),
+                    point(mid + w / 2., top - px(3.)),
+                );
+                chrome.push((Chrome::ColGrip(c), b));
+            }
+        }
+        if self.rows.iter().any(|r| r.0 + 1 == rows) {
+            let b = Bounds::from_corners(
+                point(self.left, self.bottom + px(3.)),
+                point(self.right, self.bottom + px(15.)),
+            );
+            chrome.push((Chrome::AddRow, b));
+        }
+        let b = Bounds::from_corners(
+            point(self.right + px(3.), self.top),
+            point(self.right + px(15.), self.bottom),
+        );
+        chrome.push((Chrome::AddCol, b));
+        self.chrome = chrome;
+    }
+}
+
 /// What the last paint produced, kept for mouse hit-testing. It is dropped
 /// whenever the text changes, because it no longer matches the buffer.
 pub(crate) struct CanvasLayout {
@@ -136,6 +245,8 @@ pub(crate) struct CanvasLayout {
     max_scroll: Pixels,
     /// Whole lines that fit in the viewport (for Page Up/Down).
     pub(crate) page_lines: usize,
+    /// The grid tables painted, with their chrome.
+    pub(crate) tables: Vec<TableBox>,
 }
 
 pub(crate) struct EditorCanvas {
@@ -444,6 +555,8 @@ impl Element for EditorCanvas {
             let marked = e.marked.clone();
             // The caret's cell, when it is in a table drawn as a grid.
             let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));
+            let cell_sel = e.cell_selection().map(|(_, s)| s);
+            let mut boxes: Vec<TableBox> = vec![];
 
             let mut lines = vec![];
             let mut quads = vec![];
@@ -463,6 +576,51 @@ impl Element for EditorCanvas {
                     for c in &cells {
                         let at = point(bounds.left() + pad + c.text_x, top);
                         lines.push((at, h, c.shaped.clone()));
+                    }
+                    let row = match t.kind {
+                        RowKind::Header => Some(0),
+                        RowKind::Body(i) => Some(i + 1),
+                        RowKind::Delimiter => None,
+                    };
+                    let left = bounds.left() + pad;
+                    let col_x: Vec<_> = cells
+                        .iter()
+                        .map(|c| (left + c.x, left + c.x + c.w))
+                        .collect();
+                    if boxes.last().is_none_or(|b| b.lines != t.lines) {
+                        boxes.push(TableBox {
+                            lines: t.lines.clone(),
+                            span_start: e.buffer.line_start(t.lines.start),
+                            left,
+                            right: left + px(cols.iter().sum::<f32>()),
+                            top,
+                            bottom: top + h,
+                            rows: vec![],
+                            cols: vec![],
+                            chrome: vec![],
+                            caret_in: t.caret_line.is_some(),
+                        });
+                    }
+                    if let Some(b) = boxes.last_mut() {
+                        b.bottom = top + h;
+                        if b.cols.is_empty() {
+                            b.cols = col_x;
+                        }
+                        b.rows.extend(row.map(|r| (r, top, top + h)));
+                    }
+                    // Selected cells.
+                    let in_sel = cell_sel
+                        .as_ref()
+                        .filter(|s| s.lines_start == t.lines.start)
+                        .zip(row)
+                        .filter(|(s, r)| s.rows().contains(r));
+                    if let Some((s, _)) = in_sel {
+                        for c in s.cols().filter_map(|c| cells.get(c)) {
+                            quads.push(fill(
+                                Bounds::new(point(left + c.x, top), size(c.w, h)),
+                                sel_color,
+                            ));
+                        }
                     }
                     // The caret, and a selection or composition, are inside
                     // the caret's cell: anything wider shows the table raw.
@@ -574,6 +732,83 @@ impl Element for EditorCanvas {
                     cells: vec![],
                 });
             }
+            // Grips and `+` buttons for the table under the pointer or
+            // holding the caret, and where a dragged grip would drop.
+            for b in &mut boxes {
+                let dragged = e
+                    .grip_drag
+                    .as_ref()
+                    .filter(|g| g.lines_start == b.lines.start);
+                if !(b.caret_in || e.table_hover == Some(b.lines.start) || dragged.is_some()) {
+                    continue;
+                }
+                b.place_chrome();
+                for &(ch, r) in &b.chrome {
+                    let hot = e.chrome_hover == Some((b.lines.start, ch))
+                        || dragged.is_some_and(|g| match (g.axis, ch) {
+                            (crate::structure::Axis::Row, Chrome::RowGrip(i))
+                            | (crate::structure::Axis::Col, Chrome::ColGrip(i)) => i == g.from,
+                            _ => false,
+                        });
+                    match ch {
+                        Chrome::RowGrip(_) | Chrome::ColGrip(_) => quads.push(quad(
+                            r,
+                            px(2.),
+                            rgb(if hot { GRIP_HOVER } else { GRIP }),
+                            px(0.),
+                            rgb(GRIP),
+                            BorderStyle::Solid,
+                        )),
+                        Chrome::AddRow | Chrome::AddCol => {
+                            quads.push(quad(
+                                r,
+                                px(3.),
+                                rgb(if hot { ADD_HOVER } else { ADD_BG }),
+                                px(1.),
+                                rgb(GRIP),
+                                BorderStyle::Solid,
+                            ));
+                            let c = r.center();
+                            let ink = rgb(if hot { 0x1f2328 } else { 0x57606a });
+                            quads.push(fill(
+                                Bounds::new(
+                                    point(c.x - px(4.), c.y - px(1.)),
+                                    size(px(8.), px(2.)),
+                                ),
+                                ink,
+                            ));
+                            quads.push(fill(
+                                Bounds::new(
+                                    point(c.x - px(1.), c.y - px(4.)),
+                                    size(px(2.), px(8.)),
+                                ),
+                                ink,
+                            ));
+                        }
+                    }
+                }
+                if let Some(g) = dragged.filter(|g| g.to != g.from) {
+                    let mark = match g.axis {
+                        crate::structure::Axis::Row => {
+                            b.rows.iter().find(|r| r.0 == g.to).map(|r| {
+                                let y = if g.to > g.from { r.2 } else { r.1 };
+                                Bounds::from_corners(
+                                    point(b.left, y - px(1.)),
+                                    point(b.right, y + px(1.)),
+                                )
+                            })
+                        }
+                        crate::structure::Axis::Col => b.cols.get(g.to).map(|c| {
+                            let x = if g.to > g.from { c.1 } else { c.0 };
+                            Bounds::from_corners(
+                                point(x - px(1.), b.top),
+                                point(x + px(1.), b.bottom),
+                            )
+                        }),
+                    };
+                    quads.extend(mark.map(|m| fill(m, rgb(DROP_MARK))));
+                }
+            }
             Prepaint {
                 lines,
                 under,
@@ -587,6 +822,7 @@ impl Element for EditorCanvas {
                     scroll_y,
                     max_scroll,
                     page_lines: ((bounds.size.height / line_h).floor() as usize).max(1),
+                    tables: boxes,
                 },
                 hitbox,
             }
@@ -613,6 +849,7 @@ impl Element for EditorCanvas {
                 scroll_y: px(0.),
                 max_scroll: px(0.),
                 page_lines: 1,
+                tables: vec![],
             },
         );
         let focus = self.editor.update(cx, |e, _| {
@@ -658,6 +895,13 @@ impl Element for EditorCanvas {
                     window.focus(&e.focus, cx);
                     let plain = ev.click_count == 1 && !ev.modifiers.shift;
                     if plain && !ev.modifiers.secondary(cx) {
+                        if let Some((ls, ss, ch)) = e.chrome_at(ev.position) {
+                            e.chrome_click(ls, ss, ch, window, cx);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    if plain && !ev.modifiers.secondary(cx) {
                         if let Some(r) = e.task_at_point(ev.position) {
                             e.toggle_task(r);
                             cx.notify();
@@ -674,6 +918,12 @@ impl Element for EditorCanvas {
                     }
                     e.dragging = true;
                     e.click(ev.position, ev.click_count, ev.modifiers.shift);
+                    // A drag from a cell to another selects cells.
+                    e.drag_cell = if plain {
+                        e.table_cell_at(ev.position)
+                    } else {
+                        None
+                    };
                     cx.notify();
                 });
             }
@@ -688,6 +938,19 @@ impl Element for EditorCanvas {
                 if ev.pressed_button != Some(MouseButton::Left) {
                     e.dragging = false;
                     e.drag_unit = None;
+                    e.drag_cell = None;
+                    e.grip_drag = None;
+                    let hover = e.table_hover_at(ev.position);
+                    let chrome = e.chrome_at(ev.position).map(|(ls, _, c)| (ls, c));
+                    if (hover, chrome) != (e.table_hover, e.chrome_hover) {
+                        e.table_hover = hover;
+                        e.chrome_hover = chrome;
+                        cx.notify();
+                    }
+                } else if e.grip_drag.is_some() {
+                    if e.drag_grip(ev.position) {
+                        cx.notify();
+                    }
                 } else if e.dragging {
                     e.drag_to(ev.position);
                     cx.notify();
@@ -695,11 +958,16 @@ impl Element for EditorCanvas {
             });
         });
         let editor = self.editor.clone();
-        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
-                editor.update(cx, |e, _| {
+                editor.update(cx, |e, cx| {
                     e.dragging = false;
                     e.drag_unit = None;
+                    e.drag_cell = None;
+                    if let Some(g) = e.grip_drag.take() {
+                        e.drop_grip(g, window, cx);
+                        cx.notify();
+                    }
                 });
             }
         });
@@ -954,6 +1222,129 @@ impl Editor {
         Some(self.buffer.line_start(line) + idx)
     }
 
+    /// The grip or `+` button at window position `p`: (its table's first
+    /// line, the table's first byte, which one).
+    pub(crate) fn chrome_at(&self, p: Point<Pixels>) -> Option<(usize, usize, Chrome)> {
+        let l = self.layout.as_ref()?;
+        l.tables.iter().find_map(|b| {
+            b.chrome
+                .iter()
+                .find(|(_, r)| r.dilate(px(2.)).contains(&p))
+                .map(|(c, _)| (b.lines.start, b.span_start, *c))
+        })
+    }
+
+    /// The first line of the grid table at or near window position `p`.
+    fn table_hover_at(&self, p: Point<Pixels>) -> Option<usize> {
+        let l = self.layout.as_ref()?;
+        let m = px(CHROME_MARGIN);
+        l.tables
+            .iter()
+            .find(|b| {
+                b.left - m <= p.x && p.x < b.right + m && b.top - m <= p.y && p.y < b.bottom + m
+            })
+            .map(|b| b.lines.start)
+    }
+
+    /// The grid cell painted at `p`: (its table's first line, the table's
+    /// first byte, row, column).
+    pub(crate) fn table_cell_at(&self, p: Point<Pixels>) -> Option<(usize, usize, usize, usize)> {
+        let l = self.layout.as_ref()?;
+        l.tables.iter().find_map(|b| {
+            let (r, c) = b.cell_at(p)?;
+            Some((b.lines.start, b.span_start, r, c))
+        })
+    }
+
+    /// A click on a grip or `+` button. A grip selects its row or column
+    /// and may be dragged; a `+` appends a row or column.
+    fn chrome_click(
+        &mut self,
+        lines_start: usize,
+        span_start: usize,
+        ch: Chrome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::structure::{Axis, GripDrag, TableCommand};
+        let Some(g) = self
+            .grid_table_at(span_start)
+            .filter(|g| g.lines.start == lines_start)
+        else {
+            return;
+        };
+        let (rows, cols) = (g.model.table.rows(), g.model.table.cols());
+        let grip = |axis, i| GripDrag {
+            lines_start,
+            axis,
+            from: i,
+            to: i,
+        };
+        match ch {
+            Chrome::RowGrip(r) => {
+                self.place_in_cell(span_start, (r, 0));
+                self.select_cells(span_start, r..r + 1, 0..cols);
+                self.grip_drag = Some(grip(Axis::Row, r));
+            }
+            Chrome::ColGrip(c) => {
+                self.place_in_cell(span_start, (0, c));
+                self.select_cells(span_start, 0..rows, c..c + 1);
+                self.grip_drag = Some(grip(Axis::Col, c));
+            }
+            Chrome::AddRow => {
+                self.place_in_cell(span_start, (rows - 1, 0));
+                self.run_table_command(TableCommand::AppendRow, window, cx);
+            }
+            Chrome::AddCol => {
+                self.place_in_cell(span_start, (0, cols - 1));
+                self.run_table_command(TableCommand::AppendColumn, window, cx);
+            }
+        }
+    }
+
+    /// Follow a dragged grip to `p`. True when its drop place changed.
+    fn drag_grip(&mut self, p: Point<Pixels>) -> bool {
+        let Some(g) = self.grip_drag.clone() else {
+            return false;
+        };
+        let to = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.tables.iter().find(|b| b.lines.start == g.lines_start))
+            .and_then(|b| b.drop_at(g.axis, p));
+        match to {
+            Some(to) if to != g.to => {
+                self.grip_drag = Some(crate::structure::GripDrag { to, ..g });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Release a dragged grip: move its row or column where it was dropped.
+    fn drop_grip(
+        &mut self,
+        g: crate::structure::GripDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::structure::{Axis, TableCommand};
+        if g.to == g.from {
+            return;
+        }
+        let cmd = match g.axis {
+            Axis::Row => TableCommand::MoveRow {
+                from: g.from,
+                to: g.to,
+            },
+            Axis::Col => TableCommand::MoveColumn {
+                from: g.from,
+                to: g.to,
+            },
+        };
+        self.run_table_command(cmd, window, cx);
+    }
+
     /// A left click: place the caret, or select the word (double click) or
     /// line (triple click) under the pointer.
     fn click(&mut self, p: Point<Pixels>, count: usize, extend: bool) {
@@ -987,6 +1378,25 @@ impl Editor {
 
     /// Extend the selection to the pointer while dragging.
     pub(crate) fn drag_to(&mut self, p: Point<Pixels>) {
+        // From one cell to another: a block of cells, not text.
+        if let Some((ls, ss, r0, c0)) = self.drag_cell {
+            match self.table_cell_at(p) {
+                Some((l, _, r, c)) if l == ls && (r, c) != (r0, c0) => {
+                    self.anchor = self.caret;
+                    self.cell_sel = Some(crate::structure::CellSel {
+                        span_start: ss,
+                        lines_start: ls,
+                        anchor: (r0, c0),
+                        head: (r, c),
+                    });
+                    return;
+                }
+                Some((l, ..)) if l == ls => self.cell_sel = None,
+                // Off the table, the block stays as it is.
+                _ if self.cell_sel.is_some() => return,
+                _ => {}
+            }
+        }
         let Some(o) = self.offset_at_point(p) else {
             return;
         };
@@ -1011,7 +1421,10 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use crate::{Editor, PAD};
-    use gpui_kit::{point, px, Pixels, Point, TestAppContext, VisualTestContext, WindowHandle};
+    use gpui_kit::{
+        point, px, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext,
+        WindowHandle,
+    };
     use markaround_text::Buffer;
 
     fn painted(cx: &mut TestAppContext, text: &str) -> (WindowHandle<Editor>, VisualTestContext) {
@@ -1232,6 +1645,217 @@ mod tests {
             e.click(p, 1, false);
             let c = e.cell_cursor().unwrap();
             assert_eq!((c.row, c.col), (1, 0));
+        })
+        .unwrap();
+    }
+
+    // Lines: 2 header, 3 delimiter, 4-6 body rows 1-3.
+    const GRID: &str = "para\n\n| h | i |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n\nend\n";
+
+    /// The table's rows, as their cells' text.
+    fn rows(text: &str) -> Vec<Vec<String>> {
+        let start = text.find('|').unwrap();
+        let end = text.rfind('|').unwrap() + 1;
+        let t = markaround_table::Table::parse(text.get(start..end).unwrap()).unwrap();
+        (0..t.rows())
+            .map(|r| (0..t.cols()).map(|c| t.cell(r, c).unwrap()).collect())
+            .collect()
+    }
+
+    /// Paint again (after an edit made in a test, which drops the layout).
+    fn redraw(w: WindowHandle<Editor>, vcx: &mut VisualTestContext) {
+        w.update(vcx, |_, _, cx| cx.notify()).unwrap();
+        vcx.run_until_parked();
+    }
+
+    /// Hover over the table so its chrome shows, and return where `ch` is.
+    fn chrome(
+        w: WindowHandle<Editor>,
+        vcx: &mut VisualTestContext,
+        ch: super::Chrome,
+    ) -> Point<Pixels> {
+        redraw(w, vcx);
+        let over = w.update(vcx, |e, _, _| at(e, 4, Some(0), 2.0)).unwrap();
+        vcx.simulate_mouse_move(over, None, Modifiers::none());
+        vcx.run_until_parked();
+        w.update(vcx, |e, _, _| {
+            assert_eq!(e.table_hover, Some(2), "the pointer is over the table");
+            let l = e.layout.as_ref().unwrap();
+            let b = l.tables.iter().find(|b| b.lines.start == 2).unwrap();
+            b.chrome
+                .iter()
+                .find(|(c, _)| *c == ch)
+                .unwrap_or_else(|| panic!("{ch:?} is shown"))
+                .1
+                .center()
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn grips_show_on_hover_and_drag_rows_and_columns(cx: &mut TestAppContext) {
+        use super::Chrome;
+        let (w, mut vcx) = painted(cx, GRID);
+        // Nothing shows until the pointer comes near.
+        w.update(&mut vcx, |e, _, _| {
+            assert!(e.layout.as_ref().unwrap().tables[0].chrome.is_empty());
+        })
+        .unwrap();
+        let grip = chrome(w, &mut vcx, Chrome::RowGrip(1));
+        w.update(&mut vcx, |e, _, _| {
+            let b = &e.layout.as_ref().unwrap().tables[0];
+            let kinds: Vec<_> = b.chrome.iter().map(|c| c.0).collect();
+            assert_eq!(
+                kinds,
+                [
+                    Chrome::RowGrip(1),
+                    Chrome::RowGrip(2),
+                    Chrome::RowGrip(3),
+                    Chrome::ColGrip(0),
+                    Chrome::ColGrip(1),
+                    Chrome::AddRow,
+                    Chrome::AddCol,
+                ]
+            );
+        })
+        .unwrap();
+        // A click on a row grip selects the row.
+        vcx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            let s = e.cell_sel.clone().expect("the row is selected");
+            assert_eq!((s.rows(), s.cols()), (1..2, 0..2));
+        })
+        .unwrap();
+        // Dragged to the last row, it moves there: one undo step.
+        let to = w
+            .update(&mut vcx, |e, _, _| at(e, 6, Some(0), 2.0))
+            .unwrap();
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            let text = e.buffer.text();
+            assert_eq!(
+                rows(&text),
+                [["h", "i"], ["3", "4"], ["5", "6"], ["1", "2"]]
+            );
+            assert!(text.starts_with("para\n\n|") && text.ends_with("|\n\nend\n"));
+            let s = e.cell_sel.clone().expect("the moved row stays selected");
+            assert_eq!(s.rows(), 3..4);
+            e.undo();
+            assert_eq!(e.buffer.text(), GRID);
+        })
+        .unwrap();
+        // A column grip moves its column, the same way.
+        let grip = chrome(w, &mut vcx, Chrome::ColGrip(1));
+        vcx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+        let to = w
+            .update(&mut vcx, |e, _, _| at(e, 4, Some(0), 0.0))
+            .unwrap();
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(
+                rows(&e.buffer.text()),
+                [["i", "h"], ["2", "1"], ["4", "3"], ["6", "5"]]
+            );
+            e.undo();
+            assert_eq!(e.buffer.text(), GRID);
+        })
+        .unwrap();
+        // A grip released where it started moves nothing.
+        let grip = chrome(w, &mut vcx, Chrome::RowGrip(2));
+        vcx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(grip, MouseButton::Left, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(e.buffer.text(), GRID);
+            assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn plus_buttons_append_a_row_and_a_column(cx: &mut TestAppContext) {
+        use super::Chrome;
+        let (w, mut vcx) = painted(cx, GRID);
+        let add = chrome(w, &mut vcx, Chrome::AddRow);
+        vcx.simulate_click(add, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            let text = e.buffer.text();
+            assert_eq!(rows(&text).len(), 5);
+            assert_eq!(rows(&text)[4], ["", ""]);
+            // One insertion after the last row: no rewrite.
+            assert_eq!(text, GRID.replace("| 6 |\n", "| 6 |\n|   |   |\n"));
+            assert_eq!(e.cell_cursor().map(|c| (c.row, c.col)), Some((4, 0)));
+            e.undo();
+            assert_eq!(e.buffer.text(), GRID);
+        })
+        .unwrap();
+        let add = chrome(w, &mut vcx, Chrome::AddCol);
+        vcx.simulate_click(add, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(
+                rows(&e.buffer.text()),
+                [
+                    ["h", "i", ""],
+                    ["1", "2", ""],
+                    ["3", "4", ""],
+                    ["5", "6", ""]
+                ]
+            );
+            assert_eq!(e.cell_cursor().map(|c| (c.row, c.col)), Some((0, 2)));
+            e.undo();
+            assert_eq!(e.buffer.text(), GRID);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dragging_across_cells_selects_a_block_that_delete_clears(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, GRID);
+        let (from, to) = w
+            .update(&mut vcx, |e, _, _| {
+                (at(e, 4, Some(0), 2.0), at(e, 5, Some(1), 2.0))
+            })
+            .unwrap();
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            let s = e.cell_sel.clone().expect("a block of cells");
+            assert_eq!((s.rows(), s.cols()), (1..3, 0..2));
+            // Still a grid: no text selection reaches out of a cell.
+            assert!(e.sel().is_empty());
+            assert!(e.line_view(4).table.is_some());
+        })
+        .unwrap();
+        vcx.simulate_keystrokes("delete");
+        w.update(&mut vcx, |e, _, _| {
+            let text = e.buffer.text();
+            assert_eq!(rows(&text), [["h", "i"], ["", ""], ["", ""], ["5", "6"]]);
+            // Cell Edits: only the two rows changed.
+            assert_eq!(
+                text,
+                GRID.replace("| 1 | 2 |", "|   |   |")
+                    .replace("| 3 | 4 |", "|   |   |")
+            );
+            e.undo();
+            assert_eq!(e.buffer.text(), GRID, "one undo step");
+        })
+        .unwrap();
+        // Back in the cell it started in, the drag selects text again.
+        redraw(w, &mut vcx);
+        let back = w
+            .update(&mut vcx, |e, _, _| at(e, 4, Some(0), 20.0))
+            .unwrap();
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(back, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(back, MouseButton::Left, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            assert!(e.cell_sel.is_none());
+            assert_eq!(e.selected_text(), "1");
         })
         .unwrap();
     }
