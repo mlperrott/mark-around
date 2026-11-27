@@ -329,6 +329,17 @@ impl Editor {
             ));
             return;
         }
+        // Opened once the event that asked is done: a click on a `+`
+        // button would otherwise focus the Editor again, under the dialog.
+        cx.defer_in(window, move |e, window, cx| {
+            e.open_drop_dialog(n, window, cx)
+        });
+    }
+
+    fn open_drop_dialog(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_table.is_none() {
+            return;
+        }
         let me = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (ok, cancel) = (me.clone(), me.clone());
@@ -551,7 +562,9 @@ impl Editor {
         let (range, before, after) = if blank(self, line) {
             let r = self.buffer.line_start(line)..self.buffer.line_end(line);
             let before = usize::from(line > 0 && !blank(self, line - 1));
-            let after = line + 1 < n && !blank(self, line + 1);
+            // Before a paragraph, or as the Document's last line after a
+            // final line break, which the file keeps.
+            let after = (line + 1 < n && !blank(self, line + 1)) || (line + 1 == n && line > 0);
             (r, before, after)
         } else {
             let end = self
@@ -796,6 +809,8 @@ mod tests {
                 "para\n\n| Column 1 |\n| -------- |\n\nend",
             ),
             ("para", "para", "para\n\n| Column 1 |\n| -------- |"),
+            // At the end, after a final line break: it is kept.
+            ("para\n", "para\n", "para\n\n| Column 1 |\n| -------- |\n"),
         ] {
             let w = editor(cx, doc);
             w.update(cx, |e, _, _| {

@@ -737,9 +737,11 @@ impl Ribbon {
             .content(move |_, _, cx| {
                 let popover = cx.entity().downgrade();
                 let (rows, cols) = me.upgrade().map_or((1, 1), |r| r.read(cx).pick);
-                let mut grid = div().flex().flex_col().gap(px(2.));
+                // Cells touch, each with a margin inside it, so there is no
+                // gap the pointer could fall into.
+                let mut grid = div().flex().flex_col();
                 for r in 0..PICKER_ROWS {
-                    let mut line = div().flex().gap(px(2.));
+                    let mut line = div().flex();
                     for c in 0..PICKER_COLS {
                         let on = r < rows && c < cols;
                         let (hover, click, pop, pop2) =
@@ -749,11 +751,16 @@ impl Ribbon {
                             div()
                                 .id(("picker-cell", r * PICKER_COLS + c))
                                 .debug_selector(move || format!("picker-{}x{}", size.0, size.1))
-                                .size(px(16.))
-                                .border_1()
-                                .rounded(px(2.))
-                                .border_color(rgb(if on { 0x0969da } else { 0xd0d7de }))
-                                .bg(rgb(if on { 0xddf4ff } else { 0xffffff }))
+                                .size(px(18.))
+                                .p(px(1.))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .border_1()
+                                        .rounded(px(2.))
+                                        .border_color(rgb(if on { 0x0969da } else { 0xd0d7de }))
+                                        .bg(rgb(if on { 0xddf4ff } else { 0xffffff })),
+                                )
                                 .on_mouse_move(move |_, _, cx| {
                                     let _ = hover.update(cx, |rb, cx| {
                                         if rb.pick != size {

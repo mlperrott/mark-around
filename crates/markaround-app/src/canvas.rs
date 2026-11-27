@@ -158,7 +158,10 @@ pub(crate) struct TableBox {
     pub rows: Vec<(usize, Pixels, Pixels)>,
     /// (left, right) of each column.
     pub cols: Vec<(Pixels, Pixels)>,
+    /// Laid out for every table, so a click that comes before the hover
+    /// repaint still lands; painted only while `shown`.
     pub chrome: Vec<(Chrome, Bounds<Pixels>)>,
+    pub shown: bool,
     caret_in: bool,
 }
 
@@ -598,6 +601,7 @@ impl Element for EditorCanvas {
                             rows: vec![],
                             cols: vec![],
                             chrome: vec![],
+                            shown: false,
                             caret_in: t.caret_line.is_some(),
                         });
                     }
@@ -739,10 +743,11 @@ impl Element for EditorCanvas {
                     .grip_drag
                     .as_ref()
                     .filter(|g| g.lines_start == b.lines.start);
-                if !(b.caret_in || e.table_hover == Some(b.lines.start) || dragged.is_some()) {
+                b.place_chrome();
+                b.shown = b.caret_in || e.table_hover == Some(b.lines.start) || dragged.is_some();
+                if !b.shown {
                     continue;
                 }
-                b.place_chrome();
                 for &(ch, r) in &b.chrome {
                     let hot = e.chrome_hover == Some((b.lines.start, ch))
                         || dragged.is_some_and(|g| match (g.axis, ch) {
@@ -1680,6 +1685,7 @@ mod tests {
         vcx.run_until_parked();
         w.update(vcx, |e, _, _| {
             assert_eq!(e.table_hover, Some(2), "the pointer is over the table");
+            assert!(e.layout.as_ref().unwrap().tables[0].shown);
             let l = e.layout.as_ref().unwrap();
             let b = l.tables.iter().find(|b| b.lines.start == 2).unwrap();
             b.chrome
@@ -1698,7 +1704,10 @@ mod tests {
         let (w, mut vcx) = painted(cx, GRID);
         // Nothing shows until the pointer comes near.
         w.update(&mut vcx, |e, _, _| {
-            assert!(e.layout.as_ref().unwrap().tables[0].chrome.is_empty());
+            let b = &e.layout.as_ref().unwrap().tables[0];
+            assert!(!b.shown);
+            // Yet laid out: a click that beats the hover repaint lands.
+            assert!(!b.chrome.is_empty());
         })
         .unwrap();
         let grip = chrome(w, &mut vcx, Chrome::RowGrip(1));
