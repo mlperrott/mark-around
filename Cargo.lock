@@ -4159,11 +4159,14 @@ dependencies = [
 name = "markaround-app"
 version = "0.0.1"
 dependencies = [
+ "async-channel",
  "gpui-kit",
+ "image",
  "markaround-syntax",
  "markaround-table",
  "markaround-text",
  "proptest",
+ "resvg 0.46.0",
  "tempfile",
 ]
 
