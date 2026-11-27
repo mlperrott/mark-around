@@ -746,23 +746,35 @@ mod tests {
             assert_eq!(cells(e, 4).unwrap(), ["1", ""]);
             assert_eq!(cells(e, 5).unwrap(), ["x", "y"]);
             assert!(e.line_view(0).table.is_none());
-            // The caret entering any line of the table shows it raw, as do
-            // its edges.
-            for at in [7, 8, 30, TABLE.find("z |").unwrap() + 3] {
+            // The caret anywhere in the table leaves it a grid, for Cell
+            // Edits; it settles into a cell (off pipes and the delimiter).
+            let a = TABLE.find("a |").unwrap();
+            for at in [6, 7, 8, TABLE.find(":--").unwrap(), TABLE.find("z |").unwrap() + 3] {
                 e.move_to(at, false, false);
-                assert!(!rendered(e), "caret at {at}");
-                assert!(cells(e, 4).is_none());
+                assert!(rendered(e), "caret at {at}");
+                assert_eq!(cells(e, 4).unwrap(), ["1", ""]);
+                let x = e.cell_cursor().unwrap().extent().unwrap();
+                assert!(x.contains(&e.caret) || x.end == e.caret, "caret at {at}");
             }
-            e.move_to(TABLE.len(), false, false);
-            assert!(rendered(e));
-            // A selection reaching into it does too.
+            e.move_to(7, false, false);
+            assert_eq!(e.caret, a, "off the leading pipe");
+            // A selection reaching into it from outside shows it raw.
             e.move_to(0, false, false);
             e.move_to(8, true, false);
             assert!(!rendered(e));
             e.move_to(5, true, false);
             assert!(rendered(e));
-            // So does an IME composition.
-            e.marked = Some(7..9);
+            // One inside a cell doesn't; one across cells does.
+            e.move_to(a, false, false);
+            e.move_to(a + 1, true, false);
+            assert!(rendered(e));
+            e.move_to(a + 4, true, false);
+            assert!(!rendered(e));
+            // Nor does an IME composition in a cell; one past it does.
+            e.move_to(a + 1, false, false);
+            e.marked = Some(a..a + 1);
+            assert!(rendered(e));
+            e.marked = Some(a - 2..a + 1);
             assert!(!rendered(e));
             e.marked = None;
             assert!(rendered(e));
@@ -802,10 +814,10 @@ mod tests {
             e.insert("one", true);
             at_end(e);
             assert_eq!(cells(e, 5).unwrap(), ["one1", ""]);
-            // Breaking the delimiter row makes it text.
+            // Breaking the delimiter row makes it text. (In Live Preview the
+            // caret can't be on it; this is a raw edit.)
             let at = e.buffer.text().find(":--").unwrap();
-            e.move_to(at, false, false);
-            e.insert("x", true);
+            e.replace_raw(at..at, "x", true);
             at_end(e);
             assert!(e.line_view(3).table.is_none());
             assert_eq!(e.geometry().height(4), LINE_H);
@@ -852,9 +864,11 @@ mod tests {
                 ("\n\nwr", "\nx"),
                 ("|b|c|", "z\n\n"),
             ] {
+                // Raw edits, which may break or join table lines (typing in
+                // a cell is a Cell Edit, tested in `cells.rs`).
                 let at = e.buffer.text().find(find).unwrap();
                 e.move_to(at, false, false);
-                e.insert(typed, false);
+                e.replace_raw(at..at, typed, false);
                 let fast = snapshot(e);
                 let tables = e.live.tables.clone();
                 e.live.reset();

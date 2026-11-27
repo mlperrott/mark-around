@@ -601,7 +601,7 @@ mod tests {
             assert!(e.cell_tab(false));
             assert_eq!(cell(e), Some((1, 2)));
             e.insert("3", true);
-            assert_eq!(text(e), "| a | b | c |\n|---|---|---|\n| 1|| 3 |\n\nend\n");
+            assert_eq!(text(e), "| a | b | c |\n|---|---|---|\n| 1|| 3 \n\nend\n");
             assert_eq!(cell(e), Some((1, 2)));
             e.undo();
             assert_eq!(text(e), doc);
@@ -673,12 +673,12 @@ mod tests {
     #[gpui_kit::test]
     fn random_cell_editing_keeps_the_table_and_the_text_around_it(cx: &mut TestAppContext) {
         let head = "# Doc\r\n\r\npara é\r\n\r\n";
-        let table = "| a | b `|` |  c\r\n|:--|--:|---|\r\n| 1 | **2** | 3 | 4 |\r\n|  x |\r\n";
+        let table = "| a | b `\\|` |  c\r\n|:--|--:|---|\r\n| 1 | **2** | 3 | 4 |\r\n|  x |\r\n";
         let tail = "\r\nafter\r\n";
         let doc = format!("{head}{table}{tail}");
         let pieces = ["x", "|", "é", " ", "\\", "😀", "**", "`", "<", "\r\n"];
         let keys = ["left", "right", "up", "down", "home", "end", "enter"];
-        for seed in 0..12u64 {
+        for seed in 0..24u64 {
             let w = editor(cx, &doc);
             w.update(cx, |e, _, _| {
                 after(e, "| a");
@@ -706,10 +706,7 @@ mod tests {
                     }
                     if cell(e).is_none() {
                         // Out of the table: back into its first cell.
-                        after(e, "| a");
-                        if cell(e).is_none() {
-                            after(e, "|");
-                        }
+                        e.move_to(head.len() + 2, false, false);
                     }
                     let t = text(e);
                     let ctx = format!("seed {seed} step {step}: {t:?}");
