@@ -1,8 +1,7 @@
 //! Live Preview tables: which lines of a table block are its header,
 //! delimiter and body rows, and where each visible cell's text is on its
-//! line. Built from `markaround-table`'s parser; nothing here changes the
-//! text (v0.1 has no Cell Edit yet). Pure logic, so it is tested without a
-//! window.
+//! line. Built from `markaround-table`'s grid model, which also makes the
+//! Cell Edits (`cells.rs`). Pure logic, so it is tested without a window.
 
 use markaround_table::{Align, Table};
 use std::hash::{Hash, Hasher};
@@ -34,6 +33,8 @@ pub(crate) struct TableModel {
     /// A hash of the table's text, so measurements made from that text
     /// (column widths) are looked up by content and can never be stale.
     pub key: u64,
+    /// The grid model, in offsets from the table's first byte.
+    pub table: Table,
 }
 
 impl TableModel {
@@ -87,6 +88,7 @@ impl TableModel {
             aligns: t.aligns.clone(),
             lines,
             key: h.finish(),
+            table: t,
         })
     }
 }
@@ -103,6 +105,9 @@ pub(crate) struct TableRow {
     pub lines: Range<usize>,
     /// The table's column count (the delimiter row has no cells).
     pub cols: usize,
+    /// The line holding the caret, when it is in this table: its inline
+    /// syntax may be revealed, which changes the column widths.
+    pub caret_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

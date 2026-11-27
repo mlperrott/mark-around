@@ -165,25 +165,135 @@ fn shape_cell(view: &LineView, cell: &CellView, header: bool, window: &Window) -
     shape_runs(text, &runs, true, px(FONT_SIZE), window)
 }
 
-/// The widths of a table's columns, padding included, measured from all
-/// its rows once and kept by the table's content.
+/// What shaping a table row's cells reads, as a key for their widths.
+/// Away from the caret, a row's view follows from its line's text and
+/// whether it is the header (bold), so those are hashed without building
+/// the view. (Like `TableModel::key`, this assumes the rest of the Document
+/// doesn't change how a row is drawn; a link reference definition added
+/// elsewhere can, until the row is next edited.) The caret's line may reveal syntax and draw its cell up to the
+/// caret (`Editor::table_row`), so its view itself is hashed: its cells'
+/// text and runs.
+fn row_key(e: &mut Editor, line: usize, t: &TableRow) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let header = line == t.lines.start;
+    if t.caret_line == Some(line) {
+        let v = e.line_view(line);
+        (true, header).hash(&mut h);
+        for c in v.table.iter().flat_map(|t| &t.cells) {
+            (v.display.get(c.disp.clone()), v.runs_in(c.disp.clone())).hash(&mut h);
+        }
+    } else {
+        (false, header, e.buffer.line_text(line)).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// One table row's cell widths, measured once per `row_key`.
+fn row_widths(e: &mut Editor, line: usize, t: &TableRow, window: &Window) -> Rc<Vec<f32>> {
+    let key = row_key(e, line, t);
+    if let Some(w) = e.live.row_widths.get(&key) {
+        return w.clone();
+    }
+    #[cfg(test)]
+    {
+        e.live.rows_measured += 1;
+    }
+    let v = e.line_view(line);
+    let w: Vec<f32> = match &v.table {
+        Some(r) => r
+            .cells
+            .iter()
+            .map(|c| f32::from(shape_cell(&v, c, r.kind == RowKind::Header, window).width).ceil())
+            .collect(),
+        None => vec![],
+    };
+    let w = Rc::new(w);
+    e.live.keep_row_widths(key, Rc::clone(&w));
+    w
+}
+
+/// The widths of a table's columns, padding included: the widest of its
+/// rows' cells. Kept by the table's content and the caret line's
+/// `row_key`; on a miss (an edit), only rows not measured before are
+/// shaped (`row_widths`), so typing in a cell re-measures its row alone.
 fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Rc<Vec<f32>> {
-    if let Some(w) = e.live.col_widths.get(&row.key) {
+    let key = match row.caret_line {
+        Some(l) => {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (row.key, l, row_key(e, l, row)).hash(&mut h);
+            h.finish()
+        }
+        None => row.key,
+    };
+    if let Some(w) = e.live.col_widths.get(&key) {
         return w.clone();
     }
     // Not `row.cells`: the row asking may be the delimiter row.
     let mut w = vec![MIN_CELL_W; row.cols];
     for line in row.lines.clone() {
-        let v = e.line_view(line);
-        let Some(t) = &v.table else { continue };
-        for (slot, cell) in w.iter_mut().zip(&t.cells) {
-            let s = shape_cell(&v, cell, t.kind == RowKind::Header, window);
-            *slot = slot.max(f32::from(s.width).ceil());
+        // The delimiter row has no cells to measure.
+        if line == row.lines.start + 1 {
+            continue;
+        }
+        for (slot, &x) in w.iter_mut().zip(row_widths(e, line, row, window).iter()) {
+            *slot = slot.max(x);
         }
     }
     let w = Rc::new(w.into_iter().map(|x| x + 2.0 * CELL_PAD).collect());
-    e.live.keep_widths(row.key, Rc::clone(&w));
+    e.live.keep_widths(key, Rc::clone(&w));
     w
+}
+
+/// Where a cell's text starts, from its column's left edge.
+fn cell_text_x(cell: &CellView, w: Pixels, shaped: &ShapedLine) -> Pixels {
+    let free = (w - px(2. * CELL_PAD) - shaped.width).max(px(0.));
+    px(CELL_PAD)
+        + match cell.align {
+            Align::Right => free,
+            Align::Center => free / 2.,
+            Align::Left | Align::None => px(0.),
+        }
+}
+
+/// The x of byte `offset` on a table row drawn as a grid, from the left of
+/// the text area: in the cell whose text holds it, else in the caret's
+/// cell when the caret is on the row. None off a grid row. For IME placement,
+/// which can't wait for the next paint.
+pub(crate) fn cell_x(
+    e: &mut Editor,
+    line: usize,
+    offset: usize,
+    window: &Window,
+) -> Option<Pixels> {
+    let view = e.line_view(line);
+    let t = view.table.clone()?;
+    let cols = table_columns(e, &t, window);
+    let start = e.buffer.line_start(line);
+    let d = view.disp_of(offset.checked_sub(start)?);
+    let caret_col = e
+        .cell_cursor()
+        .filter(|c| c.line_of_row(c.row) == line)
+        .map(|c| c.col);
+    // The cell whose text holds the offset (the caret's, if it does), else
+    // the caret's cell (the offset may be in whitespace the cell doesn't
+    // show).
+    let holds = |c: &CellView| c.disp.start <= d && d <= c.disp.end;
+    let pick = caret_col
+        .filter(|&i| t.cells.get(i).is_some_and(holds))
+        .or_else(|| t.cells.iter().position(holds))
+        .or(caret_col)?;
+    let mut x = px(0.);
+    for (i, (c, &w)) in t.cells.iter().zip(cols.iter()).enumerate() {
+        if i == pick {
+            let shaped = shape_cell(&view, c, t.kind == RowKind::Header, window);
+            let local = d.clamp(c.disp.start, c.disp.end) - c.disp.start;
+            return Some(x + cell_text_x(c, px(w), &shaped) + shaped.x_for_index(local));
+        }
+        x += px(w);
+    }
+    None
 }
 
 /// Shape `text` with style `runs` (covering it) at font `size`.
@@ -332,6 +442,8 @@ impl Element for EditorCanvas {
             let sel_color: Hsla = rgba(0x2563eb55).into();
             let sel = e.sel();
             let marked = e.marked.clone();
+            // The caret's cell, when it is in a table drawn as a grid.
+            let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));
 
             let mut lines = vec![];
             let mut quads = vec![];
@@ -351,6 +463,44 @@ impl Element for EditorCanvas {
                     for c in &cells {
                         let at = point(bounds.left() + pad + c.text_x, top);
                         lines.push((at, h, c.shaped.clone()));
+                    }
+                    // The caret, and a selection or composition, are inside
+                    // the caret's cell: anything wider shows the table raw.
+                    let here = cell_cursor.filter(|(l, _)| *l == line);
+                    if let Some(c) = here.and_then(|(_, col)| cells.get(col)) {
+                        let start = e.buffer.line_start(line);
+                        let x_of = |o: usize| {
+                            let d = view.disp_of(o.saturating_sub(start));
+                            let left = bounds.left() + pad + c.text_x;
+                            left + c
+                                .shaped
+                                .x_for_index(d.clamp(c.disp.start, c.disp.end) - c.disp.start)
+                        };
+                        if !sel.is_empty() {
+                            quads.push(fill(
+                                Bounds::from_corners(
+                                    point(x_of(sel.start), top),
+                                    point(x_of(sel.end), top + h),
+                                ),
+                                sel_color,
+                            ));
+                        }
+                        if let Some(m) = &marked {
+                            let (a, b) = (x_of(m.start), x_of(m.end));
+                            quads.push(fill(
+                                Bounds::from_corners(
+                                    point(a, top + h - px(3.0)),
+                                    point(b.max(a + px(1.0)), top + h - px(2.0)),
+                                ),
+                                color,
+                            ));
+                        }
+                        if focused {
+                            caret = Some(fill(
+                                Bounds::new(point(x_of(e.caret), top), size(px(2.0), h)),
+                                rgb(0x2563eb),
+                            ));
+                        }
                     }
                     painted.push(PaintedLine {
                         line,
@@ -616,16 +766,10 @@ fn table_quads(
             rgb(TABLE_GRID),
         ));
         let shaped = shape_cell(view, cell, t.kind == RowKind::Header, window);
-        let free = (w - px(2. * CELL_PAD) - shaped.width).max(px(0.));
-        let shift = match cell.align {
-            Align::Right => free,
-            Align::Center => free / 2.,
-            Align::Left | Align::None => px(0.),
-        };
         cells.push(PaintedCell {
             x,
             w,
-            text_x: x + px(CELL_PAD) + shift,
+            text_x: x + cell_text_x(cell, w, &shaped),
             shaped,
             disp: cell.disp.clone(),
         });
@@ -754,6 +898,16 @@ impl Editor {
         Some(self.buffer.line_start(line) + buf)
     }
 
+    /// The column of the table cell painted at window position `p`.
+    fn table_col_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
+        let left = self.layout.as_ref()?.bounds.left();
+        let pl = self.painted_line_at(p)?;
+        let x = p.x - left - px(PAD);
+        pl.view.table.as_ref()?;
+        let last = pl.cells.len().checked_sub(1)?;
+        Some(pl.cells.iter().position(|c| x < c.x + c.w).unwrap_or(last))
+    }
+
     /// Map a window position to a byte offset using the last painted layout.
     /// Always returns a valid char boundary within the current buffer.
     pub(crate) fn offset_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
@@ -808,7 +962,14 @@ impl Editor {
         };
         self.drag_unit = None;
         let Some(r) = self.unit_at(count, o) else {
-            return self.move_to(o, extend, false);
+            self.move_to(o, extend, false);
+            // A click in a missing cell: its offset alone can't name it.
+            if !extend && self.caret == o {
+                if let Some(col) = self.table_col_at_point(p) {
+                    self.live.cell_hint = Some((o, col));
+                }
+            }
+            return;
         };
         self.move_to(r.start, false, false);
         self.move_to(r.end, true, false);
@@ -858,6 +1019,7 @@ mod tests {
         let w = cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
             let end = e.buffer.len_bytes();
             e.move_to(end, false, false);
             e
@@ -916,6 +1078,7 @@ mod tests {
         let w = cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
             e.move_to(e.buffer.len_bytes(), false, false);
             e.follow_caret = false;
             // The delimiter row (line 3) is the first line on screen.
@@ -945,14 +1108,18 @@ mod tests {
             assert_eq!(e.char_at_point(at(e, 2, Some(1), -2.0)), None);
             // Past a cell's text is no character.
             assert_eq!(e.char_at_point(at(e, 2, Some(0), 20.0)), None);
-            // The click puts the caret in the cell: the table turns to raw
-            // text, and the current geometry changes with it. Until the next
-            // paint, hit-tests still read the layout that is on screen.
+            // The click puts the caret in the cell, and the table stays a
+            // grid for Cell Edits.
             let p = at(e, 4, Some(0), 8.4);
             e.click(p, 1, false);
             assert_eq!(e.caret, DOC.find("1 |").unwrap() + 1);
+            assert!(e.line_view(2).table.is_some());
+            // A selection across cells turns it to raw text, and the
+            // current geometry changes with it. Until the next paint,
+            // hit-tests still read the layout that is on screen.
+            e.move_to(DOC.find("2 |").unwrap(), true, false);
             assert!(e.line_view(2).table.is_none());
-            assert_eq!(e.offset_at_point(p), Some(e.caret));
+            assert_eq!(e.offset_at_point(p), Some(DOC.find("1 |").unwrap() + 1));
             cx.notify();
         })
         .unwrap();
@@ -961,6 +1128,110 @@ mod tests {
         w.update(&mut vcx, |e, _, _| {
             let l = e.layout.as_ref().unwrap();
             assert!(l.lines.iter().all(|pl| pl.cells.is_empty()));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ime_bounds_on_the_caret_row_are_in_their_own_cell(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, DOC);
+        w.update(&mut vcx, |e, _, cx| {
+            e.move_to(DOC.find("aa").unwrap(), false, false);
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, window, _| {
+            let pl = e
+                .layout
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .find(|l| l.line == 4);
+            let (one, two) = {
+                let pl = pl.unwrap();
+                (pl.cells[0].text_x, pl.cells[1].text_x)
+            };
+            // The caret is in the header's first cell; the body row isn't
+            // the caret's row.
+            let b = DOC.find("2 |").unwrap();
+            assert_eq!(super::cell_x(e, 4, b, window), Some(two));
+            let l = e
+                .layout
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .find(|l| l.line == 2);
+            let link = l.unwrap().cells[1].text_x;
+            let at_b = DOC.find("[bb]").unwrap();
+            assert_eq!(
+                super::cell_x(e, 2, at_b, window),
+                Some(link),
+                "not the caret's cell"
+            );
+            assert_eq!(
+                super::cell_x(e, 4, DOC.find("1 |").unwrap(), window),
+                Some(one)
+            );
+        })
+        .unwrap();
+    }
+
+    /// A 1000-row table: typing in a cell re-measures only its row, and the
+    /// widths are those of measuring everything.
+    #[gpui_kit::test]
+    fn an_edit_re_measures_only_its_row(cx: &mut TestAppContext) {
+        let mut doc = String::from("| a | b | c | d | e |\n|---|---|---|---|---|\n");
+        for i in 0..1000 {
+            doc.push_str(&format!(
+                "| {i} | **x{i}** | `c` | dd | {} |\n",
+                "e".repeat(i % 7)
+            ));
+        }
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, window, _| {
+            let at = doc.find("| 500 |").unwrap() + 5;
+            e.move_to(at, false, false);
+            let row = |e: &mut Editor| e.line_view(502).table.unwrap();
+            let r = row(e);
+            super::table_columns(e, &r, window);
+            for typed in ["9", "9999999", " "] {
+                let before = e.live.rows_measured;
+                e.insert(typed, false);
+                let r = row(e);
+                let fast = super::table_columns(e, &r, window);
+                assert!(e.live.rows_measured - before <= 1, "{typed:?}");
+                e.live.row_widths.clear();
+                e.live.col_widths.clear();
+                assert_eq!(super::table_columns(e, &r, window), fast, "{typed:?}");
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_click_in_a_missing_cell_puts_the_caret_there(cx: &mut TestAppContext) {
+        let doc = "| a | b |\n|---|---|\n| 1\n\nend\n";
+        let (w, mut vcx) = painted(cx, doc);
+        w.update(&mut vcx, |e, _, cx| {
+            let p = at(e, 2, Some(1), 2.0);
+            e.click(p, 1, false);
+            let c = e.cell_cursor().unwrap();
+            assert_eq!((c.row, c.col), (1, 1));
+            e.insert("2", true);
+            assert_eq!(e.buffer.text(), "| a | b |\n|---|---|\n| 1| 2 \n\nend\n");
+            // A click in a cell that is there needs no help.
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            let p = at(e, 2, Some(0), 2.0);
+            e.click(p, 1, false);
+            let c = e.cell_cursor().unwrap();
+            assert_eq!((c.row, c.col), (1, 0));
         })
         .unwrap();
     }

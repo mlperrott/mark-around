@@ -128,6 +128,8 @@ enum Pending {
 const DECO_CACHE: usize = 512;
 /// Column widths kept for at most this many tables.
 const WIDTH_CACHE: usize = 64;
+/// Cell widths kept for at most this many table rows.
+const ROW_WIDTH_CACHE: usize = 1 << 14;
 
 /// A top-level table block.
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +139,15 @@ struct TableSpan {
     lines: Range<usize>,
     /// None when it can't be drawn as a grid: it is shown as raw text.
     model: Option<Rc<TableModel>>,
+}
+
+/// A table drawn as a grid.
+pub(crate) struct GridTable {
+    /// From the start of its first line to the end of its last; the
+    /// model's offsets are from `span.start`.
+    pub span: Range<usize>,
+    pub lines: Range<usize>,
+    pub model: Rc<TableModel>,
 }
 
 pub(crate) struct LiveState {
@@ -156,6 +167,17 @@ pub(crate) struct LiveState {
     /// Measured column widths by table content key (`TableModel::key`).
     /// Keyed by content, so an edit can't make them stale.
     pub(crate) col_widths: HashMap<u64, Rc<Vec<f32>>>,
+    /// Measured cell widths of one table row, by what its shaping reads
+    /// (`canvas::row_key`), so an edit re-measures only the row it changed.
+    pub(crate) row_widths: HashMap<u64, Rc<Vec<f32>>>,
+    /// Table rows measured so far (for tests of the cache).
+    #[cfg(test)]
+    pub(crate) rows_measured: usize,
+    /// The column a caret at this offset is in, when the offset alone
+    /// can't say: a missing cell of a row without a closing pipe. Set by
+    /// cell navigation; ignored once the caret is elsewhere, and dropped on
+    /// every edit.
+    pub(crate) cell_hint: Option<(usize, usize)>,
     fresh: bool,
 }
 
@@ -171,6 +193,10 @@ impl LiveState {
             geometry_raw: None,
             geometry: Rc::new(Geometry::uniform(LINE_H)),
             col_widths: HashMap::new(),
+            row_widths: HashMap::new(),
+            #[cfg(test)]
+            rows_measured: 0,
+            cell_hint: None,
             fresh: false,
         }
     }
@@ -183,6 +209,7 @@ impl LiveState {
             _ => Pending::Full,
         };
         self.decos.clear();
+        self.cell_hint = None;
         self.fresh = false;
     }
 
@@ -194,11 +221,20 @@ impl LiveState {
         self.col_widths.insert(key, w);
     }
 
+    /// Remember a row's measured cell widths, keeping the cache bounded.
+    pub(crate) fn keep_row_widths(&mut self, key: u64, w: Rc<Vec<f32>>) {
+        if self.row_widths.len() >= ROW_WIDTH_CACHE {
+            self.row_widths.clear();
+        }
+        self.row_widths.insert(key, w);
+    }
+
     /// The text changed in a way not described by one edit (undo, redo, a
     /// cancelled composition, a mode switch).
     pub(crate) fn reset(&mut self) {
         self.pending = Pending::Full;
         self.decos.clear();
+        self.cell_hint = None;
         self.fresh = false;
     }
 }
@@ -229,18 +265,79 @@ impl Editor {
     }
 
     /// The tables (a range of indices into `tables`) shown as raw text:
-    /// those holding the caret, or touched by the selection or an IME
-    /// composition.
+    /// those a selection or IME composition reaches into, unless it stays
+    /// inside one cell. A caret alone leaves a table drawn as a grid, for
+    /// Cell Edits.
     fn raw_tables(&self) -> Range<usize> {
         let sel = self.sel();
         let (lo, hi) = match &self.marked {
             Some(m) => (sel.start.min(m.start), sel.end.max(m.end)),
             None => (sel.start, sel.end),
         };
+        if lo == hi {
+            return 0..0;
+        }
         let t = &self.live.tables;
         let a = t.partition_point(|t| t.span.end < lo);
-        let b = t.partition_point(|t| t.span.start <= hi);
-        a..b.max(a)
+        let b = t.partition_point(|t| t.span.start <= hi).max(a);
+        let in_one_cell = b == a + 1
+            && t[a].model.as_ref().is_some_and(|m| {
+                let at = |o: usize| o.checked_sub(t[a].span.start);
+                let (Some(l), Some(h)) = (at(lo), at(hi)) else {
+                    return false;
+                };
+                let Some((row, col)) = m.table.cell_at(l) else {
+                    return false;
+                };
+                m.table
+                    .cell_extent(row, col)
+                    .is_some_and(|x| x.start <= l && h <= x.end)
+            });
+        if in_one_cell {
+            0..0
+        } else {
+            a..b
+        }
+    }
+
+    /// The grid table holding byte `offset` (its span, ends included).
+    /// None in Source Mode, or when the table is shown as raw text.
+    pub(crate) fn grid_table_at(&mut self, offset: usize) -> Option<GridTable> {
+        if self.live.mode != ViewMode::Live {
+            return None;
+        }
+        self.refresh_live();
+        let tables = &self.live.tables;
+        let i = tables.partition_point(|t| t.span.end < offset);
+        let t = tables.get(i).filter(|t| t.span.start <= offset)?;
+        if self.raw_tables().contains(&i) {
+            return None;
+        }
+        Some(GridTable {
+            span: t.span.clone(),
+            lines: t.lines.clone(),
+            model: t.model.clone()?,
+        })
+    }
+
+    /// The cell (row, column) a caret at `caret` in table `t` (whose first
+    /// byte is at `start`) is in. None on the delimiter row.
+    pub(crate) fn cell_of(
+        &self,
+        m: &TableModel,
+        start: usize,
+        caret: usize,
+    ) -> Option<(usize, usize)> {
+        let (row, col) = m.table.cell_at(caret.checked_sub(start)?)?;
+        // A missing cell the offset can't name on its own.
+        match self.live.cell_hint {
+            Some((at, c))
+                if at == caret && c < m.table.cols() && m.table.cell_extent(row, c).is_none() =>
+            {
+                Some((row, c))
+            }
+            _ => Some((row, col)),
+        }
     }
 
     /// Bring the block index, tables and line sizes up to date with the
@@ -384,13 +481,42 @@ impl Editor {
         }
         let m = t.model.as_ref()?;
         let tl = m.lines.get(line - t.lines.start)?;
+        let caret = self.caret;
+        let in_table = t.span.start <= caret && caret <= t.span.end;
+        let caret_line = in_table.then(|| self.buffer.line_of(caret));
+        // The caret's cell is drawn up to the caret, which may be in
+        // whitespace just typed after its text, and up to the end of a
+        // selection or composition (which stay inside the cell, or the
+        // table is shown raw).
+        let reach = self
+            .sel()
+            .end
+            .max(self.marked.as_ref().map_or(0, |m| m.end))
+            .max(caret);
+        let caret_cell = match self.cell_of(m, t.span.start, caret) {
+            Some((row, col)) if in_table && caret_line == Some(line) => m
+                .table
+                .cell_extent(row, col)
+                .map(|x| t.span.start + x.end)
+                .filter(|&end| caret <= end)
+                .map(|end| (col, reach.min(end))),
+            _ => None,
+        };
+        let line_start = self.buffer.line_start(line);
         let cells = tl
             .cells
             .iter()
             .zip(&m.aligns)
-            .map(|(c, &align)| CellView {
+            .enumerate()
+            .map(|(col, (c, &align))| CellView {
                 disp: match c {
-                    Some(r) => v.disp_of(r.start)..v.disp_of(r.end),
+                    Some(r) => {
+                        let mut end = r.end;
+                        if let Some((_, reach)) = caret_cell.filter(|c| c.0 == col) {
+                            end = end.max(reach.saturating_sub(line_start));
+                        }
+                        v.disp_of(r.start)..v.disp_of(end)
+                    }
                     None => v.display.len()..v.display.len(),
                 },
                 align,
@@ -402,6 +528,7 @@ impl Editor {
             key: m.key,
             lines: t.lines.clone(),
             cols: m.aligns.len(),
+            caret_line,
         })
     }
 
@@ -548,6 +675,7 @@ mod tests {
         cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
             e
         })
     }
@@ -660,23 +788,41 @@ mod tests {
             assert_eq!(cells(e, 4).unwrap(), ["1", ""]);
             assert_eq!(cells(e, 5).unwrap(), ["x", "y"]);
             assert!(e.line_view(0).table.is_none());
-            // The caret entering any line of the table shows it raw, as do
-            // its edges.
-            for at in [7, 8, 30, TABLE.find("z |").unwrap() + 3] {
+            // The caret anywhere in the table leaves it a grid, for Cell
+            // Edits; it settles into a cell (off pipes and the delimiter).
+            let a = TABLE.find("a |").unwrap();
+            for at in [
+                6,
+                7,
+                8,
+                TABLE.find(":--").unwrap(),
+                TABLE.find("z |").unwrap() + 3,
+            ] {
                 e.move_to(at, false, false);
-                assert!(!rendered(e), "caret at {at}");
-                assert!(cells(e, 4).is_none());
+                assert!(rendered(e), "caret at {at}");
+                assert_eq!(cells(e, 4).unwrap(), ["1", ""]);
+                let x = e.cell_cursor().unwrap().extent().unwrap();
+                assert!(x.contains(&e.caret) || x.end == e.caret, "caret at {at}");
             }
-            e.move_to(TABLE.len(), false, false);
-            assert!(rendered(e));
-            // A selection reaching into it does too.
+            e.move_to(7, false, false);
+            assert_eq!(e.caret, a, "off the leading pipe");
+            // A selection reaching into it from outside shows it raw.
             e.move_to(0, false, false);
             e.move_to(8, true, false);
             assert!(!rendered(e));
             e.move_to(5, true, false);
             assert!(rendered(e));
-            // So does an IME composition.
-            e.marked = Some(7..9);
+            // One inside a cell doesn't; one across cells does.
+            e.move_to(a, false, false);
+            e.move_to(a + 1, true, false);
+            assert!(rendered(e));
+            e.move_to(a + 4, true, false);
+            assert!(!rendered(e));
+            // Nor does an IME composition in a cell; one past it does.
+            e.move_to(a + 1, false, false);
+            e.marked = Some(a..a + 1);
+            assert!(rendered(e));
+            e.marked = Some(a - 2..a + 1);
             assert!(!rendered(e));
             e.marked = None;
             assert!(rendered(e));
@@ -684,6 +830,24 @@ mod tests {
             e.toggle_view_mode();
             assert!(e.line_view(2).table.is_none());
             assert_eq!(e.geometry().height(3), LINE_H);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_cell_shows_a_selection_or_composition_into_its_padding(cx: &mut TestAppContext) {
+        let w = editor(cx, "| a   | b |\n|---|---|\n");
+        w.update(cx, |e, _, _| {
+            e.move_to(3, false, false);
+            assert_eq!(cells(e, 0).unwrap(), ["a", "b"]);
+            // Selected backwards from the padding: the caret is after `a`.
+            e.move_to(5, false, false);
+            e.move_to(3, true, false);
+            assert_eq!(cells(e, 0).unwrap(), ["a  ", "b"]);
+            e.move_to(3, false, false);
+            e.marked = Some(3..5);
+            assert_eq!(cells(e, 0).unwrap(), ["a  ", "b"]);
+            e.marked = None;
         })
         .unwrap();
     }
@@ -716,10 +880,10 @@ mod tests {
             e.insert("one", true);
             at_end(e);
             assert_eq!(cells(e, 5).unwrap(), ["one1", ""]);
-            // Breaking the delimiter row makes it text.
+            // Breaking the delimiter row makes it text. (In Live Preview the
+            // caret can't be on it; this is a raw edit.)
             let at = e.buffer.text().find(":--").unwrap();
-            e.move_to(at, false, false);
-            e.insert("x", true);
+            e.replace_raw(at..at, "x", true);
             at_end(e);
             assert!(e.line_view(3).table.is_none());
             assert_eq!(e.geometry().height(4), LINE_H);
@@ -766,9 +930,11 @@ mod tests {
                 ("\n\nwr", "\nx"),
                 ("|b|c|", "z\n\n"),
             ] {
+                // Raw edits, which may break or join table lines (typing in
+                // a cell is a Cell Edit, tested in `cells.rs`).
                 let at = e.buffer.text().find(find).unwrap();
                 e.move_to(at, false, false);
-                e.insert(typed, false);
+                e.replace_raw(at..at, typed, false);
                 let fast = snapshot(e);
                 let tables = e.live.tables.clone();
                 e.live.reset();
@@ -796,6 +962,7 @@ mod tests {
         let w = cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(bytes).unwrap();
+            e.live.reset();
             e
         });
         w.update(cx, |e, _, _| {

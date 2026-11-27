@@ -12,3 +12,6 @@ workspace = true
 
 [dev-dependencies]
 proptest = "1"
+# To check that a Cell Edit leaves a table pulldown-cmark still reads as one.
+markaround-syntax = { path = "../markaround-syntax" }
+pulldown-cmark = { version = "0.13", default-features = false }
