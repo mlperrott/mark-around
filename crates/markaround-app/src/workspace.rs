@@ -81,6 +81,7 @@ pub(crate) struct Workspace {
     focus: FocusHandle,
     /// A background read of never-read Folder directories is in flight.
     loading: bool,
+    ribbon: Entity<crate::ribbon::Ribbon>,
 }
 
 /// Every live window's Workspace.
@@ -140,6 +141,22 @@ pub(crate) fn open_window(
     Ok(())
 }
 
+/// Open `path` as a tab in the Workspace of window `handle` (a followed
+/// link). Call it outside any update of that window.
+pub(crate) fn open_in_window(handle: AnyWindowHandle, path: PathBuf, cx: &mut App) {
+    let ws = cx.try_global::<Workspaces>().and_then(|all| {
+        all.0
+            .iter()
+            .find(|(h, _)| *h == handle)
+            .and_then(|(_, ws)| ws.upgrade())
+    });
+    if let Some(ws) = ws {
+        let _ = handle.update(cx, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.open_path(path, window, cx));
+        });
+    }
+}
+
 fn header(e: &Editor) -> (String, bool) {
     (e.file_name(), e.buffer.is_dirty())
 }
@@ -165,6 +182,7 @@ impl Workspace {
             tree_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             loading: false,
+            ribbon: cx.new(|_| crate::ribbon::Ribbon::new()),
         };
         let me = (window.window_handle(), cx.entity().downgrade());
         let all = &mut cx.default_global::<Workspaces>().0;
@@ -705,12 +723,14 @@ impl Render for Workspace {
             };
             window.set_window_title(&title);
         }
+        crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), cx);
         let main = div()
             .flex_1()
             .min_w(px(0.))
             .flex()
             .flex_col()
             .child(self.tab_strip(cx))
+            .child(crate::ribbon::Ribbon::view(&self.ribbon))
             .children(self.notice.clone().map(|n| {
                 div()
                     .px_3()
@@ -775,6 +795,7 @@ mod tests {
     }
 
     fn workspace(cx: &mut TestAppContext, paths: Vec<PathBuf>) -> WindowHandle<Workspace> {
+        crate::ribbon::init_for_tests(cx);
         cx.add_window(move |window, cx| Workspace::new(None, paths, window, cx))
     }
 
@@ -1073,6 +1094,7 @@ mod tests {
     // Folder windows.
 
     fn folder_window(cx: &mut TestAppContext, dir: PathBuf) -> WindowHandle<Workspace> {
+        crate::ribbon::init_for_tests(cx);
         let w = cx.add_window(move |window, cx| Workspace::new(Some(dir), vec![], window, cx));
         cx.run_until_parked(); // the tree is read in the background
         w

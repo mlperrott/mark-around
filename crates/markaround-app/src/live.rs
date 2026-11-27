@@ -5,9 +5,12 @@
 use crate::geometry::Geometry;
 use crate::preview::{Cursor, LineView};
 use crate::{Editor, LINE_H};
+use gpui_kit::{Context, Window};
 use markaround_syntax::decorate::{decorate, Decorations};
 use markaround_syntax::{BlockIndex, BlockKind};
 use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ViewMode {
@@ -33,6 +36,77 @@ pub(crate) fn heading_scale(level: Option<u8>) -> f32 {
         Some(4) => 1.1,
         _ => 1.0,
     }
+}
+
+/// Where following a link leads.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LinkTarget {
+    /// An http(s) URL, for the OS opener.
+    Web(String),
+    /// A Markdown file, to open as a tab.
+    File(PathBuf),
+    /// Not followed; why, for the status line.
+    Unsupported(String),
+}
+
+/// Resolve a link destination found in the Document at `doc`.
+pub(crate) fn link_target(dest: &str, doc: Option<&Path>) -> LinkTarget {
+    let dest = dest.trim();
+    if let Some((scheme, rest)) = dest.split_once(':') {
+        let is_scheme = scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if is_scheme {
+            let web = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+            return if web && rest.starts_with("//") {
+                LinkTarget::Web(dest.to_string())
+            } else {
+                LinkTarget::Unsupported(format!("Only web and .md links can be followed: {dest}"))
+            };
+        }
+    }
+    let path = dest.split(['#', '?']).next().unwrap_or("");
+    let path = percent_decode(path);
+    let lower = path.to_ascii_lowercase();
+    if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
+        return LinkTarget::Unsupported(format!("Only web and .md links can be followed: {dest}"));
+    }
+    // Not absolute, nor drive-relative (`C:x.md` on Windows), so the link
+    // resolves against the Document's folder.
+    let rooted = Path::new(&path)
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+    if path.starts_with(['/', '\\']) || rooted || path.contains(':') {
+        return LinkTarget::Unsupported(format!("Only relative .md links can be followed: {dest}"));
+    }
+    let Some(dir) = doc.and_then(Path::parent) else {
+        return LinkTarget::Unsupported("Save the Document to follow relative links.".into());
+    };
+    LinkTarget::File(dir.join(path))
+}
+
+/// Decode `%XX` escapes (a link to `my%20notes.md`). Text that does not
+/// decode to UTF-8 is kept as written.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |j: usize| b.get(j).and_then(|c| (*c as char).to_digit(16));
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 /// What the block index needs to catch up with the buffer.
@@ -164,11 +238,26 @@ impl Editor {
             .take_while(|b| b.range.start <= end)
             .map(|b| b.range.clone())
             .collect();
-        for r in &ranges {
+        self.decorate_blocks(&ranges);
+        let decos: Vec<&Decorations> = ranges
+            .iter()
+            .filter_map(|r| self.live.decos.get(&r.start))
+            .collect();
+        let cur = Cursor {
+            caret: self.caret,
+            sel: self.sel(),
+        };
+        LineView::live(&text, start, &decos, &cur)
+    }
+
+    /// Fill the decoration cache for the blocks at `ranges`.
+    fn decorate_blocks(&mut self, ranges: &[Range<usize>]) {
+        // Make room first, so nothing this call adds is evicted.
+        if self.live.decos.len() + ranges.len() > DECO_CACHE {
+            self.live.decos.clear();
+        }
+        for r in ranges {
             if !self.live.decos.contains_key(&r.start) {
-                if self.live.decos.len() >= DECO_CACHE {
-                    self.live.decos.clear();
-                }
                 // Parse from the start of the block's first line: an
                 // indented code block's range begins after its indent.
                 let from = self.buffer.line_start(self.buffer.line_of(r.start));
@@ -180,15 +269,75 @@ impl Editor {
                 self.live.decos.insert(r.start, d);
             }
         }
-        let decos: Vec<&Decorations> = ranges
+    }
+
+    /// Where the link at `offset` points, in Live Preview.
+    pub(crate) fn link_at(&mut self, offset: usize) -> Option<String> {
+        if self.live.mode != ViewMode::Live {
+            return None;
+        }
+        self.refresh_live();
+        let block = self.live.blocks.block_at(offset)?.range.clone();
+        self.decorate_blocks(std::slice::from_ref(&block));
+        self.live
+            .decos
+            .get(&block.start)?
+            .links
             .iter()
-            .filter_map(|r| self.live.decos.get(&r.start))
-            .collect();
-        let cur = Cursor {
-            caret: self.caret,
-            sel: self.sel(),
+            .find(|l| l.range.start <= offset && offset < l.range.end)
+            .map(|l| l.dest.clone())
+    }
+
+    /// Toggle the task checkbox whose `[ ]` or `[x]` is at `r`. Only the
+    /// one character between the brackets changes, as its own undo step,
+    /// and the caret stays where it is. Refuses a range that no longer
+    /// holds a checkbox.
+    pub(crate) fn toggle_task(&mut self, r: Range<usize>) -> bool {
+        // pulldown-cmark also takes a tab as an unchecked box.
+        let new = match self.buffer.slice(r.clone()).as_deref() {
+            Some("[ ]" | "[\t]") => "x",
+            Some("[x]" | "[X]") => " ",
+            _ => return false,
         };
-        LineView::live(&text, start, &decos, &cur)
+        self.end_composition();
+        let (caret, anchor) = (self.caret, self.anchor);
+        let at = r.start + 1;
+        if !self.replace_range(at..at + 1, new, true) {
+            return false;
+        }
+        self.buffer.commit_group();
+        // One byte for one byte: no offset moves.
+        self.caret = caret;
+        self.anchor = anchor;
+        self.follow_caret = false;
+        true
+    }
+
+    /// Follow a link the user Cmd/Ctrl+Clicked: web links open in the
+    /// browser, relative `.md` links as a tab in this window.
+    pub(crate) fn follow_link(&mut self, dest: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match link_target(dest, self.path.as_deref()) {
+            LinkTarget::Web(url) => cx.open_url(&url),
+            LinkTarget::File(path) if path.is_file() => {
+                let handle = window.window_handle();
+                // The Workspace can't be updated from inside this Editor's update.
+                cx.defer(move |cx| crate::workspace::open_in_window(handle, path, cx));
+            }
+            LinkTarget::File(path) => {
+                self.status = Some(format!("Link target not found: {}", path.display()));
+            }
+            LinkTarget::Unsupported(why) => self.status = Some(why),
+        }
+    }
+
+    /// The block index, current with the buffer; `None` in Source Mode,
+    /// which keeps none.
+    pub(crate) fn block_index(&mut self) -> Option<&BlockIndex> {
+        if self.live.mode == ViewMode::Source {
+            return None;
+        }
+        self.refresh_live();
+        Some(&self.live.blocks)
     }
 
     pub(crate) fn toggle_view_mode(&mut self) {
@@ -281,5 +430,122 @@ mod tests {
             assert_consistent(e);
         })
         .unwrap();
+    }
+
+    /// The `[ ]` / `[x]` of the task on line `n`, as `toggle_task` takes it.
+    fn task_range(e: &mut Editor, n: usize) -> std::ops::Range<usize> {
+        let caret = e.buffer.len_bytes();
+        e.move_to(caret, false, false);
+        let v = e.line_view(n);
+        let start = e.buffer.line_start(n);
+        let t = v.tasks.first().expect("a task checkbox");
+        start + t.buf.start..start + t.buf.end
+    }
+
+    #[gpui_kit::test]
+    fn toggling_a_task_changes_one_byte_as_one_undo_step(cx: &mut TestAppContext) {
+        // CRLF, a BOM, odd spacing and non-ASCII text all survive.
+        let bytes = "\u{feff}- [ ]  todo é\r\n-   [X] done\r\n\r\nend  \r\n".as_bytes();
+        let w = cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(bytes).unwrap();
+            e
+        });
+        w.update(cx, |e, _, _| {
+            let r = task_range(e, 0);
+            let caret = e.caret;
+            assert!(e.toggle_task(r.clone()));
+            assert_eq!(e.caret, caret, "the caret stays put");
+            assert!(e.buffer.is_dirty());
+            let saved = e.buffer.save_bytes();
+            let want = "\u{feff}- [x]  todo é\r\n-   [X] done\r\n\r\nend  \r\n";
+            assert_eq!(saved, want.as_bytes());
+            // Untouched Text: every other byte is the same.
+            let diff = saved.iter().zip(bytes).filter(|(a, b)| a != b).count();
+            assert_eq!((diff, saved.len()), (1, bytes.len()));
+            // And back, on the upper-case one.
+            let r2 = task_range(e, 1);
+            assert!(e.toggle_task(r2));
+            assert!(e.buffer.save_bytes().windows(3).any(|w| w == b"[ ]"));
+            // Each toggle is its own undo step; undoing both restores the file.
+            e.undo();
+            assert_eq!(e.buffer.save_bytes(), want.as_bytes());
+            e.undo();
+            assert_eq!(e.buffer.save_bytes(), bytes);
+            assert!(!e.buffer.is_dirty());
+            // A range that no longer holds a checkbox is refused.
+            assert!(!e.toggle_task(r.start + 1..r.end + 1));
+            assert!(!e.toggle_task(r.start..r.end + 99));
+            assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
+        // A tab in the box is unchecked too, and the box is `[\t]` alone.
+        let w = editor(cx, "-   \t[\t] tab\n\nend\n");
+        w.update(cx, |e, _, _| {
+            let r = task_range(e, 0);
+            assert_eq!(e.buffer.slice(r.clone()).as_deref(), Some("[\t]"));
+            assert!(e.toggle_task(r));
+            assert_eq!(e.buffer.text(), "-   \t[x] tab\n\nend\n");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn links_are_found_only_in_live_preview(cx: &mut TestAppContext) {
+        let w = editor(cx, "see [x](https://e.com/a) now\n");
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.link_at(6).as_deref(), Some("https://e.com/a"));
+            assert_eq!(e.link_at(1), None);
+            e.toggle_view_mode();
+            assert_eq!(e.link_at(6), None);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn link_targets() {
+        use super::{link_target, LinkTarget};
+        use std::path::Path;
+        let doc = Path::new("/notes/a.md");
+        let web = |s: &str| LinkTarget::Web(s.into());
+        assert_eq!(
+            link_target("https://e.com", Some(doc)),
+            web("https://e.com")
+        );
+        assert_eq!(link_target(" HTTP://e.com ", None), web("HTTP://e.com"));
+        assert_eq!(
+            link_target("sub/my%20b.md#top", Some(doc)),
+            LinkTarget::File("/notes/sub/my b.md".into())
+        );
+        assert_eq!(
+            link_target("../c.MARKDOWN?x", Some(doc)),
+            LinkTarget::File("/notes/../c.MARKDOWN".into())
+        );
+        for bad in [
+            "mailto:a@b.c",
+            "file:///etc/x.md",
+            "javascript:x",
+            "/abs.md",
+            "img.png",
+            "#h",
+            "http:x.md",
+            "C:x.md",
+            "C:\\x.md",
+        ] {
+            assert!(
+                matches!(link_target(bad, Some(doc)), LinkTarget::Unsupported(_)),
+                "{bad}"
+            );
+        }
+        // An unsaved Document has no folder to resolve against.
+        assert!(matches!(
+            link_target("b.md", None),
+            LinkTarget::Unsupported(_)
+        ));
+        // Bad escapes are kept as written.
+        assert_eq!(
+            link_target("%zz%e9.md", Some(doc)),
+            LinkTarget::File("/notes/%zz%e9.md".into())
+        );
     }
 }
