@@ -490,12 +490,20 @@ const fn home(
 
 /// The Font group, in order.
 pub(crate) const FONT_BUTTONS: &[HomeButton] = &[
-    home("bold", assets::IconName::Bold, "Bold", || Box::new(Bold), |f| {
-        Some(f.contains(F::BOLD))
-    }),
-    home("italic", assets::IconName::Italic, "Italic", || Box::new(Italic), |f| {
-        Some(f.contains(F::ITALIC))
-    }),
+    home(
+        "bold",
+        assets::IconName::Bold,
+        "Bold",
+        || Box::new(Bold),
+        |f| Some(f.contains(F::BOLD)),
+    ),
+    home(
+        "italic",
+        assets::IconName::Italic,
+        "Italic",
+        || Box::new(Italic),
+        |f| Some(f.contains(F::ITALIC)),
+    ),
     home(
         "strike",
         assets::IconName::Strikethrough,
@@ -503,9 +511,13 @@ pub(crate) const FONT_BUTTONS: &[HomeButton] = &[
         || Box::new(Strikethrough),
         |f| Some(f.contains(F::STRIKETHROUGH)),
     ),
-    home("code", assets::IconName::Code, "Inline Code", || Box::new(InlineCode), |f| {
-        Some(f.contains(F::CODE))
-    }),
+    home(
+        "code",
+        assets::IconName::Code,
+        "Inline Code",
+        || Box::new(InlineCode),
+        |f| Some(f.contains(F::CODE)),
+    ),
     home(
         "clear",
         assets::IconName::RemoveFormatting,
@@ -517,12 +529,20 @@ pub(crate) const FONT_BUTTONS: &[HomeButton] = &[
 
 /// The Paragraph group after the heading dropdown, in order.
 pub(crate) const PARAGRAPH_BUTTONS: &[HomeButton] = &[
-    home("quote", assets::IconName::TextQuote, "Blockquote", || Box::new(Blockquote), |f| {
-        Some(f.contains(F::BLOCKQUOTE))
-    }),
-    home("bullets", assets::IconName::List, "Bulleted List", || Box::new(BulletedList), |f| {
-        Some(f.contains(F::BULLETED_LIST) && !f.contains(F::TASK_LIST))
-    }),
+    home(
+        "quote",
+        assets::IconName::TextQuote,
+        "Blockquote",
+        || Box::new(Blockquote),
+        |f| Some(f.contains(F::BLOCKQUOTE)),
+    ),
+    home(
+        "bullets",
+        assets::IconName::List,
+        "Bulleted List",
+        || Box::new(BulletedList),
+        |f| Some(f.contains(F::BULLETED_LIST) && !f.contains(F::TASK_LIST)),
+    ),
     home(
         "numbers",
         assets::IconName::ListOrdered,
@@ -530,9 +550,13 @@ pub(crate) const PARAGRAPH_BUTTONS: &[HomeButton] = &[
         || Box::new(NumberedList),
         |f| Some(f.contains(F::NUMBERED_LIST) && !f.contains(F::TASK_LIST)),
     ),
-    home("tasks", assets::IconName::ListTodo, "Task List", || Box::new(TaskList), |f| {
-        Some(f.contains(F::TASK_LIST))
-    }),
+    home(
+        "tasks",
+        assets::IconName::ListTodo,
+        "Task List",
+        || Box::new(TaskList),
+        |f| Some(f.contains(F::TASK_LIST)),
+    ),
     home(
         "outdent",
         assets::IconName::ListIndentDecrease,
@@ -888,7 +912,9 @@ mod tests {
             .iter()
             .chain(super::PARAGRAPH_BUTTONS)
             .map(|b| (b.label, (b.action)()))
-            .chain(super::HEADING_LEVELS.map(|l| (super::heading_label(l), super::heading_action(l))));
+            .chain(
+                super::HEADING_LEVELS.map(|l| (super::heading_label(l), super::heading_action(l))),
+            );
         let mut n = 0;
         for (label, action) in actions {
             let binding = w
@@ -906,7 +932,11 @@ mod tests {
             assert_eq!(*fired.borrow(), [action.name()], "{label}");
             n += 1;
         }
-        assert_eq!(n, 11 + 7, "the Font and Paragraph buttons and 7 heading levels");
+        assert_eq!(
+            n,
+            11 + 7,
+            "the Font and Paragraph buttons and 7 heading levels"
+        );
     }
 }
 
