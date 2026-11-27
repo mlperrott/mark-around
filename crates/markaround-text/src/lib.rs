@@ -319,6 +319,75 @@ impl Buffer {
         self.rope.byte_to_char(offset) - self.rope.byte_to_char(self.line_start(line))
     }
 
+    /// UTF-16 code-unit offset of a byte offset (platform text-input APIs
+    /// count in UTF-16). Clamped to the document.
+    pub fn byte_to_utf16(&self, offset: usize) -> usize {
+        let c = self.rope.byte_to_char(offset.min(self.rope.len_bytes()));
+        self.rope.char_to_utf16_cu(c)
+    }
+
+    /// Byte offset of a UTF-16 offset, clamped to the document. An offset
+    /// inside a surrogate pair rounds down to the start of its char.
+    pub fn utf16_to_byte(&self, utf16: usize) -> usize {
+        let u = utf16.min(self.rope.len_utf16_cu());
+        self.rope.char_to_byte(self.rope.utf16_cu_to_char(u))
+    }
+
+    /// The word around `offset`, for double-click selection: a run of word
+    /// characters (alphanumeric or `_`), a run of other non-space characters,
+    /// or a run of whitespace. Never crosses a line break. An offset at the
+    /// end of a line selects the run before it.
+    pub fn word_at(&self, offset: usize) -> Range<usize> {
+        let line = self.line_of(offset.min(self.rope.len_bytes()));
+        let start = self.line_start(line);
+        let text = self.line_text(line);
+        let at = offset.saturating_sub(start).min(text.len());
+        let class = |c: char| {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        // The char the offset sits on, or the one before it at line end.
+        let pivot = text
+            .get(at..)
+            .and_then(|t| t.chars().next())
+            .or_else(|| text.get(..at).and_then(|t| t.chars().next_back()));
+        let Some(pivot) = pivot else {
+            return offset..offset;
+        };
+        let k = class(pivot);
+        let before = text.get(..at).unwrap_or("");
+        let after = text.get(at..).unwrap_or("");
+        let left: usize = before
+            .chars()
+            .rev()
+            .take_while(|&c| class(c) == k)
+            .map(char::len_utf8)
+            .sum();
+        let right: usize = after
+            .chars()
+            .take_while(|&c| class(c) == k)
+            .map(char::len_utf8)
+            .sum();
+        start + at - left..start + at + right
+    }
+
+    /// The whole of `offset`'s line including its terminator, for
+    /// triple-click selection.
+    pub fn line_range(&self, offset: usize) -> Range<usize> {
+        let line = self.line_of(offset.min(self.rope.len_bytes()));
+        let end = if line + 1 < self.len_lines() {
+            self.line_start(line + 1)
+        } else {
+            self.rope.len_bytes()
+        };
+        self.line_start(line)..end
+    }
+
     /// Insert a newline using the file's predominant line ending.
     pub fn insert_newline(&mut self, at: usize) -> Result<(), RangeError> {
         let nl = self.line_ending.as_str();
@@ -432,6 +501,36 @@ mod tests {
         b.replace(2..2, "c").unwrap();
         b.undo();
         assert_eq!(b.text(), "");
+    }
+
+    #[test]
+    fn utf16_offsets_round_trip() {
+        let b = Buffer::open("a😀é\r\nb".as_bytes()).unwrap();
+        // a=1 byte/1 cu, 😀=4 bytes/2 cu, é=2 bytes/1 cu
+        assert_eq!(b.byte_to_utf16(1), 1);
+        assert_eq!(b.byte_to_utf16(5), 3);
+        assert_eq!(b.byte_to_utf16(7), 4);
+        assert_eq!(b.utf16_to_byte(3), 5);
+        assert_eq!(b.utf16_to_byte(2), 1); // inside the pair rounds down
+        assert_eq!(b.utf16_to_byte(99), b.len_bytes());
+        assert_eq!(b.byte_to_utf16(99), b.byte_to_utf16(b.len_bytes()));
+    }
+
+    #[test]
+    fn word_and_line_ranges() {
+        let b = Buffer::open("foo_bar  +=x\r\nnext\n".as_bytes()).unwrap();
+        assert_eq!(b.word_at(0), 0..7);
+        assert_eq!(b.word_at(4), 0..7);
+        assert_eq!(b.word_at(7), 7..9); // whitespace run
+        assert_eq!(b.word_at(9), 9..11); // punctuation run
+        assert_eq!(b.word_at(12), 11..12); // line end: the word before
+        assert_eq!(b.word_at(14), 14..18);
+        assert_eq!(b.word_at(b.len_bytes()), b.len_bytes()..b.len_bytes());
+        let u = Buffer::open("héllo wörld".as_bytes()).unwrap();
+        assert_eq!(u.word_at(8), 7..13);
+        assert_eq!(b.line_range(3), 0..14);
+        assert_eq!(b.line_range(15), 14..19);
+        assert_eq!(b.line_range(b.len_bytes()), 19..19);
     }
 
     #[test]
