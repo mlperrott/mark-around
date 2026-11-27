@@ -130,7 +130,7 @@ const DECO_CACHE: usize = 512;
 const WIDTH_CACHE: usize = 64;
 
 /// A top-level table block.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct TableSpan {
     /// From the start of its first line to the end of its last.
     span: Range<usize>,
@@ -261,6 +261,7 @@ impl Editor {
         }
         let pending = std::mem::replace(&mut self.live.pending, Pending::Clean);
         let buffer = &self.buffer;
+        let mut edit = None;
         match pending {
             Pending::Clean => return,
             Pending::One(start, removed, len) => {
@@ -291,6 +292,7 @@ impl Editor {
                     }
                     return;
                 }
+                edit = Some((start, removed.len(), len));
             }
             Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
         }
@@ -311,11 +313,34 @@ impl Editor {
             sized.extend((first..=last).map(|l| (l, h)));
         }
         self.live.sized = sized;
-        self.rebuild_tables();
+        self.rebuild_tables_after(edit);
     }
 
     /// Read every top-level table block again.
     fn rebuild_tables(&mut self) {
+        self.rebuild_tables_after(None);
+    }
+
+    /// Find the top-level tables again after the block index changed.
+    /// With `edit` (start, removed length, inserted length), a table whose
+    /// span the edit did not touch keeps its model when it is found again
+    /// at the same (shifted) span: its bytes are the same, and a model's
+    /// offsets are relative to its span. Anything else is read again.
+    fn rebuild_tables_after(&mut self, edit: Option<(usize, usize, usize)>) {
+        let mut kept: HashMap<usize, (usize, Rc<TableModel>)> = HashMap::new();
+        if let Some((start, removed, inserted)) = edit {
+            for t in &self.live.tables {
+                let Some(m) = &t.model else { continue };
+                let span = if t.span.end < start {
+                    t.span.clone()
+                } else if t.span.start > start + removed {
+                    t.span.start - removed + inserted..t.span.end - removed + inserted
+                } else {
+                    continue;
+                };
+                kept.insert(span.start, (span.end, m.clone()));
+            }
+        }
         let buffer = &self.buffer;
         self.live.tables = self
             .live
@@ -327,11 +352,17 @@ impl Editor {
                 let first = buffer.line_of(b.range.start);
                 let last = buffer.line_of(b.range.end.saturating_sub(1).max(b.range.start));
                 let span = buffer.line_start(first)..buffer.line_end(last);
-                let model = buffer
-                    .slice(span.clone())
-                    .and_then(|t| TableModel::build(&t))
-                    .filter(|m| m.lines.len() == last + 1 - first)
-                    .map(Rc::new);
+                let reused = kept
+                    .get(&span.start)
+                    .filter(|(end, m)| *end == span.end && m.lines.len() == last + 1 - first)
+                    .map(|(_, m)| m.clone());
+                let model = reused.or_else(|| {
+                    buffer
+                        .slice(span.clone())
+                        .and_then(|t| TableModel::build(&t))
+                        .filter(|m| m.lines.len() == last + 1 - first)
+                        .map(Rc::new)
+                });
                 TableSpan {
                     span,
                     lines: first..last + 1,
@@ -370,6 +401,7 @@ impl Editor {
             cells,
             key: m.key,
             lines: t.lines.clone(),
+            cols: m.aligns.len(),
         })
     }
 
@@ -721,13 +753,27 @@ mod tests {
                     .map(|l| (e.line_view(l), e.geometry().height(l)))
                     .collect::<Vec<_>>()
             };
-            for (find, typed) in [("q\n", "xyz"), ("p\n", "é😀"), ("r\n", "w")] {
+            for (find, typed) in [
+                ("q\n", "xyz"),
+                ("p\n", "é😀"),
+                ("r\n", "w"),
+                // Line breaks and edits in or next to a table take the window
+                // reparse, which keeps the models of untouched tables.
+                ("q\n", "a\n\nb"),
+                ("p\n", "\n\n"),
+                ("| 1 |", "|"),
+                ("|2|3|", "\r\n|4|5|\n"),
+                ("\n\nwr", "\nx"),
+                ("|b|c|", "z\n\n"),
+            ] {
                 let at = e.buffer.text().find(find).unwrap();
                 e.move_to(at, false, false);
                 e.insert(typed, false);
                 let fast = snapshot(e);
+                let tables = e.live.tables.clone();
                 e.live.reset();
                 assert_eq!(fast, snapshot(e), "after typing {typed:?}");
+                assert_eq!(tables, e.live.tables, "after typing {typed:?}");
             }
         })
         .unwrap();

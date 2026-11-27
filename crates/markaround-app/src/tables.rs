@@ -101,6 +101,8 @@ pub(crate) struct TableRow {
     pub key: u64,
     /// The table's lines, so its columns can be measured.
     pub lines: Range<usize>,
+    /// The table's column count (the delimiter row has no cells).
+    pub cols: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
