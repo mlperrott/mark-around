@@ -121,7 +121,10 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// Read each requested directory whose modification time moved (on a
 /// background thread). Unchanged ones are left out.
 pub(crate) fn read_dirs(requests: Vec<ReadRequest>) -> Vec<(PathBuf, Read)> {
-    let now = SystemTime::now();
+    read_dirs_at(requests, SystemTime::now())
+}
+
+fn read_dirs_at(requests: Vec<ReadRequest>, now: SystemTime) -> Vec<(PathBuf, Read)> {
     requests
         .into_iter()
         .filter_map(|(dir, last)| {
@@ -400,17 +403,14 @@ mod tests {
     fn settled_unchanged_directories_are_not_reread() {
         let (_d, t) = tree();
         let root = t.root().to_path_buf();
-        let old = SystemTime::now() - Duration::from_secs(60);
-        filetime_set(&root, old);
-        assert_eq!(read_dirs(vec![(root.clone(), Some(old))]).len(), 0);
+        let m = fs::metadata(&root).unwrap().modified().unwrap();
+        let later = m + Duration::from_secs(60);
+        assert_eq!(read_dirs_at(vec![(root.clone(), Some(m))], later).len(), 0);
         // A recent modification time is never trusted.
-        let recent = SystemTime::now();
-        filetime_set(&root, recent);
-        assert_eq!(read_dirs(vec![(root, Some(recent))]).len(), 1);
-    }
-
-    fn filetime_set(p: &Path, t: SystemTime) {
-        fs::File::open(p).unwrap().set_modified(t).unwrap();
+        assert_eq!(read_dirs_at(vec![(root.clone(), Some(m))], m).len(), 1);
+        // Nor is one that doesn't match.
+        let other = m - Duration::from_secs(5);
+        assert_eq!(read_dirs_at(vec![(root, Some(other))], later).len(), 1);
     }
 
     #[test]
