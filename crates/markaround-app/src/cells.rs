@@ -143,10 +143,15 @@ impl Editor {
         let within = match t.cell_extent(row, col) {
             Some(x) => {
                 let (mut a, mut b) = (r.start - span.start, r.end - span.start);
-                if a == b {
+                if a == b && r.start == self.caret {
                     // A caret on a pipe or in the indent types into the cell.
+                    // (Only the caret: any other offset outside the cell is
+                    // refused below, never moved into it.)
                     a = a.clamp(x.start, x.end);
                     b = a;
+                }
+                if a == b && (a < x.start || a > x.end) {
+                    return Some(None);
                 }
                 if a < x.start || b > x.end {
                     return None; // reaches out of the cell
@@ -183,8 +188,12 @@ impl Editor {
         }
         let edit = line.start + pre..line.end - suf;
         let with = patch.text.get(pre..n.len() - suf).unwrap_or("");
-        if !(edit.is_empty() && with.is_empty()) && self.replace_raw(edit, with, boundary).is_none()
-        {
+        if edit.is_empty() && with.is_empty() {
+            // Nothing changes (a space taken by the padding), but it is
+            // still an edit: a word boundary for undo, and the caret moves.
+            self.group_boundary(boundary);
+            self.after_edit();
+        } else if self.replace_raw(edit, with, boundary).is_none() {
             return Some(None);
         }
         let landed = line.start + patch.inserted.start..line.start + patch.inserted.end;
@@ -221,8 +230,43 @@ impl Editor {
             }
             self.buffer.prev_char(caret)
         };
-        let r = caret.min(other)..caret.max(other);
+        let r = self.escape_unit(&text, caret.min(other)..caret.max(other));
         Some(self.splice(r, "", false).is_some())
+    }
+
+    /// The bytes deleting the character `r` of cell text `text` must take:
+    /// the splice writes a `|` as `\|`, so `\|` goes whole (from either of
+    /// its bytes), and a backslash in a run escaping a pipe goes with its
+    /// pair, or the pipe would be escaped again and nothing would change.
+    fn escape_unit(&self, text: &Range<usize>, r: Range<usize>) -> Range<usize> {
+        let Some(s) = self.buffer.slice(text.clone()) else {
+            return r;
+        };
+        let b = s.as_bytes();
+        let (at, end) = (r.start - text.start, r.end - text.start);
+        // The pipe ending the run of backslashes `r` is in or just after.
+        let pipe = match b.get(at) {
+            Some(b'|') if end == at + 1 => at,
+            Some(b'\\') if end == at + 1 => {
+                let n = b[at..].iter().take_while(|&&c| c == b'\\').count();
+                match b.get(at + n) {
+                    Some(b'|') => at + n,
+                    _ => return r,
+                }
+            }
+            _ => return r,
+        };
+        let run = pipe - b[..pipe].iter().rev().take_while(|&&c| c == b'\\').count();
+        if (pipe - run) % 2 == 0 {
+            return r; // an unescaped pipe (not written by a Cell Edit)
+        }
+        let unit = if at + 1 >= pipe {
+            pipe - 1..pipe + 1
+        } else {
+            let k = run + (at - run) / 2 * 2;
+            k..k + 2
+        };
+        text.start + unit.start..text.start + unit.end
     }
 
     /// A navigation key with the caret in a grid cell: the arrows, Home and
@@ -380,6 +424,7 @@ mod tests {
         cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
             e
         })
     }
@@ -640,6 +685,116 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn an_escaped_pipe_is_deleted_whole(cx: &mut TestAppContext) {
+        let doc = "| a\\|b | c |\n|---|---|\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            // Delete before `\|`, Backspace after it, and either from
+            // between its two bytes, take both.
+            for (at, forward) in [(0, true), (2, false), (1, true), (1, false)] {
+                e.move_to(doc.find("\\|").unwrap() + at, false, false);
+                e.delete(forward);
+                // The cell keeps its width.
+                assert_eq!(text(e), doc.replace("a\\|b", "ab  "), "at {at} {forward}");
+                e.undo();
+                assert_eq!(text(e), doc);
+            }
+            // In a run of backslashes before a pipe, an escaped backslash
+            // goes as a pair.
+            let doc = "| a\\\\\\|b | c |\n|---|---|\n";
+            e.buffer = Buffer::open(doc.as_bytes()).unwrap();
+            e.live.reset();
+            e.move_to(doc.find('\\').unwrap(), false, false);
+            e.delete(true);
+            assert_eq!(text(e), doc.replace("a\\\\\\|b", "a\\|b  "));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_space_taken_by_padding_still_ends_a_word(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            after(e, "| a");
+            e.insert("x", false);
+            // The space is padding now: no byte changes, but it is a word
+            // boundary for undo.
+            e.insert(" ", true);
+            assert_eq!(text(e), DOC.replace("| a  |", "| ax |"));
+            e.insert("y", false);
+            assert_eq!(text(e), DOC.replace("| a  |", "| ax y |"));
+            e.undo();
+            assert_eq!(text(e), DOC.replace("| a  |", "| ax |"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ribbon_commands_in_a_cell(cx: &mut TestAppContext) {
+        use markaround_syntax::commands::Command;
+        let doc = "| a ||\n|---|---|\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            // Block commands would edit the row's line start: refused.
+            after(e, "| a");
+            for cmd in [
+                Command::Heading(1),
+                Command::Blockquote,
+                Command::BulletedList,
+            ] {
+                e.run_command(cmd);
+                assert_eq!(text(e), doc, "{cmd:?}");
+            }
+            // Bold in an empty cell: the caret lands between the markers,
+            // although the cell gains its padding.
+            assert!(e.cell_tab(false));
+            assert_eq!(cell(e), Some((0, 1)));
+            e.run_command(Command::Bold);
+            assert_eq!(text(e), "| a | **** |\n|---|---|\n");
+            assert_eq!((e.anchor, e.caret), (8, 8));
+            e.insert("b", false);
+            assert_eq!(text(e), "| a | **b** |\n|---|---|\n");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ime_selection_follows_the_escaped_text(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, win, cx| {
+            after(e, "| x");
+            let x = e.caret;
+            // The IME puts its caret after `|`, which is written `\|`.
+            e.replace_and_mark_text_in_range(None, "|に", Some(1..1), win, cx);
+            assert!(text(e).contains("| x\\|に | y"));
+            assert_eq!((e.anchor, e.caret), (x + 2, x + 2));
+            e.replace_and_mark_text_in_range(None, "a\nb", Some(3..3), win, cx);
+            assert!(text(e).contains("| xa<br>b | y"));
+            assert_eq!(e.caret, x + 6);
+            // Cancelled, the caret is back in the cell.
+            e.replace_and_mark_text_in_range(None, "", None, win, cx);
+            assert_eq!(text(e), DOC);
+            let c = e.cell_cursor().unwrap();
+            let ext = c.extent().unwrap();
+            assert!(ext.start <= e.caret && e.caret <= ext.end);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_opened_document_has_its_caret_in_a_cell(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.md");
+        std::fs::write(&path, "| a | b |\n|---|---|\n").unwrap();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(path), cx.focus_handle()));
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.caret, 2, "off the leading pipe");
+            assert_eq!(e.anchor, 2);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn source_mode_edits_the_raw_text(cx: &mut TestAppContext) {
         let w = editor(cx, DOC);
         w.update(cx, |e, _, _| {
@@ -671,7 +826,7 @@ mod tests {
         assert_eq!(w.update(cx, |e, _, _| cell(e)).unwrap(), Some((1, 1)));
     }
 
-    /// Random typing, moving and undoing in a table: the text around it is
+    /// Random typing, moving, Ribbon commands and undoing in a table: the text around it is
     /// never touched, it stays a table of the same width, the caret stays
     /// in a cell, and undoing everything gives back the file.
     #[gpui_kit::test]
@@ -682,6 +837,16 @@ mod tests {
         let doc = format!("{head}{table}{tail}");
         let pieces = ["x", "|", "é", " ", "\\", "😀", "**", "`", "<", "\r\n"];
         let keys = ["left", "right", "up", "down", "home", "end", "enter"];
+        use markaround_syntax::commands::Command;
+        let commands = [
+            Command::Bold,
+            Command::Italic,
+            Command::InlineCode,
+            Command::Strikethrough,
+            Command::Heading(2),
+            Command::BulletedList,
+            Command::Blockquote,
+        ];
         for seed in 0..24u64 {
             let w = editor(cx, &doc);
             w.update(cx, |e, _, _| {
@@ -694,8 +859,9 @@ mod tests {
                     (rng % n as u64) as usize
                 };
                 for step in 0..150 {
-                    match next(10) {
+                    match next(11) {
                         0..=3 => e.insert(pieces[next(pieces.len())], next(3) == 0),
+                        10 => e.run_command(commands[next(commands.len())]),
                         4 => e.delete(next(2) == 0),
                         5 => {
                             e.cell_tab(next(3) == 0);

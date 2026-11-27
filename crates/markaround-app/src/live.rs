@@ -648,6 +648,7 @@ mod tests {
         cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
             e
         })
     }
@@ -916,6 +917,7 @@ mod tests {
         let w = cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(bytes).unwrap();
+            e.live.reset();
             e
         });
         w.update(cx, |e, _, _| {

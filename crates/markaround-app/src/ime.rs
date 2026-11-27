@@ -43,6 +43,8 @@ impl Editor {
             self.caret = start;
             self.anchor = start;
         }
+        // Where the Cell Edit's patch began may be outside the cell.
+        self.settle_in_cell();
         self.after_edit();
     }
 
@@ -68,6 +70,25 @@ impl Editor {
             crate::canvas::indent(v) + s.x_for_index(disp)
         })
     }
+}
+
+/// Where byte `at` of `typed` is in `written`, the same text as a Cell
+/// Edit wrote it: a `|` may have become `\|`, a line break `<br>`.
+/// Identical texts map to themselves.
+fn written_offset(typed: &str, written: &str, at: usize) -> usize {
+    let (t, w) = (typed.as_bytes(), written.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < at && j < w.len() {
+        match t.get(i..) {
+            Some([b'|', ..]) if w.get(j..j + 2) == Some(b"\\|") => (i, j) = (i + 1, j + 2),
+            Some([b'\r', b'\n', ..]) if w.get(j..j + 4) == Some(b"<br>") => (i, j) = (i + 2, j + 4),
+            Some([b'\n' | b'\r', ..]) if w.get(j..j + 4) == Some(b"<br>") => {
+                (i, j) = (i + 1, j + 4)
+            }
+            _ => (i, j) = (i + 1, j + 1),
+        }
+    }
+    j.min(written.len())
 }
 
 impl EntityInputHandler for Editor {
@@ -206,17 +227,23 @@ impl EntityInputHandler for Editor {
         if self.marked.is_none() {
             self.end_composition();
         }
-        // The IME's selection is in UTF-16 units relative to the new text.
+        // The IME's selection is in UTF-16 units relative to the new text,
+        // which a Cell Edit may have written differently (`\|`, `<br>`).
         if let Some(sel) = new_selected_range {
+            let written = self
+                .marked
+                .clone()
+                .and_then(|m| self.buffer.slice(m))
+                .unwrap_or_else(|| new_text.to_string());
             let to_byte = |u: usize| {
                 let mut units = 0;
                 for (i, c) in new_text.char_indices() {
                     if units >= u {
-                        return i;
+                        return written_offset(new_text, &written, i);
                     }
                     units += c.len_utf16();
                 }
-                new_text.len()
+                written.len()
             };
             let snap = |o: usize| {
                 if self.buffer.is_caret_boundary(o) {
@@ -285,6 +312,7 @@ mod tests {
         cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
             e
         })
     }

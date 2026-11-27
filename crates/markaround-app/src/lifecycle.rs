@@ -344,6 +344,8 @@ impl Editor {
                 self.anchor = self.clamp_caret(self.anchor);
             }
         }
+        // The caret kept its offset: in a table, that may be on a pipe.
+        self.settle_in_cell();
         self.base_hash = content_hash(bytes);
         self.external = None;
         self.status = None;
@@ -768,6 +770,17 @@ mod tests {
             e.check_disk();
             assert!(e.buffer.is_caret_boundary(e.caret));
             assert!(e.caret <= e.buffer.len_bytes());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_reload_settles_the_caret_into_a_table_cell(cx: &mut TestAppContext) {
+        let d = open(cx, b"x\n");
+        with(cx, &d, |e, _, _| {
+            assert_eq!(e.caret, 0);
+            fs::write(&d.path, b"| a | b |\n|---|---|\n").unwrap();
+            assert!(e.check_disk());
+            assert_eq!((e.anchor, e.caret), (2, 2), "off the leading pipe");
         });
     }
 

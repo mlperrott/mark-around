@@ -228,6 +228,11 @@ impl Editor {
         if cmd.is_inline() && self.format_flags().contains(F::CODE_BLOCK) {
             return;
         }
+        // In a table cell, a block command would write at the row's line
+        // start (into the cell, or breaking the table): only inline ones.
+        if !cmd.is_inline() && self.cell_cursor().is_some() {
+            return;
+        }
         let sel = self.sel();
         let context = match (self.block_around(sel.start), self.block_around(sel.end)) {
             (Some((a, _)), Some((b, _))) => Some(a.start..b.end.max(a.end)),
@@ -239,11 +244,25 @@ impl Editor {
         else {
             return;
         };
-        if !self.replace_range(range, &with, true) {
+        let Some(landed) = self.splice(range.clone(), &with, true) else {
             return;
-        }
+        };
         // Typing after the command is a new undo step.
         self.buffer.commit_group();
+        // A Cell Edit may write the text elsewhere than `range` (with the
+        // cell's padding, or a pipe it adds before it): the command's
+        // selection moves with it.
+        let planned = range.start..range.start + with.len();
+        let moved = |o: usize| {
+            if o < planned.start {
+                o
+            } else if o <= planned.end {
+                (landed.start + (o - planned.start)).min(landed.end)
+            } else {
+                (o + landed.end).saturating_sub(planned.end)
+            }
+        };
+        let (anchor, caret) = (moved(anchor), moved(caret));
         // Offsets from the command are checked against the new text before
         // they become the selection.
         if self.buffer.is_caret_boundary(anchor) && self.buffer.is_caret_boundary(caret) {
