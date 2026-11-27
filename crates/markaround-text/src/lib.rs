@@ -183,6 +183,74 @@ impl Buffer {
         Some(caret)
     }
 
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// Text of `line` without its line terminator.
+    pub fn line_text(&self, line: usize) -> String {
+        let l = self.rope.line(line).to_string();
+        l.trim_end_matches(['\n', '\r']).to_string()
+    }
+
+    pub fn line_of(&self, offset: usize) -> usize {
+        self.rope.byte_to_line(offset)
+    }
+
+    /// Byte offset of the start of `line`.
+    pub fn line_start(&self, line: usize) -> usize {
+        self.rope.line_to_byte(line)
+    }
+
+    /// Byte offset of the end of `line`, before its terminator.
+    pub fn line_end(&self, line: usize) -> usize {
+        self.line_start(line) + self.line_text(line).len()
+    }
+
+    pub fn prev_char(&self, offset: usize) -> usize {
+        if offset == 0 {
+            return 0;
+        }
+        let c = self.rope.byte_to_char(offset);
+        // Treat CRLF as one step.
+        let step = if c >= 2 && self.rope.char(c - 1) == '\n' && self.rope.char(c - 2) == '\r' {
+            2
+        } else {
+            1
+        };
+        self.rope.char_to_byte(c - step)
+    }
+
+    pub fn next_char(&self, offset: usize) -> usize {
+        let c = self.rope.byte_to_char(offset);
+        if c >= self.rope.len_chars() {
+            return offset;
+        }
+        let step = if self.rope.char(c) == '\r'
+            && c + 1 < self.rope.len_chars()
+            && self.rope.char(c + 1) == '\n'
+        {
+            2
+        } else {
+            1
+        };
+        self.rope.char_to_byte(c + step)
+    }
+
+    /// Offset on `line` at character column `col` (clamped to the line).
+    pub fn offset_at(&self, line: usize, col: usize) -> usize {
+        let line = line.min(self.len_lines() - 1);
+        let text = self.line_text(line);
+        let byte = text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
+        self.line_start(line) + byte
+    }
+
+    /// Character column of `offset` within its line.
+    pub fn column_of(&self, offset: usize) -> usize {
+        let line = self.line_of(offset);
+        self.rope.byte_to_char(offset) - self.rope.byte_to_char(self.line_start(line))
+    }
+
     /// Insert a newline using the file's predominant line ending.
     pub fn insert_newline(&mut self, at: usize) {
         let nl = self.line_ending.as_str();
@@ -238,6 +306,20 @@ mod tests {
         b.undo();
         b.replace(0..0, "x"); // new edit clears redo
         assert_eq!(b.redo(), None);
+    }
+
+    #[test]
+    fn line_and_caret_helpers() {
+        let b = Buffer::open("héllo\r\nab\n\nlast".as_bytes()).unwrap();
+        assert_eq!(b.len_lines(), 4);
+        assert_eq!(b.line_text(0), "héllo");
+        assert_eq!(b.line_end(0), 6);
+        assert_eq!(b.next_char(6), 8); // CRLF is one step
+        assert_eq!(b.prev_char(8), 6);
+        assert_eq!(b.offset_at(0, 2), 3);
+        assert_eq!(b.column_of(3), 2);
+        assert_eq!(b.offset_at(2, 5), b.line_start(2));
+        assert_eq!(b.next_char(b.len_bytes()), b.len_bytes());
     }
 
     #[test]

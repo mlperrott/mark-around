@@ -7,4 +7,3 @@ publish.workspace = true
 [dependencies]
 gpui-kit = "=0.11.0"
 markaround-text = { path = "../markaround-text" }
-markaround-syntax = { path = "../markaround-syntax" }
