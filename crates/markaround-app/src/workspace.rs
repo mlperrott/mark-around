@@ -102,6 +102,22 @@ pub(crate) fn open_window(
     Ok(())
 }
 
+/// Open `path` as a tab in the Workspace of window `handle` (a followed
+/// link). Call it outside any update of that window.
+pub(crate) fn open_in_window(handle: AnyWindowHandle, path: PathBuf, cx: &mut App) {
+    let ws = cx.try_global::<Workspaces>().and_then(|all| {
+        all.0
+            .iter()
+            .find(|(h, _)| *h == handle)
+            .and_then(|(_, ws)| ws.upgrade())
+    });
+    if let Some(ws) = ws {
+        let _ = handle.update(cx, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.open_path(path, window, cx));
+        });
+    }
+}
+
 fn header(e: &Editor) -> (String, bool) {
     (e.file_name(), e.buffer.is_dirty())
 }
