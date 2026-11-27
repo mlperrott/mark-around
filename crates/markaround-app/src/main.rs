@@ -71,11 +71,8 @@ struct Editor {
     /// The file-watch timer; dropping it stops the loop.
     poll: Option<Task<()>>,
     subscriptions: Vec<Subscription>,
-    /// The Ribbon's flags for (anchor, caret, View Mode); dropped on edits.
-    format_cache: Option<(
-        (usize, usize, live::ViewMode),
-        markaround_syntax::format::ActiveFormatFlags,
-    )>,
+    /// The Ribbon's flags and parsed block; dropped on edits.
+    format_cache: ribbon::FormatCache,
 }
 
 fn journal_dir() -> PathBuf {
@@ -178,7 +175,7 @@ impl Editor {
             checking: false,
             poll: None,
             subscriptions: vec![],
-            format_cache: None,
+            format_cache: Default::default(),
         }
     }
 
@@ -200,7 +197,7 @@ impl Editor {
         // The painted layout and any drag anchored to old offsets no longer
         // match the text.
         self.layout = None;
-        self.format_cache = None;
+        self.format_cache = Default::default();
         self.dragging = false;
         self.drag_unit = None;
         self.last_edit = Instant::now();

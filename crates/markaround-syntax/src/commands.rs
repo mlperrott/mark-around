@@ -67,10 +67,17 @@ impl Outcome {
         let first = self.edits.first()?;
         let last = self.edits.last()?;
         let (start, end) = (first.range.start, last.range.end);
+        // Edits must be in order, not inverted, and inside the region.
+        if end.checked_sub(base)? > region.len() {
+            return None;
+        }
         let mut out = String::new();
         let mut at = start;
         for e in &self.edits {
-            out.push_str(region.get(at - base..e.range.start - base)?);
+            if e.range.start < at || e.range.end < e.range.start {
+                return None;
+            }
+            out.push_str(region.get(at.checked_sub(base)?..e.range.start - base)?);
             out.push_str(&e.text);
             at = e.range.end;
         }
@@ -90,7 +97,8 @@ pub fn apply(
 ) -> Option<Outcome> {
     let sel = anchor.min(caret)..anchor.max(caret);
     let ok = |o: usize| o >= base && region.is_char_boundary(o - base);
-    if !ok(sel.start) || !ok(sel.end) {
+    // Offsets past `region` must not overflow (`lines` steps one past it).
+    if base.checked_add(region.len() + 1).is_none() || !ok(sel.start) || !ok(sel.end) {
         return None;
     }
     let lines = lines(region, base, &sel);
@@ -440,7 +448,9 @@ fn indent(lines: &[Line], deeper: bool) -> Vec<TextEdit> {
     let Some(step) = targets.iter().find_map(|(_, a)| {
         let (m, _) = a.marker.as_ref()?;
         let after = a.task.as_ref().map_or(a.marker_end, |t| t.start);
-        Some((after - m.start).clamp(m.len() + 1, 4))
+        // At least the marker and one space; a 3+ digit marker needs more
+        // than 4 (`100. ` is 5), so no upper clamp.
+        Some((after - m.start).max(m.len() + 1))
     }) else {
         return vec![];
     };
@@ -563,6 +573,39 @@ fn styled_spans(region: &str) -> Vec<Styled> {
     out
 }
 
+/// For each segment (sorted, from the selected lines in order), the
+/// innermost span holding it, in one sweep: spans of one style are nested
+/// or apart, never crossing, so the open spans at a point form a stack.
+/// `spans` is sorted by start, outermost first on ties.
+fn holders<'a>(spans: &'a [Styled], segs: &[Range<usize>]) -> Vec<Option<&'a Styled>> {
+    let holds = |sp: &Styled, seg: &Range<usize>| {
+        if seg.is_empty() {
+            sp.outer.start < seg.start && seg.start < sp.outer.end
+        } else {
+            sp.outer.start <= seg.start && seg.end <= sp.outer.end
+        }
+    };
+    let mut stack: Vec<&Styled> = vec![];
+    let mut next = 0;
+    let mut out = vec![];
+    for seg in segs {
+        while let Some(sp) = spans.get(next).filter(|sp| sp.outer.start <= seg.start) {
+            // Spans that ended before this one starts can hold nothing
+            // further on.
+            while stack.last().is_some_and(|t| t.outer.end <= sp.outer.start) {
+                stack.pop();
+            }
+            stack.push(sp);
+            next += 1;
+        }
+        while stack.last().is_some_and(|t| t.outer.end < seg.start) {
+            stack.pop();
+        }
+        out.push(stack.iter().rev().copied().find(|sp| holds(sp, seg)));
+    }
+    out
+}
+
 /// Deletions of `ranges` (region offsets), merged where they touch.
 fn deletions(mut ranges: Vec<Range<usize>>, base: usize) -> Vec<TextEdit> {
     ranges.retain(|r| !r.is_empty());
@@ -636,38 +679,39 @@ fn toggle_inline(
         }
     }
     let seg0 = segs.first().cloned()?;
-    let spans = styled_spans(region);
-    // The innermost span of this style holding each segment.
-    let holder = |seg: &Range<usize>| {
-        spans
-            .iter()
-            .filter(|sp| sp.style == style)
-            .filter(|sp| {
-                if seg.is_empty() {
-                    sp.outer.start < seg.start && seg.start < sp.outer.end
-                } else {
-                    sp.outer.start <= seg.start && seg.end <= sp.outer.end
-                }
-            })
-            .min_by_key(|sp| sp.outer.len())
-    };
-    let (open0, close0) = delimiters(style, region.get(seg0.clone()).unwrap_or_default());
+    let mut spans: Vec<Styled> = styled_spans(region)
+        .into_iter()
+        .filter(|sp| sp.style == style)
+        .collect();
+    spans.sort_by_key(|sp| (sp.outer.start, std::cmp::Reverse(sp.outer.end)));
+    let held = holders(&spans, &segs);
+    let (open0, _) = delimiters(style, region.get(seg0.clone()).unwrap_or_default());
     let mut edits: Vec<TextEdit> = vec![];
-    let held: Vec<Option<&Styled>> = segs.iter().map(holder).collect();
-    let empty_pair = seg0.is_empty()
-        && region
-            .get(..seg0.start)
-            .is_some_and(|t| t.ends_with(&open0))
-        && region
-            .get(seg0.start..)
-            .is_some_and(|t| t.starts_with(&close0));
-    if empty_pair && held[0].is_none() {
-        // A pair just inserted with nothing typed in it: take it away.
+    // A pair just inserted with nothing typed in it (`**|**`): the runs of
+    // the delimiter character on each side say whether it holds the style.
+    let empty_pair = seg0
+        .is_empty()
+        .then(|| {
+            let b = region.as_bytes();
+            let c = *open0.as_bytes().first()?;
+            let l = b
+                .get(..seg0.start)?
+                .iter()
+                .rev()
+                .take_while(|&&x| x == c)
+                .count();
+            let r = b.get(seg0.start..)?.iter().take_while(|&&x| x == c).count();
+            let n = match style {
+                Inline::Bold | Inline::Strike => (l >= 2 && r >= 2).then_some(2),
+                Inline::Italic => (l % 2 == 1 && r % 2 == 1).then_some(1),
+                Inline::Code => (l >= 1 && l == r).then_some(l),
+            }?;
+            Some(n)
+        })
+        .flatten();
+    if let (Some(n), None) = (empty_pair, held[0]) {
         edits = deletions(
-            vec![
-                seg0.start - open0.len()..seg0.start,
-                seg0.start..seg0.start + close0.len(),
-            ],
+            vec![seg0.start - n..seg0.start, seg0.start..seg0.start + n],
             base,
         );
     } else if held.iter().all(Option::is_some) {
@@ -842,6 +886,10 @@ mod tests {
         assert_eq!(run(Command::Bold, "a word| b"), "a **word|** b");
         assert_eq!(run(Command::Bold, "a | b"), "a **|** b");
         assert_eq!(run(Command::Bold, "a **|** b"), "a | b");
+        // Found by the Neon review: Italic in an empty Bold pair nests.
+        assert_eq!(run(Command::Italic, "a **|** b"), "a ***|*** b");
+        assert_eq!(run(Command::Italic, "a ***|*** b"), "a **|** b");
+        assert_eq!(run(Command::Bold, "a ***|*** b"), "a *|* b");
         assert_eq!(run(Command::Bold, "a __{word}__ b"), "a {word} b");
         // Found in the app: a caret before a heading's `# ` works on the
         // first word, never inside the prefix.
@@ -948,6 +996,15 @@ mod tests {
         assert_eq!(run(Command::Outdent, "- a\n  - |b"), "- a\n- |b");
         assert_eq!(run(Command::Outdent, "- a\n\t- |b"), "- a\n- |b");
         assert_eq!(run(Command::Outdent, "- |b"), "- |b");
+        // Found by the Neon review: a 3+ digit marker made `clamp` panic.
+        assert_eq!(
+            run(Command::Indent, "100. a\n101. |b"),
+            "100. a\n     101. |b"
+        );
+        assert_eq!(
+            run(Command::Outdent, "100. a\n     101. |b"),
+            "100. a\n101. |b"
+        );
         assert_eq!(run(Command::Indent, "plain|"), "plain|");
         assert_eq!(run(Command::Indent, "> - |a"), ">   - |a");
     }
@@ -963,6 +1020,19 @@ mod tests {
 
     #[test]
     fn bad_offsets_are_refused() {
+        // Found by the Neon review: offsets near usize::MAX overflowed.
+        let m = usize::MAX - 2;
+        assert_eq!(apply(Command::Bold, "hello", m, m, m), None);
+        let out = Outcome {
+            edits: vec![TextEdit {
+                range: 1..2,
+                text: String::new(),
+            }],
+            anchor: 0,
+            caret: 0,
+        };
+        assert_eq!(out.splice("abc", 5), None);
+        assert_eq!(out.splice("a", 0), None);
         let r = "é x";
         assert_eq!(apply(Command::Bold, r, 0, 1, 1), None);
         assert_eq!(apply(Command::Bold, r, 10, 0, 0), None);
@@ -971,8 +1041,8 @@ mod tests {
 
     fn piece() -> impl Strategy<Value = &'static str> {
         prop::sample::select(vec![
-            "word", " ", "é", "日本", "\n", "\r\n", "\n\n", "- ", "* ", "1. ", "> ", "# ", "### ",
-            "[ ] ", "[x] ", "**", "*", "_", "~~", "`", "``", "\t", "  ", "---",
+            "word", " ", "é", "日本", "\n", "\r\n", "\n\n", "- ", "* ", "1. ", "100. ", "> ", "# ",
+            "### ", "[ ] ", "[x] ", "**", "*", "_", "~~", "`", "``", "\t", "  ", "---",
         ])
     }
 
@@ -1053,6 +1123,46 @@ mod tests {
             prop_assert_eq!(new.matches("\r\n").count(), text.matches("\r\n").count());
             prop_assert!(new.is_char_boundary(out.anchor) && out.anchor <= new.len());
             prop_assert!(new.is_char_boundary(out.caret) && out.caret <= new.len());
+        }
+
+        /// The one-sweep `holders` finds the same span as trying every
+        /// span for every segment.
+        #[test]
+        fn holders_match_a_full_search(
+            parts in prop::collection::vec(prop::sample::select(vec![
+                "**", "*", "_", "a", " ", "~~", "`", "\n",
+            ]), 0..30),
+            cuts in prop::collection::vec((0usize..60, 0usize..6), 0..6),
+            style in prop::sample::select(vec![Inline::Bold, Inline::Italic, Inline::Strike, Inline::Code]),
+        ) {
+            let text: String = parts.concat();
+            let mut spans: Vec<Styled> = styled_spans(&text)
+                .into_iter()
+                .filter(|sp| sp.style == style)
+                .collect();
+            spans.sort_by_key(|sp| (sp.outer.start, std::cmp::Reverse(sp.outer.end)));
+            let mut segs: Vec<Range<usize>> = cuts
+                .iter()
+                .map(|&(a, n)| {
+                    let a = a.min(text.len());
+                    a..(a + n).min(text.len())
+                })
+                .collect();
+            segs.sort_by_key(|r| (r.start, r.end));
+            let fast = holders(&spans, &segs);
+            for (seg, got) in segs.iter().zip(fast) {
+                let want = spans
+                    .iter()
+                    .filter(|sp| {
+                        if seg.is_empty() {
+                            sp.outer.start < seg.start && seg.start < sp.outer.end
+                        } else {
+                            sp.outer.start <= seg.start && seg.end <= sp.outer.end
+                        }
+                    })
+                    .min_by_key(|sp| sp.outer.len());
+                prop_assert_eq!(got, want, "{:?} in {:?}", seg, text);
+            }
         }
 
         /// On plain words, an inline or line toggle applied twice gives the
