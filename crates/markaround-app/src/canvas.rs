@@ -75,6 +75,7 @@ impl Element for EditorCanvas {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let active = window.is_window_active();
         let (focused, scroll_y, max_scroll) = self.editor.update(cx, |e, _| {
+            let scroll_before = e.scroll_y;
             let total = px(e.buffer.len_lines() as f32 * LINE_H + 2.0 * PAD);
             let max_scroll = (total - bounds.size.height).max(px(0.));
             e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
@@ -91,6 +92,10 @@ impl Element for EditorCanvas {
                 e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
                 e.follow_caret = false;
             }
+            // Keep the IME candidate window next to the text when it moves.
+            if e.marked.is_some() && e.scroll_y != scroll_before {
+                window.invalidate_character_coordinates();
+            }
             (e.focus.is_focused(window) && active, e.scroll_y, max_scroll)
         });
         let e = self.editor.read(cx);
@@ -103,6 +108,7 @@ impl Element for EditorCanvas {
         let color: Hsla = rgb(0x1f2328).into();
         let sel_color: Hsla = rgba(0x2563eb55).into();
         let sel = e.sel();
+        let marked = e.marked.clone();
 
         let mut lines = vec![];
         let mut quads = vec![];
@@ -148,6 +154,18 @@ impl Element for EditorCanvas {
                         point(origin.x + right, origin.y + line_h),
                     ),
                     sel_color,
+                ));
+            }
+            // IME composition: underline the marked text.
+            if let Some(m) = marked.as_ref().filter(|m| m.start < end && m.end > start) {
+                let a = sl.x_for_index(m.start.clamp(start, end) - start);
+                let b = sl.x_for_index(m.end.clamp(start, end) - start);
+                quads.push(fill(
+                    Bounds::from_corners(
+                        point(origin.x + a, origin.y + line_h - px(3.0)),
+                        point(origin.x + b.max(a + px(1.0)), origin.y + line_h - px(2.0)),
+                    ),
+                    color,
                 ));
             }
             if focused && e.caret >= start && e.caret <= end {
@@ -198,7 +216,15 @@ impl Element for EditorCanvas {
                 page_lines: 1,
             },
         );
-        self.editor.update(cx, |e, _| e.layout = Some(layout));
+        let focus = self.editor.update(cx, |e, _| {
+            e.layout = Some(layout);
+            e.focus.clone()
+        });
+        window.handle_input(
+            &focus,
+            ElementInputHandler::new(bounds, self.editor.clone()),
+            cx,
+        );
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, rgb(0xffffff)));
@@ -222,7 +248,7 @@ impl Element for EditorCanvas {
                 editor.update(cx, |e, cx| {
                     window.focus(&e.focus, cx);
                     e.dragging = true;
-                    e.place_caret(ev.position, ev.modifiers.shift);
+                    e.click(ev.position, ev.click_count, ev.modifiers.shift);
                     cx.notify();
                 });
             }
@@ -236,8 +262,9 @@ impl Element for EditorCanvas {
                 // The button may have been released outside the window.
                 if ev.pressed_button != Some(MouseButton::Left) {
                     e.dragging = false;
+                    e.drag_unit = None;
                 } else if e.dragging {
-                    e.place_caret(ev.position, true);
+                    e.drag_to(ev.position);
                     cx.notify();
                 }
             });
@@ -245,7 +272,10 @@ impl Element for EditorCanvas {
         let editor = self.editor.clone();
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
-                editor.update(cx, |e, _| e.dragging = false);
+                editor.update(cx, |e, _| {
+                    e.dragging = false;
+                    e.drag_unit = None;
+                });
             }
         });
         let (editor, hitbox) = (self.editor.clone(), prepaint.hitbox.clone());
@@ -295,9 +325,49 @@ impl Editor {
         Some(self.buffer.line_start(line) + idx)
     }
 
-    pub(crate) fn place_caret(&mut self, p: Point<Pixels>, extend: bool) {
-        if let Some(o) = self.offset_at_point(p) {
-            self.move_to(o, extend, false);
+    /// A left click: place the caret, or select the word (double click) or
+    /// line (triple click) under the pointer.
+    fn click(&mut self, p: Point<Pixels>, count: usize, extend: bool) {
+        let Some(o) = self.offset_at_point(p) else {
+            return;
+        };
+        self.drag_unit = None;
+        let Some(r) = self.unit_at(count, o) else {
+            return self.move_to(o, extend, false);
+        };
+        self.move_to(r.start, false, false);
+        self.move_to(r.end, true, false);
+        self.drag_unit = Some((count, r));
+    }
+
+    /// The word (count 2) or line (count 3) at `o`.
+    fn unit_at(&self, count: usize, o: usize) -> Option<std::ops::Range<usize>> {
+        match count {
+            2 => Some(self.buffer.word_at(o)),
+            3 => Some(self.buffer.line_range(o)),
+            _ => None,
+        }
+    }
+
+    /// Extend the selection to the pointer while dragging.
+    pub(crate) fn drag_to(&mut self, p: Point<Pixels>) {
+        let Some(o) = self.offset_at_point(p) else {
+            return;
+        };
+        match self.drag_unit.clone() {
+            // Union of the first unit and the unit under the pointer, with
+            // the caret on the side the pointer is.
+            Some((count, first)) => {
+                let here = self.unit_at(count, o).unwrap_or(o..o);
+                if here.start < first.start {
+                    self.move_to(first.end, false, false);
+                    self.move_to(here.start, true, false);
+                } else {
+                    self.move_to(first.start, false, false);
+                    self.move_to(here.end.max(first.end), true, false);
+                }
+            }
+            None => self.move_to(o, true, false),
         }
     }
 }
