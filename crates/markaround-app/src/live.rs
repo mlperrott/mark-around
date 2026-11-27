@@ -330,6 +330,16 @@ impl Editor {
         }
     }
 
+    /// The block index, current with the buffer; `None` in Source Mode,
+    /// which keeps none.
+    pub(crate) fn block_index(&mut self) -> Option<&BlockIndex> {
+        if self.live.mode == ViewMode::Source {
+            return None;
+        }
+        self.refresh_live();
+        Some(&self.live.blocks)
+    }
+
     pub(crate) fn toggle_view_mode(&mut self) {
         self.live.mode = match self.live.mode {
             ViewMode::Live => ViewMode::Source,
