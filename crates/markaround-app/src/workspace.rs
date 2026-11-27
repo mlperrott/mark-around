@@ -1280,4 +1280,48 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[gpui_kit::test]
+    fn the_grid_picker_inserts_the_table_hovered(cx: &mut TestAppContext) {
+        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+        let (_d, p) = files(&[("a.md", "para\n")]);
+        crate::ribbon::init_for_tests(cx);
+        crate::ribbon::bind_keys_for_tests(cx);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(None, p, window, cx));
+            *keep.borrow_mut() = Some(ws.clone());
+            gpui_kit::base::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let (ribbon, editor) = ws.read_with(&vcx, |ws, _| {
+            (ws.ribbon.clone(), ws.active_editor().cloned().unwrap())
+        });
+        editor.update(&mut vcx, |e, _| e.move_to(4, false, false));
+        ribbon.update(&mut vcx, |r, cx| {
+            r.show_tab(crate::ribbon::RibbonTab::Insert, cx);
+            r.picker_open = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let cell = vcx.debug_bounds("picker-3x2").expect("the grid is shown");
+        vcx.simulate_mouse_move(cell.center(), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(ribbon.read_with(&vcx, |r, _| r.pick()), (3, 2));
+        vcx.simulate_click(cell.center(), Modifiers::none());
+        vcx.run_until_parked();
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!(
+                e.buffer.text(),
+                "para\n\n| Column 1 | Column 2 |\n| -------- | -------- |\n|          |          |\n|          |          |\n"
+            );
+            assert_eq!(e.selected_text(), "Column 1");
+            e.undo();
+            assert_eq!(e.buffer.text(), "para\n");
+        });
+        assert!(!ribbon.read_with(&vcx, |r, _| r.picker_open));
+    }
 }

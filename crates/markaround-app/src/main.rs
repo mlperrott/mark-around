@@ -21,6 +21,7 @@ mod cells;
 mod geometry;
 mod live;
 mod preview;
+mod structure;
 mod tables;
 
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
@@ -85,6 +86,21 @@ struct Editor {
     a11y_runs: Option<((u64, usize), std::rc::Rc<a11y::DocumentRuns>)>,
     /// The runs' node ids as last sent, for selection requests.
     a11y_ids: a11y::RunIds,
+    /// A rectangular block of selected table cells (`structure.rs`).
+    cell_sel: Option<structure::CellSel>,
+    /// A Structural Table Edit waiting for the user to confirm dropping
+    /// Overflow Cells.
+    pending_table: Option<structure::PendingStructural>,
+    /// The first line of the table under the pointer, whose grips and `+`
+    /// buttons are shown.
+    table_hover: Option<usize>,
+    /// The grip or `+` button under the pointer, for its hover colour.
+    chrome_hover: Option<(usize, canvas::Chrome)>,
+    /// A row or column grip being dragged.
+    grip_drag: Option<structure::GripDrag>,
+    /// Where a mouse drag that may select cells started: (the table's
+    /// first line, its first byte, row, column).
+    drag_cell: Option<(usize, usize, usize, usize)>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -188,6 +204,12 @@ impl Editor {
             poll: None,
             subscriptions: vec![],
             format_cache: Default::default(),
+            cell_sel: None,
+            pending_table: None,
+            table_hover: None,
+            chrome_hover: None,
+            grip_drag: None,
+            drag_cell: None,
             a11y_runs: None,
             a11y_ids: Default::default(),
         };
@@ -260,6 +282,9 @@ impl Editor {
         self.format_cache = Default::default();
         self.dragging = false;
         self.drag_unit = None;
+        self.cell_sel = None;
+        self.grip_drag = None;
+        self.drag_cell = None;
         self.last_edit = Instant::now();
         // Uncommitted IME preedit is not the user's text yet: don't journal
         // it (and don't fsync on every composition keystroke).
@@ -361,8 +386,8 @@ impl Editor {
         if self.read_only.is_some() {
             return;
         }
-        // In a table cell, only the cell's text.
-        if self.cell_delete(forward).is_some() {
+        // Selected cells are cleared; in a table cell, only the cell's text.
+        if self.clear_cell_selection() || self.cell_delete(forward).is_some() {
             return;
         }
         if self.caret == self.anchor {
@@ -386,6 +411,7 @@ impl Editor {
         self.follow_caret = true;
         self.caret = to;
         self.live.cell_hint = None;
+        self.cell_sel = None;
         if !extend {
             self.anchor = to;
             self.settle_in_cell();
