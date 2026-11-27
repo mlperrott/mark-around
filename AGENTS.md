@@ -18,7 +18,7 @@ MarkAround: a native Markdown editor in Rust on GPUI.
 
 ## Commands
 
-- `scripts/check`: fmt, clippy, tests, cargo-deny; the same as CI. Run it before every push.
+- `scripts/check`: fmt, clippy, tests, cargo-deny; the same as CI. Run it before every push: it is the cheap place to find failures.
 - `scripts/setup-linux-dev.sh`: system libraries GPUI needs on Debian/Ubuntu.
 - `scripts/ui-drive`: run the app under Xvfb, send input, screenshot (see its header).
 - `PROPTEST_CASES=3000000 cargo test --release -p markaround-syntax`: soak the reparse property test after changing `BlockIndex::reparse`.
@@ -26,3 +26,5 @@ MarkAround: a native Markdown editor in Rust on GPUI.
 ## Pull requests
 
 Before opening a PR that changes code, run the Neon review: [docs/neon-review.md](docs/neon-review.md). Wait for green CI before merging, and merge only when asked.
+
+CI minutes are billed, and macOS costs 10x. PR CI runs on Ubuntu only. Add the `full-ci` label to also test macOS and Windows when a change touches platform code (windows, file paths, IME, fonts, OS integration). The weekly workflow runs all three on main.
