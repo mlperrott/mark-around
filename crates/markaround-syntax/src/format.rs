@@ -3,7 +3,7 @@
 //! pulldown-cmark (ADR-0003). Nothing here changes the text.
 
 use crate::dialect_options;
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 /// What formatting applies at the cursor or across the selection, packed
@@ -60,136 +60,185 @@ impl std::ops::BitOr for ActiveFormatFlags {
     }
 }
 
-/// True if a block-level element spanning `r` holds position `p`. A range
-/// that ends without a line break also holds its end (the caret after the
-/// last character of the Document).
-fn holds(text: &str, base: usize, r: &Range<usize>, p: usize) -> bool {
-    r.start <= p
-        && (p < r.end
-            || (p == r.end
-                && !text
-                    .get(..r.end.saturating_sub(base))
-                    .is_some_and(|t| t.ends_with('\n'))))
+/// One top-level block's formatting structure, parsed once so the flags
+/// at any selection inside it can be read without parsing again (the
+/// caller caches it per block and drops it on every edit).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockFormat {
+    /// The block's Document range.
+    range: Range<usize>,
+    /// Bold, italic, strikethrough and inline code spans, each sorted.
+    inline: [Vec<Range<usize>>; 4],
+    headings: Vec<(Range<usize>, u8)>,
+    quotes: Vec<Range<usize>>,
+    code_blocks: Vec<Range<usize>>,
+    /// List items: range, nesting depth, flags (list kind and task).
+    items: Vec<(Range<usize>, usize, ActiveFormatFlags)>,
+    text_ends_with_newline: bool,
+    /// Each line's start and the end of its leading spaces and tabs
+    /// (Document offsets), to tell a caret in a line's indentation.
+    indents: Vec<(usize, usize)>,
 }
 
-/// The formatting of `block`, one top-level block whose first byte is at
-/// `base` in the Document, at selection `sel` (Document offsets).
-///
-/// Inline styles (bold, italic, strikethrough, inline code) are active when
-/// the caret is strictly inside a styled span, delimiters included, or when
-/// one span covers the whole selection; a selection running past the block
-/// has none. Block styles (heading, quote, lists, code block) are read at
-/// the selection's start; the list kind is that of the innermost item. A
-/// selection starting outside the block, or an inverted one, gives no flags.
-pub fn active_format(block: &str, base: usize, sel: Range<usize>) -> ActiveFormatFlags {
-    let mut flags = ActiveFormatFlags::NONE;
-    let end = base.saturating_add(block.len());
-    if sel.start > sel.end || sel.start < base || sel.start > end {
-        return flags;
-    }
-    let p = sel.start;
-    let mut inline: [Vec<Range<usize>>; 4] = Default::default();
-    // Open list items: (list is ordered, item range, is a task), and the
-    // open lists' kinds.
-    let mut lists: Vec<bool> = vec![];
-    let mut items: Vec<(bool, Range<usize>, bool)> = vec![];
-    // The innermost item holding `p`, found when it closes.
-    let mut list_flags: Option<(usize, ActiveFormatFlags)> = None;
-    for (ev, r) in Parser::new_ext(block, dialect_options()).into_offset_iter() {
-        let r = r.start + base..r.end + base;
-        match ev {
-            Event::Start(tag) => match tag {
-                Tag::Strong => inline[0].push(r),
-                Tag::Emphasis => inline[1].push(r),
-                Tag::Strikethrough => inline[2].push(r),
-                Tag::Heading { level, .. } if holds(block, base, &r, p) => {
-                    flags.set_heading(level as u8)
-                }
-                Tag::BlockQuote(_) if holds(block, base, &r, p) => {
-                    flags.insert(ActiveFormatFlags::BLOCKQUOTE)
-                }
-                Tag::CodeBlock(_) if holds(block, base, &r, p) => {
-                    flags.insert(ActiveFormatFlags::CODE_BLOCK)
-                }
-                Tag::List(start) => lists.push(start.is_some()),
-                Tag::Item => items.push((lists.last().copied().unwrap_or(false), r, false)),
-                _ => {}
-            },
-            Event::End(end) => match end {
-                pulldown_cmark::TagEnd::List(_) => {
+impl BlockFormat {
+    /// Parse `block`, one top-level block whose first byte is at `base` in
+    /// the Document. `None` if `base + block.len()` overflows.
+    pub fn parse(block: &str, base: usize) -> Option<Self> {
+        let end = base.checked_add(block.len())?;
+        let mut f = BlockFormat {
+            range: base..end,
+            text_ends_with_newline: block.ends_with('\n'),
+            ..Default::default()
+        };
+        // Each line's leading spaces and tabs: (start, end) in Document
+        // offsets.
+        let mut at = base;
+        for line in block.split_inclusive('\n') {
+            let lead = line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            f.indents.push((at, at + lead));
+            at += line.len();
+        }
+        let mut lists: Vec<bool> = vec![];
+        // Open items: (ordered, range, task).
+        let mut open: Vec<(bool, Range<usize>, bool)> = vec![];
+        for (ev, r) in Parser::new_ext(block, dialect_options()).into_offset_iter() {
+            let r = r.start + base..r.end + base;
+            match ev {
+                Event::Start(tag) => match tag {
+                    Tag::Strong => f.inline[0].push(r),
+                    Tag::Emphasis => f.inline[1].push(r),
+                    Tag::Strikethrough => f.inline[2].push(r),
+                    Tag::Heading { level, .. } => f.headings.push((r, level as u8)),
+                    Tag::BlockQuote(_) => f.quotes.push(r),
+                    Tag::CodeBlock(_) => f.code_blocks.push(r),
+                    Tag::List(start) => lists.push(start.is_some()),
+                    Tag::Item => open.push((lists.last().copied().unwrap_or(false), r, false)),
+                    _ => {}
+                },
+                Event::End(TagEnd::List(_)) => {
                     lists.pop();
                 }
-                pulldown_cmark::TagEnd::Item => {
-                    if let Some((ordered, r, task)) = items.pop() {
-                        let depth = items.len();
-                        if holds(block, base, &r, p)
-                            && list_flags.as_ref().is_none_or(|(d, _)| depth > *d)
-                        {
-                            let mut f = if ordered {
-                                ActiveFormatFlags::NUMBERED_LIST
-                            } else {
-                                ActiveFormatFlags::BULLETED_LIST
-                            };
-                            if task {
-                                f.insert(ActiveFormatFlags::TASK_LIST);
-                            }
-                            list_flags = Some((depth, f));
+                Event::End(TagEnd::Item) => {
+                    if let Some((ordered, r, task)) = open.pop() {
+                        let mut k = if ordered {
+                            ActiveFormatFlags::NUMBERED_LIST
+                        } else {
+                            ActiveFormatFlags::BULLETED_LIST
+                        };
+                        if task {
+                            k.insert(ActiveFormatFlags::TASK_LIST);
                         }
+                        f.items.push((r, open.len(), k));
+                    }
+                }
+                Event::Code(_) => f.inline[3].push(r),
+                Event::TaskListMarker(_) => {
+                    if let Some(item) = open.last_mut() {
+                        item.2 = true;
                     }
                 }
                 _ => {}
-            },
-            Event::Code(_) => inline[3].push(r),
-            Event::TaskListMarker(_) => {
-                if let Some(item) = items.last_mut() {
-                    item.2 = true;
-                }
             }
-            _ => {}
         }
-    }
-    if let Some((_, f)) = list_flags {
-        flags.insert(f);
-    }
-    let styles = [
-        ActiveFormatFlags::BOLD,
-        ActiveFormatFlags::ITALIC,
-        ActiveFormatFlags::STRIKETHROUGH,
-        ActiveFormatFlags::CODE,
-    ];
-    for (ranges, style) in inline.iter_mut().zip(styles) {
-        if sel.end <= end && covers(ranges, &sel) {
-            flags.insert(style);
+        for v in &mut f.inline {
+            v.sort_by_key(|r| (r.start, r.end));
         }
+        Some(f)
     }
-    flags
+
+    /// The block's Document range.
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    /// True if a block-level element spanning `r` holds position `p`: from
+    /// its start (or the indentation before it on its first line) to its
+    /// end. A range that ends the block without a line break also holds
+    /// its end (the caret after the last character of the Document).
+    fn holds(&self, r: &Range<usize>, p: usize) -> bool {
+        let starts = r.start <= p || {
+            // `p` in the leading indentation of the line `r` starts on.
+            let i = self.indents.partition_point(|&(s, _)| s <= r.start);
+            i > 0 && {
+                let (s, e) = self.indents[i - 1];
+                s <= p && r.start <= e
+            }
+        };
+        starts
+            && (p < r.end
+                || (p == r.end && r.end == self.range.end && !self.text_ends_with_newline))
+    }
+
+    /// The flags at selection `sel` (Document offsets).
+    ///
+    /// Inline styles (bold, italic, strikethrough, inline code) are active
+    /// when the caret is strictly inside a styled span, delimiters included,
+    /// or when one span covers the whole selection; a selection running
+    /// past the block has none. Block styles (heading, quote, lists, code
+    /// block) are read at the selection's start; the list kind is that of
+    /// the innermost item. A selection starting outside the block, or an
+    /// inverted one, gives no flags.
+    pub fn at(&self, sel: Range<usize>) -> ActiveFormatFlags {
+        let mut flags = ActiveFormatFlags::NONE;
+        if sel.start > sel.end || sel.start < self.range.start || sel.start > self.range.end {
+            return flags;
+        }
+        let p = sel.start;
+        if let Some((_, level)) = self.headings.iter().find(|(r, _)| self.holds(r, p)) {
+            flags.set_heading(*level);
+        }
+        if self.quotes.iter().any(|r| self.holds(r, p)) {
+            flags.insert(ActiveFormatFlags::BLOCKQUOTE);
+        }
+        if self.code_blocks.iter().any(|r| self.holds(r, p)) {
+            flags.insert(ActiveFormatFlags::CODE_BLOCK);
+        }
+        if let Some((_, _, k)) = self
+            .items
+            .iter()
+            .filter(|(r, _, _)| self.holds(r, p))
+            .max_by_key(|(_, d, _)| *d)
+        {
+            flags.insert(*k);
+        }
+        let styles = [
+            ActiveFormatFlags::BOLD,
+            ActiveFormatFlags::ITALIC,
+            ActiveFormatFlags::STRIKETHROUGH,
+            ActiveFormatFlags::CODE,
+        ];
+        for (ranges, style) in self.inline.iter().zip(styles) {
+            if sel.end <= self.range.end && covers(ranges, &sel) {
+                flags.insert(style);
+            }
+        }
+        flags
+    }
+}
+
+/// The formatting of `block`, one top-level block whose first byte is at
+/// `base` in the Document, at selection `sel` (Document offsets); see
+/// [`BlockFormat::at`]. Offsets that overflow give no flags.
+pub fn active_format(block: &str, base: usize, sel: Range<usize>) -> ActiveFormatFlags {
+    BlockFormat::parse(block, base).map_or(ActiveFormatFlags::NONE, |f| f.at(sel))
 }
 
 /// True if the caret `sel` (empty) is strictly inside one of `ranges`, or
-/// the selection lies within them once touching ranges are merged.
-fn covers(ranges: &mut [Range<usize>], sel: &Range<usize>) -> bool {
-    if sel.is_empty() {
-        return ranges
-            .iter()
-            .any(|r| r.start < sel.start && sel.start < r.end);
-    }
-    ranges.sort_by_key(|r| r.start);
-    let mut merged: Option<Range<usize>> = None;
-    for r in ranges.iter() {
-        match &mut merged {
-            Some(m) if r.start <= m.end => m.end = m.end.max(r.end),
-            _ => {
-                if merged
-                    .as_ref()
-                    .is_some_and(|m| m.start <= sel.start && sel.end <= m.end)
-                {
-                    return true;
-                }
-                merged = Some(r.clone());
-            }
+/// one of them covers the whole selection. Touching spans are not merged:
+/// a command toggles one span, so the flag must mean the same.
+fn covers(ranges: &[Range<usize>], sel: &Range<usize>) -> bool {
+    // Sorted by start: only ranges starting at or before the selection.
+    let n = ranges.partition_point(|r| r.start <= sel.start);
+    ranges[..n].iter().any(|r| {
+        if sel.is_empty() {
+            r.start < sel.start && sel.start < r.end
+        } else {
+            sel.end <= r.end
         }
-    }
-    merged.is_some_and(|m| m.start <= sel.start && sel.end <= m.end)
+    })
 }
 
 #[cfg(test)]
@@ -270,6 +319,32 @@ mod tests {
         #[allow(clippy::reversed_empty_ranges)]
         let inverted = 103..102;
         assert_eq!(active_format(block, 100, inverted), F::NONE);
+    }
+
+    #[test]
+    fn a_caret_in_leading_indentation_belongs_to_the_block() {
+        // Found by the Neon review: pulldown-cmark starts these ranges
+        // after the indent, so Home used to clear the state.
+        assert_eq!(active_format("    code\n", 0, 0..0), F::CODE_BLOCK);
+        assert_eq!(active_format("  # Title\n", 0, 1..1).heading(), 1);
+        assert_eq!(active_format("  > quote\n", 0, 0..0), F::BLOCKQUOTE);
+        assert_eq!(active_format("- a\n  - b\n", 0, 4..4), F::BULLETED_LIST);
+    }
+
+    #[test]
+    fn touching_spans_are_not_one_span() {
+        // Found by the Neon review: the flag must agree with what Bold
+        // would toggle, which is one span.
+        let t = "a **b**__c__ d";
+        assert_eq!(active_format(t, 0, 2..12), F::NONE);
+    }
+
+    #[test]
+    fn overflowing_offsets_give_no_flags() {
+        assert_eq!(
+            active_format("**a**", usize::MAX - 1, usize::MAX - 1..usize::MAX),
+            F::NONE
+        );
     }
 
     #[test]

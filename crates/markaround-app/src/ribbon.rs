@@ -18,7 +18,8 @@ use gpui_kit::component::{Disableable as _, Icon, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use markaround_syntax::commands::{self, Command};
-use markaround_syntax::format::{active_format, ActiveFormatFlags as F};
+use markaround_syntax::format::{ActiveFormatFlags as F, BlockFormat};
+use markaround_syntax::BlockKind;
 use std::borrow::Cow;
 
 actions!(
@@ -174,23 +175,46 @@ fn heading_label(level: u8) -> &'static str {
 /// The edit a command makes to `buffer` at the selection: one range of the
 /// old text, its replacement, and the selection afterwards. `None` when the
 /// command changes nothing.
+///
+/// The command sees the whole lines the selection touches, widened to
+/// `context` (the top-level blocks around the selection): inline syntax is
+/// parsed in its block, so an indented list item is not taken for code and
+/// a span crossing a line break is seen whole.
 pub(crate) fn plan(
     buffer: &markaround_text::Buffer,
     cmd: Command,
     anchor: usize,
     caret: usize,
+    context: Option<std::ops::Range<usize>>,
 ) -> Option<(std::ops::Range<usize>, String, usize, usize)> {
     let (s, e) = (anchor.min(caret), anchor.max(caret));
     if !buffer.is_caret_boundary(s) || !buffer.is_caret_boundary(e) {
         return None;
     }
-    // The whole lines the selection touches, without the last terminator.
-    let start = buffer.line_start(buffer.line_of(s));
-    let end = buffer.line_end(buffer.line_of(e)).max(e);
+    let (mut first, mut last) = (s, e);
+    if let Some(c) = context.filter(|c| c.start <= c.end && c.end <= buffer.len_bytes()) {
+        first = first.min(c.start);
+        // A block's range may end after its line break: its last line is
+        // the one before.
+        last = last.max(c.end.saturating_sub(1).max(c.start));
+    }
+    // Whole lines, without the last one's terminator.
+    let start = buffer.line_start(buffer.line_of(first));
+    let end = buffer.line_end(buffer.line_of(last)).max(e);
     let region = buffer.slice(start..end)?;
     let out = commands::apply(cmd, &region, start, anchor, caret)?;
     let (range, with) = out.splice(&region, start)?;
     Some((range, with, out.anchor, out.caret))
+}
+
+/// The Ribbon's derived state in an Editor: dropped on every edit.
+#[derive(Default)]
+pub(crate) struct FormatCache {
+    /// The flags for (anchor, caret, View Mode).
+    flags: Option<((usize, usize, ViewMode), F)>,
+    /// The last block parsed, so moving the caret inside a long list does
+    /// not parse it again.
+    block: Option<(ViewMode, BlockFormat)>,
 }
 
 impl Editor {
@@ -204,7 +228,14 @@ impl Editor {
         if cmd.is_inline() && self.format_flags().contains(F::CODE_BLOCK) {
             return;
         }
-        let Some((range, with, anchor, caret)) = plan(&self.buffer, cmd, self.anchor, self.caret)
+        let sel = self.sel();
+        let context = match (self.block_around(sel.start), self.block_around(sel.end)) {
+            (Some((a, _)), Some((b, _))) => Some(a.start..b.end.max(a.end)),
+            (Some((a, _)), None) | (None, Some((a, _))) => Some(a),
+            (None, None) => None,
+        };
+        let Some((range, with, anchor, caret)) =
+            plan(&self.buffer, cmd, self.anchor, self.caret, context)
         else {
             return;
         };
@@ -225,26 +256,32 @@ impl Editor {
     /// selection, the View Mode or the text changes (`after_edit` drops it).
     pub(crate) fn format_flags(&mut self) -> F {
         let key = (self.anchor, self.caret, self.live.mode);
-        if let Some((k, f)) = self.format_cache {
+        if let Some((k, f)) = self.format_cache.flags {
             if k == key {
                 return f;
             }
         }
         let f = self.compute_format_flags();
-        self.format_cache = Some((key, f));
+        self.format_cache.flags = Some((key, f));
         f
     }
 
-    fn compute_format_flags(&mut self) -> F {
-        let sel = self.sel();
-        let p = sel.start;
-        let block = if self.live.mode == ViewMode::Source {
-            // Source Mode keeps no block index: parse the paragraph-like run
-            // of non-blank lines around the caret, a bounded approximation
-            // (a fenced code block with blank lines inside can fool it).
+    /// The top-level block holding `p` (Document range), and its kind when
+    /// the block index knows it.
+    ///
+    /// Live Preview reads the block index; a caret in the indentation
+    /// before a block, or just after the Document's last character, still
+    /// belongs to it. Source Mode keeps no block index: it takes the run of
+    /// non-blank lines around `p`, a bounded approximation (a fenced code
+    /// block with blank lines inside can fool it).
+    fn block_around(&mut self, p: usize) -> Option<(std::ops::Range<usize>, Option<BlockKind>)> {
+        if self.live.mode == ViewMode::Source {
             let line = self.buffer.line_of(p);
             let last_line = self.buffer.len_lines().saturating_sub(1);
             let blank = |l: usize| self.buffer.line_text(l).trim().is_empty();
+            if blank(line) {
+                return None;
+            }
             let mut first = line;
             while first > 0 && line - first < SOURCE_SCAN && !blank(first - 1) {
                 first -= 1;
@@ -253,29 +290,71 @@ impl Editor {
             while last < last_line && last - line < SOURCE_SCAN && !blank(last + 1) {
                 last += 1;
             }
-            Some(self.buffer.line_start(first)..self.buffer.line_end(last))
-        } else {
-            self.block_index().and_then(|idx| {
-                idx.block_at(p)
-                    .or_else(|| {
-                        // The caret just after a block's last character, at
-                        // the end of the Document.
-                        p.checked_sub(1)
-                            .and_then(|q| idx.block_at(q))
-                            .filter(|b| b.range.end == p)
-                    })
-                    .map(|b| b.range.clone())
+            return Some((
+                self.buffer.line_start(first)..self.buffer.line_end(last),
+                None,
+            ));
+        }
+        let line = self.buffer.line_of(p);
+        let line_end = self.buffer.line_end(line);
+        let indent_end = self.buffer.line_start(line)
+            + self
+                .buffer
+                .line_text(line)
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+        let idx = self.block_index()?;
+        let b = idx
+            .block_at(p)
+            .or_else(|| {
+                p.checked_sub(1)
+                    .and_then(|q| idx.block_at(q))
+                    .filter(|b| b.range.end == p)
             })
-        };
-        let Some(range) = block else {
+            .or_else(|| {
+                // In the indentation before a block that starts later on
+                // this line.
+                (p <= indent_end)
+                    .then(|| idx.block_at(indent_end))
+                    .flatten()
+                    .filter(|b| b.range.start <= line_end.max(indent_end))
+            })?;
+        Some((b.range.clone(), Some(b.kind)))
+    }
+
+    fn compute_format_flags(&mut self) -> F {
+        let sel = self.sel();
+        let Some((range, kind)) = self.block_around(sel.start) else {
             return F::NONE;
         };
+        // The block index already knows these blocks hold no formatting.
+        match kind {
+            Some(BlockKind::CodeBlock) => return F::CODE_BLOCK,
+            Some(BlockKind::Rule | BlockKind::Html | BlockKind::MathBlock) => return F::NONE,
+            _ => {}
+        }
         // An indented code block's range begins after its indent.
         let from = self.buffer.line_start(self.buffer.line_of(range.start));
-        self.buffer
+        let mode = self.live.mode;
+        let cached = self
+            .format_cache
+            .block
+            .as_ref()
+            .filter(|(m, f)| *m == mode && f.range() == (from..range.end));
+        if let Some((_, f)) = cached {
+            return f.at(sel);
+        }
+        let Some(f) = self
+            .buffer
             .slice(from..range.end)
-            .map(|t| active_format(&t, from, sel))
-            .unwrap_or_default()
+            .and_then(|t| BlockFormat::parse(&t, from))
+        else {
+            return F::NONE;
+        };
+        let flags = f.at(sel);
+        self.format_cache.block = Some((mode, f));
+        flags
     }
 }
 
@@ -653,6 +732,76 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn inline_commands_parse_in_the_whole_block(cx: &mut TestAppContext) {
+        // Found by the Neon review: the selected line alone parsed a deep
+        // list item as code and missed spans crossing a line break, so
+        // Bold double-wrapped instead of unwrapping.
+        for (src, needle, want) in [
+            (
+                "- a\n  - b\n    - **bold**\n",
+                "old",
+                "- a\n  - b\n    - bold\n",
+            ),
+            ("**one\ntwo**\n", "ne", "one\ntwo\n"),
+        ] {
+            let w = editor(cx, src);
+            let p = src.find(needle).unwrap();
+            select(cx, w, p, p);
+            w.update(cx, |e, _, _| {
+                assert!(e.format_flags().contains(F::BOLD), "{src:?}");
+                e.run_command(Command::Bold);
+                assert_eq!(e.buffer.text(), want);
+                // The same in Source Mode, from the lines around the caret.
+                e.undo();
+                e.toggle_view_mode();
+                e.anchor = p;
+                e.caret = p;
+                e.run_command(Command::Bold);
+                assert_eq!(e.buffer.text(), want);
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_caret_in_the_indentation_belongs_to_the_block(cx: &mut TestAppContext) {
+        // Found by the Neon review: Home in an indented code block lost the
+        // code-block state, so Bold edited the code.
+        let w = editor(cx, "para\n\n    code\n");
+        select(cx, w, 6, 6);
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.format_flags(), F::CODE_BLOCK);
+            e.run_command(Command::Bold);
+            assert_eq!(e.buffer.text(), "para\n\n    code\n");
+        })
+        .unwrap();
+        let w = editor(cx, "  # Title\n");
+        select(cx, w, 0, 0);
+        assert_eq!(
+            w.update(cx, |e, _, _| e.format_flags()).unwrap().heading(),
+            1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_parsed_block_is_reused_only_while_it_is_current(cx: &mut TestAppContext) {
+        let w = editor(cx, "- [ ] a\n- b\n");
+        let flags = |cx: &mut TestAppContext, p: usize| {
+            select(cx, w, p, p);
+            w.update(cx, |e, _, _| e.format_flags()).unwrap()
+        };
+        assert_eq!(flags(cx, 7), F::BULLETED_LIST | F::TASK_LIST);
+        assert_eq!(flags(cx, 11), F::BULLETED_LIST);
+        w.update(cx, |e, _, _| {
+            e.anchor = 0;
+            e.caret = 12;
+            e.run_command(Command::NumberedList);
+        })
+        .unwrap();
+        assert_eq!(flags(cx, 9), F::NUMBERED_LIST);
+    }
+
+    #[gpui_kit::test]
     fn read_only_documents_ignore_commands(cx: &mut TestAppContext) {
         let w = editor(cx, "word\n");
         w.update(cx, |e, _, _| {
@@ -736,6 +885,7 @@ mod round_trip {
                 "word", " ", "é", "\n", "\r\n", "- ", "1. ", "> ", "## ", "**", "`", "[ ] ",
             ]), 0..20),
             bom in any::<bool>(),
+            whole in any::<bool>(),
             a in 0usize..120, b in 0usize..120,
             cmd in prop::sample::select(vec![
                 Command::Bold, Command::Italic, Command::Strikethrough, Command::InlineCode,
@@ -755,7 +905,9 @@ mod round_trip {
                 o
             };
             let (anchor, caret) = (snap(a), snap(b));
-            let Some((range, with, na, nc)) = plan(&buf, cmd, anchor, caret) else {
+            // With and without a block context widening the region.
+            let context = whole.then(|| 0..buf.len_bytes());
+            let Some((range, with, na, nc)) = plan(&buf, cmd, anchor, caret, context) else {
                 return Ok(());
             };
             let old = buf.text();
