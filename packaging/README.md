@@ -11,11 +11,12 @@ own window.
 
 ## macOS
 
-`cargo bundle --profile dist -p markaround-app` (cargo-bundle) builds
-`MarkAround.app` from `[package.metadata.bundle]` in
-`crates/markaround-app/Cargo.toml`. It merges
+`cargo bundle --profile dist -p markaround-app` (cargo-bundle 0.12 or later;
+`cargo install cargo-bundle --locked`) builds `MarkAround.app` from
+`[package.metadata.bundle]` in `crates/markaround-app/Cargo.toml`. It splices
 [`macos/document-types.plist`](macos/document-types.plist) into the
-bundle's `Info.plist`: `CFBundleDocumentTypes` declares MarkAround an Editor
+bundle's `Info.plist` verbatim, so that file is a fragment of keys, not a
+whole plist. `CFBundleDocumentTypes` declares MarkAround an Editor
 for `net.daringfireball.markdown`, and `UTImportedTypeDeclarations` declares
 that type (`.md`, `.markdown`, `.mdown`, `.mkd`) on systems that lack it.
 
