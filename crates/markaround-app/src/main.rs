@@ -23,6 +23,7 @@ mod preview;
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
 // key-down listeners, so Tab must be an action bound in the Editor context.
 actions!(markaround, [InsertTab]);
+mod folder;
 mod ime;
 mod lifecycle;
 mod workspace;
@@ -551,24 +552,128 @@ impl Render for Editor {
     }
 }
 
+/// Lexically absolute and normalized (`.` and `..` folded), without
+/// resolving symlinks: how the user named a path.
+fn lexical(p: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Split command-line paths into Folder windows (each with the files
+/// inside it) and the remaining files. The same Folder named twice opens
+/// once; a file goes to the deepest Folder holding it, whether it is inside
+/// by name or once symlinks are resolved.
+fn route(args: Vec<PathBuf>) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<PathBuf>) {
+    let (dir_args, mut files): (Vec<PathBuf>, Vec<PathBuf>) =
+        args.into_iter().partition(|p| p.is_dir());
+    let mut dirs: Vec<(PathBuf, PathBuf, PathBuf, Vec<PathBuf>)> = vec![];
+    for d in dir_args {
+        let root = lifecycle::canonical_path(&d);
+        if !dirs.iter().any(|(_, r, _, _)| *r == root) {
+            let lex = lexical(&d);
+            dirs.push((d, root, lex, vec![]));
+        }
+    }
+    // Deepest first, so the most specific Folder claims a file.
+    let mut order: Vec<usize> = (0..dirs.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(dirs[i].1.components().count()));
+    files.retain(|f| {
+        let (canon, lex) = (lifecycle::canonical_path(f), lexical(f));
+        let home = order.iter().copied().find(|&i| {
+            let (_, root, dlex, _) = &dirs[i];
+            canon.starts_with(root) || lex.starts_with(dlex)
+        });
+        match home {
+            Some(i) => {
+                dirs[i].3.push(f.clone());
+                false
+            }
+            None => true,
+        }
+    });
+    let folders = dirs.into_iter().map(|(d, _, _, fs)| (d, fs)).collect();
+    (folders, files)
+}
+
 fn main() {
-    let paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    let (folders, files) = route(args);
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys([KeyBinding::new("tab", InsertTab, Some("Editor"))]);
         workspace::bind_keys(cx);
-        let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            let ws = cx.new(|cx| workspace::Workspace::new(paths, window, cx));
-            let weak = ws.downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                weak.update(cx, |ws, cx| ws.should_close(window, cx))
-                    .unwrap_or(true)
-            });
-            ws
-        });
-        if let Err(e) = opened {
+        let mut wanted = Vec::new();
+        for (dir, inside) in folders {
+            wanted.push(workspace::open_window(Some(dir), inside, cx));
+        }
+        if !files.is_empty() || wanted.is_empty() {
+            wanted.push(workspace::open_window(None, files, cx));
+        }
+        for e in wanted.iter().filter_map(|r| r.as_ref().err()) {
             eprintln!("markaround: could not open a window: {e}");
+        }
+        if cx.windows().is_empty() {
             cx.quit();
         }
     });
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::route;
+    use std::fs;
+
+    #[test]
+    fn files_go_to_the_deepest_folder_and_folders_open_once() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        for f in ["docs/guide.md", "top.md"] {
+            fs::write(root.join(f), "").unwrap();
+        }
+        let outside = tempfile::tempdir().unwrap();
+        let loose = outside.path().join("loose.md");
+        fs::write(&loose, "").unwrap();
+        let (folders, files) = route(vec![
+            root.clone(),
+            root.join("docs"),
+            root.join("."), // the same Folder again
+            root.join("docs/guide.md"),
+            root.join("top.md"),
+            loose.clone(),
+        ]);
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].1, [root.join("top.md")]);
+        assert_eq!(folders[1].1, [root.join("docs/guide.md")]);
+        assert_eq!(files, [loose]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_a_folder_by_name_stays_with_it() {
+        let d = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let target = other.path().join("real.md");
+        fs::write(&target, "").unwrap();
+        let link = d.path().join("link.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (folders, files) = route(vec![d.path().to_path_buf(), link.clone()]);
+        assert_eq!(folders[0].1, [link]);
+        assert!(files.is_empty());
+    }
 }
