@@ -2,11 +2,16 @@
 //! (ADR-0001). It shapes and paints just the visible lines, so cost does not
 //! grow with document length, and handles mouse placement and scrolling.
 
+use crate::geometry::Geometry;
 use crate::live::heading_scale;
-use crate::preview::LineView;
+use crate::preview::{LineView, RunStyle};
+use crate::tables::{CellView, RowKind, TableRow};
 use crate::{Editor, FONT_FAMILY, FONT_SIZE, LINE_H, PAD};
 use gpui_kit::*;
 use markaround_syntax::decorate::Alert;
+use markaround_table::Align;
+use std::ops::Range;
+use std::rc::Rc;
 
 /// The proportional font for Live Preview prose. On Linux GPUI maps the
 /// system UI font to IBM Plex Sans, which is rarely installed, and the
@@ -47,6 +52,12 @@ const CHECKBOX_BORDER: u32 = 0x8c959f;
 const QUOTE_STEP: f32 = 16.0;
 const QUOTE_BAR_W: f32 = 3.0;
 const CHECKBOX: f32 = 13.0;
+const TABLE_GRID: u32 = 0xd1d9e0;
+const TABLE_STRIPE: u32 = 0xf6f8fa;
+/// Space between a table cell's border and its text.
+const CELL_PAD: f32 = 8.0;
+/// The narrowest a table column's text area is drawn.
+const MIN_CELL_W: f32 = 16.0;
 
 /// An alert's colour (GitHub's palette).
 fn alert_color(kind: Alert) -> u32 {
@@ -71,6 +82,45 @@ struct PaintedLine {
     view: LineView,
     /// Where the text starts, past any quote bars.
     indent: Pixels,
+    /// A table row's cells; `shaped` is then empty.
+    cells: Vec<PaintedCell>,
+}
+
+/// One table cell as painted. Positions are from the left of the text area.
+struct PaintedCell {
+    /// The column's left edge and width.
+    x: Pixels,
+    w: Pixels,
+    /// Where the cell's text starts (after padding and alignment).
+    text_x: Pixels,
+    shaped: ShapedLine,
+    /// The cell's text in the line view's display.
+    disp: Range<usize>,
+}
+
+impl PaintedLine {
+    /// For a table row: the display offset nearest `x` (from the left of the
+    /// text area), in the column under it. None for the delimiter row.
+    fn table_index_for_x(&self, x: Pixels) -> Option<usize> {
+        let c = self
+            .cells
+            .iter()
+            .find(|c| x < c.x + c.w)
+            .or(self.cells.last())?;
+        let i = c.shaped.closest_index_for_x(x - c.text_x);
+        Some(c.disp.start + i.min(c.disp.len()))
+    }
+
+    /// For a table row: the display offset of the character drawn at `x`.
+    fn table_char_at(&self, x: Pixels) -> Option<usize> {
+        let c = self.cells.iter().find(|c| c.x <= x && x < c.x + c.w)?;
+        // Padding and alignment space before the text is no character.
+        if x < c.text_x {
+            return None;
+        }
+        let i = c.shaped.index_for_x(x - c.text_x)?;
+        Some(c.disp.start + i).filter(|&d| d < c.disp.end)
+    }
 }
 
 /// What the last paint produced, kept for mouse hit-testing. It is dropped
@@ -78,6 +128,9 @@ struct PaintedLine {
 pub(crate) struct CanvasLayout {
     bounds: Bounds<Pixels>,
     lines: Vec<PaintedLine>,
+    /// The geometry these lines were painted with. Moving the caret into or
+    /// out of a table changes the current one; hit-tests use this.
+    geometry: Rc<Geometry>,
     /// The scroll offset these lines were painted at.
     scroll_y: Pixels,
     max_scroll: Pixels,
@@ -98,16 +151,57 @@ impl EditorCanvas {
 /// Shape a line view: fonts, weights and colours from its runs, at its
 /// heading's size.
 pub(crate) fn shape(view: &LineView, window: &Window) -> ShapedLine {
-    if view.display.is_empty() {
+    let size = px(FONT_SIZE * heading_scale(view.heading));
+    shape_runs(&view.display, &view.runs, view.prose, size, window)
+}
+
+/// Shape one table cell's text from its line's view. Header cells are bold.
+fn shape_cell(view: &LineView, cell: &CellView, header: bool, window: &Window) -> ShapedLine {
+    let text = view.display.get(cell.disp.clone()).unwrap_or("");
+    let mut runs = view.runs_in(cell.disp.clone());
+    if header {
+        runs.iter_mut().for_each(|r| r.1.bold = true);
+    }
+    shape_runs(text, &runs, true, px(FONT_SIZE), window)
+}
+
+/// The widths of a table's columns, padding included, measured from all
+/// its rows once and kept by the table's content.
+fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Rc<Vec<f32>> {
+    if let Some(w) = e.live.col_widths.get(&row.key) {
+        return w.clone();
+    }
+    // Not `row.cells`: the row asking may be the delimiter row.
+    let mut w = vec![MIN_CELL_W; row.cols];
+    for line in row.lines.clone() {
+        let v = e.line_view(line);
+        let Some(t) = &v.table else { continue };
+        for (slot, cell) in w.iter_mut().zip(&t.cells) {
+            let s = shape_cell(&v, cell, t.kind == RowKind::Header, window);
+            *slot = slot.max(f32::from(s.width).ceil());
+        }
+    }
+    let w = Rc::new(w.into_iter().map(|x| x + 2.0 * CELL_PAD).collect());
+    e.live.keep_widths(row.key, Rc::clone(&w));
+    w
+}
+
+/// Shape `text` with style `runs` (covering it) at font `size`.
+fn shape_runs(
+    text: &str,
+    runs: &[(usize, RunStyle)],
+    prose_text: bool,
+    size: Pixels,
+    window: &Window,
+) -> ShapedLine {
+    if text.is_empty() {
         return ShapedLine::default();
     }
-    let size = px(FONT_SIZE * heading_scale(view.heading));
     let prose = prose_family(window);
-    let runs: Vec<TextRun> = view
-        .runs
+    let runs: Vec<TextRun> = runs
         .iter()
         .map(|&(len, st)| {
-            let family: SharedString = if view.prose && !st.code && !st.mono {
+            let family: SharedString = if prose_text && !st.code && !st.mono {
                 prose.clone()
             } else {
                 FONT_FAMILY.into()
@@ -149,11 +243,13 @@ pub(crate) fn shape(view: &LineView, window: &Window) -> ShapedLine {
         .collect();
     window
         .text_system()
-        .shape_line(view.display.clone().into(), size, &runs, None)
+        .shape_line(text.to_string().into(), size, &runs, None)
 }
 
 pub(crate) struct Prepaint {
     lines: Vec<(Point<Pixels>, Pixels, ShapedLine)>,
+    /// Row backgrounds (table stripes), under inline code backgrounds.
+    under: Vec<PaintQuad>,
     quads: Vec<PaintQuad>,
     /// Check marks in ticked task checkboxes, drawn over the text.
     checks: Vec<Path>,
@@ -204,7 +300,8 @@ impl Element for EditorCanvas {
             let scroll_before = e.scroll_y;
             let n_lines = e.buffer.len_lines();
             let caret_line = e.buffer.line_of(e.caret);
-            let g = e.geometry();
+            let geometry = e.geometry_rc();
+            let g = &*geometry;
             let total = px(g.y_of(n_lines) + 2.0 * PAD);
             let (caret_top, caret_h) = (px(g.y_of(caret_line) + PAD), px(g.height(caret_line)));
             let max_scroll = (total - bounds.size.height).max(px(0.));
@@ -228,7 +325,6 @@ impl Element for EditorCanvas {
             let focused = e.focus.is_focused(window) && active;
             let scroll_y = e.scroll_y;
 
-            let g = e.geometry();
             let first = g.line_at(f32::from(scroll_y - pad), n_lines);
             let last = (g.line_at(f32::from(scroll_y + bounds.size.height - pad), n_lines) + 1)
                 .min(n_lines);
@@ -239,15 +335,32 @@ impl Element for EditorCanvas {
 
             let mut lines = vec![];
             let mut quads = vec![];
+            let mut under = vec![];
             let mut checks = vec![];
             let mut painted = vec![];
             let mut caret = None;
             for line in first..last {
-                let (top, h) = {
-                    let g = e.geometry();
-                    (g.y_of(line), px(g.height(line)))
-                };
+                let (top, h) = (g.y_of(line), px(g.height(line)));
                 let view = e.line_view(line);
+                if let Some(t) = &view.table {
+                    let top = bounds.top() + pad + px(top) - scroll_y;
+                    let cols = table_columns(e, t, window);
+                    let cells = table_quads(
+                        t, &view, &cols, bounds, top, h, window, &mut under, &mut quads,
+                    );
+                    for c in &cells {
+                        let at = point(bounds.left() + pad + c.text_x, top);
+                        lines.push((at, h, c.shaped.clone()));
+                    }
+                    painted.push(PaintedLine {
+                        line,
+                        shaped: ShapedLine::default(),
+                        view,
+                        indent: px(0.),
+                        cells,
+                    });
+                    continue;
+                }
                 let sl = shape(&view, window);
                 let indent = indent(&view);
                 let origin = point(
@@ -308,16 +421,19 @@ impl Element for EditorCanvas {
                     shaped: sl,
                     view,
                     indent,
+                    cells: vec![],
                 });
             }
             Prepaint {
                 lines,
+                under,
                 quads,
                 checks,
                 caret,
                 layout: CanvasLayout {
                     bounds,
                     lines: painted,
+                    geometry: geometry.clone(),
                     scroll_y,
                     max_scroll,
                     page_lines: ((bounds.size.height / line_h).floor() as usize).max(1),
@@ -343,6 +459,7 @@ impl Element for EditorCanvas {
             CanvasLayout {
                 bounds,
                 lines: vec![],
+                geometry: Rc::new(Geometry::uniform(LINE_H)),
                 scroll_y: px(0.),
                 max_scroll: px(0.),
                 page_lines: 1,
@@ -360,6 +477,9 @@ impl Element for EditorCanvas {
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, rgb(0xffffff)));
+            for q in prepaint.under.drain(..) {
+                window.paint_quad(q);
+            }
             // Inline code backgrounds go under the selection.
             for (origin, h, line) in &prepaint.lines {
                 let _ = line.paint_background(*origin, *h, TextAlign::Left, None, window, cx);
@@ -449,6 +569,75 @@ impl Element for EditorCanvas {
     }
 }
 
+/// The grid of one table row whose top is at `top`: stripes, borders and
+/// the header rule. Returns its cells, shaped and placed.
+#[allow(clippy::too_many_arguments)]
+fn table_quads(
+    t: &TableRow,
+    view: &LineView,
+    cols: &[f32],
+    bounds: Bounds<Pixels>,
+    top: Pixels,
+    h: Pixels,
+    window: &Window,
+    under: &mut Vec<PaintQuad>,
+    quads: &mut Vec<PaintQuad>,
+) -> Vec<PaintedCell> {
+    let left = bounds.left() + px(PAD);
+    let right = left + px(cols.iter().sum::<f32>());
+    let row = |y0: Pixels, y1: Pixels, color: u32| {
+        fill(
+            Bounds::from_corners(point(left, y0), point(right, y1)),
+            rgb(color),
+        )
+    };
+    if t.kind == RowKind::Delimiter {
+        quads.push(row(top, top + h, TABLE_GRID));
+        return vec![];
+    }
+    let striped = match t.kind {
+        RowKind::Body(i) => i % 2 == 1,
+        _ => true,
+    };
+    if striped {
+        under.push(row(top, top + h, TABLE_STRIPE));
+    }
+    if t.kind == RowKind::Header {
+        quads.push(row(top, top + px(1.), TABLE_GRID));
+    } else {
+        quads.push(row(top + h - px(1.), top + h, TABLE_GRID));
+    }
+    let mut x = px(0.);
+    let mut cells = vec![];
+    for (cell, &w) in t.cells.iter().zip(cols) {
+        let w = px(w);
+        quads.push(fill(
+            Bounds::new(point(left + x, top), size(px(1.), h)),
+            rgb(TABLE_GRID),
+        ));
+        let shaped = shape_cell(view, cell, t.kind == RowKind::Header, window);
+        let free = (w - px(2. * CELL_PAD) - shaped.width).max(px(0.));
+        let shift = match cell.align {
+            Align::Right => free,
+            Align::Center => free / 2.,
+            Align::Left | Align::None => px(0.),
+        };
+        cells.push(PaintedCell {
+            x,
+            w,
+            text_x: x + px(CELL_PAD) + shift,
+            shaped,
+            disp: cell.disp.clone(),
+        });
+        x += w;
+    }
+    quads.push(fill(
+        Bounds::new(point(left + x - px(1.), top), size(px(1.), h)),
+        rgb(TABLE_GRID),
+    ));
+    cells
+}
+
 /// Quote bars, a rule, and task checkboxes for one line whose text is drawn
 /// at `origin`.
 fn block_quads(
@@ -518,16 +707,13 @@ impl Editor {
         };
         let y = f32::from(p.y - top - px(PAD) + scroll_y);
         let n_lines = self.buffer.len_lines();
-        let g = self.geometry();
+        let l = self.layout.as_ref()?;
+        let g = &l.geometry;
         if y < 0.0 || y >= g.y_of(n_lines) {
             return None;
         }
         let line = g.line_at(y, n_lines);
-        self.layout
-            .as_ref()?
-            .lines
-            .iter()
-            .find(|pl| pl.line == line)
+        l.lines.iter().find(|pl| pl.line == line)
     }
 
     /// The `[ ]` of the task checkbox drawn at window position `p`.
@@ -558,7 +744,11 @@ impl Editor {
         if x < px(0.) {
             return None;
         }
-        let disp = pl.shaped.index_for_x(x)?;
+        let disp = if pl.view.table.is_some() {
+            pl.table_char_at(x)?
+        } else {
+            pl.shaped.index_for_x(x)?
+        };
         let buf = pl.view.buf_at(disp)?;
         let line = pl.line;
         Some(self.buffer.line_start(line) + buf)
@@ -576,12 +766,12 @@ impl Editor {
         if y < 0.0 {
             return Some(0);
         }
-        let g = self.geometry();
+        let l = self.layout.as_ref()?;
+        let g = &l.geometry;
         let line = g.line_at(y, n_lines);
         if y >= g.y_of(n_lines) {
             return Some(self.buffer.len_bytes());
         }
-        let l = self.layout.as_ref()?;
         let Some(pl) = l.lines.iter().find(|pl| pl.line == line) else {
             // Outside the painted window (dragging past the viewport).
             let before = l.lines.first().is_none_or(|pl| line < pl.line);
@@ -592,7 +782,13 @@ impl Editor {
             });
         };
         let x = (p.x - left - px(PAD) - pl.indent).max(px(0.));
-        let mut disp = pl.shaped.closest_index_for_x(x).min(pl.view.display.len());
+        let disp = if pl.view.table.is_some() {
+            // A click on a cell puts the caret in that cell's text.
+            pl.table_index_for_x(x).unwrap_or(0)
+        } else {
+            pl.shaped.closest_index_for_x(x)
+        };
+        let mut disp = disp.min(pl.view.display.len());
         while !pl.view.display.is_char_boundary(disp) {
             disp -= 1;
         }
@@ -648,5 +844,124 @@ impl Editor {
             }
             None => self.move_to(o, true, false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Editor, PAD};
+    use gpui_kit::{point, px, Pixels, Point, TestAppContext, VisualTestContext, WindowHandle};
+    use markaround_text::Buffer;
+
+    fn painted(cx: &mut TestAppContext, text: &str) -> (WindowHandle<Editor>, VisualTestContext) {
+        let text = text.to_string();
+        let w = cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            let end = e.buffer.len_bytes();
+            e.move_to(end, false, false);
+            e
+        });
+        let vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        (w, vcx)
+    }
+
+    /// The window point at `dx` past the text start of cell `col` on
+    /// `line` (or of the text area, for a line without cells), mid-line.
+    fn at(e: &Editor, line: usize, col: Option<usize>, dx: f32) -> Point<Pixels> {
+        let l = e.layout.as_ref().expect("painted");
+        let pl = l.lines.iter().find(|pl| pl.line == line).expect("line");
+        let x = col.map_or(px(0.), |c| pl.cells[c].text_x);
+        let g = &l.geometry;
+        point(
+            l.bounds.left() + px(PAD) + x + px(dx),
+            l.bounds.top() + px(PAD + g.y_of(line) + g.height(line) / 2.) - l.scroll_y,
+        )
+    }
+
+    // Lines: 2 header, 3 delimiter, 4 body (right-aligned second column).
+    const DOC: &str = "para\n\n| aa | [bb](https://e.com) |\n|---|---:|\n| 1 | 2 |\n\nend\n";
+
+    #[gpui_kit::test]
+    fn clicks_on_a_rendered_table_land_in_the_cell_text(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, DOC);
+        let pos = |s: &str| DOC.find(s).unwrap();
+        w.update(&mut vcx, |e, _, _| {
+            assert!(e.line_view(2).table.is_some());
+            let mut hit = |line, col, dx| {
+                let p = at(e, line, col, dx);
+                e.offset_at_point(p).unwrap()
+            };
+            // One char into `aa`; into the link text; the padding before a
+            // cell's text is its start; past the table, the last cell's end.
+            assert_eq!(hit(2, Some(0), 8.4), pos("aa") + 1);
+            assert_eq!(hit(2, Some(1), 8.4), pos("bb") + 1);
+            assert_eq!(hit(2, Some(1), -4.0), pos("[bb"));
+            assert_eq!(hit(4, Some(1), 8.4), pos("2 |") + 1);
+            assert_eq!(hit(4, Some(1), 500.0), pos("2 |") + 1);
+            assert_eq!(hit(4, Some(0), -100.0), pos("1 |"));
+            // The delimiter row: its line start.
+            assert_eq!(hit(3, None, 5.0), pos("|---"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_table_first_painted_from_its_delimiter_row_has_its_columns(cx: &mut TestAppContext) {
+        // Neon: measuring columns from the delimiter row (no cells) cached
+        // zero columns, and the table vanished.
+        let doc = format!("{DOC}{}", "line\n".repeat(200));
+        let text = doc.clone();
+        let w = cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.move_to(e.buffer.len_bytes(), false, false);
+            e.follow_caret = false;
+            // The delimiter row (line 3) is the first line on screen.
+            e.scroll_y = px(PAD + 3. * crate::LINE_H + 0.5);
+            e
+        });
+        let vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        w.update(cx, |e, _, _| {
+            let l = e.layout.as_ref().unwrap();
+            assert_eq!(l.lines.first().map(|pl| pl.line), Some(3));
+            let row = l.lines.iter().find(|pl| pl.line == 4).unwrap();
+            assert_eq!(row.cells.len(), 2);
+            assert!(row.cells.iter().all(|c| c.w > px(0.)));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn links_in_cells_are_found_and_hit_tests_use_the_painted_layout(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, DOC);
+        w.update(&mut vcx, |e, _, cx| {
+            let p = at(e, 2, Some(1), 4.0);
+            let o = e.char_at_point(p).unwrap();
+            assert_eq!(e.link_at(o).as_deref(), Some("https://e.com"));
+            // Neon: the space before a right-aligned link is not the link.
+            assert_eq!(e.char_at_point(at(e, 2, Some(1), -2.0)), None);
+            // Past a cell's text is no character.
+            assert_eq!(e.char_at_point(at(e, 2, Some(0), 20.0)), None);
+            // The click puts the caret in the cell: the table turns to raw
+            // text, and the current geometry changes with it. Until the next
+            // paint, hit-tests still read the layout that is on screen.
+            let p = at(e, 4, Some(0), 8.4);
+            e.click(p, 1, false);
+            assert_eq!(e.caret, DOC.find("1 |").unwrap() + 1);
+            assert!(e.line_view(2).table.is_none());
+            assert_eq!(e.offset_at_point(p), Some(e.caret));
+            cx.notify();
+        })
+        .unwrap();
+        // Painted again, the same point is on the raw line instead.
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            let l = e.layout.as_ref().unwrap();
+            assert!(l.lines.iter().all(|pl| pl.cells.is_empty()));
+        })
+        .unwrap();
     }
 }

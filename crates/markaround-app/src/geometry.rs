@@ -1,20 +1,23 @@
-//! Vertical layout: every line is `line_h` tall except a few taller ones
-//! (Live Preview headings). Lookups are O(log n) in the number of tall
-//! lines, so a 50,000-line Document costs nothing extra to scroll.
+//! Vertical layout: every line is `line_h` tall except a few of their own
+//! height (Live Preview headings, taller; a rendered table's delimiter row,
+//! shorter). Lookups are O(log n) in the number of such lines, so a
+//! 50,000-line Document costs nothing extra to scroll.
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Geometry {
     line_h: f32,
-    /// Lines taller than `line_h`, sorted, with their heights.
+    /// Lines not `line_h` tall, sorted, with their heights.
     tall: Vec<(usize, f32)>,
-    /// `extra[k]`: total extra height of the first `k` tall lines.
+    /// `extra[k]`: total extra height (negative for a short line) of the
+    /// first `k` such lines.
     extra: Vec<f32>,
 }
 
 impl Geometry {
-    /// `tall` need not be sorted; heights at or below `line_h` are ignored.
+    /// `tall` need not be sorted; heights equal to `line_h`, and heights
+    /// that are not positive (no line may vanish), are ignored.
     pub(crate) fn new(line_h: f32, mut tall: Vec<(usize, f32)>) -> Self {
-        tall.retain(|&(_, h)| h > line_h);
+        tall.retain(|&(_, h)| h > 0.0 && h != line_h);
         tall.sort_by_key(|&(l, _)| l);
         tall.dedup_by_key(|&mut (l, _)| l);
         let mut extra = Vec::with_capacity(tall.len() + 1);
@@ -85,16 +88,22 @@ mod tests {
 
     #[test]
     fn tall_lines_shift_what_follows() {
-        let g = Geometry::new(20.0, vec![(5, 50.0), (1, 30.0), (3, 10.0)]);
+        let g = Geometry::new(
+            20.0,
+            vec![(5, 50.0), (1, 30.0), (3, 10.0), (7, 0.0), (8, -4.0)],
+        );
         assert_eq!(g.y_of(1), 20.0);
         assert_eq!(g.y_of(2), 50.0);
-        assert_eq!(g.y_of(5), 110.0);
-        assert_eq!(g.y_of(6), 160.0);
+        assert_eq!(g.y_of(4), 80.0);
+        assert_eq!(g.y_of(5), 100.0);
+        assert_eq!(g.y_of(6), 150.0);
         assert_eq!(g.height(1), 30.0);
-        assert_eq!(g.height(3), 20.0);
+        assert_eq!(g.height(3), 10.0);
+        assert_eq!(g.height(7), 20.0, "no line vanishes");
         assert_eq!(g.line_at(49.0, 10), 1);
-        assert_eq!(g.line_at(159.0, 10), 5);
-        assert_eq!(g.line_at(160.0, 10), 6);
+        assert_eq!(g.line_at(79.0, 10), 3);
+        assert_eq!(g.line_at(149.0, 10), 5);
+        assert_eq!(g.line_at(150.0, 10), 6);
         // Every y maps back to the line whose box contains it.
         for y in 0..400 {
             let l = g.line_at(y as f32, 10);
