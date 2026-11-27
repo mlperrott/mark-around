@@ -7,8 +7,14 @@ use markaround_text::Buffer;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+const PAGE_LINES: isize = 30;
 const GROUP_PAUSE: Duration = Duration::from_millis(300);
-const LINE_H: f32 = 22.0;
+pub(crate) const LINE_H: f32 = 22.0;
+pub(crate) const PAD: f32 = 12.0;
+pub(crate) const FONT_SIZE: f32 = 14.0;
+pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
+
+mod canvas;
 
 struct Editor {
     path: Option<PathBuf>,
@@ -25,6 +31,10 @@ struct Editor {
     journal: Option<Journal>,
     last_edit: Instant,
     focus: FocusHandle,
+    scroll_y: Pixels,
+    follow_caret: bool,
+    dragging: bool,
+    layout: Option<canvas::CanvasLayout>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -101,6 +111,10 @@ impl Editor {
             journal,
             last_edit: Instant::now(),
             focus,
+            scroll_y: px(0.),
+            follow_caret: false,
+            dragging: false,
+            layout: None,
         }
     }
 
@@ -270,7 +284,11 @@ impl Editor {
                     self.insert(&t, true);
                 }
             }
+            (true, "home") => self.move_to(0, shift, false),
+            (true, "end") => self.move_to(self.buffer.len_bytes(), shift, false),
             (true, _) => return,
+            (false, "pageup") => self.vertical(-PAGE_LINES, shift),
+            (false, "pagedown") => self.vertical(PAGE_LINES, shift),
             (false, "left") => {
                 let to = if !self.sel().is_empty() && !shift {
                     self.sel().start
@@ -318,46 +336,8 @@ impl Editor {
                 _ => return,
             },
         }
+        self.follow_caret = true;
         cx.notify();
-    }
-
-    fn line_element(&self, line: usize) -> Div {
-        let text = self.buffer.line_text(line);
-        let start = self.buffer.line_start(line);
-        let end = start + text.len();
-        let sel = self.sel();
-        let (a, b) = (
-            sel.start.clamp(start, end) - start,
-            sel.end.clamp(start, end) - start,
-        );
-        let caret_here = self.caret >= start && self.caret <= end;
-        let caret_col = self.caret.clamp(start, end) - start;
-        // Cut the line at the selection edges and the caret.
-        let mut cuts = vec![0, a, b, text.len()];
-        if caret_here {
-            cuts.push(caret_col);
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let caret_bar = || div().w(px(2.0)).h(px(LINE_H)).bg(rgb(0x2563eb));
-        let mut row = div().flex().flex_row().h(px(LINE_H));
-        for (i, &c) in cuts.iter().enumerate() {
-            if caret_here && c == caret_col {
-                row = row.child(caret_bar());
-            }
-            if let Some(&next) = cuts.get(i + 1) {
-                let mut seg = div().child(text[c..next].to_string()).whitespace_nowrap();
-                if c >= a && next <= b && a < b {
-                    seg = seg.bg(rgba(0x2563eb55));
-                }
-                row = row.child(seg);
-            }
-        }
-        // A selected line break shows as a small highlighted stub.
-        if sel.start <= end && sel.end > end {
-            row = row.child(div().w(px(6.0)).h(px(LINE_H)).bg(rgba(0x2563eb55)));
-        }
-        row
     }
 }
 
@@ -378,7 +358,7 @@ impl Render for Editor {
             self.buffer.line_of(self.caret) + 1,
             self.buffer.column_of(self.caret) + 1,
         );
-        let lines = (0..self.buffer.len_lines()).map(|l| self.line_element(l));
+        let canvas = canvas::EditorCanvas::new(cx.entity());
         div()
             .id("editor")
             .key_context("Editor")
@@ -417,16 +397,7 @@ impl Render for Editor {
                             .map(|n| div().text_color(rgb(0x92400e)).child(n)),
                     ),
             )
-            .child(
-                div()
-                    .id("text")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .children(lines),
-            )
+            .child(div().flex_1().min_h(px(0.)).child(canvas))
     }
 }
 
