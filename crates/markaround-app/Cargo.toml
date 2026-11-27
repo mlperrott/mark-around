@@ -7,10 +7,12 @@ publish.workspace = true
 [dependencies]
 gpui-kit = "=0.11.0"
 markaround-text = { path = "../markaround-text" }
+markaround-syntax = { path = "../markaround-syntax" }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
 tempfile = "3"
+proptest = "1"
 
 [lints]
 workspace = true
