@@ -2,7 +2,7 @@
 //! selection, undo/redo, clipboard, explicit save and crash-recovery journal.
 
 use gpui_kit::*;
-use markaround_text::journal::Journal;
+use markaround_text::journal::{content_hash, Journal};
 use markaround_text::Buffer;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -18,8 +18,10 @@ struct Editor {
     anchor: usize,
     /// Preferred column for vertical movement.
     goal_col: Option<usize>,
-    dirty: bool,
-    read_only: Option<&'static str>,
+    /// Hash of the file's bytes as last read or saved; ties a journal to its base.
+    base_hash: u64,
+    status: Option<String>,
+    read_only: Option<String>,
     journal: Option<Journal>,
     last_edit: Instant,
     focus: FocusHandle,
@@ -36,8 +38,9 @@ fn journal_dir() -> PathBuf {
 impl Editor {
     fn open(path: Option<PathBuf>, focus: FocusHandle) -> Self {
         let mut read_only = None;
-        let mut dirty = false;
+        let mut status = None;
         let mut buffer = Buffer::new();
+        let mut base_hash = content_hash(b"");
         let journal = path.as_ref().map(|p| {
             Journal::new(
                 &journal_dir(),
@@ -46,26 +49,43 @@ impl Editor {
         });
         if let Some(p) = &path {
             match std::fs::read(p) {
-                Ok(bytes) => match Buffer::open(&bytes) {
-                    Ok(b) => {
-                        buffer = b;
-                        // Recover unsaved work if a journal differs from the file.
-                        if let Some(Ok(Some(rec))) = journal.as_ref().map(|j| j.read()) {
-                            if rec != bytes {
-                                if let Ok(b) = Buffer::open(&rec) {
-                                    buffer = b;
-                                    dirty = true;
+                Ok(bytes) => {
+                    base_hash = content_hash(&bytes);
+                    match Buffer::open(&bytes) {
+                        Ok(b) => {
+                            buffer = b;
+                            if let Some(Ok(Some(rec))) = journal.as_ref().map(|j| j.read()) {
+                                if rec.bytes == bytes {
+                                    // Nothing unsaved; the journal is redundant.
+                                } else if rec.base_hash == base_hash {
+                                    if let Ok(b) = Buffer::open(&rec.bytes) {
+                                        buffer = b;
+                                        buffer.mark_unsaved();
+                                        status = Some("Recovered unsaved changes.".to_string());
+                                    }
+                                } else if let Some(j) = &journal {
+                                    // The file changed on disk since the journal was
+                                    // written: keep the old work aside, never apply it.
+                                    let stale = j.path().with_extension("stale");
+                                    let _ = std::fs::rename(j.path(), &stale);
+                                    status = Some(format!(
+                                        "File changed on disk; older unsaved work kept in {}",
+                                        stale.display()
+                                    ));
                                 }
                             }
                         }
+                        Err(_) => {
+                            buffer = Buffer::open(String::from_utf8_lossy(&bytes).as_bytes())
+                                .unwrap_or_default();
+                            read_only = Some("Not UTF-8 text: opened read-only.".to_string());
+                        }
                     }
-                    Err(_) => {
-                        buffer = Buffer::open(String::from_utf8_lossy(&bytes).as_bytes()).unwrap();
-                        read_only = Some("Not UTF-8 text: opened read-only.");
-                    }
-                },
+                }
+                // A missing file is a new document to be created on save.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    eprintln!("cannot open {}: {e}", p.display());
+                    read_only = Some(format!("Cannot read file ({e}); read-only."));
                 }
             }
         }
@@ -75,7 +95,8 @@ impl Editor {
             caret: 0,
             anchor: 0,
             goal_col: None,
-            dirty,
+            base_hash,
+            status,
             read_only,
             journal,
             last_edit: Instant::now(),
@@ -88,15 +109,19 @@ impl Editor {
     }
 
     fn selected_text(&self) -> String {
-        let r = self.sel();
-        self.buffer.text()[r].to_string()
+        self.buffer.slice(self.sel()).unwrap_or_default()
     }
 
+    /// Keep the recovery journal in step with the buffer: written while the
+    /// buffer differs from disk, removed once it matches again.
     fn after_edit(&mut self) {
-        self.dirty = true;
         self.last_edit = Instant::now();
         if let Some(j) = &self.journal {
-            let _ = j.write(&self.buffer.save_bytes());
+            let _ = if self.buffer.is_dirty() {
+                j.write(self.base_hash, &self.buffer.save_bytes())
+            } else {
+                j.clear()
+            };
         }
     }
 
@@ -109,7 +134,9 @@ impl Editor {
             self.buffer.commit_group();
         }
         let r = self.sel();
-        self.buffer.replace(r.clone(), text);
+        if self.buffer.replace(r.clone(), text).is_err() {
+            return;
+        }
         self.caret = r.start + text.len();
         self.anchor = self.caret;
         self.goal_col = None;
@@ -135,6 +162,8 @@ impl Editor {
     }
 
     fn move_to(&mut self, to: usize, extend: bool, keep_goal: bool) {
+        // Moving the caret ends the current typing run.
+        self.buffer.commit_group();
         self.caret = to;
         if !extend {
             self.anchor = to;
@@ -162,12 +191,36 @@ impl Editor {
         if self.read_only.is_some() {
             return;
         }
-        if let Some(p) = &self.path {
-            if std::fs::write(p, self.buffer.save_bytes()).is_ok() {
-                self.dirty = false;
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.buffer.commit_group();
+        let bytes = self.buffer.save_bytes();
+        // Write a sibling temp file, fsync, then rename over the original so a
+        // crash mid-save cannot truncate the user's file.
+        let tmp = path.with_extension(format!("mdsave.{}.tmp", std::process::id()));
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            }
+            std::fs::rename(&tmp, &path)
+        })();
+        match result {
+            Ok(()) => {
+                self.buffer.mark_saved();
+                self.base_hash = content_hash(&bytes);
+                self.status = None;
                 if let Some(j) = &self.journal {
                     let _ = j.clear();
                 }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                self.status = Some(format!("Save failed: {e}"));
             }
         }
     }
@@ -201,10 +254,16 @@ impl Editor {
                 self.anchor = 0;
                 self.caret = self.buffer.len_bytes();
             }
-            (true, "c") => cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text())),
+            (true, "c") => {
+                if !self.sel().is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
+                }
+            }
             (true, "x") => {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
-                self.insert("", true);
+                if !self.sel().is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
+                    self.insert("", true);
+                }
             }
             (true, "v") => {
                 if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
@@ -246,7 +305,13 @@ impl Editor {
             }
             (false, "tab") => self.insert("\t", true),
             (false, _) => match &k.key_char {
-                Some(c) if !m.alt || !c.is_empty() => {
+                // Printable text only: no control characters, and no Alt
+                // chords (except where Option composes text on macOS).
+                Some(c)
+                    if !c.is_empty()
+                        && !c.chars().all(char::is_control)
+                        && (!m.alt || cfg!(target_os = "macos")) =>
+                {
                     let boundary = c.chars().any(char::is_whitespace);
                     self.insert(c, boundary);
                 }
@@ -306,7 +371,7 @@ impl Render for Editor {
         let title = format!(
             "{}{} — MarkAround",
             name,
-            if self.dirty { " •" } else { "" }
+            if self.buffer.is_dirty() { " •" } else { "" }
         );
         window.set_window_title(&title);
         let (line, col) = (
@@ -335,11 +400,21 @@ impl Render for Editor {
                     .child(format!(
                         "{}{}   Ln {line}, Col {col}   Source Mode",
                         name,
-                        if self.dirty { " (modified)" } else { "" }
+                        if self.buffer.is_dirty() {
+                            " (modified)"
+                        } else {
+                            ""
+                        }
                     ))
                     .children(
                         self.read_only
+                            .clone()
                             .map(|n| div().text_color(rgb(0xb91c1c)).child(n)),
+                    )
+                    .children(
+                        self.status
+                            .clone()
+                            .map(|n| div().text_color(rgb(0x92400e)).child(n)),
                     ),
             )
             .child(
@@ -359,11 +434,14 @@ fn main() {
     let path = std::env::args().nth(1).map(PathBuf::from);
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             let focus = cx.focus_handle();
             focus.focus(window, cx);
             cx.new(|_| Editor::open(path, focus))
-        })
-        .expect("failed to open window");
+        });
+        if let Err(e) = opened {
+            eprintln!("markaround: could not open a window: {e}");
+            cx.quit();
+        }
     });
 }

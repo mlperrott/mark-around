@@ -5,7 +5,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-ropey = "1"
+# LF/CRLF/CR line breaks only (no Unicode line separators), matching the editor.
+ropey = { version = "1", default-features = false, features = ["cr_lines", "simd"] }
 
 [dev-dependencies]
 proptest = "1"

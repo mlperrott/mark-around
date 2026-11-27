@@ -93,8 +93,14 @@ impl BlockIndex {
     pub fn reparse(&mut self, text: &str, start: usize, removed: &str, new_len: usize) {
         let old_len = removed.len();
         let global = |t: &str| t.contains(['`', '~', '$', '<']);
-        let inserted = &text[start..start + new_len];
-        if removed.contains('\n') || inserted.contains('\n') || global(removed) || global(inserted)
+        let Some(inserted) = start.checked_add(new_len).and_then(|e| text.get(start..e)) else {
+            *self = Self::parse(text);
+            return;
+        };
+        if removed.contains(['\n', '\r'])
+            || inserted.contains(['\n', '\r'])
+            || global(removed)
+            || global(inserted)
         {
             *self = Self::parse(text);
             return;
@@ -111,7 +117,10 @@ impl BlockIndex {
             let b = &self.blocks[i];
             if matches!(b.kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
                 let (s0, e0) = (b.range.start, shift(b.range.end));
-                let fresh = Self::parse(&text[s0..e0]).blocks;
+                let fresh = text
+                    .get(s0..e0)
+                    .map(|t| Self::parse(t).blocks)
+                    .unwrap_or_default();
                 if fresh.len() == 1 && fresh[0].kind == b.kind && fresh[0].range == (0..e0 - s0) {
                     self.blocks[i].range = s0..e0;
                     for b in &mut self.blocks[i + 1..] {
