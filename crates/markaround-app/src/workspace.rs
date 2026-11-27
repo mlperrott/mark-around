@@ -81,6 +81,7 @@ pub(crate) struct Workspace {
     focus: FocusHandle,
     /// A background read of never-read Folder directories is in flight.
     loading: bool,
+    ribbon: Entity<crate::ribbon::Ribbon>,
 }
 
 /// Open a window on a Folder and/or files. A window closes only once its
@@ -143,6 +144,7 @@ impl Workspace {
             tree_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             loading: false,
+            ribbon: cx.new(|_| crate::ribbon::Ribbon::new()),
         };
         let me = (window.window_handle(), cx.entity().downgrade());
         let all = &mut cx.default_global::<Workspaces>().0;
@@ -683,12 +685,14 @@ impl Render for Workspace {
             };
             window.set_window_title(&title);
         }
+        crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), cx);
         let main = div()
             .flex_1()
             .min_w(px(0.))
             .flex()
             .flex_col()
             .child(self.tab_strip(cx))
+            .child(crate::ribbon::Ribbon::view(&self.ribbon))
             .children(self.notice.clone().map(|n| {
                 div()
                     .px_3()
@@ -753,6 +757,7 @@ mod tests {
     }
 
     fn workspace(cx: &mut TestAppContext, paths: Vec<PathBuf>) -> WindowHandle<Workspace> {
+        crate::ribbon::init_for_tests(cx);
         cx.add_window(move |window, cx| Workspace::new(None, paths, window, cx))
     }
 
@@ -1039,6 +1044,7 @@ mod tests {
     // Folder windows.
 
     fn folder_window(cx: &mut TestAppContext, dir: PathBuf) -> WindowHandle<Workspace> {
+        crate::ribbon::init_for_tests(cx);
         let w = cx.add_window(move |window, cx| Workspace::new(Some(dir), vec![], window, cx));
         cx.run_until_parked(); // the tree is read in the background
         w

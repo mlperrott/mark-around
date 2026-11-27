@@ -1,0 +1,776 @@
+//! The Ribbon's Home tab in Compact display mode (PRD 4.5), and the GPUI
+//! Actions behind it. Each button dispatches the same Action as its
+//! shortcut, to the active Editor; the Editor runs the command as one undo
+//! step of minimal text edits (`markaround_syntax::commands`, ADR-0002).
+//!
+//! Live state: the Ribbon observes the active Editor. Whenever the Editor
+//! notifies (an edit, a caret move), and before the frame is drawn, the
+//! Ribbon asks it for the `ActiveFormatFlags` at its selection (cached per
+//! selection and dropped on every edit). The Ribbon is a cached view and
+//! re-renders only when the flags change.
+
+use crate::live::ViewMode;
+use crate::Editor;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use markaround_syntax::commands::{self, Command};
+use markaround_syntax::format::{active_format, ActiveFormatFlags as F};
+use std::borrow::Cow;
+
+actions!(
+    markaround,
+    [
+        Bold,
+        Italic,
+        Strikethrough,
+        InlineCode,
+        ClearFormatting,
+        Paragraph,
+        Heading1,
+        Heading2,
+        Heading3,
+        Heading4,
+        Heading5,
+        Heading6,
+        Blockquote,
+        BulletedList,
+        NumberedList,
+        TaskList,
+        Indent,
+        Outdent
+    ]
+);
+
+/// The Ribbon's height in Compact mode: one row.
+const RIBBON_H: f32 = 34.0;
+
+/// Lines looked at on each side of the caret in Source Mode, which keeps no
+/// block index (see `Editor::format_flags`).
+const SOURCE_SCAN: usize = 64;
+
+assets::icon_assets!(
+    RibbonIcons,
+    [
+        Bold,
+        Italic,
+        Strikethrough,
+        Code,
+        RemoveFormatting,
+        TextQuote,
+        List,
+        ListOrdered,
+        ListTodo,
+        ListIndentIncrease,
+        ListIndentDecrease
+    ]
+);
+
+/// The app's SVG icons: the Ribbon's, then gpui-kit's own component icons.
+pub(crate) struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = RibbonIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut paths = assets::Assets.list(path)?;
+        paths.extend(RibbonIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    // Cmd on macOS, Ctrl elsewhere (as in `workspace::bind_keys`).
+    let mac = cfg!(target_os = "macos");
+    let k = |m: &'static str, o: &'static str| if mac { m } else { o };
+    let ctx = Some("Editor");
+    cx.bind_keys([
+        KeyBinding::new(k("cmd-b", "ctrl-b"), Bold, ctx),
+        KeyBinding::new(k("cmd-i", "ctrl-i"), Italic, ctx),
+        KeyBinding::new(k("cmd-shift-x", "ctrl-shift-x"), Strikethrough, ctx),
+        // Cmd/Ctrl+E is Source Mode.
+        KeyBinding::new(k("cmd-`", "ctrl-`"), InlineCode, ctx),
+        KeyBinding::new(k("cmd-\\", "ctrl-\\"), ClearFormatting, ctx),
+        KeyBinding::new(k("cmd-0", "ctrl-0"), Paragraph, ctx),
+        KeyBinding::new(k("cmd-1", "ctrl-1"), Heading1, ctx),
+        KeyBinding::new(k("cmd-2", "ctrl-2"), Heading2, ctx),
+        KeyBinding::new(k("cmd-3", "ctrl-3"), Heading3, ctx),
+        KeyBinding::new(k("cmd-4", "ctrl-4"), Heading4, ctx),
+        KeyBinding::new(k("cmd-5", "ctrl-5"), Heading5, ctx),
+        KeyBinding::new(k("cmd-6", "ctrl-6"), Heading6, ctx),
+        // Letters, not shifted digits or punctuation: a shifted key's name
+        // differs by keyboard layout and platform.
+        KeyBinding::new(k("cmd-shift-b", "ctrl-shift-b"), Blockquote, ctx),
+        KeyBinding::new(k("cmd-shift-l", "ctrl-shift-l"), BulletedList, ctx),
+        KeyBinding::new(k("cmd-shift-n", "ctrl-shift-n"), NumberedList, ctx),
+        KeyBinding::new(k("cmd-shift-t", "ctrl-shift-t"), TaskList, ctx),
+        KeyBinding::new(k("cmd-]", "ctrl-]"), Indent, ctx),
+        KeyBinding::new(k("cmd-[", "ctrl-["), Outdent, ctx),
+    ]);
+}
+
+/// Register the Home commands' Actions on the Editor's element.
+pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>) -> E {
+    fn on<A: Action, E: InteractiveElement>(el: E, cx: &mut Context<Editor>, cmd: Command) -> E {
+        el.on_action(cx.listener(move |e, _: &A, _, cx| {
+            e.run_command(cmd);
+            cx.notify();
+        }))
+    }
+    let el = on::<Bold, _>(el, cx, Command::Bold);
+    let el = on::<Italic, _>(el, cx, Command::Italic);
+    let el = on::<Strikethrough, _>(el, cx, Command::Strikethrough);
+    let el = on::<InlineCode, _>(el, cx, Command::InlineCode);
+    let el = on::<ClearFormatting, _>(el, cx, Command::ClearFormatting);
+    let el = on::<Paragraph, _>(el, cx, Command::Heading(0));
+    let el = on::<Heading1, _>(el, cx, Command::Heading(1));
+    let el = on::<Heading2, _>(el, cx, Command::Heading(2));
+    let el = on::<Heading3, _>(el, cx, Command::Heading(3));
+    let el = on::<Heading4, _>(el, cx, Command::Heading(4));
+    let el = on::<Heading5, _>(el, cx, Command::Heading(5));
+    let el = on::<Heading6, _>(el, cx, Command::Heading(6));
+    let el = on::<Blockquote, _>(el, cx, Command::Blockquote);
+    let el = on::<BulletedList, _>(el, cx, Command::BulletedList);
+    let el = on::<NumberedList, _>(el, cx, Command::NumberedList);
+    let el = on::<TaskList, _>(el, cx, Command::TaskList);
+    let el = on::<Indent, _>(el, cx, Command::Indent);
+    on::<Outdent, _>(el, cx, Command::Outdent)
+}
+
+fn heading_action(level: u8) -> Box<dyn Action> {
+    match level {
+        1 => Box::new(Heading1),
+        2 => Box::new(Heading2),
+        3 => Box::new(Heading3),
+        4 => Box::new(Heading4),
+        5 => Box::new(Heading5),
+        6 => Box::new(Heading6),
+        _ => Box::new(Paragraph),
+    }
+}
+
+fn heading_label(level: u8) -> &'static str {
+    match level {
+        1 => "Heading 1",
+        2 => "Heading 2",
+        3 => "Heading 3",
+        4 => "Heading 4",
+        5 => "Heading 5",
+        6 => "Heading 6",
+        _ => "Paragraph",
+    }
+}
+
+/// The edit a command makes to `buffer` at the selection: one range of the
+/// old text, its replacement, and the selection afterwards. `None` when the
+/// command changes nothing.
+pub(crate) fn plan(
+    buffer: &markaround_text::Buffer,
+    cmd: Command,
+    anchor: usize,
+    caret: usize,
+) -> Option<(std::ops::Range<usize>, String, usize, usize)> {
+    let (s, e) = (anchor.min(caret), anchor.max(caret));
+    if !buffer.is_caret_boundary(s) || !buffer.is_caret_boundary(e) {
+        return None;
+    }
+    // The whole lines the selection touches, without the last terminator.
+    let start = buffer.line_start(buffer.line_of(s));
+    let end = buffer.line_end(buffer.line_of(e)).max(e);
+    let region = buffer.slice(start..end)?;
+    let out = commands::apply(cmd, &region, start, anchor, caret)?;
+    let (range, with) = out.splice(&region, start)?;
+    Some((range, with, out.anchor, out.caret))
+}
+
+impl Editor {
+    /// Run a Home command as one undo step.
+    pub(crate) fn run_command(&mut self, cmd: Command) {
+        if self.read_only.is_some() {
+            return;
+        }
+        self.end_composition();
+        // Inside a code block, Markdown delimiters are text.
+        if cmd.is_inline() && self.format_flags().contains(F::CODE_BLOCK) {
+            return;
+        }
+        let Some((range, with, anchor, caret)) = plan(&self.buffer, cmd, self.anchor, self.caret)
+        else {
+            return;
+        };
+        if !self.replace_range(range, &with, true) {
+            return;
+        }
+        // Typing after the command is a new undo step.
+        self.buffer.commit_group();
+        // Offsets from the command are checked against the new text before
+        // they become the selection.
+        if self.buffer.is_caret_boundary(anchor) && self.buffer.is_caret_boundary(caret) {
+            self.anchor = anchor;
+            self.caret = caret;
+        }
+    }
+
+    /// The formatting at the selection, for the Ribbon. Cached until the
+    /// selection, the View Mode or the text changes (`after_edit` drops it).
+    pub(crate) fn format_flags(&mut self) -> F {
+        let key = (self.anchor, self.caret, self.live.mode);
+        if let Some((k, f)) = self.format_cache {
+            if k == key {
+                return f;
+            }
+        }
+        let f = self.compute_format_flags();
+        self.format_cache = Some((key, f));
+        f
+    }
+
+    fn compute_format_flags(&mut self) -> F {
+        let sel = self.sel();
+        let p = sel.start;
+        let block = if self.live.mode == ViewMode::Source {
+            // Source Mode keeps no block index: parse the paragraph-like run
+            // of non-blank lines around the caret, a bounded approximation
+            // (a fenced code block with blank lines inside can fool it).
+            let line = self.buffer.line_of(p);
+            let last_line = self.buffer.len_lines().saturating_sub(1);
+            let blank = |l: usize| self.buffer.line_text(l).trim().is_empty();
+            let mut first = line;
+            while first > 0 && line - first < SOURCE_SCAN && !blank(first - 1) {
+                first -= 1;
+            }
+            let mut last = line;
+            while last < last_line && last - line < SOURCE_SCAN && !blank(last + 1) {
+                last += 1;
+            }
+            Some(self.buffer.line_start(first)..self.buffer.line_end(last))
+        } else {
+            self.block_index().and_then(|idx| {
+                idx.block_at(p)
+                    .or_else(|| {
+                        // The caret just after a block's last character, at
+                        // the end of the Document.
+                        p.checked_sub(1)
+                            .and_then(|q| idx.block_at(q))
+                            .filter(|b| b.range.end == p)
+                    })
+                    .map(|b| b.range.clone())
+            })
+        };
+        let Some(range) = block else {
+            return F::NONE;
+        };
+        // An indented code block's range begins after its indent.
+        let from = self.buffer.line_start(self.buffer.line_of(range.start));
+        self.buffer
+            .slice(from..range.end)
+            .map(|t| active_format(&t, from, sel))
+            .unwrap_or_default()
+    }
+}
+
+/// The Home tab, in Compact mode: one row of buttons.
+pub(crate) struct Ribbon {
+    flags: F,
+    /// An editable Document is active.
+    enabled: bool,
+    /// The active Editor, which the buttons' Actions go to. Read when a
+    /// button is clicked, so changing it needs no re-render.
+    target: Option<FocusHandle>,
+    /// The Editor being followed, and the observation that refreshes the
+    /// flags whenever it notifies.
+    watching: Option<(EntityId, Subscription)>,
+}
+
+impl Ribbon {
+    pub(crate) fn new() -> Self {
+        Self {
+            flags: F::NONE,
+            enabled: false,
+            target: None,
+            watching: None,
+        }
+    }
+
+    /// Follow `editor`, the window's active one. Called on every Workspace
+    /// render; only a change of Editor does anything. The first look at a
+    /// new Editor is deferred until the frame being drawn is done, since a
+    /// notify during the draw would not reach this cached view.
+    pub(crate) fn follow(this: &Entity<Self>, editor: Option<&Entity<Editor>>, cx: &mut App) {
+        let id = editor.map(|e| e.entity_id());
+        if this.read(cx).watching.as_ref().map(|w| w.0) == id {
+            return;
+        }
+        let editor = editor.cloned();
+        this.update(cx, |r, cx| {
+            r.watching = editor.as_ref().map(|e| {
+                let sub = cx.observe(e, |r, e, cx| r.refresh(Some(&e), cx));
+                (e.entity_id(), sub)
+            });
+        });
+        let this = this.downgrade();
+        cx.defer(move |cx| {
+            // Gone if the window closed meanwhile.
+            let _ = this.update(cx, |r, cx| r.refresh(editor.as_ref(), cx));
+        });
+    }
+
+    /// Show the state of `editor`, re-rendering only if the flags or the
+    /// enabled state changed.
+    pub(crate) fn refresh(&mut self, editor: Option<&Entity<Editor>>, cx: &mut Context<Self>) {
+        let (flags, enabled, target) = match editor {
+            Some(e) => e.update(cx, |e, _| {
+                (
+                    e.format_flags(),
+                    e.read_only.is_none(),
+                    Some(e.focus.clone()),
+                )
+            }),
+            None => (F::NONE, false, None),
+        };
+        self.target = target;
+        if (self.flags, self.enabled) != (flags, enabled) {
+            self.flags = flags;
+            self.enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    /// The Ribbon as a cached view: laid out at a fixed height and only
+    /// re-rendered when `sync` notifies it.
+    pub(crate) fn view(this: &Entity<Self>) -> impl IntoElement {
+        this.clone().cached(
+            StyleRefinement::default()
+                .w_full()
+                .h(px(RIBBON_H))
+                .flex_shrink_0(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flags(&self) -> F {
+        self.flags
+    }
+
+    /// Run `action` on the active Editor and give it the keyboard back.
+    fn dispatch(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
+        if let Some(t) = &self.target {
+            t.dispatch_action(action, window, cx);
+            window.focus(t, cx);
+        }
+    }
+
+    fn button(
+        &self,
+        id: &'static str,
+        icon: assets::IconName,
+        label: &'static str,
+        action: impl Action + Clone,
+        active: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let tip = action.clone();
+        Button::new(id)
+            .ghost()
+            .icon(Icon::new(icon))
+            .accessibility_label(label)
+            .tooltip_with_action(label, &tip, Some("Editor"))
+            .when_some(active, |b, on| b.selected(on).toggled(on))
+            .disabled(!self.enabled)
+            .on_click(cx.listener(move |r, _, window, cx| r.dispatch(&action, window, cx)))
+    }
+}
+
+impl Render for Ribbon {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = self.flags;
+        let on = |x: F| Some(f.contains(x));
+        let level = f.heading();
+        let me = cx.entity().downgrade();
+        let heading = Button::new("heading")
+            .ghost()
+            .label(heading_label(level))
+            .dropdown_caret(true)
+            .accessibility_label("Heading level")
+            .tooltip("Heading level")
+            .disabled(!self.enabled)
+            .dropdown_menu(move |mut menu, _, cx| {
+                let (level, target) = me
+                    .upgrade()
+                    .map(|r| {
+                        let r = r.read(cx);
+                        (r.flags.heading(), r.target.clone())
+                    })
+                    .unwrap_or_default();
+                if let Some(t) = target {
+                    menu = menu.action_context(t);
+                }
+                for l in 0..=6u8 {
+                    menu = menu.menu_with_check(heading_label(l), l == level, heading_action(l));
+                }
+                menu
+            });
+        let font = ToolbarGroup::new("font")
+            .label("Font")
+            .child(self.button(
+                "bold",
+                assets::IconName::Bold,
+                "Bold",
+                Bold,
+                on(F::BOLD),
+                cx,
+            ))
+            .child(self.button(
+                "italic",
+                assets::IconName::Italic,
+                "Italic",
+                Italic,
+                on(F::ITALIC),
+                cx,
+            ))
+            .child(self.button(
+                "strike",
+                assets::IconName::Strikethrough,
+                "Strikethrough",
+                Strikethrough,
+                on(F::STRIKETHROUGH),
+                cx,
+            ))
+            .child(self.button(
+                "code",
+                assets::IconName::Code,
+                "Inline Code",
+                InlineCode,
+                on(F::CODE),
+                cx,
+            ))
+            .child(self.button(
+                "clear",
+                assets::IconName::RemoveFormatting,
+                "Clear Formatting",
+                ClearFormatting,
+                None,
+                cx,
+            ));
+        let paragraph = ToolbarGroup::new("paragraph")
+            .label("Paragraph")
+            .content(heading)
+            .child(self.button(
+                "quote",
+                assets::IconName::TextQuote,
+                "Blockquote",
+                Blockquote,
+                on(F::BLOCKQUOTE),
+                cx,
+            ))
+            .child(self.button(
+                "bullets",
+                assets::IconName::List,
+                "Bulleted List",
+                BulletedList,
+                Some(f.contains(F::BULLETED_LIST) && !f.contains(F::TASK_LIST)),
+                cx,
+            ))
+            .child(self.button(
+                "numbers",
+                assets::IconName::ListOrdered,
+                "Numbered List",
+                NumberedList,
+                Some(f.contains(F::NUMBERED_LIST) && !f.contains(F::TASK_LIST)),
+                cx,
+            ))
+            .child(self.button(
+                "tasks",
+                assets::IconName::ListTodo,
+                "Task List",
+                TaskList,
+                on(F::TASK_LIST),
+                cx,
+            ))
+            .child(self.button(
+                "outdent",
+                assets::IconName::ListIndentDecrease,
+                "Outdent",
+                Outdent,
+                None,
+                cx,
+            ))
+            .child(self.button(
+                "indent",
+                assets::IconName::ListIndentIncrease,
+                "Indent",
+                Indent,
+                None,
+                cx,
+            ));
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .px_2()
+            .bg(rgb(0xf6f8fa))
+            .border_b_1()
+            .border_color(rgb(0xd0d7de))
+            .child(
+                Toolbar::new("ribbon-home")
+                    .content(font)
+                    .content(div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(0xd0d7de)))
+                    .content(paragraph),
+            )
+    }
+}
+
+/// gpui-kit's theme and component state, which the Ribbon's widgets need,
+/// for tests that render a Workspace.
+#[cfg(test)]
+pub(crate) fn init_for_tests(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        if !cx.has_global::<gpui_kit::component::Theme>() {
+            gpui_kit::init(cx);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bind_keys, Ribbon, F};
+    use crate::Editor;
+    use gpui_kit::{AppContext as _, TestAppContext, WindowHandle};
+    use markaround_syntax::commands::Command;
+    use markaround_text::Buffer;
+
+    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
+        let text = text.to_string();
+        cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
+            e
+        })
+    }
+
+    fn select(cx: &mut TestAppContext, w: WindowHandle<Editor>, anchor: usize, caret: usize) {
+        w.update(cx, |e, _, _| {
+            e.anchor = anchor;
+            e.caret = caret;
+        })
+        .unwrap();
+    }
+
+    fn text(cx: &mut TestAppContext, w: WindowHandle<Editor>) -> String {
+        w.update(cx, |e, _, _| e.buffer.text()).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_command_is_one_undo_step_and_keeps_crlf(cx: &mut TestAppContext) {
+        let src = "one\r\ntwo\r\n";
+        let w = editor(cx, src);
+        select(cx, w, 0, 8);
+        w.update(cx, |e, _, _| {
+            e.insert("x", false); // an open typing group before the command
+            e.anchor = 0;
+            e.caret = 3;
+            e.run_command(Command::BulletedList);
+            assert_eq!(e.buffer.text(), "- x\r\n");
+            e.undo();
+            assert_eq!(e.buffer.text(), "x\r\n");
+            e.undo();
+            assert_eq!(e.buffer.text(), src);
+        })
+        .unwrap();
+        select(cx, w, 0, 8);
+        w.update(cx, |e, _, _| {
+            e.run_command(Command::NumberedList);
+            assert_eq!(e.buffer.text(), "1. one\r\n2. two\r\n");
+            e.insert("!", false);
+            e.undo();
+            assert_eq!(e.buffer.text(), "1. one\r\n2. two\r\n");
+            e.undo();
+            assert_eq!(e.buffer.text(), src);
+            assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn flags_follow_the_selection_and_edits(cx: &mut TestAppContext) {
+        let w = editor(cx, "# Title\n\nsome **bold** text\n\n- [ ] task\n");
+        let t = text(cx, w);
+        let flags = |cx: &mut TestAppContext, p: usize| {
+            select(cx, w, p, p);
+            w.update(cx, |e, _, _| e.format_flags()).unwrap()
+        };
+        assert_eq!(flags(cx, 3).heading(), 1);
+        assert_eq!(flags(cx, t.find("old").unwrap()), F::BOLD);
+        assert_eq!(
+            flags(cx, t.find("task").unwrap()),
+            F::BULLETED_LIST | F::TASK_LIST
+        );
+        // An edit drops the cached flags even though the selection is the
+        // same offset.
+        let p = t.find("old").unwrap();
+        select(cx, w, p, p);
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.format_flags(), F::BOLD);
+            e.run_command(Command::Bold);
+            let p = e.caret;
+            e.anchor = p;
+            assert_eq!(e.format_flags(), F::NONE);
+            e.toggle_view_mode();
+            assert_eq!(e.format_flags(), F::NONE);
+            assert_eq!(e.buffer.text(), "# Title\n\nsome bold text\n\n- [ ] task\n");
+        })
+        .unwrap();
+        // Source Mode reads the same state from the lines around the caret.
+        let p = t.find("task").unwrap();
+        select(cx, w, p, p);
+        assert_eq!(
+            w.update(cx, |e, _, _| e.format_flags()).unwrap(),
+            F::BULLETED_LIST | F::TASK_LIST
+        );
+    }
+
+    #[gpui_kit::test]
+    fn inline_commands_do_nothing_in_a_code_block(cx: &mut TestAppContext) {
+        let w = editor(cx, "```\ncode\n```\n");
+        select(cx, w, 5, 5);
+        w.update(cx, |e, _, _| {
+            e.run_command(Command::Bold);
+            assert_eq!(e.buffer.text(), "```\ncode\n```\n");
+            assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn read_only_documents_ignore_commands(cx: &mut TestAppContext) {
+        let w = editor(cx, "word\n");
+        w.update(cx, |e, _, _| {
+            e.read_only = Some("read-only".into());
+            e.caret = 2;
+            e.anchor = 2;
+            e.run_command(Command::Bold);
+            assert_eq!(e.buffer.text(), "word\n");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ribbon_re_renders_only_when_the_flags_change(cx: &mut TestAppContext) {
+        let w = editor(cx, "**b** plain\n");
+        let ribbon = cx.new(|_| Ribbon::new());
+        let notes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let n = notes.clone();
+        let _sub = cx.update(|cx| cx.observe(&ribbon, move |_, _| n.set(n.get() + 1)));
+        let e = w.root(cx).unwrap();
+        let sync = |cx: &mut TestAppContext, p: usize| {
+            select(cx, w, p, p);
+            ribbon.update(cx, |r, cx| r.refresh(Some(&e), cx));
+            cx.run_until_parked();
+        };
+        sync(cx, 2);
+        assert_eq!(notes.get(), 1);
+        sync(cx, 3); // still bold
+        assert_eq!(notes.get(), 1);
+        sync(cx, 8); // plain
+        assert_eq!(notes.get(), 2);
+        sync(cx, 9);
+        assert_eq!(notes.get(), 2);
+        assert_eq!(ribbon.read_with(cx, |r, _| r.flags()), F::NONE);
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_dispatch_the_ribbon_actions(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let w = editor(cx, "word\n");
+        let cx = &mut gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        w.update(cx, |e, window, cx| {
+            e.caret = 2;
+            e.anchor = 2;
+            window.focus(&e.focus, cx);
+        })
+        .unwrap();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        cx.simulate_keystrokes(&format!("{m}-b"));
+        assert_eq!(text(cx, w), "**word**\n");
+        cx.simulate_keystrokes(&format!("{m}-2"));
+        assert_eq!(text(cx, w), "## **word**\n");
+        cx.simulate_keystrokes(&format!("{m}-0 {m}-b"));
+        assert_eq!(text(cx, w), "word\n");
+    }
+}
+
+/// Kept apart from `tests`, whose `gpui_kit::*` glob shadows `#[test]`.
+#[cfg(test)]
+#[allow(clippy::string_slice)]
+mod round_trip {
+    use super::plan;
+    use markaround_syntax::commands::Command;
+    use markaround_text::Buffer;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(
+            std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(2000)
+        ))]
+        /// A command through the Buffer changes only bytes inside its
+        /// replaced range, keeps the BOM and line breaks, and undo gives
+        /// back the file byte for byte (ADR-0002).
+        #[test]
+        fn commands_round_trip_through_the_buffer(
+            parts in prop::collection::vec(prop::sample::select(vec![
+                "word", " ", "é", "\n", "\r\n", "- ", "1. ", "> ", "## ", "**", "`", "[ ] ",
+            ]), 0..20),
+            bom in any::<bool>(),
+            a in 0usize..120, b in 0usize..120,
+            cmd in prop::sample::select(vec![
+                Command::Bold, Command::Italic, Command::Strikethrough, Command::InlineCode,
+                Command::ClearFormatting, Command::Heading(0), Command::Heading(2),
+                Command::Blockquote, Command::BulletedList, Command::NumberedList,
+                Command::TaskList, Command::Indent, Command::Outdent,
+            ]),
+        ) {
+            let mut bytes = if bom { b"\xEF\xBB\xBF".to_vec() } else { vec![] };
+            bytes.extend_from_slice(parts.concat().as_bytes());
+            let mut buf = Buffer::open(&bytes).unwrap();
+            let snap = |o: usize| {
+                let mut o = o.min(buf.len_bytes());
+                while !buf.is_caret_boundary(o) {
+                    o -= 1;
+                }
+                o
+            };
+            let (anchor, caret) = (snap(a), snap(b));
+            let Some((range, with, na, nc)) = plan(&buf, cmd, anchor, caret) else {
+                return Ok(());
+            };
+            let old = buf.text();
+            buf.replace(range.clone(), &with).unwrap();
+            buf.commit_group();
+            let new = buf.text();
+            prop_assert_eq!(&old[..range.start], &new[..range.start]);
+            prop_assert_eq!(&old[range.end..], &new[range.start + with.len()..]);
+            prop_assert_eq!(new.matches('\n').count(), old.matches('\n').count());
+            prop_assert_eq!(new.matches("\r\n").count(), old.matches("\r\n").count());
+            prop_assert_eq!(buf.has_bom(), bom);
+            prop_assert!(buf.is_caret_boundary(na) && buf.is_caret_boundary(nc));
+            buf.undo();
+            prop_assert_eq!(buf.save_bytes(), bytes);
+            prop_assert!(!buf.is_dirty());
+        }
+    }
+}
