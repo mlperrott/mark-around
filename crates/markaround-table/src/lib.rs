@@ -22,6 +22,8 @@ struct Row {
     line: Range<usize>,
     /// Raw segments between pipes, whitespace included.
     segs: Vec<String>,
+    /// Byte range of each segment within the table text.
+    spans: Vec<Range<usize>>,
     lead: bool,
     trail: bool,
     /// Whitespace before the first pipe and after the last, kept on edit.
@@ -55,6 +57,8 @@ fn split_row(text: &str, line: Range<usize>) -> Row {
     let trailing_ws = rest.split_at_checked(inner.len()).map_or("", |(_, t)| t);
     let lead = inner.starts_with('|');
     let mut body = inner.strip_prefix('|').unwrap_or(inner);
+    // Where `body` starts in the table text.
+    let body_at = line.start + indent.len() + usize::from(lead);
     // A trailing pipe closes the row unless an odd number of backslashes escapes it.
     let before_pipe = body
         .strip_suffix('|')
@@ -64,20 +68,26 @@ fn split_row(text: &str, line: Range<usize>) -> Row {
         body = body.strip_suffix('|').unwrap_or(body);
     }
     let mut segs = vec![];
+    let mut spans = vec![];
     let mut cur = String::new();
+    let mut seg_at = body_at;
     let mut esc = false;
-    for c in body.chars() {
+    for (i, c) in body.char_indices() {
         if c == '|' && !esc {
             segs.push(std::mem::take(&mut cur));
+            spans.push(seg_at..body_at + i);
+            seg_at = body_at + i + 1;
         } else {
             cur.push(c);
         }
         esc = c == '\\' && !esc;
     }
     segs.push(cur);
+    spans.push(seg_at..body_at + body.len());
     Row {
         line,
         segs,
+        spans,
         lead,
         trail,
         indent: indent.to_string(),
@@ -382,6 +392,27 @@ impl Table {
         Ok(Self::pad_all(&g, &al, eol))
     }
 
+    /// Byte range (in the table text) of row `row`'s line, without its line
+    /// break. Row 0 is the header; the delimiter row is not counted.
+    pub fn row_line(&self, row: usize) -> Option<Range<usize>> {
+        self.rows.get(row).map(|r| r.line.clone())
+    }
+
+    /// Byte range (in the table text) of a cell's visible text: its segment
+    /// without the surrounding whitespace. An empty cell gives an empty
+    /// range where its text would be. None for a missing cell or a column
+    /// past the header's (an Overflow Cell, which is not shown).
+    pub fn cell_range(&self, row: usize, col: usize) -> Option<Range<usize>> {
+        if col >= self.cols {
+            return None;
+        }
+        let r = self.rows.get(row)?;
+        let (seg, span) = (r.segs.get(col)?, r.spans.get(col)?);
+        let lead = seg.len() - seg.trim_start().len();
+        let start = span.start + lead;
+        Some(start..start + seg.trim().len())
+    }
+
     /// Delimiter row line range (useful for hit-testing).
     pub fn delimiter_line(&self) -> Range<usize> {
         self.delim.line.clone()
@@ -402,6 +433,34 @@ mod tests {
         assert_eq!(t.aligns, [Align::None, Align::Center]);
         assert_eq!(t.cell(2, 1).unwrap(), "y");
         assert_eq!(t.overflow_cells(), 1);
+    }
+
+    #[test]
+    fn cell_ranges_point_at_the_cell_text() {
+        let t = Table::parse(T).unwrap();
+        let text = |r: usize, c: usize| t.cell_range(r, c).map(|x| &T[x]);
+        assert_eq!(text(0, 0), Some("a"));
+        assert_eq!(text(0, 1), Some("b"));
+        assert_eq!(text(2, 1), Some("y"));
+        // The Overflow Cell `z` is not a visible cell.
+        assert_eq!(text(3, 2), None);
+        assert_eq!(text(4, 0), None);
+        assert_eq!(&T[t.row_line(1).unwrap()], "| 1  | 2 |");
+        assert_eq!(t.row_line(3), None);
+        // Missing cells, pipe-less rows, indents, escapes, CRLF and
+        // non-ASCII text.
+        let s = "  a | é \\| x |\r\n-|-\r\n `\\|` \r\n|  | b\r\n";
+        let t = Table::parse(s).unwrap();
+        let text = |r: usize, c: usize| t.cell_range(r, c).map(|x| &s[x]);
+        assert_eq!(text(0, 0), Some("a"));
+        assert_eq!(text(0, 1), Some("é \\| x"));
+        assert_eq!(text(1, 0), Some("`\\|`"));
+        assert_eq!(text(1, 1), None, "a missing cell");
+        assert_eq!(text(2, 0), Some(""));
+        assert_eq!(text(2, 1), Some("b"));
+        let empty = t.cell_range(2, 0).unwrap();
+        assert_eq!(&s[t.row_line(2).unwrap()][..2], "| ");
+        assert!(empty.start > t.row_line(2).unwrap().start);
     }
 
     #[test]
@@ -456,5 +515,56 @@ mod tests {
         assert_eq!(added.lines().count(), 3);
         assert_eq!(Table::parse(&added).unwrap().cols(), 3);
         assert_eq!(clean.delete_row(1, "\n", false).unwrap().lines().count(), 2);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::string_slice)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn piece() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec![
+            "|", "|", " ", "  ", "a", "é", "😀", "\\", "\\|", "`", "-", ":", "\t", "**b**",
+        ])
+    }
+
+    fn row() -> impl Strategy<Value = String> {
+        prop::collection::vec(piece(), 0..12).prop_map(|p| p.concat())
+    }
+
+    proptest! {
+        /// Every visible cell's range lies inside its row's line, on char
+        /// boundaries, and holds exactly the cell's text.
+        #[test]
+        fn cell_ranges_match_cells(
+            head in row(),
+            delim in prop::sample::select(vec!["|-|-|", "-|:-:", "---", "|:-|-:|--|"]),
+            body in prop::collection::vec(row(), 0..5),
+            crlf in any::<bool>(),
+        ) {
+            let eol = if crlf { "\r\n" } else { "\n" };
+            let mut text = format!("{head}{eol}{delim}{eol}");
+            for r in &body {
+                text.push_str(r);
+                text.push_str(eol);
+            }
+            let Some(t) = Table::parse(&text) else { return Ok(()) };
+            for r in 0..t.rows() {
+                let line = t.row_line(r).unwrap();
+                for c in 0..t.cols() {
+                    match t.cell_range(r, c) {
+                        Some(x) => {
+                            prop_assert!(line.start <= x.start && x.end <= line.end);
+                            prop_assert!(text.is_char_boundary(x.start) && text.is_char_boundary(x.end));
+                            prop_assert_eq!(&text[x], t.cell(r, c).unwrap());
+                        }
+                        None => prop_assert_eq!(t.cell(r, c).unwrap(), ""),
+                    }
+                }
+                prop_assert_eq!(t.cell_range(r, t.cols()), None);
+            }
+        }
     }
 }

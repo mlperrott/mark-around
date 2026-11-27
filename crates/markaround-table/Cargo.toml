@@ -9,3 +9,6 @@ unicode-width = "0.2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proptest = "1"

@@ -4163,6 +4163,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "markaround-syntax",
+ "markaround-table",
  "markaround-text",
  "proptest",
  "resvg 0.46.0",
@@ -4181,6 +4182,7 @@ dependencies = [
 name = "markaround-table"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "unicode-width",
 ]
 
