@@ -72,10 +72,11 @@ impl BlockIndex {
                 // A `$$` block on its own arrives wrapped in a paragraph.
                 Event::DisplayMath(_) if depth == 1 => {
                     if let Some(last) = blocks.last_mut() {
-                        let para = &text[last.range.clone()];
-                        if last.kind == BlockKind::Paragraph
-                            && para.trim_end() == text[range].trim_end()
-                        {
+                        let same = text
+                            .get(last.range.clone())
+                            .zip(text.get(range))
+                            .is_some_and(|(para, math)| para.trim_end() == math.trim_end());
+                        if last.kind == BlockKind::Paragraph && same {
                             last.kind = BlockKind::MathBlock;
                         }
                     }
@@ -181,6 +182,7 @@ fn kind_of(tag: &Tag) -> BlockKind {
 }
 
 #[cfg(test)]
+#[allow(clippy::string_slice)]
 mod tests {
     use super::*;
     use proptest::prelude::*;

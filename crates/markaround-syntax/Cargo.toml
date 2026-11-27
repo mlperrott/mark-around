@@ -9,3 +9,6 @@ pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 proptest = "1"
+
+[lints]
+workspace = true

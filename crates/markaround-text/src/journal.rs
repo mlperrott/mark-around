@@ -70,14 +70,16 @@ impl Journal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        if raw.len() < 12 || &raw[..4] != MAGIC {
-            return Ok(None);
-        }
-        let base_hash = u64::from_le_bytes(raw[4..12].try_into().unwrap());
-        Ok(Some(Recovered {
-            base_hash,
-            bytes: raw[12..].to_vec(),
-        }))
+        // Header: magic, then the base hash; anything shorter or different
+        // reads as absent.
+        let parsed = raw.strip_prefix(MAGIC).and_then(|rest| {
+            let (hash, bytes) = rest.split_first_chunk::<8>()?;
+            Some(Recovered {
+                base_hash: u64::from_le_bytes(*hash),
+                bytes: bytes.to_vec(),
+            })
+        });
+        Ok(parsed)
     }
 
     /// Remove the journal (after a save or a confirmed discard).
