@@ -16,7 +16,7 @@ pub enum Align {
     Right,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     /// Byte range of the line within the table text, excluding the newline.
     line: Range<usize>,
@@ -31,13 +31,24 @@ struct Row {
     trailing_ws: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     /// Header row, then body rows (delimiter row held separately).
     rows: Vec<Row>,
     delim: Row,
     pub aligns: Vec<Align>,
     cols: usize,
+}
+
+/// A Cell Edit's one text patch: replace `line` (a row's line in the old
+/// table text, without its line break) with `text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellPatch {
+    pub line: Range<usize>,
+    pub text: String,
+    /// Where the inserted text ended up in `text` (escaped); the caret goes
+    /// at its end.
+    pub inserted: Range<usize>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,13 +58,26 @@ pub enum EditError {
     DropsOverflow,
 }
 
+/// The whitespace GFM trims from a cell: ASCII space and tab (and their
+/// rare relatives), never other Unicode spaces, which are cell text.
+fn is_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\u{b}' | '\u{c}')
+}
+
+fn trim(s: &str) -> &str {
+    s.trim_matches(is_ws)
+}
+
+/// Length of `s`'s leading whitespace.
+fn lead_len(s: &str) -> usize {
+    s.len() - s.trim_start_matches(is_ws).len()
+}
+
 fn split_row(text: &str, line: Range<usize>) -> Row {
     let s = text.get(line.clone()).unwrap_or("");
     // Whitespace before the first pipe and after the last is kept on edit.
-    let (indent, rest) = s
-        .split_at_checked(s.len() - s.trim_start().len())
-        .unwrap_or(("", s));
-    let inner = rest.trim_end();
+    let (indent, rest) = s.split_at_checked(lead_len(s)).unwrap_or(("", s));
+    let inner = rest.trim_end_matches(is_ws);
     let trailing_ws = rest.split_at_checked(inner.len()).map_or("", |(_, t)| t);
     let lead = inner.starts_with('|');
     let mut body = inner.strip_prefix('|').unwrap_or(inner);
@@ -96,7 +120,7 @@ fn split_row(text: &str, line: Range<usize>) -> Row {
 }
 
 fn parse_align(seg: &str) -> Option<Align> {
-    let t = seg.trim();
+    let t = trim(seg);
     let (l, r) = (t.starts_with(':'), t.ends_with(':'));
     let core = t.strip_prefix(':').unwrap_or(t);
     let core = core.strip_suffix(':').unwrap_or(core);
@@ -185,7 +209,7 @@ impl Table {
         Some(
             r.segs
                 .get(col)
-                .map(|s| s.trim().to_string())
+                .map(|s| trim(s).to_string())
                 .unwrap_or_default(),
         )
     }
@@ -198,13 +222,34 @@ impl Table {
     }
 
     /// Cell Edit: returns the byte range (in the table text) of the row's
-    /// line and its replacement. Everything else is untouched.
+    /// line and its replacement, with `new` as the cell's whole text.
+    /// Everything else is untouched.
     pub fn cell_edit(
         &self,
         row: usize,
         col: usize,
         new: &str,
     ) -> Result<(Range<usize>, String), EditError> {
+        let len = self.cell(row, col).ok_or(EditError::OutOfRange)?.len();
+        let p = self.cell_splice(row, col, 0..len, new)?;
+        Ok((p.line, p.text))
+    }
+
+    /// Cell Edit as a splice: replace `within` (byte offsets from the start
+    /// of the cell's text, as `cell_range` gives it; it may reach into the
+    /// whitespace after the text, up to the cell's next pipe) with
+    /// `insert`. Only the cell's row is rewritten, keeping its indent,
+    /// pipes, the other cells (Overflow Cells too) and, where it can, the
+    /// cell's padding. A `|` is written as `\|`, and a line break as
+    /// `<br>`, so the row keeps its cells. A missing cell is created, after
+    /// empty ones for any missing before it; `within` must then be `0..0`.
+    pub fn cell_splice(
+        &self,
+        row: usize,
+        col: usize,
+        within: Range<usize>,
+        insert: &str,
+    ) -> Result<CellPatch, EditError> {
         if col >= self.cols {
             return Err(EditError::OutOfRange);
         }
@@ -213,28 +258,127 @@ impl Table {
         while segs.len() <= col {
             segs.push(String::new());
         }
-        let old = &segs[col];
-        let lead_ws = if old.trim().is_empty() {
+        let old = segs[col].clone();
+        let old = old.as_str();
+        let lead = lead_len(old);
+        // The cell's editable text: from its first character to its pipe.
+        let content = old.get(lead..).unwrap_or("");
+        let (Some(before), Some(after)) = (
+            content.get(..within.start),
+            (within.start <= within.end)
+                .then(|| content.get(within.end..))
+                .flatten(),
+        ) else {
+            return Err(EditError::OutOfRange);
+        };
+        // A raw line break would split the table; GFM uses <br> in cells.
+        let insert = insert
+            .replace("\r\n", "<br>")
+            .replace(['\n', '\r'], "<br>");
+        let raw = format!("{before}{insert}{after}");
+        // Escaping reads left to right, so the escaped prefix is a prefix
+        // of the escaped whole: that is where the inserted text lands.
+        let at = escape(before).len();
+        let to = escape(&format!("{before}{insert}")).len();
+        let escaped = escape(&raw);
+        let text = escaped.trim_end_matches(is_ws);
+        let lead_ws = if trim(old).is_empty() {
             " "
         } else {
-            old.split_at_checked(old.len() - old.trim_start().len())
-                .map_or("", |(lead, _)| lead)
+            old.get(..lead).unwrap_or("")
         };
-        // A raw newline would split the table; GFM uses <br> inside cells.
-        let content = escape(&new.replace("\r\n", "<br>").replace(['\n', '\r'], "<br>"));
-        let used = width(lead_ws) + width(&content);
-        let pad = width(old).saturating_sub(used).max(1);
-        segs[col] = format!("{lead_ws}{content}{}", " ".repeat(pad));
+        // Keep the cell's width where the text allows. A cell written with
+        // space before its pipe keeps at least one; so does one whose text
+        // ends in a backslash, which would otherwise escape the pipe.
+        let spaced = old.len() > lead + trim(old).len() || trim(old).is_empty();
+        let min = usize::from(spaced || text.ends_with('\\'));
+        // Whitespace typed at the end of the text is padding now, but the
+        // caret stays after it.
+        let typed = to.saturating_sub(text.len());
+        let pad = width(old)
+            .saturating_sub(width(lead_ws) + width(text))
+            .max(min)
+            .max(typed);
+        segs[col] = format!("{lead_ws}{text}{}", " ".repeat(pad));
+        // An empty cell needs a pipe on both sides, or it reads as indent
+        // or trailing space and the row loses a cell.
+        let empty = |s: Option<&String>| s.is_some_and(|s| trim(s).is_empty());
+        let lead = r.lead || empty(segs.first());
+        let trail = r.trail || empty(segs.last());
         let mut line = r.indent.clone();
-        if r.lead {
+        if lead {
             line.push('|');
         }
-        line.push_str(&segs.join("|"));
-        if r.trail {
+        let mut cell_at = 0;
+        for (i, s) in segs.iter().enumerate() {
+            if i > 0 {
+                line.push('|');
+            }
+            if i == col {
+                cell_at = line.len() + lead_ws.len();
+            }
+            line.push_str(s);
+        }
+        if trail {
             line.push('|');
         }
         line.push_str(&r.trailing_ws);
-        Ok((r.line.clone(), line))
+        Ok(CellPatch {
+            line: r.line.clone(),
+            text: line,
+            inserted: cell_at + at..cell_at + to,
+        })
+    }
+
+    /// The visible cell at byte `offset` of the table text: its (row,
+    /// column). The pipes and whitespace around a cell belong to it; an
+    /// offset past the row's last cell is in its first missing cell, or its
+    /// last visible one. None on the delimiter row or outside the table.
+    pub fn cell_at(&self, offset: usize) -> Option<(usize, usize)> {
+        let row = self
+            .rows
+            .iter()
+            .position(|r| r.line.start <= offset && offset <= r.line.end)?;
+        let r = &self.rows[row];
+        let col = match r.spans.iter().position(|s| offset <= s.end) {
+            Some(c) => c,
+            None => r.segs.len(),
+        };
+        Some((row, col.min(self.cols - 1)))
+    }
+
+    /// Byte range (in the table text) where a caret in the cell may be:
+    /// from its text's start to its closing pipe, so whitespace typed at the
+    /// end of the text can hold the caret. None for a missing cell.
+    pub fn cell_extent(&self, row: usize, col: usize) -> Option<Range<usize>> {
+        let start = self.cell_range(row, col)?.start;
+        let end = self.rows.get(row)?.spans.get(col)?.end;
+        Some(start..end)
+    }
+
+    /// Append an empty body row in the style of the last row: its indent
+    /// and cell widths. It always has outer pipes: without them its empty
+    /// first and last cells would read as indent and trailing space. Returns where to insert (the end of the
+    /// table's last line, in the table text) and the text to insert there,
+    /// which starts with `eol`.
+    pub fn append_row(&self, eol: &str) -> (usize, String) {
+        let last = self.rows.last().unwrap_or(&self.delim);
+        let header = self.rows.first().unwrap_or(&self.delim);
+        let at = last.line.end.max(self.delim.line.end);
+        let mut line = format!("{eol}{}|", last.indent);
+        for c in 0..self.cols {
+            if c > 0 {
+                line.push('|');
+            }
+            let w = last
+                .segs
+                .get(c)
+                .or(header.segs.get(c))
+                .map_or(1, |s| width(s));
+            line.push_str(&" ".repeat(w.max(1)));
+        }
+        line.push('|');
+        (at, line)
     }
 
     fn grid(&self) -> Vec<Vec<String>> {
@@ -245,7 +389,7 @@ impl Table {
                     .map(|c| {
                         r.segs
                             .get(c)
-                            .map(|s| s.trim().to_string())
+                            .map(|s| trim(s).to_string())
                             .unwrap_or_default()
                     })
                     .collect()
@@ -408,9 +552,8 @@ impl Table {
         }
         let r = self.rows.get(row)?;
         let (seg, span) = (r.segs.get(col)?, r.spans.get(col)?);
-        let lead = seg.len() - seg.trim_start().len();
-        let start = span.start + lead;
-        Some(start..start + seg.trim().len())
+        let start = span.start + lead_len(seg);
+        Some(start..start + trim(seg).len())
     }
 
     /// Delimiter row line range (useful for hit-testing).
@@ -491,6 +634,89 @@ mod tests {
         assert_eq!(s, "  | x<br>y | 2 |  ");
     }
 
+    /// `text` with a Cell Edit's patch applied.
+    fn apply(text: &str, p: &CellPatch) -> String {
+        format!("{}{}{}", &text[..p.line.start], p.text, &text[p.line.end..])
+    }
+
+    #[test]
+    fn splices_land_in_the_cell_and_keep_its_width() {
+        let t = Table::parse(T).unwrap();
+        // Typing into `1` keeps the cell's width while it fits.
+        let p = t.cell_splice(1, 0, 1..1, "0").unwrap();
+        assert_eq!(p.text, "| 10 | 2 |");
+        assert_eq!(&p.text[p.inserted.clone()], "0");
+        // A typed pipe is escaped; the caret goes after the escape.
+        let p = t.cell_splice(1, 1, 0..0, "|").unwrap();
+        assert_eq!(p.text, "| 1  | \\|2 |");
+        assert_eq!(&p.text[p.inserted.clone()], "\\|");
+        // A space typed at the end is padding, but the caret stays after it.
+        let p = t.cell_splice(1, 1, 1..1, " ").unwrap();
+        assert_eq!(p.text, "| 1  | 2 |");
+        assert_eq!(p.inserted, 8..9);
+        let p = t.cell_splice(1, 1, 1..1, "   ").unwrap();
+        assert_eq!(p.text, "| 1  | 2   |");
+        assert_eq!(p.inserted.end, 11);
+        // Deleting the text leaves the cell's width.
+        let p = t.cell_splice(2, 1, 0..1, "").unwrap();
+        assert_eq!(apply(T, &p), "| a  | b |\n|----|:-:|\n| 1  | 2 |\n| x |   | z |\n");
+        // Out of the cell, or off a char boundary, is refused.
+        assert_eq!(t.cell_splice(1, 1, 0..9, ""), Err(EditError::OutOfRange));
+        assert_eq!(t.cell_splice(1, 1, 1..0, ""), Err(EditError::OutOfRange));
+        assert_eq!(t.cell_splice(1, 2, 0..0, ""), Err(EditError::OutOfRange));
+        let u = Table::parse("|é|\n|-|\n").unwrap();
+        assert_eq!(u.cell_splice(0, 0, 1..1, "x"), Err(EditError::OutOfRange));
+    }
+
+    #[test]
+    fn compact_rows_stay_compact_and_missing_cells_are_created() {
+        let s = "a|b\r\n-|-\r\n1\r\n";
+        let t = Table::parse(s).unwrap();
+        let p = t.cell_splice(0, 0, 1..1, "x").unwrap();
+        assert_eq!(p.text, "ax|b");
+        // A trailing backslash gets a space so it doesn't escape the pipe.
+        let p = t.cell_splice(0, 0, 1..1, "\\").unwrap();
+        assert_eq!(p.text, "a\\ |b");
+        // `1` has no second cell: writing one adds it.
+        assert_eq!(t.cell_extent(1, 1), None);
+        let p = t.cell_splice(1, 1, 0..0, "2").unwrap();
+        assert_eq!(apply(s, &p), "a|b\r\n-|-\r\n1| 2 \r\n");
+        assert_eq!(&p.text[p.inserted.clone()], "2");
+        assert_eq!(t.cell_splice(1, 1, 0..1, "2"), Err(EditError::OutOfRange));
+        // Emptying a cell at an unpiped edge adds the pipe it needs.
+        assert_eq!(t.cell_splice(0, 0, 0..1, "").unwrap().text, "| |b");
+        assert_eq!(t.cell_splice(0, 1, 0..1, "").unwrap().text, "a| |");
+    }
+
+    #[test]
+    fn offsets_map_to_cells() {
+        let t = Table::parse(T).unwrap();
+        let at = |s: &str| t.cell_at(T.find(s).unwrap());
+        assert_eq!(at("| a"), Some((0, 0)));
+        assert_eq!(at("a "), Some((0, 0)));
+        assert_eq!(at("| b"), Some((0, 0)), "a pipe ends the cell before it");
+        assert_eq!(at(" b"), Some((0, 1)));
+        assert_eq!(at("|-"), None, "the delimiter row");
+        assert_eq!(at("y"), Some((2, 1)));
+        assert_eq!(at("z"), Some((2, 1)), "an Overflow Cell is past the last");
+        assert_eq!(t.cell_at(T.len()), None);
+        let s = "|a|b|\n|-|-|\n|1|\n";
+        let t = Table::parse(s).unwrap();
+        assert_eq!(t.cell_at(s.len() - 1), Some((1, 1)), "the missing cell");
+        assert_eq!(t.cell_extent(0, 1), Some(3..4));
+    }
+
+    #[test]
+    fn appended_rows_follow_the_last_row() {
+        let (at, row) = Table::parse(T).unwrap().append_row("\n");
+        assert_eq!((at, row.as_str()), (T.len() - 1, "\n|   |   |"));
+        let s = "  a | b\r\n ---|---\r\n  1 | 22";
+        let (at, row) = Table::parse(s).unwrap().append_row("\r\n");
+        assert_eq!((at, row.as_str()), (s.len(), "\r\n  |  |   |"));
+        let (_, row) = Table::parse("a|\n-|\n").unwrap().append_row("\n");
+        assert_eq!(row, "\n| |");
+    }
+
     #[test]
     fn structural_edits_can_drop_overflow_once_confirmed() {
         let t = Table::parse(T).unwrap();
@@ -565,6 +791,99 @@ mod props {
                 }
                 prop_assert_eq!(t.cell_range(r, t.cols()), None);
             }
+        }
+
+        /// A Cell Edit changes only its row: every byte outside it is the
+        /// same (CRLF included), the table keeps its shape and Overflow
+        /// Cells, the other cells keep their text, and the edited cell holds
+        /// the spliced text with pipes escaped.
+        #[test]
+        fn cell_splices_touch_only_their_row(
+            head in row(),
+            delim in prop::sample::select(vec!["|-|-|", "-|:-:", "---", "|:-|-:|--|"]),
+            body in prop::collection::vec(row(), 0..5),
+            crlf in any::<bool>(),
+            pick in any::<(usize, usize, usize, usize)>(),
+            insert in prop::collection::vec(
+                prop::sample::select(vec!["x", "|", "\\", " ", "é", "\n", "\r\n", "😀", "`"]),
+                0..4,
+            ),
+        ) {
+            let eol = if crlf { "\r\n" } else { "\n" };
+            let mut text = format!("{head}{eol}{delim}{eol}");
+            for r in &body {
+                text.push_str(r);
+                text.push_str(eol);
+            }
+            let Some(t) = Table::parse(&text) else { return Ok(()) };
+            let (row, col) = (pick.0 % t.rows(), pick.1 % t.cols());
+            let (within, content) = match t.cell_extent(row, col) {
+                Some(x) => {
+                    let content = text[x.clone()].to_string();
+                    let bounds: Vec<usize> = (0..=content.len())
+                        .filter(|&i| content.is_char_boundary(i))
+                        .collect();
+                    let (a, b) = (bounds[pick.2 % bounds.len()], bounds[pick.3 % bounds.len()]);
+                    (a.min(b)..a.max(b), content)
+                }
+                None => (0..0, String::new()),
+            };
+            let insert = insert.concat();
+            let p = t.cell_splice(row, col, within.clone(), &insert).unwrap();
+            let new = format!("{}{}{}", &text[..p.line.start], p.text, &text[p.line.end..]);
+            prop_assert_eq!(&text[..p.line.start], &new[..p.line.start]);
+            prop_assert_eq!(&text[p.line.end..], &new[p.line.start + p.text.len()..]);
+            prop_assert!(!p.text.contains(['\n', '\r']));
+            prop_assert!(p.text.is_char_boundary(p.inserted.start) && p.text.is_char_boundary(p.inserted.end));
+            let n = Table::parse(&new).unwrap();
+            prop_assert_eq!((n.rows(), n.cols(), &n.aligns), (t.rows(), t.cols(), &t.aligns));
+            let old_row = &t.rows[row];
+            let new_row = &n.rows[row];
+            prop_assert_eq!(new_row.segs.len(), old_row.segs.len().max(col + 1));
+            for c in 0..old_row.segs.len() {
+                if c != col {
+                    prop_assert_eq!(&new_row.segs[c], &old_row.segs[c]);
+                }
+            }
+            for r in 0..t.rows() {
+                if r != row {
+                    prop_assert_eq!(&n.rows[r].segs, &t.rows[r].segs);
+                }
+            }
+            let br = insert.replace("\r\n", "<br>").replace(['\n', '\r'], "<br>");
+            let raw = format!("{}{br}{}", &content[..within.start], &content[within.end..]);
+            let want = escape(&raw);
+            prop_assert_eq!(n.cell(row, col).unwrap(), trim(&want));
+            // The caret after the edit is in the cell.
+            let caret = p.line.start + p.inserted.end;
+            let span = &new_row.spans[col];
+            prop_assert!(span.start <= caret && caret <= span.end);
+            prop_assert_eq!(n.cell_at(caret), Some((row, col)));
+        }
+
+        /// Appending a row adds one empty row and changes no other byte.
+        #[test]
+        fn appended_rows_add_one_empty_row(
+            head in row(),
+            delim in prop::sample::select(vec!["|-|-|", "-|:-:", "---", "|:-|-:|--|"]),
+            body in prop::collection::vec(row(), 0..5),
+            crlf in any::<bool>(),
+        ) {
+            let eol = if crlf { "\r\n" } else { "\n" };
+            let mut text = format!("{head}{eol}{delim}");
+            for r in &body {
+                text.push_str(eol);
+                text.push_str(r);
+            }
+            let Some(t) = Table::parse(&text) else { return Ok(()) };
+            let (at, row) = t.append_row(eol);
+            let new = format!("{}{row}{}", &text[..at], &text[at..]);
+            let n = Table::parse(&new).unwrap();
+            prop_assert_eq!((n.rows(), n.cols()), (t.rows() + 1, t.cols()));
+            for c in 0..t.cols() {
+                prop_assert_eq!(n.cell(t.rows(), c).unwrap(), "");
+            }
+            prop_assert!(new.starts_with(&text[..at]) && new.ends_with(&text[at..]));
         }
     }
 }
