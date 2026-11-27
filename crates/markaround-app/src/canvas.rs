@@ -211,7 +211,12 @@ fn cell_text_x(cell: &CellView, w: Pixels, shaped: &ShapedLine) -> Pixels {
 /// the text area: in the caret's cell when the caret is on the row, else in
 /// the cell whose text holds it. None off a grid row. For IME placement,
 /// which can't wait for the next paint.
-pub(crate) fn cell_x(e: &mut Editor, line: usize, offset: usize, window: &Window) -> Option<Pixels> {
+pub(crate) fn cell_x(
+    e: &mut Editor,
+    line: usize,
+    offset: usize,
+    window: &Window,
+) -> Option<Pixels> {
     let view = e.line_view(line);
     let t = view.table.clone()?;
     let cols = table_columns(e, &t, window);
@@ -384,9 +389,7 @@ impl Element for EditorCanvas {
             let sel = e.sel();
             let marked = e.marked.clone();
             // The caret's cell, when it is in a table drawn as a grid.
-            let cell_cursor = e
-                .cell_cursor()
-                .map(|c| (c.line_of_row(c.row), c.col));
+            let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));
 
             let mut lines = vec![];
             let mut quads = vec![];
@@ -415,7 +418,9 @@ impl Element for EditorCanvas {
                         let x_of = |o: usize| {
                             let d = view.disp_of(o.saturating_sub(start));
                             let left = bounds.left() + pad + c.text_x;
-                            left + c.shaped.x_for_index(d.clamp(c.disp.start, c.disp.end) - c.disp.start)
+                            left + c
+                                .shaped
+                                .x_for_index(d.clamp(c.disp.start, c.disp.end) - c.disp.start)
                         };
                         if !sel.is_empty() {
                             quads.push(fill(

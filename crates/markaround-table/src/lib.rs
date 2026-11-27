@@ -280,9 +280,7 @@ impl Table {
             return Err(EditError::OutOfRange);
         };
         // A raw line break would split the table; GFM uses <br> in cells.
-        let insert = insert
-            .replace("\r\n", "<br>")
-            .replace(['\n', '\r'], "<br>");
+        let insert = insert.replace("\r\n", "<br>").replace(['\n', '\r'], "<br>");
         let raw = format!("{before}{insert}{after}");
         // Escaping reads left to right, so the escaped prefix is a prefix
         // of the escaped whole: that is where the inserted text lands.
@@ -682,10 +680,17 @@ mod tests {
         assert_eq!(p.inserted.end, 11);
         // Deleting the text leaves the cell's width.
         let p = t.cell_splice(2, 1, 0..1, "").unwrap();
-        assert_eq!(apply(T, &p), "| a  | b |\n|----|:-:|\n| 1  | 2 |\n| x |   | z |\n");
+        assert_eq!(
+            apply(T, &p),
+            "| a  | b |\n|----|:-:|\n| 1  | 2 |\n| x |   | z |\n"
+        );
         // Out of the cell, or off a char boundary, is refused.
         assert_eq!(t.cell_splice(1, 1, 0..9, ""), Err(EditError::OutOfRange));
-        assert_eq!(t.cell_splice(1, 1, 1..0, ""), Err(EditError::OutOfRange));
+        let backwards = Range { start: 1, end: 0 };
+        assert_eq!(
+            t.cell_splice(1, 1, backwards, ""),
+            Err(EditError::OutOfRange)
+        );
         assert_eq!(t.cell_splice(1, 2, 0..0, ""), Err(EditError::OutOfRange));
         let u = Table::parse("|é|\n|-|\n").unwrap();
         assert_eq!(u.cell_splice(0, 0, 1..1, "x"), Err(EditError::OutOfRange));
