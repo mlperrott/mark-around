@@ -833,3 +833,93 @@ impl Editor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{Editor, PAD};
+    use gpui_kit::{point, px, Pixels, Point, TestAppContext, VisualTestContext, WindowHandle};
+    use markaround_text::Buffer;
+
+    fn painted(cx: &mut TestAppContext, text: &str) -> (WindowHandle<Editor>, VisualTestContext) {
+        let text = text.to_string();
+        let w = cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            let end = e.buffer.len_bytes();
+            e.move_to(end, false, false);
+            e
+        });
+        let vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        (w, vcx)
+    }
+
+    /// The window point at `dx` past the text start of cell `col` on
+    /// `line` (or of the text area, for a line without cells), mid-line.
+    fn at(e: &Editor, line: usize, col: Option<usize>, dx: f32) -> Point<Pixels> {
+        let l = e.layout.as_ref().expect("painted");
+        let pl = l.lines.iter().find(|pl| pl.line == line).expect("line");
+        let x = col.map_or(px(0.), |c| pl.cells[c].text_x);
+        let g = &l.geometry;
+        point(
+            l.bounds.left() + px(PAD) + x + px(dx),
+            l.bounds.top() + px(PAD + g.y_of(line) + g.height(line) / 2.) - l.scroll_y,
+        )
+    }
+
+    // Lines: 2 header, 3 delimiter, 4 body (right-aligned second column).
+    const DOC: &str = "para\n\n| aa | [bb](https://e.com) |\n|---|---:|\n| 1 | 2 |\n\nend\n";
+
+    #[gpui_kit::test]
+    fn clicks_on_a_rendered_table_land_in_the_cell_text(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, DOC);
+        let pos = |s: &str| DOC.find(s).unwrap();
+        w.update(&mut vcx, |e, _, _| {
+            assert!(e.line_view(2).table.is_some());
+            let mut hit = |line, col, dx| {
+                let p = at(e, line, col, dx);
+                e.offset_at_point(p).unwrap()
+            };
+            // One char into `aa`; into the link text; the padding before a
+            // cell's text is its start; past the table, the last cell's end.
+            assert_eq!(hit(2, Some(0), 8.4), pos("aa") + 1);
+            assert_eq!(hit(2, Some(1), 8.4), pos("bb") + 1);
+            assert_eq!(hit(2, Some(1), -4.0), pos("[bb"));
+            assert_eq!(hit(4, Some(1), 8.4), pos("2 |") + 1);
+            assert_eq!(hit(4, Some(1), 500.0), pos("2 |") + 1);
+            assert_eq!(hit(4, Some(0), -100.0), pos("1 |"));
+            // The delimiter row: its line start.
+            assert_eq!(hit(3, None, 5.0), pos("|---"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn links_in_cells_are_found_and_hit_tests_use_the_painted_layout(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, DOC);
+        w.update(&mut vcx, |e, _, cx| {
+            let p = at(e, 2, Some(1), 4.0);
+            let o = e.char_at_point(p).unwrap();
+            assert_eq!(e.link_at(o).as_deref(), Some("https://e.com"));
+            // Past a cell's text is no character.
+            assert_eq!(e.char_at_point(at(e, 2, Some(0), 20.0)), None);
+            // The click puts the caret in the cell: the table turns to raw
+            // text, and the current geometry changes with it. Until the next
+            // paint, hit-tests still read the layout that is on screen.
+            let p = at(e, 4, Some(0), 8.4);
+            e.click(p, 1, false);
+            assert_eq!(e.caret, DOC.find("1 |").unwrap() + 1);
+            assert!(e.line_view(2).table.is_none());
+            assert_eq!(e.offset_at_point(p), Some(e.caret));
+            cx.notify();
+        })
+        .unwrap();
+        // Painted again, the same point is on the raw line instead.
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            let l = e.layout.as_ref().unwrap();
+            assert!(l.lines.iter().all(|pl| pl.cells.is_empty()));
+        })
+        .unwrap();
+    }
+}
