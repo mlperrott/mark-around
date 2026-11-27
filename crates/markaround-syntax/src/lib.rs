@@ -97,6 +97,7 @@ impl BlockIndex {
         self.reparse_with(
             |r| text.get(r).map(str::to_owned),
             || text.to_owned(),
+            text.len(),
             start,
             removed,
             new_len,
@@ -105,12 +106,18 @@ impl BlockIndex {
 
     /// Like [`reparse`](Self::reparse), but reads the new text through
     /// `slice` (a byte range, `None` if invalid) and only builds the `full`
-    /// text when it must parse everything. Returns true when the fast path
-    /// was taken: block kinds and line structure are then unchanged.
+    /// text when it must parse everything. `text_len` is the new text's
+    /// length. Returns true when the single-block fast path was taken:
+    /// block kinds and line structure are then unchanged.
+    ///
+    /// Edits the fast path can't take (line breaks, several blocks) re-parse
+    /// a window between safe block boundaries around the edit, so the cost
+    /// does not grow with the document; a full parse is the last resort.
     pub fn reparse_with(
         &mut self,
         slice: impl Fn(Range<usize>) -> Option<String>,
         full: impl FnOnce() -> String,
+        text_len: usize,
         start: usize,
         removed: &str,
         new_len: usize,
@@ -118,7 +125,129 @@ impl BlockIndex {
         if self.try_fast_reparse(&slice, start, removed, new_len) {
             return true;
         }
-        *self = Self::parse(&full());
+        if !self.try_window_reparse(&slice, text_len, start, removed.len(), new_len) {
+            *self = Self::parse(&full());
+        }
+        false
+    }
+
+    /// Re-parse only the blocks around an edit. The window runs from a
+    /// boundary `s` before the edit to a boundary `e` after it, where the
+    /// parser's state is known to be closed: an untouched blank line lies
+    /// between the window and its neighbours, and nothing on either side can
+    /// continue across a blank line (lists, indented code, footnotes, HTML,
+    /// unclosed fences). Parsed alone, the window then gives exactly the
+    /// blocks a full parse would, and the blocks outside it only shift.
+    fn try_window_reparse(
+        &mut self,
+        slice: &impl Fn(Range<usize>) -> Option<String>,
+        text_len: usize,
+        start: usize,
+        old_len: usize,
+        new_len: usize,
+    ) -> bool {
+        const MAX_STEPS: usize = 8;
+        let n = self.blocks.len();
+        // Offsets come from the caller: refuse any that overflow or overrun.
+        let (Some(old_end), Some(new_end)) =
+            (start.checked_add(old_len), start.checked_add(new_len))
+        else {
+            return false;
+        };
+        if new_end > text_len {
+            return false;
+        }
+        // Only blocks at or after `old_end` are shifted, so `o >= old_len`.
+        let shift = |o: usize| (o - old_len) + new_len;
+        // Blocks that close at a blank line and absorb nothing after it.
+        let closes = |k: BlockKind| {
+            matches!(
+                k,
+                BlockKind::Paragraph
+                    | BlockKind::Heading(_)
+                    | BlockKind::Rule
+                    | BlockKind::Table
+                    | BlockKind::BlockQuote
+                    | BlockKind::Alert
+            )
+        };
+        let continues = |k: BlockKind| matches!(k, BlockKind::List | BlockKind::Footnote);
+
+        // Start: after block `keep - 1`, which must close, followed by an
+        // untouched blank line before the edit.
+        let first = self.blocks.partition_point(|b| b.range.end <= start);
+        let mut found = None;
+        for keep in (first.saturating_sub(MAX_STEPS)..=first).rev() {
+            if keep == 0 {
+                found = Some((0, 0));
+                break;
+            }
+            let prev = &self.blocks[keep - 1];
+            let s = prev.range.end;
+            let Some(gap) = slice(s..start) else {
+                return false;
+            };
+            let blank_first_line = gap
+                .find('\n')
+                .and_then(|p| gap.get(..p))
+                .is_some_and(is_blank);
+            if closes(prev.kind) && blank_first_line {
+                found = Some((keep, s));
+                break;
+            }
+        }
+        let Some((keep, s)) = found else { return false };
+
+        // End: before old block `k`, after an untouched blank line, with the
+        // window's last block closed before that line.
+        let k0 = self.blocks.partition_point(|b| b.range.start < old_end);
+        for k in k0..=(k0 + MAX_STEPS).min(n) {
+            let e = if k < n {
+                shift(self.blocks[k].range.start)
+            } else {
+                text_len
+            };
+            if e < new_end || e < s {
+                return false;
+            }
+            let Some(window) = slice(s..e) else {
+                return false;
+            };
+            let fresh = Self::parse(&window).blocks;
+            let ok = k == n || {
+                let after_edit = window.get(new_end - s..).unwrap_or("");
+                // The line before `e`, wholly after the edit, is blank.
+                let blank_at = after_edit.strip_suffix('\n').and_then(|body| {
+                    let p = body.rfind('\n')?;
+                    let line = body.get(p + 1..)?;
+                    is_blank(line).then_some(new_end + p + 1)
+                });
+                // The first char at `e`, which may be up to 4 bytes long.
+                let next_starts_flush = (1..=4)
+                    .find_map(|len| e.checked_add(len).and_then(|end| slice(e..end)))
+                    .is_some_and(|c| !c.starts_with([' ', '\t']));
+                let last = fresh.last();
+                blank_at.is_some_and(|b| last.is_none_or(|l| s + l.range.end <= b))
+                    && next_starts_flush
+                    && !(last.is_some_and(|l| continues(l.kind)) && continues(self.blocks[k].kind))
+            };
+            if ok {
+                let tail: Vec<Block> = self.blocks[k..]
+                    .iter()
+                    .map(|b| Block {
+                        kind: b.kind,
+                        range: shift(b.range.start)..shift(b.range.end),
+                    })
+                    .collect();
+                self.blocks.truncate(keep);
+                self.blocks.extend(fresh.into_iter().map(|b| Block {
+                    kind: b.kind,
+                    range: b.range.start + s..b.range.end + s,
+                }));
+                self.blocks.extend(tail);
+                return true;
+            }
+        }
         false
     }
 
@@ -130,6 +259,9 @@ impl BlockIndex {
         new_len: usize,
     ) -> bool {
         let old_len = removed.len();
+        let Some(old_end) = start.checked_add(old_len) else {
+            return false;
+        };
         let global = |t: &str| t.contains(['`', '~', '$', '<']);
         let Some(inserted) = start.checked_add(new_len).and_then(|e| slice(start..e)) else {
             return false;
@@ -148,20 +280,32 @@ impl BlockIndex {
         let Some(i) = self
             .blocks
             .iter()
-            .position(|b| b.range.start < start && start + old_len < b.range.end)
+            .position(|b| b.range.start < start && old_end < b.range.end)
         else {
             return false;
         };
         let b = &self.blocks[i];
+        // A whole whitespace-only line lies between new-text offsets `a`
+        // and `z`. Touching ranges, or only indentation between them, is
+        // not enough to keep two blocks apart.
+        let blank_between = |a: usize, z: usize| {
+            a <= z
+                && slice(a..z).is_some_and(|gap| {
+                    let mut lines: Vec<&str> = gap.split('\n').collect();
+                    lines.pop(); // the last piece is not a whole line
+                    lines.iter().any(|l| is_blank(l))
+                })
+        };
         // A paragraph directly followed by another block can change what
         // that block is (e.g. it becomes a table header), so only take the
-        // fast path when something separates them.
+        // fast path when a blank line separates them.
         let adjacent = self
             .blocks
             .get(i + 1)
-            .is_some_and(|n| n.range.start <= b.range.end);
-        // Likewise a preceding block can absorb this one (list continuation).
-        let prev_adjacent = i > 0 && self.blocks[i - 1].range.end >= b.range.start;
+            .is_some_and(|n| !blank_between(shift(b.range.end), shift(n.range.start)));
+        // Likewise a preceding block can absorb this one (a list or footnote
+        // continuing into indented lines).
+        let prev_adjacent = i > 0 && !blank_between(self.blocks[i - 1].range.end, b.range.start);
         let leaf = !prev_adjacent
             && match b.kind {
                 BlockKind::Paragraph => !adjacent,
@@ -194,6 +338,12 @@ impl BlockIndex {
         let i = self.blocks.partition_point(|b| b.range.end <= offset);
         self.blocks.get(i).filter(|b| b.range.start <= offset)
     }
+}
+
+/// A CommonMark blank line: only spaces and tabs (and a CR before the LF).
+/// Unicode whitespace such as NBSP is content, so `str::trim` won't do.
+fn is_blank(line: &str) -> bool {
+    line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
 }
 
 fn kind_of(tag: &Tag) -> BlockKind {
@@ -290,6 +440,173 @@ mod tests {
             let full = BlockIndex::parse(&new);
             prop_assert_eq!(idx.blocks(), full.blocks());
         }
+    }
+
+    /// Apply an edit with the window path alone; `None` if it declined.
+    fn window_edit(old: &str, start: usize, end: usize, ins: &str) -> Option<(BlockIndex, String)> {
+        let mut idx = BlockIndex::parse(old);
+        let mut new = old.to_string();
+        new.replace_range(start..end, ins);
+        let ok = idx.try_window_reparse(
+            &|r| new.get(r).map(str::to_owned),
+            new.len(),
+            start,
+            end - start,
+            ins.len(),
+        );
+        ok.then_some((idx, new))
+    }
+
+    #[test]
+    fn window_reparse_handles_line_breaks_locally() {
+        let mut doc = String::new();
+        for i in 0..200 {
+            doc.push_str(&format!("## H{i}\n\nPara {i} with **bold**.\n\n"));
+        }
+        let at = doc.find("Para 100").unwrap() + 4;
+        // Enter in the middle of a paragraph, then a new heading, then a
+        // deleted line break joining two blocks.
+        for (start, end, ins) in [
+            (at, at, "\n"),
+            (at, at, "\n\n# New\n\n"),
+            (at - 6, at - 4, ""),
+        ] {
+            let (idx, new) = window_edit(&doc, start, end, ins)
+                .unwrap_or_else(|| panic!("window declined {start}..{end} {ins:?}"));
+            assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+        }
+    }
+
+    #[test]
+    fn window_reparse_declines_unsafe_boundaries() {
+        // An edit right after a list could join it; the window must step
+        // past the list or decline, never mis-split it.
+        let doc = "para\n\n- a\n- b\n\n  more\n\nend\n";
+        let at = doc.find("  more").unwrap();
+        for ins in ["- c\n", "x", "\n"] {
+            if let Some((idx, new)) = window_edit(doc, at, at, ins) {
+                assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks(), "{ins:?}");
+            }
+        }
+    }
+
+    fn big_piece() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec![
+            "# h\n",
+            "text",
+            " w",
+            "\n",
+            "\n\n",
+            "\r\n",
+            "- ",
+            "  ",
+            "    ",
+            "> ",
+            "1. ",
+            "```\n",
+            "~~~\n",
+            "| a | b |\n",
+            "|---|---|\n",
+            "---\n",
+            "===\n",
+            "$$\n",
+            "[^1]: ",
+            "<div>\n",
+            "<!--\n",
+            "-->\n",
+            "\t",
+            "para\n\n",
+            "\u{a0}\n",
+            "[a]:\n",
+            "日本",
+            "é\n\n",
+        ])
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(
+            std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(3000)
+        ))]
+        #[test]
+        fn line_break_edits_match_full(
+            parts in prop::collection::vec(big_piece(), 1..120),
+            a in 0usize..2000, b in 0usize..20,
+            ins in prop::collection::vec(big_piece(), 0..4),
+        ) {
+            let old: String = parts.concat();
+            // Snap to char boundaries: the pieces include multi-byte text.
+            let snap = |mut o: usize| {
+                while !old.is_char_boundary(o) {
+                    o -= 1;
+                }
+                o
+            };
+            let start = snap(a % (old.len() + 1));
+            let end = snap((start + b).min(old.len())).max(start);
+            let ins: String = ins.concat();
+            let mut idx = BlockIndex::parse(&old);
+            let mut new = old.clone();
+            new.replace_range(start..end, &ins);
+            idx.reparse(&new, start, &old[start..end], ins.len());
+            let full = BlockIndex::parse(&new);
+            prop_assert_eq!(idx.blocks(), full.blocks());
+        }
+    }
+
+    #[test]
+    fn unicode_whitespace_is_not_a_blank_line() {
+        // Found by the Neon review: an NBSP line is a link destination, so
+        // the list continues through it.
+        let old = "p\n\nx\n\n[a]:\n\u{a0}\nb\n";
+        let mut idx = BlockIndex::parse(old);
+        let new = old.replacen('x', "- a\n", 1);
+        idx.reparse(&new, 3, "x", 4);
+        assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+    }
+
+    #[test]
+    fn window_reparse_works_on_non_ascii_text() {
+        let mut doc = String::new();
+        for i in 0..30 {
+            doc.push_str(&format!("日本語パラグラフ {i}\n\n"));
+        }
+        let at = doc.find("パラグラフ 10").unwrap();
+        let (idx, new) = window_edit(&doc, at, at, "\n").expect("window declined");
+        assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+    }
+
+    #[test]
+    fn overflowing_offsets_are_refused() {
+        let s = "a\n\nb\n";
+        for (start, removed, len) in [
+            (usize::MAX, "\n", 0),
+            (usize::MAX, "", 1),
+            (usize::MAX, "x", 0),
+            (99, "", 1),
+        ] {
+            let mut idx = BlockIndex::parse(s);
+            // Falls back to a full parse rather than panicking.
+            idx.reparse_with(
+                |r| s.get(r).map(str::to_owned),
+                || s.into(),
+                s.len(),
+                start,
+                removed,
+                len,
+            );
+            assert_eq!(idx.blocks(), BlockIndex::parse(s).blocks());
+        }
+    }
+
+    #[test]
+    fn fast_path_needs_a_blank_line_before_the_block() {
+        // Found by the 3M soak: only indentation separates the footnote and
+        // the paragraph, so the edit lets the footnote absorb it.
+        let old = "[^1]: > \ttext w# h\n===\n  | a | b |\n    > |---|---|\n\n\n";
+        let mut idx = BlockIndex::parse(old);
+        let new = format!("{}{}", &old[..37], &old[45..]);
+        idx.reparse(&new, 37, &old[37..45], 0);
+        assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
     }
 
     #[test]
