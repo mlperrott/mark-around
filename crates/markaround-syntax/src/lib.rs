@@ -86,6 +86,44 @@ impl BlockIndex {
         Self { blocks }
     }
 
+    /// Update the index after `removed` at `start` was replaced by `new_len`
+    /// bytes; `text` is the *new* full text. Single-line edits inside one
+    /// paragraph or heading re-parse only that block. Anything else falls
+    /// back to a full parse (the ADR-0003 safety net).
+    pub fn reparse(&mut self, text: &str, start: usize, removed: &str, new_len: usize) {
+        let old_len = removed.len();
+        let global = |t: &str| t.contains(['`', '~', '$', '<']);
+        let inserted = &text[start..start + new_len];
+        if removed.contains('\n') || inserted.contains('\n') || global(removed) || global(inserted)
+        {
+            *self = Self::parse(text);
+            return;
+        }
+        let delta = new_len as isize - old_len as isize;
+        let shift = |o: usize| (o as isize + delta) as usize;
+        // Re-parse just the containing leaf block and splice it back; the
+        // result must still be exactly one block of the same kind.
+        let i = self
+            .blocks
+            .iter()
+            .position(|b| b.range.start < start && start + old_len < b.range.end);
+        if let Some(i) = i {
+            let b = &self.blocks[i];
+            if matches!(b.kind, BlockKind::Paragraph | BlockKind::Heading(_)) {
+                let (s0, e0) = (b.range.start, shift(b.range.end));
+                let fresh = Self::parse(&text[s0..e0]).blocks;
+                if fresh.len() == 1 && fresh[0].kind == b.kind && fresh[0].range == (0..e0 - s0) {
+                    self.blocks[i].range = s0..e0;
+                    for b in &mut self.blocks[i + 1..] {
+                        b.range = shift(b.range.start)..shift(b.range.end);
+                    }
+                    return;
+                }
+            }
+        }
+        *self = Self::parse(text);
+    }
+
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
@@ -121,6 +159,52 @@ fn kind_of(tag: &Tag) -> BlockKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn piece() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec![
+            "# ",
+            "## ",
+            "text",
+            " word",
+            "\n",
+            "\n\n",
+            "- ",
+            "> ",
+            "1. ",
+            "```\n",
+            "| a | b |\n",
+            "|---|---|\n",
+            "---\n",
+            "$$\n",
+            "[x]: u\n",
+            "    ",
+            "*",
+            "_",
+            "<div>\n",
+        ])
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(5000))]
+        #[test]
+        fn incremental_matches_full(
+            parts in prop::collection::vec(piece(), 1..30),
+            a in 0usize..200, b in 0usize..8, ins in prop::collection::vec(piece(), 0..3),
+        ) {
+            let old: String = parts.concat();
+            let mut idx = BlockIndex::parse(&old);
+            let start = a % (old.len() + 1);
+            let end = (start + b).min(old.len());
+            prop_assume!(old.is_char_boundary(start) && old.is_char_boundary(end));
+            let ins: String = ins.concat();
+            let mut new = old.clone();
+            new.replace_range(start..end, &ins);
+            idx.reparse(&new, start, &old[start..end], ins.len());
+            let full = BlockIndex::parse(&new);
+            prop_assert_eq!(idx.blocks(), full.blocks());
+        }
+    }
 
     #[test]
     fn indexes_blocks_with_byte_ranges() {
