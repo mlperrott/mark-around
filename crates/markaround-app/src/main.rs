@@ -77,9 +77,10 @@ struct Editor {
     subscriptions: Vec<Subscription>,
     /// The Ribbon's flags and parsed block; dropped on edits.
     format_cache: ribbon::FormatCache,
-    /// The Document as AccessKit text runs, for the `Buffer::revision` it
-    /// was built from; built only while assistive technology is connected.
-    a11y_runs: Option<(u64, std::rc::Rc<a11y::DocumentRuns>)>,
+    /// The window of the Document as AccessKit text runs, for the
+    /// (`Buffer::revision`, first line) it was built from; kept only while
+    /// assistive technology is connected.
+    a11y_runs: Option<((u64, usize), std::rc::Rc<a11y::DocumentRuns>)>,
     /// The runs' node ids as last sent, for selection requests.
     a11y_ids: a11y::RunIds,
 }
@@ -193,11 +194,12 @@ impl Editor {
     /// The Document's AccessKit runs, rebuilt only when the text changed.
     fn a11y_snapshot(&mut self) -> a11y::Snapshot {
         let revision = self.buffer.revision();
+        let key = (revision, a11y::window_lines(&self.buffer, self.caret).0);
         let runs = match &self.a11y_runs {
-            Some((r, runs)) if *r == revision => runs.clone(),
+            Some((k, runs)) if *k == key => runs.clone(),
             _ => {
-                let runs = std::rc::Rc::new(a11y::DocumentRuns::new(&self.buffer.text()));
-                self.a11y_runs = Some((revision, runs.clone()));
+                let runs = std::rc::Rc::new(a11y::DocumentRuns::window(&self.buffer, self.caret));
+                self.a11y_runs = Some((key, runs.clone()));
                 runs
             }
         };
@@ -215,7 +217,7 @@ impl Editor {
     fn a11y_select(&mut self, sel: &accesskit::TextSelection) -> bool {
         let ids = self.a11y_ids.clone();
         let ids = ids.borrow();
-        let (Some((rev, runs)), (built, ids)) = (&self.a11y_runs, &*ids) else {
+        let (Some(((rev, _), runs)), (built, ids)) = (&self.a11y_runs, &*ids) else {
             return false;
         };
         if *rev != self.buffer.revision() || built != rev {
@@ -576,7 +578,12 @@ impl Render for Editor {
             let snapshot = self.a11y_snapshot();
             let ids = self.a11y_ids.clone();
             let me = cx.entity().downgrade();
+            let focus = self.focus.clone();
             document = document
+                // Focus lives on the Editor element, which holds this node.
+                .on_a11y_action(AccessibleAction::Focus, move |_, window, cx| {
+                    window.focus(&focus, cx);
+                })
                 .a11y_synthetic_children(move |b| snapshot.build(b, &ids))
                 .on_a11y_action(AccessibleAction::SetTextSelection, move |data, _, cx| {
                     if let Some(accesskit::ActionData::SetTextSelection(sel)) = data {
@@ -587,6 +594,10 @@ impl Render for Editor {
                         });
                     }
                 });
+        } else if self.a11y_runs.is_some() {
+            // Assistive technology went away: don't keep a copy of the text.
+            self.a11y_runs = None;
+            *self.a11y_ids.borrow_mut() = Default::default();
         }
         ribbon::on_actions(div().id("editor"), cx)
             .role(Role::Group)

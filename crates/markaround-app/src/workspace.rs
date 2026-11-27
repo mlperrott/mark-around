@@ -589,8 +589,19 @@ impl Workspace {
             let active = i == self.active;
             let id = t.id;
             let key = id.as_u64() as usize;
+            // Assistive technology's Click lands on an element's centre,
+            // which on a short tab name is the close button: each gets its
+            // own handler instead (found by the Neon review).
+            let (me, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
             div()
                 .id(("tab", key))
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    let _ = me.update(cx, |ws, cx| {
+                        if let Some(i) = ws.index_of(id) {
+                            ws.activate(i, window, cx)
+                        }
+                    });
+                })
                 .role(Role::Tab)
                 .aria_selected(active)
                 .aria_label(if dirty {
@@ -623,6 +634,9 @@ impl Workspace {
                         .id(("close", key))
                         .role(Role::Button)
                         .aria_label(format!("Close {name}"))
+                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                            let _ = me2.update(cx, |ws, cx| ws.close_tab_id(id, window, cx));
+                        })
                         .w(px(14.))
                         .text_color(rgb(0x57606a))
                         .cursor_pointer()
@@ -756,7 +770,7 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .child(self.tab_strip(cx))
-            .child(crate::ribbon::Ribbon::view(&self.ribbon))
+            .child(crate::ribbon::Ribbon::view(&self.ribbon, window))
             .children(self.notice.clone().map(|n| {
                 div()
                     .id("notice")
