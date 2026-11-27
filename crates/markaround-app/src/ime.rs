@@ -60,9 +60,9 @@ impl Editor {
             let shaped = crate::canvas::shape(&view, window);
             self.ime_line = Some((view, shaped));
         }
-        self.ime_line
-            .as_ref()
-            .map_or(px(0.), |(_, s)| s.x_for_index(disp))
+        self.ime_line.as_ref().map_or(px(0.), |(v, s)| {
+            crate::canvas::indent(v) + s.x_for_index(disp)
+        })
     }
 }
 

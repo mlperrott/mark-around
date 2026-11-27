@@ -4,7 +4,7 @@
 //! pulldown-cmark's offsets (ADR-0003); nothing here changes the text.
 
 use crate::dialect_options;
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,9 +17,46 @@ pub enum Style {
     Link,
     Math,
     Heading(u8),
-    Quote,
+    /// A block quote, or a GitHub alert (`> [!NOTE]`) of the given kind.
+    Quote(Option<Alert>),
+    /// An alert's label (`NOTE` in `> [!NOTE]`).
+    AlertLabel(Alert),
     /// A fenced or indented code block.
     CodeBlock,
+    /// A thematic break (`---`), drawn as a rule.
+    Rule,
+}
+
+/// The kind of a GitHub alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Alert {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl From<BlockQuoteKind> for Alert {
+    fn from(k: BlockQuoteKind) -> Self {
+        match k {
+            BlockQuoteKind::Note => Alert::Note,
+            BlockQuoteKind::Tip => Alert::Tip,
+            BlockQuoteKind::Important => Alert::Important,
+            BlockQuoteKind::Warning => Alert::Warning,
+            BlockQuoteKind::Caution => Alert::Caution,
+        }
+    }
+}
+
+/// What a block prefix is drawn as, when it is not revealed, instead of
+/// being hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Glyph {
+    /// A bullet list marker (`-`, `*`, `+`).
+    Bullet,
+    /// A task list checkbox (`[ ]`, `[x]`).
+    Checkbox { checked: bool },
 }
 
 /// A styled byte range. Ranges nest (bold inside a link inside a heading).
@@ -46,6 +83,16 @@ pub struct Mark {
     pub reveal: Reveal,
     /// Hidden when not revealed; otherwise only dimmed.
     pub hide: bool,
+    /// Drawn as this glyph when not revealed (takes precedence over `hide`).
+    pub glyph: Option<Glyph>,
+}
+
+/// A link and where it points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The whole link, syntax included.
+    pub range: Range<usize>,
+    pub dest: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -57,13 +104,18 @@ pub struct Decorations {
     /// The longest inline span, so a line can find the inline spans that
     /// reach it with a binary search.
     pub max_inline_len: usize,
+    /// Sorted by start.
+    pub links: Vec<Link>,
 }
 
 impl Style {
     /// Inline styles live inside one paragraph or heading; the others
     /// cover whole blocks.
     pub fn is_inline(self) -> bool {
-        !matches!(self, Style::Heading(_) | Style::Quote | Style::CodeBlock)
+        !matches!(
+            self,
+            Style::Heading(_) | Style::Quote(_) | Style::CodeBlock | Style::Rule
+        )
     }
 }
 
@@ -76,12 +128,26 @@ struct Frame {
     /// Nested inside a container (quote or list item).
     nested: bool,
     tag: FrameTag,
+    /// A list item's task checkbox.
+    task: Option<Range<usize>>,
 }
 
 enum FrameTag {
-    /// A block quote, list or list item.
+    /// A block quote or list.
     Container,
+    /// A list item in a bullet (not numbered) list.
+    BulletItem,
+    /// A list item in a numbered list.
+    NumberedItem,
+    /// A GitHub alert.
+    Alert(Alert),
     Other,
+}
+
+impl FrameTag {
+    fn is_container(&self) -> bool {
+        !matches!(self, FrameTag::Other)
+    }
 }
 
 fn widen(inner: &mut Option<Range<usize>>, r: &Range<usize>) {
@@ -120,6 +186,8 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
     let mut quote_depth = 0usize;
     // Deepest quote nesting inside the current outermost quote.
     let mut quote_max = 0usize;
+    // For each open list: whether it is numbered.
+    let mut numbered: Vec<bool> = vec![];
     let inline = |d: &mut Decorations, range: Range<usize>, token: &Range<usize>| {
         push_split(text, d, range, Reveal::Token(token.clone()), true);
     };
@@ -143,22 +211,46 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                     quote_depth += 1;
                     quote_max = quote_max.max(quote_depth);
                 }
-                let nested = stack.iter().any(|f| matches!(f.tag, FrameTag::Container));
+                let nested = stack.iter().any(|f| f.tag.is_container());
+                let tag_kind = match &tag {
+                    Tag::BlockQuote(Some(k)) => FrameTag::Alert((*k).into()),
+                    Tag::BlockQuote(None) | Tag::List(_) => FrameTag::Container,
+                    // The list's own frame records whether it is numbered.
+                    Tag::Item if numbered.last() == Some(&false) => FrameTag::BulletItem,
+                    Tag::Item => FrameTag::NumberedItem,
+                    _ => FrameTag::Other,
+                };
+                if let Tag::List(first) = &tag {
+                    numbered.push(first.is_some());
+                }
+                if let Tag::Link { dest_url, .. } = &tag {
+                    d.links.push(Link {
+                        range: r.clone(),
+                        dest: dest_url.to_string(),
+                    });
+                }
                 stack.push(Frame {
                     range: r,
                     inner: None,
                     fenced: matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_))),
                     nested,
-                    tag: match tag {
-                        Tag::BlockQuote(_) | Tag::Item | Tag::List(_) => FrameTag::Container,
-                        _ => FrameTag::Other,
-                    },
+                    tag: tag_kind,
+                    task: None,
                 });
             }
             Event::End(end) => {
                 let Some(f) = stack.pop() else { continue };
                 if let Some(parent) = stack.last_mut() {
                     widen(&mut parent.inner, &f.range);
+                }
+                if let TagEnd::List(_) = end {
+                    numbered.pop();
+                }
+                if let TagEnd::Item = end {
+                    item_marks(text, &f, &mut d);
+                }
+                if let FrameTag::Alert(kind) = f.tag {
+                    alert_label(text, &f.range, kind, &mut d);
                 }
                 if let TagEnd::BlockQuote(_) = end {
                     quote_depth = quote_depth.saturating_sub(1);
@@ -178,7 +270,7 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                     // normal size: only top-level headings get taller lines.
                     TagEnd::Heading(_) if f.nested => Some(Style::Strong),
                     TagEnd::Heading(level) => Some(Style::Heading(level as u8)),
-                    TagEnd::BlockQuote(_) => Some(Style::Quote),
+                    TagEnd::BlockQuote(kind) => Some(Style::Quote(kind.map(Alert::from))),
                     TagEnd::CodeBlock => Some(Style::CodeBlock),
                     _ => None,
                 };
@@ -244,6 +336,29 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                 range: r,
                 style: Style::Math,
             }),
+            Event::TaskListMarker(checked) => {
+                // In a loose list the checkbox is inside the item's paragraph.
+                let item = stack.iter_mut().rev().find(|f| {
+                    matches!(f.tag, FrameTag::BulletItem | FrameTag::NumberedItem)
+                });
+                if let Some(item) = item {
+                    item.task = Some(r.clone());
+                }
+                d.marks.push(Mark {
+                    range: r,
+                    reveal: Reveal::Line,
+                    hide: false,
+                    glyph: Some(Glyph::Checkbox { checked }),
+                });
+            }
+            Event::Rule => {
+                let r = trim_newlines(text, r);
+                d.spans.push(Span {
+                    range: r.clone(),
+                    style: Style::Rule,
+                });
+                line_mark(&mut d, r, true);
+            }
             _ => {}
         }
     }
@@ -256,7 +371,11 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
             *t = t.start + base..t.end + base;
         }
     }
+    for l in &mut d.links {
+        l.range = l.range.start + base..l.range.end + base;
+    }
     d.marks.sort_by_key(|m| m.range.start);
+    d.links.sort_by_key(|l| l.range.start);
     d.spans.sort_by_key(|s| s.range.start);
     d.max_inline_len = d
         .spans
@@ -289,10 +408,52 @@ fn push_split(text: &str, d: &mut Decorations, range: Range<usize>, reveal: Reve
                 range: at..at + piece.len(),
                 reveal: reveal.clone(),
                 hide,
+                glyph: None,
             });
         }
         at += piece.len() + 1;
     }
+}
+
+/// A list item's marker. A bullet becomes a bullet glyph; before a task
+/// checkbox the marker is hidden, since the checkbox stands for it. Numbers
+/// stay as they are: they are what a rendered list shows.
+fn item_marks(text: &str, item: &Frame, d: &mut Decorations) {
+    let start = item.range.start;
+    if let Some(task) = &item.task {
+        push_split(text, d, start..task.start, Reveal::Line, true);
+        return;
+    }
+    if matches!(item.tag, FrameTag::BulletItem)
+        && matches!(text.as_bytes().get(start), Some(b'-' | b'*' | b'+'))
+    {
+        d.marks.push(Mark {
+            range: start..start + 1,
+            reveal: Reveal::Line,
+            hide: false,
+            glyph: Some(Glyph::Bullet),
+        });
+    }
+}
+
+/// An alert's `[!KIND]` on its first line: the brackets are hidden and the
+/// kind is drawn as a label in the alert's colour.
+fn alert_label(text: &str, quote: &Range<usize>, kind: Alert, d: &mut Decorations) {
+    let Some(s) = text.get(quote.clone()) else {
+        return;
+    };
+    let first = s.split(['\n', '\r']).next().unwrap_or("");
+    let Some(open) = first.find("[!") else { return };
+    let Some(close) = first.get(open..).and_then(|t| t.find(']')).map(|c| open + c) else {
+        return;
+    };
+    let at = quote.start;
+    push_split(text, d, at + open..at + open + 2, Reveal::Line, true);
+    push_split(text, d, at + close..at + close + 1, Reveal::Line, true);
+    d.spans.push(Span {
+        range: at + open + 2..at + close,
+        style: Style::AlertLabel(kind),
+    });
 }
 
 /// The `>` markers (and one following space) on each line of the block
@@ -332,7 +493,8 @@ fn quote_marks(text: &str, r: &Range<usize>, depth: usize, out: &mut Vec<Mark>) 
             out.push(Mark {
                 range: line_start..line_start + e,
                 reveal: Reveal::Line,
-                hide: false,
+                hide: true,
+                glyph: None,
             });
         }
         line_start += line.len();
@@ -405,13 +567,14 @@ mod tests {
     }
 
     #[test]
-    fn quote_markers_are_dimmed() {
+    fn quote_markers_are_hidden_line_prefixes() {
         let t = "> a\n> > b\nlazy\n";
         let d = decorate(t, 0);
         let m: Vec<_> = d.marks.iter().map(|m| &t[m.range.clone()]).collect();
         assert_eq!(m, ["> ", "> > "]);
-        assert!(d.marks.iter().all(|m| !m.hide && m.reveal == Reveal::Line));
-        assert!(d.spans.iter().any(|s| s.style == Style::Quote));
+        assert!(d.marks.iter().all(|m| m.hide && m.reveal == Reveal::Line));
+        let quotes = d.spans.iter().filter(|s| s.style == Style::Quote(None));
+        assert_eq!(quotes.count(), 2);
     }
 
     #[test]
@@ -487,13 +650,119 @@ mod tests {
         assert!(!m.contains(&"> > "), "{m:?}");
         let t = "- a\n  - > q1\n    > q2\n";
         let d = decorate(t, 0);
-        let m: Vec<_> = d.marks.iter().map(|m| &t[m.range.clone()]).collect();
+        let m: Vec<_> = d
+            .marks
+            .iter()
+            .filter(|m| m.glyph.is_none())
+            .map(|m| &t[m.range.clone()])
+            .collect();
         assert_eq!(m, ["> ", "    > "]);
+    }
+
+    fn glyphs(t: &str) -> Vec<(&str, Glyph)> {
+        decorate(t, 0)
+            .marks
+            .iter()
+            .filter_map(|m| Some((&t[m.range.clone()], m.glyph?)))
+            .collect()
+    }
+
+    #[test]
+    fn bullets_become_glyphs_and_numbers_stay() {
+        let t = "- a\n* b\n  + c\n-\n\n1. one\n2) two\n";
+        assert_eq!(
+            glyphs(t),
+            [
+                ("-", Glyph::Bullet),
+                ("*", Glyph::Bullet),
+                ("+", Glyph::Bullet),
+                ("-", Glyph::Bullet)
+            ]
+        );
+        let d = decorate(t, 0);
+        assert!(d.marks.iter().all(|m| m.reveal == Reveal::Line));
+        // Nothing in the numbered list is marked.
+        assert!(d.marks.iter().all(|m| m.range.end <= t.find("1.").unwrap()));
+        // A bullet inside a quote, and a list inside a numbered item.
+        assert_eq!(glyphs("> - q\n"), [("-", Glyph::Bullet)]);
+        assert_eq!(glyphs("1. x\n   - y\n"), [("-", Glyph::Bullet)]);
+    }
+
+    #[test]
+    fn task_items_hide_the_marker_and_draw_a_checkbox() {
+        let t = "- [ ] todo\n- [x] done\n1. [X] num\n";
+        assert_eq!(
+            glyphs(t),
+            [
+                ("[ ]", Glyph::Checkbox { checked: false }),
+                ("[x]", Glyph::Checkbox { checked: true }),
+                ("[X]", Glyph::Checkbox { checked: true })
+            ]
+        );
+        assert_eq!(hidden(t), ["- ", "- ", "1. "]);
+        // In a loose list the checkbox sits inside a paragraph.
+        let t = "- [ ] a\n\n- [x] b\n";
+        assert_eq!(hidden(t), ["- ", "- "]);
+        assert_eq!(glyphs(t).len(), 2);
+        // Not a task: brackets without a space after, or in a paragraph.
+        assert!(glyphs("[ ] no\n").is_empty());
+        assert_eq!(glyphs("- [ ]x\n"), [("-", Glyph::Bullet)]);
+    }
+
+    #[test]
+    fn alerts_have_a_kind_and_a_label() {
+        let t = "> [!WARNING]\n> Careful.\n";
+        let d = decorate(t, 0);
+        assert!(d
+            .spans
+            .iter()
+            .any(|s| s.style == Style::Quote(Some(Alert::Warning)) && s.range == (0..t.len())));
+        assert!(styles(t).contains(&(Style::AlertLabel(Alert::Warning), "WARNING")));
+        assert_eq!(hidden(t), ["> ", "[!", "]", "> "]);
+        let t = "> [!tip]\r\n> x\r\n";
+        assert!(styles(t).contains(&(Style::AlertLabel(Alert::Tip), "tip")));
+        // An unknown kind is a plain quote whose text stays.
+        let t = "> [!NOPE]\n> x\n";
+        assert!(styles(t).iter().any(|s| s.0 == Style::Quote(None)));
+        assert_eq!(hidden(t), ["> ", "> "]);
+    }
+
+    #[test]
+    fn rules_are_hidden_and_styled() {
+        for t in ["---\n", "***\r\n", " - - -\n", "___"] {
+            let d = decorate(t, 0);
+            assert_eq!(d.spans.len(), 1, "{t:?}");
+            assert_eq!(d.spans[0].style, Style::Rule);
+            assert_eq!(&t[d.spans[0].range.clone()], t.trim());
+            assert_eq!(hidden(t), [t.trim()]);
+        }
+        // A setext underline is a heading, not a rule.
+        assert!(styles("T\n---\n").iter().all(|s| s.0 != Style::Rule));
+    }
+
+    #[test]
+    fn links_carry_their_destination() {
+        let d = decorate("a [x](http://e.com) <https://f.org> [r](doc.md#h)", 3);
+        let l: Vec<_> = d
+            .links
+            .iter()
+            .map(|l| (l.range.clone(), l.dest.as_str()))
+            .collect();
+        assert_eq!(
+            l,
+            [
+                (5..22, "http://e.com"),
+                (23..38, "https://f.org"),
+                (39..52, "doc.md#h")
+            ]
+        );
     }
 
     #[test]
     fn marks_never_split_chars() {
-        for t in ["**é**", "`é`", "# é", "> é", "[é](é)", "~~é~~", "$é$"] {
+        for t in [
+            "**é**", "`é`", "# é", "> é", "[é](é)", "~~é~~", "$é$", "- é", "- [ ] é", "> [!NOTE]é",
+        ] {
             for m in decorate(t, 0).marks {
                 assert!(t.is_char_boundary(m.range.start) && t.is_char_boundary(m.range.end));
             }
@@ -506,7 +775,8 @@ mod tests {
         prop::sample::select(vec![
             "# ", "## ", "text", " ", "é", "😀", "\n", "\r\n", "\n\n", "- ", "> ", "1. ", "**",
             "*", "_", "__", "~~", "`", "``", "```\n", "~~~\n", "[", "]", "(", ")", "<", ">", "$",
-            "$$", "\\", "===\n", "---\n", "    ", "|", "!", "http://x",
+            "$$", "\\", "===\n", "---\n", "    ", "|", "!", "http://x", "[ ] ", "[x] ", "* ",
+            "+ ", "> [!NOTE]\n", "[!TIP]", "***\n",
         ])
     }
 
@@ -532,6 +802,11 @@ mod tests {
                 }
                 // A mark never spans a line break.
                 prop_assert!(!t[m.range.start - base..m.range.end - base].contains(['\n', '\r']));
+                // A glyph replaces a non-empty prefix.
+                prop_assert!(m.glyph.is_none() || !m.range.is_empty());
+            }
+            for l in &d.links {
+                prop_assert!(ok(&l.range), "link {:?} in {:?}", l, t);
             }
         }
     }
