@@ -118,6 +118,12 @@ impl Editor {
         }
     }
 
+    fn page_lines(&self) -> isize {
+        self.layout
+            .as_ref()
+            .map_or(PAGE_LINES, |l| l.page_lines as isize)
+    }
+
     fn sel(&self) -> std::ops::Range<usize> {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
     }
@@ -129,6 +135,8 @@ impl Editor {
     /// Keep the recovery journal in step with the buffer: written while the
     /// buffer differs from disk, removed once it matches again.
     fn after_edit(&mut self) {
+        // The painted layout no longer matches the text.
+        self.layout = None;
         self.last_edit = Instant::now();
         if let Some(j) = &self.journal {
             let _ = if self.buffer.is_dirty() {
@@ -154,6 +162,7 @@ impl Editor {
         self.caret = r.start + text.len();
         self.anchor = self.caret;
         self.goal_col = None;
+        self.follow_caret = true;
         self.after_edit();
     }
 
@@ -178,6 +187,7 @@ impl Editor {
     fn move_to(&mut self, to: usize, extend: bool, keep_goal: bool) {
         // Moving the caret ends the current typing run.
         self.buffer.commit_group();
+        self.follow_caret = true;
         self.caret = to;
         if !extend {
             self.anchor = to;
@@ -287,8 +297,8 @@ impl Editor {
             (true, "home") => self.move_to(0, shift, false),
             (true, "end") => self.move_to(self.buffer.len_bytes(), shift, false),
             (true, _) => return,
-            (false, "pageup") => self.vertical(-PAGE_LINES, shift),
-            (false, "pagedown") => self.vertical(PAGE_LINES, shift),
+            (false, "pageup") => self.vertical(-self.page_lines(), shift),
+            (false, "pagedown") => self.vertical(self.page_lines(), shift),
             (false, "left") => {
                 let to = if !self.sel().is_empty() && !shift {
                     self.sel().start
@@ -336,7 +346,6 @@ impl Editor {
                 _ => return,
             },
         }
-        self.follow_caret = true;
         cx.notify();
     }
 }
