@@ -46,28 +46,22 @@ pub enum EditError {
 }
 
 fn split_row(text: &str, line: Range<usize>) -> Row {
-    let s = &text[line.clone()];
-    let t = s.trim_end();
-    let body_start = s.len() - s.trim_start().len();
-    let (indent, trailing_ws) = if t.is_empty() {
-        (s.to_string(), String::new())
-    } else {
-        (s[..body_start].to_string(), s[t.len()..].to_string())
-    };
-    let inner = if t.is_empty() {
-        ""
-    } else {
-        &s[body_start..t.len()]
-    };
+    let s = text.get(line.clone()).unwrap_or("");
+    // Whitespace before the first pipe and after the last is kept on edit.
+    let (indent, rest) = s
+        .split_at_checked(s.len() - s.trim_start().len())
+        .unwrap_or(("", s));
+    let inner = rest.trim_end();
+    let trailing_ws = rest.split_at_checked(inner.len()).map_or("", |(_, t)| t);
     let lead = inner.starts_with('|');
-    let mut body = if lead { &inner[1..] } else { inner };
+    let mut body = inner.strip_prefix('|').unwrap_or(inner);
     // A trailing pipe closes the row unless an odd number of backslashes escapes it.
     let before_pipe = body
         .strip_suffix('|')
         .map_or(0, |b| b.len() - b.trim_end_matches('\\').len());
     let trail = body.ends_with('|') && before_pipe % 2 == 0;
     if trail {
-        body = &body[..body.len() - 1];
+        body = body.strip_suffix('|').unwrap_or(body);
     }
     let mut segs = vec![];
     let mut cur = String::new();
@@ -86,8 +80,8 @@ fn split_row(text: &str, line: Range<usize>) -> Row {
         segs,
         lead,
         trail,
-        indent,
-        trailing_ws,
+        indent: indent.to_string(),
+        trailing_ws: trailing_ws.to_string(),
     }
 }
 
@@ -213,7 +207,8 @@ impl Table {
         let lead_ws = if old.trim().is_empty() {
             " "
         } else {
-            &old[..old.len() - old.trim_start().len()]
+            old.split_at_checked(old.len() - old.trim_start().len())
+                .map_or("", |(lead, _)| lead)
         };
         // A raw newline would split the table; GFM uses <br> inside cells.
         let content = escape(&new.replace("\r\n", "<br>").replace(['\n', '\r'], "<br>"));
@@ -273,12 +268,12 @@ impl Table {
         };
         let delim: Vec<String> = (0..cols)
             .map(|c| {
-                let d = "-".repeat(w[c]);
+                let dashes = |n: usize| "-".repeat(w[c].saturating_sub(n));
                 match aligns[c] {
-                    Align::None => format!(" {d} "),
-                    Align::Left => format!(" :{} ", &d[1..]),
-                    Align::Right => format!(" {}: ", &d[1..]),
-                    Align::Center => format!(" :{}: ", &d[2..]),
+                    Align::None => format!(" {} ", dashes(0)),
+                    Align::Left => format!(" :{} ", dashes(1)),
+                    Align::Right => format!(" {}: ", dashes(1)),
+                    Align::Center => format!(" :{}: ", dashes(2)),
                 }
             })
             .collect();
@@ -394,6 +389,7 @@ impl Table {
 }
 
 #[cfg(test)]
+#[allow(clippy::string_slice)]
 mod tests {
     use super::*;
 

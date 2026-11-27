@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Drives the app under a virtual display and screenshots it (Linux).
+# Needs: Xvfb, xdotool, ImageMagick `import`, and Mesa lavapipe (software Vulkan).
+#
+#   scripts/ui-drive <file.md> <out-dir> <<'STEPS'
+#   wait 2
+#   type hello
+#   key ctrl+End
+#   x mousemove 200 150 click 1     # any xdotool command
+#   shot after                      # writes <out-dir>/after.png
+#   STEPS
+#
+# Set APP to the binary (default target/debug/markaround-app) and DISPLAY_NUM
+# to change the display (default 99). Use a throwaway XDG_STATE_HOME so the
+# recovery journal does not leak between runs.
+set -uo pipefail
+file="${1:?usage: ui-drive <file.md> <out-dir>}"
+out="${2:?usage: ui-drive <file.md> <out-dir>}"
+APP="${APP:-target/debug/markaround-app}"
+num="${DISPLAY_NUM:-99}"
+mkdir -p "$out"
+export DISPLAY=":$num" VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
+
+Xvfb ":$num" -screen 0 900x500x24 >/dev/null 2>&1 &
+xvfb=$!
+"$APP" "$file" >"$out/app.log" 2>&1 &
+app=$!
+trap 'kill "$app" "$xvfb" 2>/dev/null' EXIT   # by PID: never pkill -f, which can match this shell
+sleep 8
+
+while read -r cmd rest; do
+  case $cmd in
+    key) xdotool key --clearmodifiers $rest ;;
+    type) xdotool type --delay 40 "$rest" ;;
+    shot) import -window root "$out/$rest.png" ;;
+    wait) sleep "$rest" ;;
+    x) xdotool $rest ;;
+  esac
+  sleep 0.3
+done
