@@ -1,0 +1,8 @@
+[package]
+name = "markaround-table"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+unicode-width = "0.2"

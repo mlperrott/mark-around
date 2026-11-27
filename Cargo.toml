@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/markaround-text", "crates/markaround-syntax", "crates/markaround-table", "crates/markaround-app"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+publish = false
