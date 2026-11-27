@@ -64,6 +64,10 @@ struct Editor {
     closing: bool,
     /// A Save As dialog is up.
     saving_as: bool,
+    /// A background look at the file is in flight.
+    checking: bool,
+    /// The file-watch timer; dropping it stops the loop.
+    poll: Option<Task<()>>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -164,6 +168,8 @@ impl Editor {
             external: None,
             closing: false,
             saving_as: false,
+            checking: false,
+            poll: None,
             subscriptions: vec![],
         }
     }

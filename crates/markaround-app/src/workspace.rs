@@ -3,11 +3,12 @@
 //! Closing a tab asks its Editor (`request_close`), which answers with a
 //! `CloseEvent`. Closing the window asks each Dirty tab in turn and stops at
 //! the first one the user keeps; closing the last tab closes the window.
+//! Only one tab asks at a time: other close requests wait for its answer.
 
-use crate::lifecycle::CloseEvent;
+use crate::lifecycle::{canonical_path, CloseEvent};
 use crate::Editor;
 use gpui_kit::*;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 actions!(markaround, [OpenFile, NewFile, CloseTab, NextTab, PrevTab]);
 
@@ -32,6 +33,9 @@ pub(crate) fn bind_keys(cx: &mut App) {
 
 struct Tab {
     editor: Entity<Editor>,
+    id: EntityId,
+    /// What the tab strip shows (name, Dirty), to redraw only on change.
+    header: (String, bool),
     _subscriptions: [Subscription; 2],
 }
 
@@ -40,6 +44,16 @@ pub(crate) struct Workspace {
     active: usize,
     /// The window is closing: Dirty tabs are being asked one at a time.
     closing_window: bool,
+    /// The tab whose "Save changes?" (or the Save As it led to) is up.
+    prompting: Option<EntityId>,
+    /// The Open dialog is up.
+    opening: bool,
+    /// A problem to show under the tab strip.
+    notice: Option<String>,
+}
+
+fn header(e: &Editor) -> (String, bool) {
+    (e.file_name(), e.buffer.is_dirty())
 }
 
 impl Workspace {
@@ -49,6 +63,9 @@ impl Workspace {
             tabs: vec![],
             active: 0,
             closing_window: false,
+            prompting: None,
+            opening: false,
+            notice: None,
         };
         for p in paths {
             ws.open_path(p, window, cx);
@@ -70,13 +87,13 @@ impl Workspace {
 
     /// Open `path` in a tab, or switch to the tab that already has it.
     pub(crate) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let key = canonical(&path);
+        let key = canonical_path(&path);
         if let Some(i) = self.tabs.iter().position(|t| {
             t.editor
                 .read(cx)
                 .path
                 .as_deref()
-                .is_some_and(|p| canonical(p) == key)
+                .is_some_and(|p| canonical_path(p) == key)
         }) {
             self.activate(i, window, cx);
             return;
@@ -84,7 +101,11 @@ impl Workspace {
         // A lone untitled tab nobody typed in gives way to the opened file.
         let pristine = self.tabs.len() == 1 && {
             let e = self.tabs[0].editor.read(cx);
-            e.path.is_none() && e.buffer.len_bytes() == 0 && !e.buffer.is_dirty()
+            e.path.is_none()
+                && e.buffer.len_bytes() == 0
+                && !e.buffer.is_dirty()
+                && !e.saving_as
+                && !e.closing
         };
         if pristine {
             self.tabs.clear();
@@ -101,10 +122,22 @@ impl Workspace {
         let closed = cx.subscribe_in(&editor, window, |ws, editor, ev, window, cx| {
             ws.on_close_event(editor, *ev, window, cx)
         });
-        // Redraw the tab strip when a tab's name or Dirty state changes.
-        let changed = cx.observe(&editor, |_, _, cx| cx.notify());
+        // Redraw the tab strip only when a tab's name or Dirty state changes,
+        // not on every keystroke or scroll.
+        let changed = cx.observe(&editor, |ws, editor, cx| {
+            let new = header(editor.read(cx));
+            if let Some(t) = ws.tabs.iter_mut().find(|t| t.editor == editor) {
+                if t.header != new {
+                    t.header = new;
+                    cx.notify();
+                }
+            }
+        });
+        let (id, head) = (editor.entity_id(), header(editor.read(cx)));
         self.tabs.push(Tab {
             editor,
+            id,
+            header: head,
             _subscriptions: [closed, changed],
         });
         self.activate(self.tabs.len() - 1, window, cx);
@@ -127,13 +160,30 @@ impl Workspace {
         }
     }
 
+    fn index_of(&self, id: EntityId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
     pub(crate) fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(i) else {
+        if let Some(id) = self.tabs.get(i).map(|t| t.id) {
+            self.close_tab_id(id, window, cx);
+        }
+    }
+
+    /// Close a tab by its Editor's id, so a click meant for one tab can never
+    /// close another that has moved into its place. Ignored while another
+    /// tab is asking "Save changes?".
+    fn close_tab_id(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompting.is_some() {
+            return;
+        }
+        let Some(i) = self.index_of(id) else {
             return;
         };
-        let editor = tab.editor.clone();
+        let editor = self.tabs[i].editor.clone();
         // Show a Dirty tab before asking about it; a clean one just goes.
         if editor.read(cx).buffer.is_dirty() {
+            self.prompting = Some(id);
             self.activate(i, window, cx);
         }
         editor.update(cx, |e, cx| e.request_close(window, cx));
@@ -146,10 +196,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let id = editor.entity_id();
+        let was_asking = self.prompting == Some(id);
+        if was_asking {
+            self.prompting = None;
+        }
         match ev {
-            CloseEvent::Kept => self.closing_window = false,
+            CloseEvent::Kept => {
+                if was_asking {
+                    self.closing_window = false;
+                }
+            }
             CloseEvent::Closed => {
-                let Some(i) = self.tabs.iter().position(|t| &t.editor == editor) else {
+                let Some(i) = self.index_of(id) else {
                     return;
                 };
                 self.tabs.remove(i);
@@ -163,7 +222,7 @@ impl Workspace {
                     self.active.min(self.tabs.len() - 1)
                 };
                 self.activate(next, window, cx);
-                if self.closing_window {
+                if self.closing_window && was_asking {
                     self.close_next_dirty(window, cx);
                 }
             }
@@ -180,7 +239,11 @@ impl Workspace {
         {
             return true;
         }
-        if !self.closing_window {
+        if self.prompting.is_some() {
+            // A tab is already asking: carry on to the others once it's
+            // answered, unless the user keeps it.
+            self.closing_window = true;
+        } else if !self.closing_window {
             self.closing_window = true;
             self.close_next_dirty(window, cx);
         }
@@ -199,6 +262,10 @@ impl Workspace {
     }
 
     fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opening {
+            return;
+        }
+        self.opening = true;
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -206,13 +273,21 @@ impl Workspace {
             prompt: None,
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Some(paths) = chosen.await.ok().and_then(Result::ok).flatten() else {
-                return;
-            };
+            let chosen = chosen.await;
             let _ = this.update_in(cx, |ws, window, cx| {
-                for p in paths {
-                    ws.open_path(p, window, cx);
+                ws.opening = false;
+                ws.notice = None;
+                match chosen {
+                    Ok(Ok(Some(paths))) => {
+                        for p in paths {
+                            ws.open_path(p, window, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {} // cancelled
+                    Ok(Err(e)) => ws.notice = Some(format!("Cannot show the Open dialog: {e}")),
+                    Err(_) => ws.notice = Some("The Open dialog closed unexpectedly.".into()),
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -220,11 +295,12 @@ impl Workspace {
 
     fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.tabs.iter().enumerate().map(|(i, t)| {
-            let e = t.editor.read(cx);
-            let (name, dirty) = (e.file_name(), e.buffer.is_dirty());
+            let (name, dirty) = t.header.clone();
             let active = i == self.active;
+            let id = t.id;
+            let key = id.as_u64() as usize;
             div()
-                .id(("tab", i))
+                .id(("tab", key))
                 .flex()
                 .items_center()
                 .gap_1()
@@ -239,11 +315,15 @@ impl Workspace {
                     FontWeight::NORMAL
                 })
                 .cursor_pointer()
-                .on_click(cx.listener(move |ws, _, window, cx| ws.activate(i, window, cx)))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    if let Some(i) = ws.index_of(id) {
+                        ws.activate(i, window, cx)
+                    }
+                }))
                 .child(name)
                 .child(
                     div()
-                        .id(("close", i))
+                        .id(("close", key))
                         .w(px(14.))
                         .text_color(rgb(0x57606a))
                         .cursor_pointer()
@@ -252,7 +332,7 @@ impl Workspace {
                         .child(if dirty { "●" } else { "×" })
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             cx.stop_propagation();
-                            ws.close_tab(i, window, cx)
+                            ws.close_tab_id(id, window, cx)
                         })),
                 )
         });
@@ -266,10 +346,6 @@ impl Workspace {
             .border_color(rgb(0xd0d7de))
             .children(tabs)
     }
-}
-
-fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 impl Render for Workspace {
@@ -287,6 +363,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.cycle(1, window, cx)))
             .on_action(cx.listener(|ws, _: &PrevTab, window, cx| ws.cycle(-1, window, cx)))
             .child(self.tab_strip(cx))
+            .children(self.notice.clone().map(|n| {
+                div()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(0xfee2e2))
+                    .text_size(px(12.0))
+                    .child(n)
+            }))
             .children(
                 self.active_editor()
                     .cloned()
@@ -329,7 +413,10 @@ mod tests {
     fn type_in(cx: &mut TestAppContext, w: WindowHandle<Workspace>, i: usize, s: &str) {
         w.update(cx, |ws, _, cx| {
             let e = ws.editors().nth(i).unwrap().clone();
-            e.update(cx, |e, _| e.insert(s, true));
+            e.update(cx, |e, cx| {
+                e.insert(s, true);
+                cx.notify(); // as every input path does
+            });
         })
         .unwrap();
     }
@@ -448,5 +535,151 @@ mod tests {
         cx.simulate_keystrokes("ctrl-pageup");
         let (n, active) = w.update(cx, |ws, _, _| (ws.tabs.len(), ws.active)).unwrap();
         assert_eq!((n, active), (2, 0));
+    }
+
+    // Regression tests from the Neon review.
+
+    fn id_of(cx: &mut TestAppContext, w: WindowHandle<Workspace>, i: usize) -> gpui_kit::EntityId {
+        w.update(cx, |ws, _, _| ws.tabs[i].id).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_while_a_tab_asks_continues_after_it(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b"), ("c.md", "c")]);
+        let w = workspace(cx, p);
+        type_in(cx, w, 0, "x");
+        type_in(cx, w, 1, "y");
+        w.update(cx, |ws, window, cx| ws.close_tab(1, window, cx))
+            .unwrap();
+        assert!(cx.pending_prompt().unwrap().0.contains("b.md"));
+        // Window close and other tab closes wait for b.md's answer.
+        w.update(cx, |ws, window, cx| {
+            assert!(!ws.should_close(window, cx));
+            ws.close_tab(2, window, cx);
+            ws.close_tab(0, window, cx);
+        })
+        .unwrap();
+        assert!(cx.pending_prompt().unwrap().0.contains("b.md"));
+        assert_eq!(names(cx, w), ["a.md", "b.md", "c.md"]);
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().unwrap().0.contains("a.md"));
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(w.update(cx, |_, _, _| ()).is_err(), "window closed");
+    }
+
+    #[gpui_kit::test]
+    fn keeping_the_asking_tab_stops_the_window_close(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
+        let w = workspace(cx, p);
+        type_in(cx, w, 0, "x");
+        type_in(cx, w, 1, "y");
+        w.update(cx, |ws, window, cx| {
+            ws.close_tab(1, window, cx);
+            ws.should_close(window, cx);
+        })
+        .unwrap();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        w.update(cx, |ws, _, _| {
+            assert!(!ws.closing_window);
+            assert_eq!(ws.prompting, None);
+        })
+        .unwrap();
+        assert_eq!(names(cx, w), ["a.md", "b.md"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_stale_close_click_never_closes_another_tab(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b"), ("c.md", "c")]);
+        let w = workspace(cx, p);
+        let a = id_of(cx, w, 0);
+        w.update(cx, |ws, window, cx| ws.close_tab_id(a, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        // A second click on the same (now gone) close button.
+        w.update(cx, |ws, window, cx| ws.close_tab_id(a, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(names(cx, w), ["b.md", "c.md"]);
+    }
+
+    #[gpui_kit::test]
+    fn one_new_file_by_two_spellings_is_one_tab(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("new.md");
+        let dotted = dir.path().join(".").join("new.md");
+        let w = workspace(cx, vec![plain, dotted]);
+        assert_eq!(names(cx, w), ["new.md"]);
+    }
+
+    #[gpui_kit::test]
+    fn save_as_onto_a_file_open_in_another_tab_is_refused(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a")]);
+        let w = workspace(cx, p.clone());
+        w.update(cx, |ws, window, cx| ws.add_tab(None, window, cx))
+            .unwrap();
+        type_in(cx, w, 1, "other");
+        w.update(cx, |ws, window, cx| {
+            let e = ws.tabs[1].editor.clone();
+            e.update(cx, |e, cx| e.save_as(false, window, cx));
+        })
+        .unwrap();
+        let target = p[0].clone();
+        cx.simulate_new_path_selection(move |_| Some(target));
+        cx.run_until_parked();
+        assert_eq!(fs::read(&p[0]).unwrap(), b"a");
+        w.update(cx, |ws, _, cx| {
+            let e = ws.tabs[1].editor.read(cx);
+            assert_eq!(e.path, None);
+            assert!(e.buffer.is_dirty());
+            assert!(e.status.as_deref().unwrap().contains("open in another tab"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_tab_frees_its_file(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
+        let w = workspace(cx, p.clone());
+        assert!(cx
+            .update(|cx| crate::lifecycle::editor_for(&p[0], cx))
+            .is_some());
+        w.update(cx, |ws, window, cx| ws.close_tab(0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx
+            .update(|cx| crate::lifecycle::editor_for(&p[0], cx))
+            .is_none());
+        assert!(cx
+            .update(|cx| crate::lifecycle::editor_for(&p[1], cx))
+            .is_some());
+    }
+
+    #[gpui_kit::test]
+    fn the_tab_header_follows_name_and_dirty_state(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a")]);
+        let w = workspace(cx, p);
+        type_in(cx, w, 0, "x");
+        cx.run_until_parked();
+        w.update(cx, |ws, _, _| {
+            assert_eq!(ws.tabs[0].header, ("a.md".into(), true))
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_file_keeps_an_untitled_tab_that_is_saving(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a")]);
+        let w = workspace(cx, vec![]);
+        w.update(cx, |ws, window, cx| {
+            let e = ws.tabs[0].editor.clone();
+            e.update(cx, |e, _| e.saving_as = true);
+            ws.open_path(p[0].clone(), window, cx);
+        })
+        .unwrap();
+        assert_eq!(names(cx, w), ["Untitled.md", "a.md"]);
     }
 }
