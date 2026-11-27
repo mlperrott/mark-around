@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Binary-size gate (PRD 3): the release binary is under 20 MB uncompressed.
-#   scripts/budget-size           build the release binary, then check it
+# Binary-size gate (PRD 3): the shipped (dist profile) binary is under 20 MB uncompressed.
+#   scripts/budget-size           build the dist (shipped) binary, then check it
 #   scripts/budget-size <binary>  check an existing binary
 set -euo pipefail
-cd "$(dirname "$0")/.."
 LIMIT=$((20 * 1000 * 1000))
 
-bin="${1:-}"
+bin="${1:-}" # relative to where this was run, so no cd before it
 if [[ -z "$bin" ]]; then
-  cargo build --release -p markaround-app
-  bin=target/release/markaround-app
+  cd "$(dirname "$0")/.."
+  cargo build --profile dist -p markaround-app
+  bin=target/dist/markaround-app
   [[ -f "$bin.exe" ]] && bin="$bin.exe"
 fi
 size=$(wc -c <"$bin" | tr -d ' ')

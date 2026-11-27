@@ -13,3 +13,12 @@ publish = false
 string_slice = "warn"
 unwrap_used = "warn"
 expect_used = "warn"
+
+# The shipped binary (PRD 3: under 20 MB uncompressed). `release` stays the
+# fast-to-build profile the nightly property tests use.
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

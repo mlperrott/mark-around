@@ -638,7 +638,13 @@ fn main() {
         gpui_kit::init(cx);
         cx.bind_keys([KeyBinding::new("tab", InsertTab, Some("Editor"))]);
         workspace::bind_keys(cx);
-        let nothing_named = folders.is_empty() && files.is_empty();
+        // Documents macOS sent with the launch count as named: no
+        // untitled window for them to leave behind.
+        let mut sent = vec![];
+        while let Ok(paths) = urls_rx.try_recv() {
+            sent.extend(paths);
+        }
+        let nothing_named = folders.is_empty() && files.is_empty() && sent.is_empty();
         for (dir, inside) in folders {
             if let Err(e) = workspace::open_window(Some(dir), inside, cx) {
                 eprintln!("markaround: could not open a window: {e}");
@@ -646,6 +652,7 @@ fn main() {
         }
         // Each remaining file is a Loose Document in its own window.
         os_open::open(files, cx);
+        os_open::open(sent, cx);
         if nothing_named {
             if let Err(e) = workspace::open_window(None, vec![], cx) {
                 eprintln!("markaround: could not open a window: {e}");

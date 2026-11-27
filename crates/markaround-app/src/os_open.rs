@@ -21,7 +21,11 @@ pub(crate) const APP_ID: &str = "markaround";
 
 /// Open each path as the OS asked. Failures are reported on stderr: there
 /// may be no window yet to show them in.
+/// Folders open first, so a file named alongside its Folder opens there.
 pub(crate) fn open(paths: Vec<PathBuf>, cx: &mut App) {
+    let (mut paths, files): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.is_dir());
+    paths.extend(files);
     for p in paths {
         if let Err(e) = open_one(p.clone(), cx) {
             eprintln!("markaround: could not open {}: {e}", p.display());
@@ -36,8 +40,15 @@ fn open_one(path: PathBuf, cx: &mut App) -> Result<()> {
         let open = windows
             .iter()
             .find(|(_, ws)| ws.read(cx).folder_root() == Some(root.as_path()));
-        return match open {
-            Some((h, _)) => h.update(cx, |_, window, _| window.activate_window()),
+        if let Some((h, _)) = open {
+            return h.update(cx, |_, window, _| window.activate_window());
+        }
+        // A pristine window takes the Folder, as Open Folder would.
+        return match pristine_loose_window(&windows, cx) {
+            Some((h, ws)) => h.update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| ws.set_folder(&path, cx));
+                window.activate_window();
+            }),
             None => workspace::open_window(Some(path), vec![], cx),
         };
     }
@@ -46,16 +57,8 @@ fn open_one(path: PathBuf, cx: &mut App) -> Result<()> {
             return Ok(());
         }
     }
-    let key = canonical_path(&path);
-    let home = folder_window_for(&key, &windows, cx).or_else(|| {
-        windows
-            .iter()
-            .find(|(_, ws)| {
-                let ws = ws.read(cx);
-                ws.folder_root().is_none() && ws.is_pristine(cx)
-            })
-            .cloned()
-    });
+    let home =
+        folder_window_for(&path, &windows, cx).or_else(|| pristine_loose_window(&windows, cx));
     match home {
         Some((h, ws)) => h.update(cx, |_, window, cx| {
             ws.update(cx, |ws, cx| ws.open_path(path, window, cx));
@@ -65,17 +68,39 @@ fn open_one(path: PathBuf, cx: &mut App) -> Result<()> {
     }
 }
 
-/// The window whose Folder most closely holds `key` (a canonical path).
-fn folder_window_for(
-    key: &Path,
+/// A window with no Folder and nothing but an untitled tab nobody typed in.
+fn pristine_loose_window(
     windows: &[(AnyWindowHandle, Entity<Workspace>)],
     cx: &App,
 ) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
     windows
         .iter()
+        .find(|(_, ws)| {
+            let ws = ws.read(cx);
+            ws.folder_root().is_none() && ws.is_pristine(cx)
+        })
+        .cloned()
+}
+
+/// The window whose Folder most closely holds `path`, either once symlinks
+/// are resolved or by name: a symlink inside a Folder belongs to it, as on
+/// the command line.
+fn folder_window_for(
+    path: &Path,
+    windows: &[(AnyWindowHandle, Entity<Workspace>)],
+    cx: &App,
+) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+    let key = canonical_path(path);
+    // The parent resolved, the name kept: where the link itself lives.
+    let by_name = match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => canonical_path(dir).join(name),
+        _ => key.clone(),
+    };
+    windows
+        .iter()
         .filter_map(|(h, ws)| {
             let root = ws.read(cx).folder_root()?;
-            key.starts_with(root)
+            (key.starts_with(root) || by_name.starts_with(root))
                 .then(|| (root.components().count(), (*h, ws.clone())))
         })
         .max_by_key(|(depth, _)| *depth)
@@ -121,8 +146,12 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
     let mut i = 0;
     while let Some(&c) = b.get(i) {
         if c == b'%' {
-            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            let hex = b.get(i + 1..i + 3)?;
+            // from_str_radix alone would take a sign, as in "%+1".
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
             i += 3;
         } else {
             out.push(c);
@@ -152,6 +181,8 @@ mod tests {
         assert_eq!(path_from_url("file://server/share/a.md"), None);
         assert_eq!(path_from_url("file:///tmp/a%2.md"), None);
         assert_eq!(path_from_url("file:///tmp/a%zz.md"), None);
+        assert_eq!(path_from_url("file:///tmp/a%+1.md"), None);
+        assert_eq!(path_from_url("file:///tmp/a%-1.md"), None);
         assert_eq!(path_from_url("https://example.com/a.md"), None);
         assert_eq!(path_from_url("relative.md"), None);
     }
@@ -226,5 +257,46 @@ mod tests {
         // A Loose Document window with a file is not reused.
         os_open(cx, &[d.path().join("loose2.md")]);
         assert_eq!(windows(cx), [["loose1.md"], ["loose2.md"]]);
+    }
+
+    fn folders(cx: &mut TestAppContext) -> Vec<Option<PathBuf>> {
+        cx.update(|cx| {
+            workspace::all(cx)
+                .iter()
+                .map(|(_, ws)| ws.read(cx).folder_root().map(PathBuf::from))
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_sent_after_its_file_still_takes_it(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let docs = d.path().join("docs");
+        os_open(cx, &[docs.join("a.md"), docs.clone()]);
+        assert_eq!(windows(cx), [["a.md"]]);
+        assert_eq!(folders(cx), [Some(docs.canonicalize().unwrap())]);
+    }
+
+    #[gpui_kit::test]
+    fn a_pristine_untitled_window_takes_a_folder(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        cx.update(|cx| workspace::open_window(None, vec![], cx).unwrap());
+        os_open(cx, &[d.path().join("docs")]);
+        let docs = d.path().join("docs").canonicalize().unwrap();
+        assert_eq!(folders(cx), [Some(docs)]);
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_symlink_inside_an_open_folder_opens_there(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let docs = d.path().join("docs");
+        // The link lives in docs/, its target outside it.
+        std::os::unix::fs::symlink(d.path().join("loose1.md"), docs.join("link.md")).unwrap();
+        os_open(cx, &[docs.clone()]);
+        os_open(cx, &[docs.join("link.md")]);
+        let w = windows(cx);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].len(), 1, "{w:?}");
     }
 }
