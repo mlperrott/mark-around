@@ -51,6 +51,10 @@ impl Editor {
     /// offsets on one line in a burst and the painted layout is dropped on
     /// every edit.
     fn x_at(&mut self, line: usize, offset: usize, window: &Window) -> Pixels {
+        // A table row drawn as a grid: in its cell.
+        if let Some(x) = crate::canvas::cell_x(self, line, offset, window) {
+            return x;
+        }
         let view = self.line_view(line);
         let col = offset
             .saturating_sub(self.buffer.line_start(line))
@@ -164,6 +168,9 @@ impl EntityInputHandler for Editor {
             return;
         };
         let start = r.start;
+        // Where the preedit lands: in a table cell, possibly elsewhere than
+        // `r`, and escaped.
+        let mut landed = start..start + new_text.len();
         match self.marked.clone() {
             Some(m) if new_text.is_empty() && m == r => {
                 self.cancel_composition();
@@ -173,11 +180,10 @@ impl EntityInputHandler for Editor {
             // Unchanged preedit (e.g. moving through candidates): only the
             // selection below changes.
             Some(m) if m == r && self.buffer.slice(m.clone()).as_deref() == Some(new_text) => {}
-            Some(_) => {
-                if !self.replace_range(r, new_text, false) {
-                    return;
-                }
-            }
+            Some(_) => match self.splice(r, new_text, false) {
+                Some(l) => landed = l,
+                None => return,
+            },
             None => {
                 if new_text.is_empty() {
                     return;
@@ -186,13 +192,17 @@ impl EntityInputHandler for Editor {
                 // the preedit is not journaled.
                 self.buffer.commit_group();
                 self.marked = Some(r.clone());
-                if !self.replace_range(r, new_text, false) {
-                    self.marked = None;
-                    return;
+                match self.splice(r, new_text, false) {
+                    Some(l) => landed = l,
+                    None => {
+                        self.marked = None;
+                        return;
+                    }
                 }
             }
         }
-        self.marked = (!new_text.is_empty()).then(|| start..start + new_text.len());
+        let start = landed.start;
+        self.marked = (!new_text.is_empty()).then_some(landed);
         if self.marked.is_none() {
             self.end_composition();
         }

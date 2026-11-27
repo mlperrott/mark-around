@@ -156,6 +156,11 @@ pub(crate) struct LiveState {
     /// Measured column widths by table content key (`TableModel::key`).
     /// Keyed by content, so an edit can't make them stale.
     pub(crate) col_widths: HashMap<u64, Rc<Vec<f32>>>,
+    /// The column a caret at this offset is in, when the offset alone
+    /// can't say: a missing cell of a row without a closing pipe. Set by
+    /// cell navigation; ignored once the caret is elsewhere, and dropped on
+    /// every edit.
+    pub(crate) cell_hint: Option<(usize, usize)>,
     fresh: bool,
 }
 
@@ -171,6 +176,7 @@ impl LiveState {
             geometry_raw: None,
             geometry: Rc::new(Geometry::uniform(LINE_H)),
             col_widths: HashMap::new(),
+            cell_hint: None,
             fresh: false,
         }
     }
@@ -183,6 +189,7 @@ impl LiveState {
             _ => Pending::Full,
         };
         self.decos.clear();
+        self.cell_hint = None;
         self.fresh = false;
     }
 
@@ -199,6 +206,7 @@ impl LiveState {
     pub(crate) fn reset(&mut self) {
         self.pending = Pending::Full;
         self.decos.clear();
+        self.cell_hint = None;
         self.fresh = false;
     }
 }
@@ -229,18 +237,74 @@ impl Editor {
     }
 
     /// The tables (a range of indices into `tables`) shown as raw text:
-    /// those holding the caret, or touched by the selection or an IME
-    /// composition.
+    /// those a selection or IME composition reaches into, unless it stays
+    /// inside one cell. A caret alone leaves a table drawn as a grid, for
+    /// Cell Edits.
     fn raw_tables(&self) -> Range<usize> {
         let sel = self.sel();
         let (lo, hi) = match &self.marked {
             Some(m) => (sel.start.min(m.start), sel.end.max(m.end)),
             None => (sel.start, sel.end),
         };
+        if lo == hi {
+            return 0..0;
+        }
         let t = &self.live.tables;
         let a = t.partition_point(|t| t.span.end < lo);
-        let b = t.partition_point(|t| t.span.start <= hi);
-        a..b.max(a)
+        let b = t.partition_point(|t| t.span.start <= hi).max(a);
+        let in_one_cell = b == a + 1
+            && t[a].model.as_ref().is_some_and(|m| {
+                let at = |o: usize| o.checked_sub(t[a].span.start);
+                let (Some(l), Some(h)) = (at(lo), at(hi)) else {
+                    return false;
+                };
+                let Some((row, col)) = m.table.cell_at(l) else {
+                    return false;
+                };
+                m.table
+                    .cell_extent(row, col)
+                    .is_some_and(|x| x.start <= l && h <= x.end)
+            });
+        if in_one_cell {
+            0..0
+        } else {
+            a..b
+        }
+    }
+
+    /// The grid table holding byte `offset` (its span, ends included), as
+    /// (index into `tables`, span, lines, model). None in Source Mode, or
+    /// when the table is shown as raw text.
+    pub(crate) fn grid_table_at(
+        &mut self,
+        offset: usize,
+    ) -> Option<(usize, Range<usize>, Range<usize>, Rc<TableModel>)> {
+        if self.live.mode != ViewMode::Live {
+            return None;
+        }
+        self.refresh_live();
+        let tables = &self.live.tables;
+        let i = tables.partition_point(|t| t.span.end < offset);
+        let t = tables.get(i).filter(|t| t.span.start <= offset)?;
+        if self.raw_tables().contains(&i) {
+            return None;
+        }
+        Some((i, t.span.clone(), t.lines.clone(), t.model.clone()?))
+    }
+
+    /// The cell (row, column) a caret at `caret` in table `t` (whose first
+    /// byte is at `start`) is in. None on the delimiter row.
+    pub(crate) fn cell_of(&self, m: &TableModel, start: usize, caret: usize) -> Option<(usize, usize)> {
+        let (row, col) = m.table.cell_at(caret.checked_sub(start)?)?;
+        // A missing cell the offset can't name on its own.
+        match self.live.cell_hint {
+            Some((at, c))
+                if at == caret && c < m.table.cols() && m.table.cell_extent(row, c).is_none() =>
+            {
+                Some((row, c))
+            }
+            _ => Some((row, col)),
+        }
     }
 
     /// Bring the block index, tables and line sizes up to date with the
@@ -384,13 +448,34 @@ impl Editor {
         }
         let m = t.model.as_ref()?;
         let tl = m.lines.get(line - t.lines.start)?;
+        let caret = self.caret;
+        let in_table = t.span.start <= caret && caret <= t.span.end;
+        let caret_line = in_table.then(|| self.buffer.line_of(caret));
+        // The caret's cell is drawn up to the caret, which may be in
+        // whitespace just typed after its text.
+        let caret_cell = match self.cell_of(m, t.span.start, caret) {
+            Some((row, col)) if in_table && caret_line == Some(line) => m
+                .table
+                .cell_extent(row, col)
+                .filter(|x| caret <= t.span.start + x.end)
+                .map(|_| col),
+            _ => None,
+        };
+        let line_start = self.buffer.line_start(line);
         let cells = tl
             .cells
             .iter()
             .zip(&m.aligns)
-            .map(|(c, &align)| CellView {
+            .enumerate()
+            .map(|(col, (c, &align))| CellView {
                 disp: match c {
-                    Some(r) => v.disp_of(r.start)..v.disp_of(r.end),
+                    Some(r) => {
+                        let mut end = r.end;
+                        if caret_cell == Some(col) {
+                            end = end.max(caret.saturating_sub(line_start));
+                        }
+                        v.disp_of(r.start)..v.disp_of(end)
+                    }
                     None => v.display.len()..v.display.len(),
                 },
                 align,
@@ -402,6 +487,7 @@ impl Editor {
             key: m.key,
             lines: t.lines.clone(),
             cols: m.aligns.len(),
+            caret_line,
         })
     }
 
