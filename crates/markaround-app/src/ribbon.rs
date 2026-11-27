@@ -427,13 +427,28 @@ impl Ribbon {
 
     /// The Ribbon as a cached view: laid out at a fixed height and only
     /// re-rendered when `sync` notifies it.
-    pub(crate) fn view(this: &Entity<Self>) -> impl IntoElement {
-        this.clone().cached(
-            StyleRefinement::default()
+    ///
+    /// Not cached while assistive technology is connected: GPUI does not
+    /// replay a reused view's accessibility nodes, so a cached Ribbon
+    /// would drop out of the tree on every frame it was not re-rendered
+    /// (found by the Neon review).
+    pub(crate) fn view(this: &Entity<Self>, window: &Window) -> AnyElement {
+        if window.is_a11y_active() {
+            return div()
                 .w_full()
                 .h(px(RIBBON_H))
-                .flex_shrink_0(),
-        )
+                .flex_shrink_0()
+                .child(this.clone())
+                .into_any_element();
+        }
+        this.clone()
+            .cached(
+                StyleRefinement::default()
+                    .w_full()
+                    .h(px(RIBBON_H))
+                    .flex_shrink_0(),
+            )
+            .into_any_element()
     }
 
     #[cfg(test)]
