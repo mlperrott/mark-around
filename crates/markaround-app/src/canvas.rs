@@ -4,9 +4,9 @@
 
 use crate::live::heading_scale;
 use crate::preview::LineView;
-use markaround_syntax::decorate::Alert;
 use crate::{Editor, FONT_FAMILY, FONT_SIZE, LINE_H, PAD};
 use gpui_kit::*;
+use markaround_syntax::decorate::Alert;
 
 /// The proportional font for Live Preview prose. On Linux GPUI maps the
 /// system UI font to IBM Plex Sans, which is rarely installed, and the
@@ -470,17 +470,17 @@ fn block_quads(
     if view.rule {
         let y = origin.y + h / 2. - px(1.);
         quads.push(fill(
-            Bounds::from_corners(point(origin.x, y), point(bounds.right() - px(PAD), y + px(2.))),
+            Bounds::from_corners(
+                point(origin.x, y),
+                point(bounds.right() - px(PAD), y + px(2.)),
+            ),
             rgb(RULE),
         ));
     }
     for t in &view.tasks {
         let (x0, x1) = (sl.x_for_index(t.disp.start), sl.x_for_index(t.disp.end));
         let side = px(CHECKBOX);
-        let at = point(
-            origin.x + (x0 + x1 - side) / 2.,
-            origin.y + (h - side) / 2.,
-        );
+        let at = point(origin.x + (x0 + x1 - side) / 2., origin.y + (h - side) / 2.);
         let b = Bounds::new(at, size(side, side));
         quads.push(if t.checked {
             quad(b, px(3.), rgb(LINK), px(0.), rgb(LINK), BorderStyle::Solid)
@@ -522,7 +522,11 @@ impl Editor {
             return None;
         }
         let line = g.line_at(y, n_lines);
-        self.layout.as_ref()?.lines.iter().find(|pl| pl.line == line)
+        self.layout
+            .as_ref()?
+            .lines
+            .iter()
+            .find(|pl| pl.line == line)
     }
 
     /// The `[ ]` of the task checkbox drawn at window position `p`.
