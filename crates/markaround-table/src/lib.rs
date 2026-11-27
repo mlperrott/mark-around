@@ -148,6 +148,18 @@ fn escape(s: &str) -> String {
     out
 }
 
+/// Whether a row line may start with `s` without a leading pipe: it starts
+/// with a letter, or with digits not followed by `.` or `)` (an ordered list
+/// item). Anything else (whitespace, punctuation, symbols) might open a
+/// block that interrupts the table, so a deliberately simple rule says no.
+fn starts_plainly(s: &str) -> bool {
+    let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() < s.len() {
+        return !rest.starts_with(['.', ')']);
+    }
+    s.chars().next().is_some_and(char::is_alphabetic)
+}
+
 fn width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
@@ -309,7 +321,11 @@ impl Table {
         // An empty cell needs a pipe on both sides, or it reads as indent
         // or trailing space and the row loses a cell.
         let empty = |s: Option<&String>| s.is_some_and(|s| trim(s).is_empty());
-        let lead = r.lead || empty(segs.first());
+        // Without a leading pipe, the first cell starts the line: text that
+        // could open a block there (`# `, `> `, `1. `, indent, ...) would end
+        // the table, so it gets the pipe.
+        let opens = col == 0 && !starts_plainly(&segs[0]);
+        let lead = r.lead || opens || empty(segs.first());
         let trail = r.trail || empty(segs.last());
         let mut line = r.indent.clone();
         if lead {
@@ -716,6 +732,69 @@ mod tests {
         assert_eq!(t.cell_splice(0, 1, 0..1, "").unwrap().text, "a| |");
     }
 
+    /// How pulldown-cmark reads `text`: (rows, columns) when it is one
+    /// table and nothing else.
+    pub(crate) fn gfm_shape(text: &str) -> Option<(usize, usize)> {
+        use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+        let mut events = Parser::new_ext(text, markaround_syntax::dialect_options());
+        if !matches!(events.next(), Some(Event::Start(Tag::Table(_)))) {
+            return None;
+        }
+        let (mut rows, mut cols, mut depth) = (0, 0, 1);
+        for e in events.by_ref() {
+            match e {
+                Event::Start(Tag::TableHead | Tag::TableRow) if depth == 1 => rows += 1,
+                Event::Start(Tag::TableCell) if rows == 1 => cols += 1,
+                Event::End(TagEnd::Table) if depth == 1 => {
+                    depth = 0;
+                    break;
+                }
+                _ => {}
+            }
+            match e {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth -= 1,
+                _ => {}
+            }
+        }
+        (depth == 0 && events.next().is_none()).then_some((rows, cols))
+    }
+
+    #[test]
+    fn column_zero_of_a_pipeless_row_cannot_open_a_block() {
+        let s = "a | b\n-|-\n1 | 2\nq | r\n";
+        assert_eq!(gfm_shape(s), Some((3, 2)));
+        let t = Table::parse(s).unwrap();
+        for typed in [
+            "# x", "> x", "- x", "* x", "+ x", "```", "~~~", "***", "___", "<div>", "[x]: y",
+            "[^1]: y", "1. x", "2) x", "    x", "  x", " ", "\t", "=", "---",
+        ] {
+            for row in 0..t.rows() {
+                // Replacing the cell's text, and typing at its start.
+                for within in [0..1, 0..0] {
+                    let p = t.cell_splice(row, 0, within.clone(), typed).unwrap();
+                    let new = apply(s, &p);
+                    assert_eq!(
+                        gfm_shape(&new),
+                        Some((3, 2)),
+                        "{typed:?} {within:?} {new:?}"
+                    );
+                    assert_eq!(&new[..p.line.start], &s[..p.line.start]);
+                }
+            }
+        }
+        // Text that opens nothing keeps the row as it was written.
+        assert_eq!(t.cell_splice(1, 0, 1..1, "x").unwrap().text, "1x | 2");
+        assert_eq!(t.cell_splice(1, 0, 0..0, "é").unwrap().text, "é1 | 2");
+        assert_eq!(t.cell_splice(1, 0, 1..1, "0").unwrap().text, "10 | 2");
+        // A leading pipe the row already had is not doubled.
+        let piped = Table::parse("| a | b\n-|-\n").unwrap();
+        assert_eq!(
+            piped.cell_splice(0, 0, 0..0, "# ").unwrap().text,
+            "| # a | b"
+        );
+    }
+
     #[test]
     fn offsets_map_to_cells() {
         let t = Table::parse(T).unwrap();
@@ -782,6 +861,15 @@ mod props {
         prop::sample::select(vec![
             "|", "|", " ", "  ", "a", "é", "😀", "\\", "\\|", "`", "-", ":", "\t", "**b**",
         ])
+    }
+
+    /// A cell's text in a table pulldown-cmark reads as one.
+    fn gfm_cell() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop::sample::select(vec!["a", "é", "1", " ", "x y", "**b**", "`c`", "\\|"]),
+            0..3,
+        )
+        .prop_map(|p| p.concat())
     }
 
     fn row() -> impl Strategy<Value = String> {
@@ -891,6 +979,65 @@ mod props {
             let x = n.cell_extent(row, col).unwrap();
             prop_assert!(caret <= x.end);
             prop_assert_eq!(n.cell_at(caret.max(x.start)), Some((row, col)));
+        }
+
+        /// A table pulldown-cmark reads as one stays one, of the same shape,
+        /// whatever a Cell Edit types: block openers at a pipe-less row's
+        /// start, indent, pipes, backslashes, line breaks.
+        #[test]
+        fn cell_splices_keep_the_table_for_pulldown_cmark(
+            cols in 1..4usize,
+            rows in prop::collection::vec(
+                (any::<(bool, bool)>(), 0..3usize, prop::collection::vec(gfm_cell(), 4)),
+                2..6,
+            ),
+            crlf in any::<bool>(),
+            pick in any::<(usize, usize, usize, usize)>(),
+            insert in prop::collection::vec(
+                prop::sample::select(vec![
+                    "# ", "> ", "- ", "+ ", "* ", "1. ", "3) ", "    ", " ", "\t", "x", "|",
+                    "\\", "`", "```", "~~~", "<div>", "[^1]: ", "[a]: b", "***", "=", "---",
+                    "\n", "é",
+                ]),
+                0..3,
+            ),
+        ) {
+            let eol = if crlf { "\r\n" } else { "\n" };
+            let mut text = String::new();
+            for (i, ((lead, trail), indent, cells)) in rows.iter().enumerate() {
+                // A one-column header needs a pipe to be a table row.
+                let lead = *lead || (i == 0 && cols == 1);
+                let cells: Vec<&str> = if i == 1 {
+                    vec!["---"; cols]
+                } else {
+                    cells.iter().take(cols).map(String::as_str).collect()
+                };
+                text.push_str(&" ".repeat(*indent));
+                text.push_str(if lead { "|" } else { "" });
+                text.push_str(&cells.join("|"));
+                text.push_str(if *trail { "|" } else { "" });
+                text.push_str(eol);
+            }
+            let Some(t) = Table::parse(&text) else { return Ok(()) };
+            let shape = (t.rows(), t.cols());
+            if super::tests::gfm_shape(&text) != Some(shape) {
+                return Ok(()); // not a table this test can say anything about
+            }
+            let (row, col) = (pick.0 % t.rows(), pick.1 % t.cols());
+            let within = match t.cell_extent(row, col) {
+                Some(x) => {
+                    let content = &text[x];
+                    let bounds: Vec<usize> = (0..=content.len())
+                        .filter(|&i| content.is_char_boundary(i))
+                        .collect();
+                    let (a, b) = (bounds[pick.2 % bounds.len()], bounds[pick.3 % bounds.len()]);
+                    a.min(b)..a.max(b)
+                }
+                None => 0..0,
+            };
+            let p = t.cell_splice(row, col, within, &insert.concat()).unwrap();
+            let new = format!("{}{}{}", &text[..p.line.start], p.text, &text[p.line.end..]);
+            prop_assert_eq!(super::tests::gfm_shape(&new), Some(shape), "{:?}", new);
         }
 
         /// Appending a row adds one empty row and changes no other byte.

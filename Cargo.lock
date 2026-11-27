@@ -4182,7 +4182,9 @@ dependencies = [
 name = "markaround-table"
 version = "0.0.1"
 dependencies = [
+ "markaround-syntax",
  "proptest",
+ "pulldown-cmark",
  "unicode-width",
 ]
 
