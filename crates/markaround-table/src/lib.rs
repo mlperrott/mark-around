@@ -3,7 +3,8 @@
 //! * Cell Edit: rewrites only the edited row, keeping its pipe style, padding
 //!   and Overflow Cells (`Table::cell_edit`).
 //! * Structural Table Edit: rewrites the whole table padded and rectangular
-//!   (`Table::serialize_padded`), refusing to drop Overflow Cells unless told.
+//!   (`Table::structural_edit`), refusing to drop Overflow Cells unless told
+//!   and saying how many it would drop.
 
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
@@ -54,8 +55,62 @@ pub struct CellPatch {
 #[derive(Debug, PartialEq, Eq)]
 pub enum EditError {
     OutOfRange,
-    /// The edit would drop Overflow Cells; the user must confirm first.
-    DropsOverflow,
+    /// The edit would drop this many Overflow Cells; the user must
+    /// confirm first.
+    DropsOverflow(usize),
+}
+
+/// A Structural Table Edit: a change to a table's shape or column
+/// alignment. Rows count from the header (row 0); body rows from 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Structural {
+    /// Insert an empty body row so that it becomes row `at` (1..=rows).
+    InsertRow(usize),
+    /// Delete these body rows (the header cannot be deleted).
+    DeleteRows(Range<usize>),
+    /// Insert an empty, unaligned column so that it becomes column `at`.
+    InsertCol(usize),
+    /// Delete these columns; at least one column must be left.
+    DeleteCols(Range<usize>),
+    /// Move body row `from` so that it ends up as row `to`.
+    MoveRow { from: usize, to: usize },
+    /// Move column `from` (with its alignment) so that it ends up as `to`.
+    MoveCol { from: usize, to: usize },
+    /// Set these columns' alignment.
+    Align { cols: Range<usize>, align: Align },
+    /// Sort the body rows by column `col`; the header stays first.
+    Sort { col: usize, descending: bool },
+}
+
+/// The order `Structural::Sort` puts two cells in: numbers before text,
+/// numbers by value, text case-insensitively (then as written), and empty
+/// cells last either way. Ties keep their order (the sort is stable).
+fn sort_order(a: &str, b: &str, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let key = |s: &str| -> (u8, f64, String) {
+        let t = s.trim();
+        if t.is_empty() {
+            return (2, 0.0, String::new());
+        }
+        match t.replace(',', "").parse::<f64>() {
+            Ok(n) if n.is_finite() => (0, n, String::new()),
+            _ => (1, 0.0, t.to_lowercase()),
+        }
+    };
+    let (ka, kb) = (key(a), key(b));
+    if ka.0 == 2 || kb.0 == 2 {
+        return ka.0.cmp(&kb.0).then(Ordering::Equal);
+    }
+    let o =
+        ka.0.cmp(&kb.0)
+            .then(ka.1.partial_cmp(&kb.1).unwrap_or(Ordering::Equal))
+            .then_with(|| ka.2.cmp(&kb.2))
+            .then_with(|| a.cmp(b));
+    if descending {
+        o.reverse()
+    } else {
+        o
+    }
 }
 
 /// The whitespace GFM trims from a cell: ASCII space and tab (and their
@@ -418,6 +473,8 @@ impl Table {
         (at, line)
     }
 
+    /// Every row's visible cells, trimmed (escapes kept as written).
+    /// Missing cells are empty; Overflow Cells are left out.
     fn grid(&self) -> Vec<Vec<String>> {
         self.rows
             .iter()
@@ -434,7 +491,12 @@ impl Table {
             .collect()
     }
 
-    fn pad_all(grid: &[Vec<String>], aligns: &[Align], eol: &str) -> String {
+    /// The whole table in padded, rectangular form: every row with a
+    /// leading and a trailing pipe, a space either side of each cell, and
+    /// cells padded to their column's width as its alignment puts them.
+    /// Every line starts with the header's indent; lines are joined by
+    /// `eol`, with none after the last.
+    fn pad_all(grid: &[Vec<String>], aligns: &[Align], indent: &str, eol: &str) -> String {
         let cols = aligns.len();
         let w: Vec<usize> = (0..cols)
             .map(|c| grid.iter().map(|r| width(&r[c])).max().unwrap_or(0).max(3))
@@ -455,7 +517,7 @@ impl Table {
                     }
                 })
                 .collect();
-            format!("|{}|", cells.join("|"))
+            format!("{indent}|{}|", cells.join("|"))
         };
         let delim: Vec<String> = (0..cols)
             .map(|c| {
@@ -468,109 +530,202 @@ impl Table {
                 }
             })
             .collect();
-        let mut out = vec![fmt_row(&grid[0]), format!("|{}|", delim.join("|"))];
+        let mut out = vec![fmt_row(&grid[0]), format!("{indent}|{}|", delim.join("|"))];
         out.extend(grid[1..].iter().map(fmt_row));
         out.join(eol)
+    }
+
+    /// The indent every line of a rewritten table gets: the header's, when
+    /// it is plain spaces short of an indented code block; otherwise none.
+    fn indent(&self) -> &str {
+        let i = self.rows.first().map_or("", |r| r.indent.as_str());
+        if i.len() <= 3 && i.bytes().all(|b| b == b' ') {
+            i
+        } else {
+            ""
+        }
     }
 
     /// Whole-table padded form (no trailing newline). Fails on Overflow Cells
     /// unless `drop_overflow` (the caller has confirmed with the user).
     pub fn serialize_padded(&self, eol: &str, drop_overflow: bool) -> Result<String, EditError> {
-        if self.overflow_cells() > 0 && !drop_overflow {
-            return Err(EditError::DropsOverflow);
+        let n = self.overflow_cells();
+        if n > 0 && !drop_overflow {
+            return Err(EditError::DropsOverflow(n));
         }
-        Ok(Self::pad_all(&self.grid(), &self.aligns, eol))
+        Ok(Self::pad_all(
+            &self.grid(),
+            &self.aligns,
+            self.indent(),
+            eol,
+        ))
     }
 
-    /// Structural edit helpers: each returns the new padded table text.
-    pub fn set_align(
+    /// How many Overflow Cells `edit` would drop: those in the rows it
+    /// keeps. (A row the edit deletes goes whole, by the user's choice.)
+    pub fn overflow_dropped_by(&self, edit: &Structural) -> usize {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| match edit {
+                Structural::DeleteRows(r) => !r.contains(i),
+                _ => true,
+            })
+            .map(|(_, r)| r.segs.len().saturating_sub(self.cols))
+            .sum()
+    }
+
+    /// A Structural Table Edit: the whole table rewritten in padded,
+    /// rectangular form (`pad_all`), to replace the table's text. Cell
+    /// texts are kept exactly as written, escapes included. Refused with
+    /// `DropsOverflow(n)` when it would drop `n` Overflow Cells, unless
+    /// `drop_overflow` says the user has confirmed; nothing is dropped
+    /// otherwise.
+    pub fn structural_edit(
         &self,
-        col: usize,
-        a: Align,
+        edit: &Structural,
         eol: &str,
         drop_overflow: bool,
     ) -> Result<String, EditError> {
-        if col >= self.cols {
-            return Err(EditError::OutOfRange);
-        }
+        let (rows, cols) = (self.rows.len(), self.cols);
+        let mut g = self.grid();
         let mut al = self.aligns.clone();
-        al[col] = a;
-        self.structural(self.grid(), al, eol, drop_overflow)
+        match edit {
+            Structural::InsertRow(at) => {
+                if *at < 1 || *at > rows {
+                    return Err(EditError::OutOfRange);
+                }
+                g.insert(*at, vec![String::new(); cols]);
+            }
+            Structural::DeleteRows(r) => {
+                if r.start < 1 || r.start >= r.end || r.end > rows {
+                    return Err(EditError::OutOfRange);
+                }
+                g.drain(r.clone());
+            }
+            Structural::InsertCol(at) => {
+                if *at > cols {
+                    return Err(EditError::OutOfRange);
+                }
+                g.iter_mut().for_each(|r| r.insert(*at, String::new()));
+                al.insert(*at, Align::None);
+            }
+            Structural::DeleteCols(r) => {
+                // A table keeps at least one column.
+                if r.start >= r.end || r.end > cols || r.end - r.start == cols {
+                    return Err(EditError::OutOfRange);
+                }
+                g.iter_mut().for_each(|row| {
+                    row.drain(r.clone());
+                });
+                al.drain(r.clone());
+            }
+            Structural::MoveRow { from, to } => {
+                // Body rows only: the header stays the header.
+                if *from < 1 || *to < 1 || *from >= rows || *to >= rows {
+                    return Err(EditError::OutOfRange);
+                }
+                let row = g.remove(*from);
+                g.insert(*to, row);
+            }
+            Structural::MoveCol { from, to } => {
+                if *from >= cols || *to >= cols {
+                    return Err(EditError::OutOfRange);
+                }
+                for row in &mut g {
+                    let c = row.remove(*from);
+                    row.insert(*to, c);
+                }
+                let a = al.remove(*from);
+                al.insert(*to, a);
+            }
+            Structural::Align { cols: r, align } => {
+                if r.start >= r.end || r.end > cols {
+                    return Err(EditError::OutOfRange);
+                }
+                al[r.clone()].iter_mut().for_each(|a| *a = *align);
+            }
+            Structural::Sort { col, descending } => {
+                if *col >= cols {
+                    return Err(EditError::OutOfRange);
+                }
+                let desc = *descending;
+                g[1..].sort_by(|a, b| sort_order(&a[*col], &b[*col], desc));
+            }
+        }
+        let n = self.overflow_dropped_by(edit);
+        if n > 0 && !drop_overflow {
+            return Err(EditError::DropsOverflow(n));
+        }
+        Ok(Self::pad_all(&g, &al, self.indent(), eol))
     }
 
-    pub fn insert_row(
+    /// Clear the text of every visible cell in `rows` × `cols`, as Cell
+    /// Edits: each affected row is rewritten alone, keeping its indent,
+    /// pipes, padding width, other cells and Overflow Cells; an emptied
+    /// cell at an unpiped edge gets the pipe it needs. Returns each changed
+    /// row's line (in the table text, without its line break) and its new
+    /// text, in row order. Missing and already empty cells are left alone.
+    pub fn clear_cells(
         &self,
-        at: usize,
-        eol: &str,
-        drop_overflow: bool,
-    ) -> Result<String, EditError> {
-        if at < 1 || at > self.rows.len() {
+        rows: Range<usize>,
+        cols: Range<usize>,
+    ) -> Result<Vec<(Range<usize>, String)>, EditError> {
+        if rows.start >= rows.end || rows.end > self.rows.len() {
             return Err(EditError::OutOfRange);
         }
-        let mut g = self.grid();
-        g.insert(at, vec![String::new(); self.cols]);
-        self.structural(g, self.aligns.clone(), eol, drop_overflow)
-    }
-
-    pub fn delete_row(
-        &self,
-        at: usize,
-        eol: &str,
-        drop_overflow: bool,
-    ) -> Result<String, EditError> {
-        if at < 1 || at >= self.rows.len() {
+        if cols.start >= cols.end || cols.end > self.cols {
             return Err(EditError::OutOfRange);
         }
-        let mut g = self.grid();
-        g.remove(at);
-        self.structural(g, self.aligns.clone(), eol, drop_overflow)
+        let mut out = vec![];
+        for r in &self.rows[rows] {
+            let mut segs = r.segs.clone();
+            let mut trailing_ws = r.trailing_ws.as_str();
+            let last = segs.len() - 1;
+            let mut changed = false;
+            for c in cols.start..cols.end.min(segs.len()) {
+                if trim(&segs[c]).is_empty() {
+                    continue;
+                }
+                // Without a closing pipe, the space after the last cell is
+                // its own: it goes into the cell's width.
+                let mut w = width(&segs[c]);
+                if c == last && !r.trail {
+                    w += width(trailing_ws);
+                    trailing_ws = "";
+                }
+                segs[c] = " ".repeat(w.max(1));
+                changed = true;
+            }
+            if !changed {
+                continue;
+            }
+            let empty = |s: Option<&String>| s.is_some_and(|s| trim(s).is_empty());
+            let lead = r.lead || empty(segs.first());
+            let trail = r.trail || empty(segs.last());
+            let mut line = r.indent.clone();
+            if lead {
+                line.push('|');
+            }
+            line.push_str(&segs.join("|"));
+            if trail {
+                line.push('|');
+            }
+            line.push_str(trailing_ws);
+            out.push((r.line.clone(), line));
+        }
+        Ok(out)
     }
 
-    pub fn insert_col(
-        &self,
-        at: usize,
-        eol: &str,
-        drop_overflow: bool,
-    ) -> Result<String, EditError> {
-        if at > self.cols {
-            return Err(EditError::OutOfRange);
-        }
-        let mut g = self.grid();
-        g.iter_mut().for_each(|r| r.insert(at, String::new()));
-        let mut al = self.aligns.clone();
-        al.insert(at, Align::None);
-        self.structural(g, al, eol, drop_overflow)
-    }
-
-    pub fn delete_col(
-        &self,
-        at: usize,
-        eol: &str,
-        drop_overflow: bool,
-    ) -> Result<String, EditError> {
-        if at >= self.cols || self.cols == 1 {
-            return Err(EditError::OutOfRange);
-        }
-        let mut g = self.grid();
-        g.iter_mut().for_each(|r| {
-            r.remove(at);
-        });
-        let mut al = self.aligns.clone();
-        al.remove(at);
-        self.structural(g, al, eol, drop_overflow)
-    }
-
-    fn structural(
-        &self,
-        g: Vec<Vec<String>>,
-        al: Vec<Align>,
-        eol: &str,
-        drop_overflow: bool,
-    ) -> Result<String, EditError> {
-        if self.overflow_cells() > 0 && !drop_overflow {
-            return Err(EditError::DropsOverflow);
-        }
-        Ok(Self::pad_all(&g, &al, eol))
+    /// Byte range (in the table text) of the whole table: from its first
+    /// byte to the end of its last line, without a final line break.
+    pub fn text_range(&self) -> Range<usize> {
+        let end = self
+            .rows
+            .last()
+            .map_or(0, |r| r.line.end)
+            .max(self.delim.line.end);
+        0..end
     }
 
     /// Byte range (in the table text) of row `row`'s line, without its line
@@ -760,6 +915,34 @@ mod tests {
         (depth == 0 && events.next().is_none()).then_some((rows, cols))
     }
 
+    /// The (rows, columns) of every top-level table pulldown-cmark finds
+    /// in `text`, in order.
+    pub(crate) fn gfm_tables(text: &str) -> Vec<(usize, usize)> {
+        use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+        let mut out = vec![];
+        let (mut rows, mut cols, mut depth, mut in_table) = (0, 0, 0usize, false);
+        for e in Parser::new_ext(text, markaround_syntax::dialect_options()) {
+            match &e {
+                Event::Start(Tag::Table(_)) if depth == 0 => {
+                    (rows, cols, in_table) = (0, 0, true);
+                }
+                Event::Start(Tag::TableHead | Tag::TableRow) if in_table && depth == 1 => rows += 1,
+                Event::Start(Tag::TableCell) if in_table && rows == 1 && depth == 2 => cols += 1,
+                Event::End(TagEnd::Table) if depth == 1 => {
+                    out.push((rows, cols));
+                    in_table = false;
+                }
+                _ => {}
+            }
+            match e {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth -= 1,
+                _ => {}
+            }
+        }
+        out
+    }
+
     #[test]
     fn column_zero_of_a_pipeless_row_cannot_open_a_block() {
         let s = "a | b\n-|-\n1 | 2\nq | r\n";
@@ -825,29 +1008,174 @@ mod tests {
     }
 
     #[test]
-    fn structural_edits_can_drop_overflow_once_confirmed() {
+    fn structural_edits_report_overflow_and_drop_it_once_confirmed() {
         let t = Table::parse(T).unwrap();
-        let out = t.insert_row(1, "\n", true).unwrap();
+        let edit = Structural::InsertRow(1);
+        assert_eq!(t.overflow_dropped_by(&edit), 1);
+        assert_eq!(
+            t.structural_edit(&edit, "\n", false),
+            Err(EditError::DropsOverflow(1))
+        );
+        let out = t.structural_edit(&edit, "\n", true).unwrap();
         assert!(!out.contains('z'));
-    }
-
-    #[test]
-    fn structural_edits_are_padded_and_guard_overflow() {
-        let t = Table::parse(T).unwrap();
-        assert_eq!(t.insert_row(1, "\n", false), Err(EditError::DropsOverflow));
+        // Deleting the row that holds them drops nothing the user kept.
+        let del = Structural::DeleteRows(2..3);
+        assert_eq!(t.overflow_dropped_by(&del), 0);
+        assert_eq!(
+            t.structural_edit(&del, "\n", false).unwrap(),
+            "| a   |  b  |\n| --- | :-: |\n| 1   |  2  |"
+        );
+        assert_eq!(
+            t.serialize_padded("\n", false),
+            Err(EditError::DropsOverflow(1))
+        );
         assert!(t
             .serialize_padded("\n", true)
             .unwrap()
             .contains("| x   |  y  |"));
-        let clean = Table::parse("a|b\n-|-\n1|2\n").unwrap();
+    }
+
+    fn edit(s: &str, e: Structural) -> String {
+        Table::parse(s)
+            .unwrap()
+            .structural_edit(&e, "\n", false)
+            .unwrap()
+    }
+
+    #[test]
+    fn structural_edits_rewrite_the_table_padded() {
+        let s = "a|b\n-|-\n1|2\n";
         assert_eq!(
-            clean.set_align(1, Align::Right, "\n", false).unwrap(),
+            edit(
+                s,
+                Structural::Align {
+                    cols: 1..2,
+                    align: Align::Right
+                }
+            ),
             "| a   |   b |\n| --- | --: |\n| 1   |   2 |"
         );
-        let added = clean.insert_col(1, "\n", false).unwrap();
-        assert_eq!(added.lines().count(), 3);
-        assert_eq!(Table::parse(&added).unwrap().cols(), 3);
-        assert_eq!(clean.delete_row(1, "\n", false).unwrap().lines().count(), 2);
+        assert_eq!(
+            edit(s, Structural::InsertCol(1)),
+            "| a   |     | b   |\n| --- | --- | --- |\n| 1   |     | 2   |"
+        );
+        assert_eq!(
+            edit(s, Structural::InsertRow(1)),
+            "| a   | b   |\n| --- | --- |\n|     |     |\n| 1   | 2   |"
+        );
+        assert_eq!(
+            edit(s, Structural::DeleteRows(1..2)),
+            "| a   | b   |\n| --- | --- |"
+        );
+        assert_eq!(
+            edit(s, Structural::DeleteCols(0..1)),
+            "| b   |\n| --- |\n| 2   |"
+        );
+        let t = Table::parse(s).unwrap();
+        for bad in [
+            Structural::InsertRow(0),
+            Structural::InsertRow(3),
+            Structural::DeleteRows(0..1),
+            Structural::DeleteRows(1..1),
+            Structural::DeleteCols(0..2),
+            Structural::MoveRow { from: 0, to: 1 },
+            Structural::MoveCol { from: 2, to: 0 },
+            Structural::Sort {
+                col: 2,
+                descending: false,
+            },
+        ] {
+            assert_eq!(
+                t.structural_edit(&bad, "\n", true),
+                Err(EditError::OutOfRange),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn moves_carry_cells_and_alignment() {
+        let s = "| h | i | j |\n|:--|:-:|--:|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n";
+        assert_eq!(
+            edit(s, Structural::MoveCol { from: 0, to: 2 }),
+            "|  i  |   j |   h |\n| :-: | --: | :-- |\n|  2  |   3 |   1 |\n|  5  |   6 |   4 |"
+                .replace("|   h |", "| h   |")
+                .replace("|   1 |", "| 1   |")
+                .replace("|   4 |", "| 4   |")
+        );
+        let moved = edit(s, Structural::MoveRow { from: 2, to: 1 });
+        let t = Table::parse(&moved).unwrap();
+        assert_eq!(t.cell(1, 0).unwrap(), "4");
+        assert_eq!(t.cell(2, 2).unwrap(), "3");
+    }
+
+    #[test]
+    fn sorting_orders_numbers_text_and_empties() {
+        let s = "| k |\n|---|\n| b |\n|  |\n| 10 |\n| A |\n| 9 |\n| 1,000 |\n";
+        let col = |out: &str| {
+            let t = Table::parse(out).unwrap();
+            (1..t.rows())
+                .map(|r| t.cell(r, 0).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let up = edit(
+            s,
+            Structural::Sort {
+                col: 0,
+                descending: false,
+            },
+        );
+        assert_eq!(col(&up), ["9", "10", "1,000", "A", "b", ""]);
+        let down = edit(
+            s,
+            Structural::Sort {
+                col: 0,
+                descending: true,
+            },
+        );
+        assert_eq!(col(&down), ["b", "A", "1,000", "10", "9", ""]);
+    }
+
+    #[test]
+    fn rewrites_keep_escapes_indent_and_line_endings() {
+        let s = "  a | `\\|` |\r\n  -|-\r\n  x\\\\ | é😀 \\| y\r\n";
+        let t = Table::parse(s).unwrap();
+        let out = t
+            .structural_edit(&Structural::InsertRow(1), "\r\n", false)
+            .unwrap();
+        assert!(out.split("\r\n").all(|l| l.starts_with("  |")), "{out:?}");
+        assert!(!out.replace("\r\n", "").contains('\n'));
+        let n = Table::parse(&out).unwrap();
+        assert_eq!(n.cell(0, 1).unwrap(), "`\\|`");
+        assert_eq!(n.cell(2, 0).unwrap(), "x\\\\");
+        assert_eq!(n.cell(2, 1).unwrap(), "é😀 \\| y");
+        assert_eq!(gfm_shape(&out), Some((3, 2)));
+        // An indent of four or more is not kept (it would be code).
+        let deep = Table::parse("    | a |\n|---|\n").unwrap();
+        assert_eq!(deep.indent(), "");
+        assert_eq!(t.text_range(), 0..s.len() - 2);
+    }
+
+    #[test]
+    fn clearing_cells_rewrites_only_their_rows() {
+        let t = Table::parse(T).unwrap();
+        let p = t.clear_cells(1..3, 0..2).unwrap();
+        assert_eq!(
+            p,
+            [
+                (t.row_line(1).unwrap(), "|    |   |".to_string()),
+                (t.row_line(2).unwrap(), "|   |   | z |".to_string()),
+            ]
+        );
+        // Unpiped edges get their pipes; an open last cell keeps its width.
+        let s = "a|b  \n-|-\n";
+        let t = Table::parse(s).unwrap();
+        assert_eq!(t.clear_cells(0..1, 1..2).unwrap()[0].1, "a|   |");
+        assert_eq!(t.clear_cells(0..1, 0..1).unwrap()[0].1, "| |b  ");
+        // Nothing to clear: no patch.
+        let t = Table::parse("| |b|\n|-|-|\n").unwrap();
+        assert!(t.clear_cells(0..1, 0..1).unwrap().is_empty());
+        assert_eq!(t.clear_cells(0..1, 0..3), Err(EditError::OutOfRange));
     }
 }
 
@@ -874,6 +1202,27 @@ mod props {
 
     fn row() -> impl Strategy<Value = String> {
         prop::collection::vec(piece(), 0..12).prop_map(|p| p.concat())
+    }
+
+    /// A column count and rows for a table pulldown-cmark may read as one:
+    /// each row's (leading pipe, trailing pipe, indent, cells, Overflow
+    /// Cells). Row 1 becomes the delimiter row.
+    #[allow(clippy::type_complexity)]
+    fn gfm_table(
+    ) -> impl Strategy<Value = (usize, Vec<(bool, bool, usize, Vec<String>, Vec<String>)>)> {
+        (
+            1..4usize,
+            prop::collection::vec(
+                (
+                    any::<bool>(),
+                    any::<bool>(),
+                    0..3usize,
+                    prop::collection::vec(gfm_cell(), 4),
+                    prop::collection::vec(gfm_cell(), 0..2),
+                ),
+                2..7,
+            ),
+        )
     }
 
     proptest! {
@@ -1063,6 +1412,219 @@ mod props {
                 prop_assert_eq!(n.cell(t.rows(), c).unwrap(), "");
             }
             prop_assert!(new.starts_with(&text[..at]) && new.ends_with(&text[at..]));
+        }
+
+        /// Every Structural Table Edit gives a table pulldown-cmark reads as
+        /// one, of the shape the edit asks for, holding the cells it should
+        /// (escapes and all), in the Document's line endings and the
+        /// table's indent; the bytes around the table are untouched; and
+        /// Overflow Cells are dropped only once confirmed.
+        #[test]
+        fn structural_edits_keep_cells_and_shape(
+            table in gfm_table(),
+            crlf in any::<bool>(),
+            op in (0..8usize, any::<(usize, usize)>(), any::<bool>()),
+            confirm in any::<bool>(),
+        ) {
+            let (cols, rows) = table;
+            let eol = if crlf { "\r\n" } else { "\n" };
+            let mut text = String::new();
+            for (i, (lead, trail, indent, cells, extra)) in rows.iter().enumerate() {
+                let lead = *lead || (i == 0 && cols == 1);
+                let mut cells: Vec<&str> = if i == 1 {
+                    vec!["---"; cols]
+                } else {
+                    cells.iter().take(cols).map(String::as_str).collect()
+                };
+                // Overflow Cells on body rows.
+                if i >= 2 {
+                    cells.extend(extra.iter().map(String::as_str));
+                }
+                if i > 0 {
+                    text.push_str(eol);
+                }
+                text.push_str(&" ".repeat(*indent));
+                text.push_str(if lead { "|" } else { "" });
+                text.push_str(&cells.join("|"));
+                text.push_str(if *trail { "|" } else { "" });
+            }
+            // An empty last row is a blank line: not part of the table.
+            let text = text.trim_end_matches(['\r', '\n']);
+            let doc_before = format!("para{eol}{eol}");
+            let doc_after = format!("{eol}{eol}after{eol}");
+            let doc = format!("{doc_before}{text}{doc_after}");
+            let Some(t) = Table::parse(text) else { return Ok(()) };
+            if super::tests::gfm_tables(&doc) != [(t.rows(), t.cols())] {
+                return Ok(()); // not a table this test can say anything about
+            }
+            prop_assert_eq!(t.text_range(), 0..text.len());
+            let (nr, nc) = (t.rows(), t.cols());
+            let (a, b) = op.1;
+            let edit = match op.0 {
+                0 => Structural::InsertRow(1 + a % nr),
+                1 if nr > 1 => {
+                    let s = 1 + a % (nr - 1);
+                    Structural::DeleteRows(s..s + 1 + b % (nr - s))
+                }
+                2 => Structural::InsertCol(a % (nc + 1)),
+                3 if nc > 1 => {
+                    let s = a % nc;
+                    let e = (s + 1 + b % (nc - s)).min(s + nc - 1);
+                    Structural::DeleteCols(s..e.max(s + 1))
+                }
+                4 if nr > 2 => Structural::MoveRow { from: 1 + a % (nr - 1), to: 1 + b % (nr - 1) },
+                5 => Structural::MoveCol { from: a % nc, to: b % nc },
+                6 => Structural::Align {
+                    cols: a % nc..a % nc + 1,
+                    align: [Align::None, Align::Left, Align::Center, Align::Right][b % 4],
+                },
+                _ => Structural::Sort { col: a % nc, descending: op.2 },
+            };
+            // What the cells should be: the same edit on the grid.
+            let mut g: Vec<Vec<String>> = (0..nr)
+                .map(|r| (0..nc).map(|c| t.cell(r, c).unwrap()).collect())
+                .collect();
+            let mut want_aligns = t.aligns.clone();
+            match &edit {
+                Structural::InsertRow(at) => g.insert(*at, vec![String::new(); nc]),
+                Structural::DeleteRows(r) => { g.drain(r.clone()); }
+                Structural::InsertCol(at) => {
+                    g.iter_mut().for_each(|r| r.insert(*at, String::new()));
+                    want_aligns.insert(*at, Align::None);
+                }
+                Structural::DeleteCols(r) => {
+                    g.iter_mut().for_each(|row| { row.drain(r.clone()); });
+                    want_aligns.drain(r.clone());
+                }
+                Structural::MoveRow { from, to } => {
+                    let row = g.remove(*from);
+                    g.insert(*to, row);
+                }
+                Structural::MoveCol { from, to } => {
+                    for row in &mut g {
+                        let c = row.remove(*from);
+                        row.insert(*to, c);
+                    }
+                    let al = want_aligns.remove(*from);
+                    want_aligns.insert(*to, al);
+                }
+                Structural::Align { cols, align } => {
+                    want_aligns[cols.clone()].iter_mut().for_each(|x| *x = *align);
+                }
+                Structural::Sort { col, .. } => {
+                    // Checked below as a permutation in order.
+                    let _ = col;
+                }
+            }
+            let dropped = t.overflow_dropped_by(&edit);
+            let out = match t.structural_edit(&edit, eol, confirm) {
+                Err(EditError::DropsOverflow(n)) => {
+                    prop_assert!(!confirm && n > 0 && n == dropped);
+                    return Ok(());
+                }
+                r => r.unwrap(),
+            };
+            prop_assert!(confirm || dropped == 0);
+            prop_assert!(!out.ends_with(['\n', '\r']));
+            if crlf {
+                prop_assert!(!out.replace("\r\n", "").contains(['\n', '\r']));
+            } else {
+                prop_assert!(!out.contains('\r'));
+            }
+            let new_doc = format!("{doc_before}{out}{doc_after}");
+            let n = Table::parse(&out).unwrap();
+            prop_assert_eq!(super::tests::gfm_tables(&new_doc), vec![(n.rows(), n.cols())]);
+            prop_assert_eq!(n.overflow_cells(), 0);
+            prop_assert_eq!(&n.aligns, &want_aligns);
+            let start = format!("{}|", t.indent());
+            let piped = out.split(eol).all(|l| l.starts_with(&start) && l.ends_with('|'));
+            prop_assert!(piped, "{:?}", out);
+            let got: Vec<Vec<String>> = (0..n.rows())
+                .map(|r| (0..n.cols()).map(|c| n.cell(r, c).unwrap()).collect())
+                .collect();
+            if let Structural::Sort { col, descending } = edit {
+                prop_assert_eq!(&got[0], &g[0]);
+                let mut a = got[1..].to_vec();
+                let mut b = g[1..].to_vec();
+                for w in got[1..].windows(2) {
+                    prop_assert!(sort_order(&w[0][col], &w[1][col], descending).is_le());
+                }
+                a.sort();
+                b.sort();
+                prop_assert_eq!(a, b);
+            } else {
+                prop_assert_eq!(got, g);
+            }
+        }
+
+        /// Clearing a block of cells changes only the rows it touches: every
+        /// other byte (CRLF included) stays, the table keeps its shape and
+        /// Overflow Cells for pulldown-cmark, the cleared cells are empty
+        /// and the others keep their text.
+        #[test]
+        fn clearing_cells_touches_only_their_rows(
+            table in gfm_table(),
+            crlf in any::<bool>(),
+            pick in any::<(usize, usize, usize, usize)>(),
+        ) {
+            let (cols, rows) = table;
+            let eol = if crlf { "\r\n" } else { "\n" };
+            let mut text = String::new();
+            for (i, (lead, trail, indent, cells, extra)) in rows.iter().enumerate() {
+                let lead = *lead || (i == 0 && cols == 1);
+                let mut cells: Vec<&str> = if i == 1 {
+                    vec!["---"; cols]
+                } else {
+                    cells.iter().take(cols).map(String::as_str).collect()
+                };
+                if i >= 2 {
+                    cells.extend(extra.iter().map(String::as_str));
+                }
+                text.push_str(&" ".repeat(*indent));
+                text.push_str(if lead { "|" } else { "" });
+                text.push_str(&cells.join("|"));
+                text.push_str(if *trail { "|" } else { "" });
+                text.push_str(eol);
+            }
+            let Some(t) = Table::parse(&text) else { return Ok(()) };
+            if super::tests::gfm_shape(&text) != Some((t.rows(), t.cols())) {
+                return Ok(());
+            }
+            let r0 = pick.0 % t.rows();
+            let r1 = r0 + 1 + pick.1 % (t.rows() - r0);
+            let c0 = pick.2 % t.cols();
+            let c1 = c0 + 1 + pick.3 % (t.cols() - c0);
+            let patches = t.clear_cells(r0..r1, c0..c1).unwrap();
+            // Applied from the bottom up, so earlier offsets hold.
+            let mut new = text.clone();
+            for (line, with) in patches.iter().rev() {
+                prop_assert!(t.row_line(r0).unwrap().start <= line.start);
+                prop_assert!(line.end <= t.row_line(r1 - 1).unwrap().end);
+                prop_assert!(!with.contains(['\n', '\r']));
+                new.replace_range(line.clone(), with);
+            }
+            if let (Some(first), Some(last)) = (patches.first(), patches.last()) {
+                prop_assert_eq!(&new[..first.0.start], &text[..first.0.start]);
+                let tail = text.len() - last.0.end;
+                prop_assert_eq!(&new[new.len() - tail..], &text[last.0.end..]);
+            } else {
+                prop_assert_eq!(&new, &text);
+            }
+            prop_assert_eq!(super::tests::gfm_shape(&new), Some((t.rows(), t.cols())));
+            let n = Table::parse(&new).unwrap();
+            prop_assert_eq!(n.overflow_cells(), t.overflow_cells());
+            for r in 0..t.rows() {
+                for c in 0..t.cols() {
+                    let cleared = (r0..r1).contains(&r) && (c0..c1).contains(&c);
+                    let want = if cleared { String::new() } else { t.cell(r, c).unwrap() };
+                    prop_assert_eq!(n.cell(r, c).unwrap(), want);
+                }
+                // Overflow Cells keep their text.
+                prop_assert_eq!(
+                    n.rows[r].segs.iter().skip(t.cols()).map(|s| trim(s)).collect::<Vec<_>>(),
+                    t.rows[r].segs.iter().skip(t.cols()).map(|s| trim(s)).collect::<Vec<_>>()
+                );
+            }
         }
     }
 }
