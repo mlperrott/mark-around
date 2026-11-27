@@ -538,10 +538,15 @@ impl Editor {
                 .border_color(rgb(0xd0a33a))
                 .bg(rgb(0xfffbeb))
                 .cursor_pointer()
+                .role(Role::Button)
+                .aria_label(label)
                 .child(label)
         };
         Some(
             div()
+                .id("external-change")
+                .role(Role::Alert)
+                .aria_label(text)
                 .flex()
                 .items_center()
                 .gap_2()

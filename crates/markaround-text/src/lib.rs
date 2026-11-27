@@ -8,6 +8,15 @@ pub mod journal;
 
 use ropey::Rope;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Source of `Buffer::revision` values, shared by every Buffer so a value
+/// never repeats within the process.
+static REVISIONS: AtomicU64 = AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    REVISIONS.fetch_add(1, Ordering::Relaxed)
+}
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
@@ -63,6 +72,8 @@ pub struct Buffer {
     /// Ids are unique and never reused, so "dirty" is exact across undo/redo.
     next_id: u64,
     saved_id: u64,
+    /// Changes with every change to the text; see `revision`.
+    revision: u64,
 }
 
 /// One undo step.
@@ -126,6 +137,7 @@ impl Buffer {
             open_group: vec![],
             next_id: 1,
             saved_id: 0,
+            revision: next_revision(),
         }
     }
 
@@ -146,6 +158,13 @@ impl Buffer {
 
     pub fn has_bom(&self) -> bool {
         self.bom
+    }
+
+    /// A value that changes whenever the text changes (an edit, undo, redo
+    /// or reload) and is never shared by two different texts in this
+    /// process, even across Buffers. A cache keyed on it cannot go stale.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn len_bytes(&self) -> usize {
@@ -187,6 +206,7 @@ impl Buffer {
         let removed = self.rope.slice(s..e).to_string();
         self.rope.remove(s..e);
         self.rope.insert(s, with);
+        self.revision = next_revision();
         removed
     }
 
@@ -565,6 +585,32 @@ impl Default for Buffer {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn revision_changes_with_every_text_change_and_never_repeats() {
+        let mut b = Buffer::open(b"one\ntwo\n").unwrap();
+        let mut seen = vec![b.revision()];
+        let mut step = |b: &Buffer| {
+            assert!(!seen.contains(&b.revision()), "revision reused");
+            seen.push(b.revision());
+        };
+        b.replace(0..3, "ONE").unwrap();
+        step(&b);
+        b.commit_group();
+        b.undo().unwrap();
+        step(&b); // the same text as at open, but a new revision
+        b.redo().unwrap();
+        step(&b);
+        b.reload(b"three\n").unwrap();
+        step(&b);
+        // A fresh Buffer never shares a revision with an older one.
+        step(&Buffer::open(b"three\n").unwrap());
+        // Reads and a no-op reload leave it alone.
+        let r = b.revision();
+        let _ = (b.text(), b.slice(0..1), b.is_dirty());
+        b.reload(b"three\n").unwrap();
+        assert_eq!(b.revision(), r);
+    }
 
     proptest! {
         #[test]
