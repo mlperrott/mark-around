@@ -591,6 +591,13 @@ impl Workspace {
             let key = id.as_u64() as usize;
             div()
                 .id(("tab", key))
+                .role(Role::Tab)
+                .aria_selected(active)
+                .aria_label(if dirty {
+                    format!("{name} (modified)")
+                } else {
+                    name.to_string()
+                })
                 .flex()
                 .items_center()
                 .gap_1()
@@ -614,6 +621,8 @@ impl Workspace {
                 .child(
                     div()
                         .id(("close", key))
+                        .role(Role::Button)
+                        .aria_label(format!("Close {name}"))
                         .w(px(14.))
                         .text_color(rgb(0x57606a))
                         .cursor_pointer()
@@ -628,6 +637,8 @@ impl Workspace {
         });
         div()
             .id("tabs")
+            .role(Role::TabList)
+            .aria_label("Open Documents")
             .flex()
             .overflow_x_scroll()
             .bg(rgb(0xeaeef2))
@@ -663,6 +674,11 @@ impl Workspace {
                     Some(
                         div()
                             .id(ix)
+                            .role(Role::TreeItem)
+                            .aria_label(label.clone())
+                            .aria_level(row.depth + 1)
+                            .aria_selected(current)
+                            .when(row.entry.is_dir, |d| d.aria_expanded(row.expanded))
                             .h(px(TREE_ROW_H))
                             .flex()
                             .items_center()
@@ -708,7 +724,17 @@ impl Workspace {
                     f.root_error()
                         .map(|e| div().px_2().text_color(rgb(0xb91c1c)).child(e.to_string())),
                 )
-                .child(list),
+                .child(
+                    div()
+                        .id("folder-tree")
+                        .role(Role::Tree)
+                        .aria_label(f.name())
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(list),
+                ),
         )
     }
 }
@@ -733,6 +759,9 @@ impl Render for Workspace {
             .child(crate::ribbon::Ribbon::view(&self.ribbon))
             .children(self.notice.clone().map(|n| {
                 div()
+                    .id("notice")
+                    .role(Role::Alert)
+                    .aria_label(n.clone())
                     .px_3()
                     .py_1()
                     .bg(rgb(0xfee2e2))
