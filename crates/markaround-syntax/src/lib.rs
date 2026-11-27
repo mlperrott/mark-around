@@ -1,7 +1,9 @@
 //! Dialect parser wrapper and top-level block index (ADR-0003).
 //! Ranges are byte offsets into the text; the text is never re-serialized.
 
+pub mod commands;
 pub mod decorate;
+pub mod format;
 
 use pulldown_cmark::{BlockQuoteKind, Event, Options, Parser, Tag};
 use std::ops::Range;

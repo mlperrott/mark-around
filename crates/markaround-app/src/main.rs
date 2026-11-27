@@ -28,6 +28,7 @@ mod icon;
 mod ime;
 mod lifecycle;
 mod os_open;
+mod ribbon;
 mod workspace;
 
 use lifecycle::{DiskStamp, External};
@@ -72,6 +73,8 @@ struct Editor {
     /// The file-watch timer; dropping it stops the loop.
     poll: Option<Task<()>>,
     subscriptions: Vec<Subscription>,
+    /// The Ribbon's flags and parsed block; dropped on edits.
+    format_cache: ribbon::FormatCache,
 }
 
 fn journal_dir() -> PathBuf {
@@ -174,6 +177,7 @@ impl Editor {
             checking: false,
             poll: None,
             subscriptions: vec![],
+            format_cache: Default::default(),
         }
     }
 
@@ -195,6 +199,7 @@ impl Editor {
         // The painted layout and any drag anchored to old offsets no longer
         // match the text.
         self.layout = None;
+        self.format_cache = Default::default();
         self.dragging = false;
         self.drag_unit = None;
         self.last_edit = Instant::now();
@@ -506,8 +511,7 @@ impl Render for Editor {
             self.buffer.column_of(self.caret) + 1,
         );
         let canvas = canvas::EditorCanvas::new(cx.entity());
-        div()
-            .id("editor")
+        ribbon::on_actions(div().id("editor"), cx)
             .key_context("Editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
@@ -615,7 +619,7 @@ fn route(args: Vec<PathBuf>) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<PathBuf>) {
 fn main() {
     let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let (folders, files) = route(args);
-    let app = gpui_kit::application();
+    let app = gpui_kit::application().with_assets(ribbon::Assets);
     // macOS sends documents opened from Finder, at launch or later, as file
     // URLs; they wait in the channel until the app is ready.
     let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<PathBuf>>();
@@ -638,6 +642,7 @@ fn main() {
         gpui_kit::init(cx);
         cx.bind_keys([KeyBinding::new("tab", InsertTab, Some("Editor"))]);
         workspace::bind_keys(cx);
+        ribbon::bind_keys(cx);
         // Documents macOS sent with the launch count as named: no
         // untitled window for them to leave behind.
         let mut sent = vec![];
