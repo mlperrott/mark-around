@@ -166,9 +166,19 @@ fn shape_cell(view: &LineView, cell: &CellView, header: bool, window: &Window) -
 }
 
 /// The widths of a table's columns, padding included, measured from all
-/// its rows once and kept by the table's content.
+/// its rows once and kept by the table's content (and, with the caret in
+/// it, by how the caret's line is shown: its inline syntax may be revealed).
 fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Rc<Vec<f32>> {
-    if let Some(w) = e.live.col_widths.get(&row.key) {
+    let key = match row.caret_line {
+        Some(l) => {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (row.key, l, e.line_view(l).display).hash(&mut h);
+            h.finish()
+        }
+        None => row.key,
+    };
+    if let Some(w) = e.live.col_widths.get(&key) {
         return w.clone();
     }
     // Not `row.cells`: the row asking may be the delimiter row.
@@ -182,8 +192,49 @@ fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Rc<Vec<f32>
         }
     }
     let w = Rc::new(w.into_iter().map(|x| x + 2.0 * CELL_PAD).collect());
-    e.live.keep_widths(row.key, Rc::clone(&w));
+    e.live.keep_widths(key, Rc::clone(&w));
     w
+}
+
+/// Where a cell's text starts, from its column's left edge.
+fn cell_text_x(cell: &CellView, w: Pixels, shaped: &ShapedLine) -> Pixels {
+    let free = (w - px(2. * CELL_PAD) - shaped.width).max(px(0.));
+    px(CELL_PAD)
+        + match cell.align {
+            Align::Right => free,
+            Align::Center => free / 2.,
+            Align::Left | Align::None => px(0.),
+        }
+}
+
+/// The x of byte `offset` on a table row drawn as a grid, from the left of
+/// the text area: in the caret's cell when the caret is on the row, else in
+/// the cell whose text holds it. None off a grid row. For IME placement,
+/// which can't wait for the next paint.
+pub(crate) fn cell_x(e: &mut Editor, line: usize, offset: usize, window: &Window) -> Option<Pixels> {
+    let view = e.line_view(line);
+    let t = view.table.clone()?;
+    let cols = table_columns(e, &t, window);
+    let start = e.buffer.line_start(line);
+    let d = view.disp_of(offset.checked_sub(start)?);
+    let caret_col = e
+        .cell_cursor()
+        .filter(|c| c.line_of_row(c.row) == line)
+        .map(|c| c.col);
+    let mut x = px(0.);
+    for (i, (c, &w)) in t.cells.iter().zip(cols.iter()).enumerate() {
+        let hit = match caret_col {
+            Some(col) => col == i,
+            None => c.disp.start <= d && d <= c.disp.end,
+        };
+        if hit {
+            let shaped = shape_cell(&view, c, t.kind == RowKind::Header, window);
+            let local = d.clamp(c.disp.start, c.disp.end) - c.disp.start;
+            return Some(x + cell_text_x(c, px(w), &shaped) + shaped.x_for_index(local));
+        }
+        x += px(w);
+    }
+    None
 }
 
 /// Shape `text` with style `runs` (covering it) at font `size`.
@@ -332,6 +383,10 @@ impl Element for EditorCanvas {
             let sel_color: Hsla = rgba(0x2563eb55).into();
             let sel = e.sel();
             let marked = e.marked.clone();
+            // The caret's cell, when it is in a table drawn as a grid.
+            let cell_cursor = e
+                .cell_cursor()
+                .map(|c| (c.line_of_row(c.row), c.col));
 
             let mut lines = vec![];
             let mut quads = vec![];
@@ -351,6 +406,42 @@ impl Element for EditorCanvas {
                     for c in &cells {
                         let at = point(bounds.left() + pad + c.text_x, top);
                         lines.push((at, h, c.shaped.clone()));
+                    }
+                    // The caret, and a selection or composition, are inside
+                    // the caret's cell: anything wider shows the table raw.
+                    let here = cell_cursor.filter(|(l, _)| *l == line);
+                    if let Some(c) = here.and_then(|(_, col)| cells.get(col)) {
+                        let start = e.buffer.line_start(line);
+                        let x_of = |o: usize| {
+                            let d = view.disp_of(o.saturating_sub(start));
+                            let left = bounds.left() + pad + c.text_x;
+                            left + c.shaped.x_for_index(d.clamp(c.disp.start, c.disp.end) - c.disp.start)
+                        };
+                        if !sel.is_empty() {
+                            quads.push(fill(
+                                Bounds::from_corners(
+                                    point(x_of(sel.start), top),
+                                    point(x_of(sel.end), top + h),
+                                ),
+                                sel_color,
+                            ));
+                        }
+                        if let Some(m) = &marked {
+                            let (a, b) = (x_of(m.start), x_of(m.end));
+                            quads.push(fill(
+                                Bounds::from_corners(
+                                    point(a, top + h - px(3.0)),
+                                    point(b.max(a + px(1.0)), top + h - px(2.0)),
+                                ),
+                                color,
+                            ));
+                        }
+                        if focused {
+                            caret = Some(fill(
+                                Bounds::new(point(x_of(e.caret), top), size(px(2.0), h)),
+                                rgb(0x2563eb),
+                            ));
+                        }
                     }
                     painted.push(PaintedLine {
                         line,
@@ -616,16 +707,10 @@ fn table_quads(
             rgb(TABLE_GRID),
         ));
         let shaped = shape_cell(view, cell, t.kind == RowKind::Header, window);
-        let free = (w - px(2. * CELL_PAD) - shaped.width).max(px(0.));
-        let shift = match cell.align {
-            Align::Right => free,
-            Align::Center => free / 2.,
-            Align::Left | Align::None => px(0.),
-        };
         cells.push(PaintedCell {
             x,
             w,
-            text_x: x + px(CELL_PAD) + shift,
+            text_x: x + cell_text_x(cell, w, &shaped),
             shaped,
             disp: cell.disp.clone(),
         });
@@ -754,6 +839,16 @@ impl Editor {
         Some(self.buffer.line_start(line) + buf)
     }
 
+    /// The column of the table cell painted at window position `p`.
+    fn table_col_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
+        let left = self.layout.as_ref()?.bounds.left();
+        let pl = self.painted_line_at(p)?;
+        let x = p.x - left - px(PAD);
+        pl.view.table.as_ref()?;
+        let last = pl.cells.len().checked_sub(1)?;
+        Some(pl.cells.iter().position(|c| x < c.x + c.w).unwrap_or(last))
+    }
+
     /// Map a window position to a byte offset using the last painted layout.
     /// Always returns a valid char boundary within the current buffer.
     pub(crate) fn offset_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
@@ -808,7 +903,14 @@ impl Editor {
         };
         self.drag_unit = None;
         let Some(r) = self.unit_at(count, o) else {
-            return self.move_to(o, extend, false);
+            self.move_to(o, extend, false);
+            // A click in a missing cell: its offset alone can't name it.
+            if !extend && self.caret == o {
+                if let Some(col) = self.table_col_at_point(p) {
+                    self.live.cell_hint = Some((o, col));
+                }
+            }
+            return;
         };
         self.move_to(r.start, false, false);
         self.move_to(r.end, true, false);
