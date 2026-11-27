@@ -1,10 +1,8 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Merged into the bundle's Info.plist (cargo-bundle osx_info_plist_exts):
+<!-- Spliced verbatim into the <dict> of the bundle's Info.plist by cargo-bundle
+     (osx info_plist_exts), so this is a fragment: keys and values only, no
+     XML header or <plist>/<dict> wrapper.
      MarkAround edits Markdown files, so Finder offers it for them and sends
      opened files to the running app. -->
-<plist version="1.0">
-<dict>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
@@ -48,5 +46,3 @@
       </dict>
     </dict>
   </array>
-</dict>
-</plist>
