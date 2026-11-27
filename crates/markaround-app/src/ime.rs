@@ -8,7 +8,7 @@
 //! group, and committing closes it. Cancelling reverts the group so a clean
 //! Document stays clean. Preedit is never journaled.
 
-use crate::{Editor, FONT_FAMILY, FONT_SIZE, LINE_H, PAD};
+use crate::{Editor, PAD};
 use gpui_kit::*;
 use std::ops::Range;
 
@@ -38,6 +38,7 @@ impl Editor {
     /// where it began.
     fn cancel_composition(&mut self) {
         self.marked = None;
+        self.live.reset();
         if let Some(start) = self.buffer.cancel_open_group() {
             self.caret = start;
             self.anchor = start;
@@ -45,35 +46,23 @@ impl Editor {
         self.after_edit();
     }
 
-    /// Window-space x of byte `offset` on `line`. Reuses the last shaped
-    /// line, because the IME asks for many offsets on one line in a burst and
-    /// the painted layout is dropped on every edit.
+    /// Window-space x of byte `offset` on `line`, as drawn in the current
+    /// View Mode. Reuses the last shaped line, because the IME asks for many
+    /// offsets on one line in a burst and the painted layout is dropped on
+    /// every edit.
     fn x_at(&mut self, line: usize, offset: usize, window: &Window) -> Pixels {
-        let text = self.buffer.line_text(line);
+        let view = self.line_view(line);
         let col = offset
             .saturating_sub(self.buffer.line_start(line))
-            .min(text.len());
-        if text.is_empty() {
-            return px(0.);
-        }
-        if self.ime_line.as_ref().is_none_or(|(t, _)| *t != text) {
-            let run = [TextRun {
-                len: text.len(),
-                font: font(FONT_FAMILY),
-                color: Hsla::default(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
-            let shaped =
-                window
-                    .text_system()
-                    .shape_line(text.clone().into(), px(FONT_SIZE), &run, None);
-            self.ime_line = Some((text, shaped));
+            .min(self.buffer.line_end(line) - self.buffer.line_start(line));
+        let disp = view.disp_of(col);
+        if self.ime_line.as_ref().is_none_or(|(v, _)| *v != view) {
+            let shaped = crate::canvas::shape(&view, window);
+            self.ime_line = Some((view, shaped));
         }
         self.ime_line
             .as_ref()
-            .map_or(px(0.), |(_, s)| s.x_for_index(col))
+            .map_or(px(0.), |(_, s)| s.x_for_index(disp))
     }
 }
 
@@ -250,10 +239,12 @@ impl EntityInputHandler for Editor {
         // The range's width on its first line (at least a caret's width).
         let x1 = self.x_at(line, b.min(self.buffer.line_end(line)), window);
         let o = element_bounds.origin;
-        let y = px(PAD + line as f32 * LINE_H) - self.scroll_y;
+        let g = self.geometry();
+        let (top, h) = (g.y_of(line), g.height(line));
+        let y = px(PAD + top) - self.scroll_y;
         Some(Bounds::new(
             point(o.x + px(PAD) + x0, o.y + y),
-            size((x1 - x0).max(px(2.0)), px(LINE_H)),
+            size((x1 - x0).max(px(2.0)), px(h)),
         ))
     }
 
