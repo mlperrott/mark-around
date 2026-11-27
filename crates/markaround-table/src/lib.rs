@@ -255,12 +255,20 @@ impl Table {
         }
         let r = self.rows.get(row).ok_or(EditError::OutOfRange)?;
         let mut segs = r.segs.clone();
+        // Without a closing pipe, the space after the last cell is its own.
+        let open_end = !r.trail && col + 1 == segs.len();
+        let mut trailing_ws = r.trailing_ws.as_str();
+        // Where the cell's text starts, as `cell_range` has it.
+        let lead = segs.get(col).map_or(0, |s| lead_len(s));
+        if open_end {
+            segs[col].push_str(trailing_ws);
+            trailing_ws = "";
+        }
         while segs.len() <= col {
             segs.push(String::new());
         }
         let old = segs[col].clone();
         let old = old.as_str();
-        let lead = lead_len(old);
         // The cell's editable text: from its first character to its pipe.
         let content = old.get(lead..).unwrap_or("");
         let (Some(before), Some(after)) = (
@@ -310,6 +318,7 @@ impl Table {
             line.push('|');
         }
         let mut cell_at = 0;
+        let piped = |i: usize| i + 1 < segs.len() || trail;
         for (i, s) in segs.iter().enumerate() {
             if i > 0 {
                 line.push('|');
@@ -318,11 +327,17 @@ impl Table {
                 cell_at = line.len() + lead_ws.len();
             }
             line.push_str(s);
+            // A row's open last cell ending in a backslash would escape a
+            // pipe written after it (when a missing cell is created).
+            let slashes = s.len() - s.trim_end_matches('\\').len();
+            if slashes % 2 == 1 && piped(i) {
+                line.push(' ');
+            }
         }
         if trail {
             line.push('|');
         }
-        line.push_str(&r.trailing_ws);
+        line.push_str(trailing_ws);
         Ok(CellPatch {
             line: r.line.clone(),
             text: line,
@@ -331,9 +346,10 @@ impl Table {
     }
 
     /// The visible cell at byte `offset` of the table text: its (row,
-    /// column). The pipes and whitespace around a cell belong to it; an
-    /// offset past the row's last cell is in its first missing cell, or its
-    /// last visible one. None on the delimiter row or outside the table.
+    /// column). A cell's leading pipe and whitespace belong to it; an offset
+    /// after the row's closing pipe is in its first missing cell, or its
+    /// last visible one. (A missing cell of a row without a closing pipe
+    /// has no offset of its own: callers keep the column themselves.) None on the delimiter row or outside the table.
     pub fn cell_at(&self, offset: usize) -> Option<(usize, usize)> {
         let row = self
             .rows
@@ -342,17 +358,24 @@ impl Table {
         let r = &self.rows[row];
         let col = match r.spans.iter().position(|s| offset <= s.end) {
             Some(c) => c,
+            // Without a closing pipe, the space after the last cell is its own.
+            None if !r.trail => r.segs.len() - 1,
             None => r.segs.len(),
         };
         Some((row, col.min(self.cols - 1)))
     }
 
     /// Byte range (in the table text) where a caret in the cell may be:
-    /// from its text's start to its closing pipe, so whitespace typed at the
+    /// from its text's start to its closing pipe (or the line's end), so whitespace typed at the
     /// end of the text can hold the caret. None for a missing cell.
     pub fn cell_extent(&self, row: usize, col: usize) -> Option<Range<usize>> {
         let start = self.cell_range(row, col)?.start;
-        let end = self.rows.get(row)?.spans.get(col)?.end;
+        let r = self.rows.get(row)?;
+        let end = if !r.trail && col + 1 == r.segs.len() {
+            r.line.end
+        } else {
+            r.spans.get(col)?.end
+        };
         Some(start..end)
     }
 
@@ -842,7 +865,10 @@ mod props {
             prop_assert_eq!(new_row.segs.len(), old_row.segs.len().max(col + 1));
             for c in 0..old_row.segs.len() {
                 if c != col {
-                    prop_assert_eq!(&new_row.segs[c], &old_row.segs[c]);
+                    // Unchanged, but for a space that keeps a backslash
+                    // from escaping a pipe added after it.
+                    let (a, b) = (&new_row.segs[c], &old_row.segs[c]);
+                    prop_assert!(a == b || *a == format!("{b} "), "{:?} {:?}", a, b);
                 }
             }
             for r in 0..t.rows() {
@@ -854,11 +880,12 @@ mod props {
             let raw = format!("{}{br}{}", &content[..within.start], &content[within.end..]);
             let want = escape(&raw);
             prop_assert_eq!(n.cell(row, col).unwrap(), trim(&want));
-            // The caret after the edit is in the cell.
+            // The caret after the edit is in the cell, or in the whitespace
+            // before its text (which may have become the row's indent).
             let caret = p.line.start + p.inserted.end;
-            let span = &new_row.spans[col];
-            prop_assert!(span.start <= caret && caret <= span.end);
-            prop_assert_eq!(n.cell_at(caret), Some((row, col)));
+            let x = n.cell_extent(row, col).unwrap();
+            prop_assert!(caret <= x.end);
+            prop_assert_eq!(n.cell_at(caret.max(x.start)), Some((row, col)));
         }
 
         /// Appending a row adds one empty row and changes no other byte.
