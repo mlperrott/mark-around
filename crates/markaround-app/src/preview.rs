@@ -3,8 +3,8 @@
 //! syntax away from the caret is hidden or dimmed; in Source Mode a line is
 //! drawn as it is. Pure logic, so it is tested without a window.
 
-use markaround_syntax::decorate::{Alert, Decorations, Glyph, Mark, Reveal, Span, Style};
 use crate::tables::TableRow;
+use markaround_syntax::decorate::{Alert, Decorations, Glyph, Mark, Reveal, Span, Style};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

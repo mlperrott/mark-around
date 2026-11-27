@@ -698,9 +698,7 @@ impl Editor {
             return None;
         }
         let line = g.line_at(y, n_lines);
-        l.lines
-            .iter()
-            .find(|pl| pl.line == line)
+        l.lines.iter().find(|pl| pl.line == line)
     }
 
     /// The `[ ]` of the task checkbox drawn at window position `p`.
