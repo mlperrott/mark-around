@@ -256,8 +256,9 @@ impl Buffer {
 
     /// Text of `line` without its line terminator.
     pub fn line_text(&self, line: usize) -> String {
-        let l = self.rope.line(line).to_string();
-        l.trim_end_matches(['\n', '\r']).to_string()
+        let mut l = self.rope.line(line).to_string();
+        l.truncate(l.trim_end_matches(['\n', '\r']).len());
+        l
     }
 
     pub fn line_of(&self, offset: usize) -> usize {

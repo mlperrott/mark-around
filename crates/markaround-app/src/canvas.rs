@@ -5,11 +5,17 @@
 use crate::{Editor, FONT_FAMILY, FONT_SIZE, LINE_H, PAD};
 use gpui_kit::*;
 
-/// What the last paint produced, kept for mouse hit-testing.
+/// What the last paint produced, kept for mouse hit-testing. It is dropped
+/// whenever the text changes, because it no longer matches the buffer.
 pub(crate) struct CanvasLayout {
     bounds: Bounds<Pixels>,
     first_line: usize,
     lines: Vec<ShapedLine>,
+    /// The scroll offset these lines were painted at.
+    scroll_y: Pixels,
+    max_scroll: Pixels,
+    /// Whole lines that fit in the viewport (for Page Up/Down).
+    pub(crate) page_lines: usize,
 }
 
 pub(crate) struct EditorCanvas {
@@ -27,6 +33,7 @@ pub(crate) struct Prepaint {
     quads: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
     layout: CanvasLayout,
+    hitbox: Hitbox,
 }
 
 impl Element for EditorCanvas {
@@ -65,26 +72,33 @@ impl Element for EditorCanvas {
     ) -> Prepaint {
         let line_h = px(LINE_H);
         let pad = px(PAD);
-        let (focused, scroll_y) = self.editor.update(cx, |e, _| {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let active = window.is_window_active();
+        let (focused, scroll_y, max_scroll) = self.editor.update(cx, |e, _| {
             let total = px(e.buffer.len_lines() as f32 * LINE_H + 2.0 * PAD);
             let max_scroll = (total - bounds.size.height).max(px(0.));
-            if e.follow_caret {
-                let caret_top = px(e.buffer.line_of(e.caret) as f32 * LINE_H + PAD);
-                if caret_top < e.scroll_y {
-                    e.scroll_y = caret_top - pad;
-                } else if caret_top + line_h > e.scroll_y + bounds.size.height {
-                    e.scroll_y = caret_top + line_h - bounds.size.height + pad;
+            e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
+            // Wait for a real viewport before consuming the request.
+            if e.follow_caret && bounds.size.height > px(0.) {
+                // Keep a margin, but never more than fits around one line.
+                let margin = pad.min(((bounds.size.height - line_h) / 2.).max(px(0.)));
+                let top = px(e.buffer.line_of(e.caret) as f32 * LINE_H + PAD);
+                if top - margin < e.scroll_y {
+                    e.scroll_y = top - margin;
+                } else if top + line_h + margin > e.scroll_y + bounds.size.height {
+                    e.scroll_y = top + line_h + margin - bounds.size.height;
                 }
+                e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
                 e.follow_caret = false;
             }
-            e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
-            (e.focus.is_focused(window), e.scroll_y)
+            (e.focus.is_focused(window) && active, e.scroll_y, max_scroll)
         });
         let e = self.editor.read(cx);
 
         let n_lines = e.buffer.len_lines();
-        let first = ((scroll_y - pad).max(px(0.)) / line_h).floor() as usize;
-        let last = ((((scroll_y + bounds.size.height) / line_h).ceil() as usize) + 1).min(n_lines);
+        let last = (((scroll_y + bounds.size.height - pad).max(px(0.)) / line_h).ceil() as usize)
+            .min(n_lines);
+        let first = (((scroll_y - pad).max(px(0.)) / line_h).floor() as usize).min(last);
         let font = font(FONT_FAMILY);
         let color: Hsla = rgb(0x1f2328).into();
         let sel_color: Hsla = rgba(0x2563eb55).into();
@@ -96,41 +110,42 @@ impl Element for EditorCanvas {
         let mut caret = None;
         for line in first..last {
             let text = e.buffer.line_text(line);
-            let runs = if text.is_empty() {
-                vec![]
+            let text_len = text.len();
+            let sl = if text_len == 0 {
+                ShapedLine::default()
             } else {
-                vec![TextRun {
-                    len: text.len(),
+                let run = [TextRun {
+                    len: text_len,
                     font: font.clone(),
                     color,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
-                }]
-            };
-            let sl =
+                }];
                 window
                     .text_system()
-                    .shape_line(text.clone().into(), px(FONT_SIZE), &runs, None);
+                    .shape_line(text.into(), px(FONT_SIZE), &run, None)
+            };
             let origin = point(
                 bounds.left() + pad,
                 bounds.top() + pad + px(line as f32 * LINE_H) - scroll_y,
             );
             let start = e.buffer.line_start(line);
-            let end = start + text.len();
+            let end = start + text_len;
             // Selection: the part of this line inside the selection, plus a
             // stub when the line break itself is selected.
             if sel.start < sel.end && sel.start <= end && sel.end > start {
                 let a = sel.start.clamp(start, end) - start;
                 let b = sel.end.clamp(start, end) - start;
-                let mut x1 = sl.x_for_index(b);
+                let (x0, mut x1) = (sl.x_for_index(a), sl.x_for_index(b));
                 if sel.end > end {
                     x1 += px(6.0);
                 }
+                let (left, right) = (x0.min(x1), x0.max(x1));
                 quads.push(fill(
                     Bounds::from_corners(
-                        point(origin.x + sl.x_for_index(a), origin.y),
-                        point(origin.x + x1, origin.y + line_h),
+                        point(origin.x + left, origin.y),
+                        point(origin.x + right, origin.y + line_h),
                     ),
                     sel_color,
                 ));
@@ -153,7 +168,11 @@ impl Element for EditorCanvas {
                 bounds,
                 first_line: first,
                 lines: shaped,
+                scroll_y,
+                max_scroll,
+                page_lines: ((bounds.size.height / line_h).floor() as usize).max(1),
             },
+            hitbox,
         }
     }
 
@@ -174,6 +193,9 @@ impl Element for EditorCanvas {
                 bounds,
                 first_line: 0,
                 lines: vec![],
+                scroll_y: px(0.),
+                max_scroll: px(0.),
+                page_lines: 1,
             },
         );
         self.editor.update(cx, |e, _| e.layout = Some(layout));
@@ -191,11 +213,11 @@ impl Element for EditorCanvas {
             }
         });
 
-        let editor = self.editor.clone();
+        let (editor, hitbox) = (self.editor.clone(), prepaint.hitbox.clone());
         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble
                 && ev.button == MouseButton::Left
-                && bounds.contains(&ev.position)
+                && hitbox.is_hovered(window)
             {
                 editor.update(cx, |e, cx| {
                     window.focus(&e.focus, cx);
@@ -207,28 +229,35 @@ impl Element for EditorCanvas {
         });
         let editor = self.editor.clone();
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-            if phase == DispatchPhase::Bubble && ev.pressed_button == Some(MouseButton::Left) {
-                editor.update(cx, |e, cx| {
-                    if e.dragging {
-                        e.place_caret(ev.position, true);
-                        cx.notify();
-                    }
-                });
+            if phase != DispatchPhase::Bubble {
+                return;
             }
+            editor.update(cx, |e, cx| {
+                // The button may have been released outside the window.
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    e.dragging = false;
+                } else if e.dragging {
+                    e.place_caret(ev.position, true);
+                    cx.notify();
+                }
+            });
         });
         let editor = self.editor.clone();
-        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-            if phase == DispatchPhase::Bubble {
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
                 editor.update(cx, |e, _| e.dragging = false);
             }
         });
-        let editor = self.editor.clone();
-        window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
-            if phase == DispatchPhase::Bubble && bounds.contains(&ev.position) {
+        let (editor, hitbox) = (self.editor.clone(), prepaint.hitbox.clone());
+        window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                 editor.update(cx, |e, cx| {
-                    let delta = ev.delta.pixel_delta(px(LINE_H));
-                    e.scroll_y -= delta.y;
-                    cx.notify();
+                    let max = e.layout.as_ref().map_or(px(0.), |l| l.max_scroll);
+                    let next = (e.scroll_y - ev.delta.pixel_delta(px(LINE_H)).y).clamp(px(0.), max);
+                    if next != e.scroll_y {
+                        e.scroll_y = next;
+                        cx.notify();
+                    }
                 });
             }
         });
@@ -237,17 +266,32 @@ impl Element for EditorCanvas {
 
 impl Editor {
     /// Map a window position to a byte offset using the last painted layout.
+    /// Always returns a valid char boundary within the current buffer.
     pub(crate) fn offset_at_point(&self, p: Point<Pixels>) -> Option<usize> {
         let l = self.layout.as_ref()?;
-        if l.lines.is_empty() {
+        let n_lines = self.buffer.len_lines();
+        let y = p.y - l.bounds.top() - px(PAD) + l.scroll_y;
+        if y < px(0.) {
             return Some(0);
         }
-        let y = p.y - l.bounds.top() - px(PAD) + self.scroll_y;
-        let line = ((y / px(LINE_H)).floor().max(0.) as usize)
-            .clamp(l.first_line, l.first_line + l.lines.len() - 1);
-        let shaped = &l.lines[line - l.first_line];
+        let line = (y / px(LINE_H)).floor() as usize;
+        if line >= n_lines {
+            return Some(self.buffer.len_bytes());
+        }
+        let Some(shaped) = line.checked_sub(l.first_line).and_then(|i| l.lines.get(i)) else {
+            // Outside the painted window (dragging past the viewport).
+            return Some(if line < l.first_line {
+                self.buffer.line_start(line)
+            } else {
+                self.buffer.line_end(line)
+            });
+        };
+        let text = self.buffer.line_text(line);
         let x = (p.x - l.bounds.left() - px(PAD)).max(px(0.));
-        let idx = shaped.closest_index_for_x(x).min(shaped.len());
+        let mut idx = shaped.closest_index_for_x(x).min(text.len());
+        while !text.is_char_boundary(idx) {
+            idx -= 1;
+        }
         Some(self.buffer.line_start(line) + idx)
     }
 
