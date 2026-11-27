@@ -160,7 +160,7 @@ impl Editor {
         } else {
             live::ViewMode::Live
         };
-        Self {
+        let mut e = Self {
             path,
             buffer,
             caret: 0,
@@ -190,7 +190,10 @@ impl Editor {
             format_cache: Default::default(),
             a11y_runs: None,
             a11y_ids: Default::default(),
-        }
+        };
+        // A Document opening on a table: the caret goes into its first cell.
+        e.settle_in_cell();
+        e
     }
 
     /// The Document's AccessKit runs, rebuilt only when the text changed.
@@ -317,6 +320,14 @@ impl Editor {
         self.replace_raw(r, text, boundary)
     }
 
+    /// Before an edit: start a new undo group at a word boundary, or after
+    /// a pause in typing (never inside an IME composition).
+    fn group_boundary(&mut self, boundary: bool) {
+        if self.marked.is_none() && (boundary || self.last_edit.elapsed() > GROUP_PAUSE) {
+            self.buffer.commit_group();
+        }
+    }
+
     /// Replace `r` with `text` as it is, and put the caret after it.
     fn replace_raw(
         &mut self,
@@ -332,9 +343,7 @@ impl Editor {
             // the buffer).
             return None;
         }
-        if self.marked.is_none() && (boundary || self.last_edit.elapsed() > GROUP_PAUSE) {
-            self.buffer.commit_group();
-        }
+        self.group_boundary(boundary);
         let removed = self.buffer.slice(r.clone()).unwrap_or_default();
         if self.buffer.replace(r.clone(), text).is_err() {
             return None;

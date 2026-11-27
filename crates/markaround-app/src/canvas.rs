@@ -965,6 +965,7 @@ mod tests {
         let w = cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
             let end = e.buffer.len_bytes();
             e.move_to(end, false, false);
             e
@@ -1023,6 +1024,7 @@ mod tests {
         let w = cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
             e.move_to(e.buffer.len_bytes(), false, false);
             e.follow_caret = false;
             // The delimiter row (line 3) is the first line on screen.
