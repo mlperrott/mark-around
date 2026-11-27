@@ -108,14 +108,7 @@ impl Buffer {
     }
 
     pub fn open(bytes: &[u8]) -> Result<Self, OpenError> {
-        if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
-            return Err(OpenError::NotUtf8);
-        }
-        let (bom, body) = match bytes.strip_prefix(BOM) {
-            Some(rest) => (true, rest),
-            None => (false, bytes),
-        };
-        let text = std::str::from_utf8(body).map_err(|_| OpenError::NotUtf8)?;
+        let (bom, text) = split_bom(bytes)?;
         Ok(Self::from_parts(
             Rope::from_str(text),
             bom,
@@ -260,12 +253,24 @@ impl Buffer {
     /// history before it stays valid and callers can treat it as one edit.
     /// Bytes that are not UTF-8 text are refused and nothing changes.
     pub fn reload(&mut self, bytes: &[u8]) -> Result<Option<Replaced>, OpenError> {
-        let new = Buffer::open(bytes)?;
+        let (bom, text) = split_bom(bytes)?;
+        let new_format = Format {
+            bom,
+            line_ending: LineEnding::detect(text),
+        };
         self.commit_group();
-        let (old, text) = (self.rope.to_string(), new.rope.to_string());
+        let old = self.rope.to_string();
         let (a, b) = (old.as_bytes(), text.as_bytes());
+        // The changed span's ends must be char boundaries and must not split
+        // a CRLF in either text, so carets returned by undo/redo are valid.
+        let bad = |i: usize, j: usize| {
+            !old.is_char_boundary(i)
+                || !text.is_char_boundary(j)
+                || splits_crlf(a, i)
+                || splits_crlf(b, j)
+        };
         let mut pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-        while !old.is_char_boundary(pre) || !text.is_char_boundary(pre) {
+        while bad(pre, pre) {
             pre -= 1;
         }
         let room = a.len().min(b.len()) - pre;
@@ -276,17 +281,18 @@ impl Buffer {
             .take(room)
             .take_while(|(x, y)| x == y)
             .count();
-        while !old.is_char_boundary(a.len() - suf) || !text.is_char_boundary(b.len() - suf) {
+        while bad(a.len() - suf, b.len() - suf) {
             suf -= 1;
         }
         let (start, old_end, new_end) = (pre, a.len() - suf, b.len() - suf);
         let changed = start != old_end || start != new_end;
-        let format = (self.format() != new.format()).then(|| (self.format(), new.format()));
+        let format = (self.format() != new_format).then(|| (self.format(), new_format));
         let mut replaced = None;
         if changed || format.is_some() {
             let mut edits = vec![];
             if changed {
-                let inserted = new.rope.byte_slice(start..new_end).to_string();
+                // In bounds and on char boundaries, by construction above.
+                let inserted = text.get(start..new_end).unwrap_or_default().to_string();
                 let removed = self.raw_replace(start..old_end, &inserted);
                 replaced = Some(Replaced {
                     start,
@@ -299,7 +305,7 @@ impl Buffer {
                     inserted,
                 });
             }
-            self.set_format(new.format());
+            self.set_format(new_format);
             self.redo.clear();
             let id = self.next_id;
             self.next_id += 1;
@@ -530,6 +536,25 @@ impl Buffer {
     }
 }
 
+/// Split a file's bytes into its BOM flag and text, refusing anything that
+/// is not UTF-8.
+fn split_bom(bytes: &[u8]) -> Result<(bool, &str), OpenError> {
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return Err(OpenError::NotUtf8);
+    }
+    let (bom, body) = match bytes.strip_prefix(BOM) {
+        Some(rest) => (true, rest),
+        None => (false, bytes),
+    };
+    let text = std::str::from_utf8(body).map_err(|_| OpenError::NotUtf8)?;
+    Ok((bom, text))
+}
+
+/// True if byte `i` of `s` falls between the `\r` and `\n` of a CRLF.
+fn splits_crlf(s: &[u8], i: usize) -> bool {
+    i > 0 && s.get(i - 1) == Some(&b'\r') && s.get(i) == Some(&b'\n')
+}
+
 impl Default for Buffer {
     fn default() -> Self {
         Self::new()
@@ -585,10 +610,12 @@ mod tests {
                 prop_assert_eq!(with_bom(edited.starts_with(BOM), &t), edited.clone());
             }
             if edited != new {
-                b.undo();
+                let c = b.undo().unwrap();
+                prop_assert!(b.is_caret_boundary(c), "undo caret {}", c);
                 prop_assert_eq!(b.save_bytes(), edited);
                 prop_assert!(b.is_dirty());
-                b.redo();
+                let c = b.redo().unwrap();
+                prop_assert!(b.is_caret_boundary(c), "redo caret {}", c);
                 prop_assert_eq!(b.save_bytes(), new);
                 prop_assert!(!b.is_dirty());
             }
@@ -610,6 +637,18 @@ mod tests {
         assert_eq!(b.reload("one\r\ntwo è\r\nthree".as_bytes()).unwrap(), None);
         assert_eq!(b.undo(), Some(11));
         assert_eq!(b.text(), "one\r\ntwo é\r\nthree");
+    }
+
+    #[test]
+    fn reload_never_splits_a_crlf() {
+        for (old, new) in [("a\r\n", "a\n"), ("a\n", "a\r\n"), ("a\r\nb", "a\r\r\nb")] {
+            let mut b = Buffer::open(old.as_bytes()).unwrap();
+            b.reload(new.as_bytes()).unwrap();
+            let c = b.undo().unwrap();
+            assert!(b.is_caret_boundary(c), "{old:?} -> {new:?}: undo at {c}");
+            let c = b.redo().unwrap();
+            assert!(b.is_caret_boundary(c), "{old:?} -> {new:?}: redo at {c}");
+        }
     }
 
     #[test]
