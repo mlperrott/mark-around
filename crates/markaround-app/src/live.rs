@@ -584,6 +584,154 @@ mod tests {
         .unwrap();
     }
 
+    // Lines: 0 `para`, 2 header, 3 delimiter, 4-5 body, 7 `end`.
+    const TABLE: &str = "para\n\n| a | **b** |\n|:--|--:|\n| 1 |\n| x | y | z |\n\nend\n";
+
+    /// Each cell's text as drawn. Its ends map back to char boundaries of
+    /// the line.
+    fn cells(e: &mut Editor, line: usize) -> Option<Vec<String>> {
+        let v = e.line_view(line);
+        let text = e.buffer.line_text(line);
+        let t = v.table.clone()?;
+        Some(
+            t.cells
+                .iter()
+                .map(|c| {
+                    let (a, b) = (v.buf_of(c.disp.start), v.buf_of(c.disp.end));
+                    assert!(a <= b && text.is_char_boundary(a) && text.is_char_boundary(b));
+                    v.display.get(c.disp.clone()).unwrap_or("?").to_string()
+                })
+                .collect(),
+        )
+    }
+
+    fn rendered(e: &mut Editor) -> bool {
+        let r = e.line_view(2).table.is_some();
+        assert_eq!(r, e.geometry().height(3) < LINE_H, "geometry agrees");
+        r
+    }
+
+    #[gpui_kit::test]
+    fn tables_render_away_from_the_caret(cx: &mut TestAppContext) {
+        use crate::tables::RowKind;
+        let w = editor(cx, TABLE);
+        w.update(cx, |e, _, _| {
+            assert!(rendered(e));
+            assert_eq!(e.line_view(2).table.unwrap().kind, RowKind::Header);
+            assert_eq!(e.line_view(3).table.unwrap().kind, RowKind::Delimiter);
+            assert_eq!(e.geometry().height(3), super::TABLE_RULE_H);
+            // Cell text maps back to the text, inline syntax hidden; a
+            // missing cell is empty; the Overflow Cell `z` is not drawn.
+            assert_eq!(cells(e, 2).unwrap(), ["a", "b"]);
+            assert_eq!(e.line_view(2).display, "| a | b |");
+            assert_eq!(cells(e, 4).unwrap(), ["1", ""]);
+            assert_eq!(cells(e, 5).unwrap(), ["x", "y"]);
+            assert!(e.line_view(0).table.is_none());
+            // The caret entering any line of the table shows it raw, as do
+            // its edges.
+            for at in [7, 8, 30, TABLE.find("z |").unwrap() + 3] {
+                e.move_to(at, false, false);
+                assert!(!rendered(e), "caret at {at}");
+                assert!(cells(e, 4).is_none());
+            }
+            e.move_to(TABLE.len(), false, false);
+            assert!(rendered(e));
+            // A selection reaching into it does too.
+            e.move_to(0, false, false);
+            e.move_to(8, true, false);
+            assert!(!rendered(e));
+            e.move_to(5, true, false);
+            assert!(rendered(e));
+            // So does an IME composition.
+            e.marked = Some(7..9);
+            assert!(!rendered(e));
+            e.marked = None;
+            assert!(rendered(e));
+            // Source Mode draws it as text.
+            e.toggle_view_mode();
+            assert!(e.line_view(2).table.is_none());
+            assert_eq!(e.geometry().height(3), LINE_H);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn tables_follow_edits_and_undo(cx: &mut TestAppContext) {
+        let w = editor(cx, TABLE);
+        w.update(cx, |e, _, _| {
+            let at_end = |e: &mut Editor| {
+                let end = e.buffer.len_bytes();
+                e.move_to(end, false, false);
+            };
+            assert_eq!(cells(e, 5).unwrap(), ["x", "y"]);
+            // A one-line edit before the table (the fast path) moves it.
+            e.move_to(2, false, false);
+            e.insert("é", false);
+            at_end(e);
+            assert_eq!(cells(e, 5).unwrap(), ["x", "y"]);
+            assert!(rendered(e));
+            // A line added before it moves it down a line.
+            e.move_to(0, false, false);
+            e.insert("new\n", true);
+            at_end(e);
+            assert!(e.line_view(2).table.is_none());
+            assert_eq!(cells(e, 3).unwrap(), ["a", "b"]);
+            assert!(e.geometry().height(4) < LINE_H);
+            // An edit in the table changes what is drawn.
+            let at = e.buffer.text().find("| 1").unwrap() + 2;
+            e.move_to(at, false, false);
+            e.insert("one", true);
+            at_end(e);
+            assert_eq!(cells(e, 5).unwrap(), ["one1", ""]);
+            // Breaking the delimiter row makes it text.
+            let at = e.buffer.text().find(":--").unwrap();
+            e.move_to(at, false, false);
+            e.insert("x", true);
+            at_end(e);
+            assert!(e.line_view(3).table.is_none());
+            assert_eq!(e.geometry().height(4), LINE_H);
+            // Undo brings each state back.
+            e.undo();
+            at_end(e);
+            assert_eq!(cells(e, 5).unwrap(), ["one1", ""]);
+            e.undo();
+            e.undo();
+            e.undo();
+            at_end(e);
+            assert_eq!(e.buffer.text(), TABLE);
+            assert_eq!(cells(e, 5).unwrap(), ["x", "y"]);
+            assert!(rendered(e));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn incremental_tables_match_a_full_rebuild(cx: &mut TestAppContext) {
+        // Two tables; typing in the paragraphs around them takes the fast
+        // path, which shifts the later table instead of reading it again.
+        let doc = "p\n\n| a |\n|---|\n| 1 |\n\nq\n\n|b|c|\n|-|-|\n|2|3|\n\nr\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            let snapshot = |e: &mut Editor| {
+                let end = e.buffer.len_bytes();
+                e.move_to(end, false, false);
+                let n = e.buffer.len_lines();
+                (0..n)
+                    .map(|l| (e.line_view(l), e.geometry().height(l)))
+                    .collect::<Vec<_>>()
+            };
+            for (find, typed) in [("q\n", "xyz"), ("p\n", "é😀"), ("r\n", "w")] {
+                let at = e.buffer.text().find(find).unwrap();
+                e.move_to(at, false, false);
+                e.insert(typed, false);
+                let fast = snapshot(e);
+                e.live.reset();
+                assert_eq!(fast, snapshot(e), "after typing {typed:?}");
+            }
+        })
+        .unwrap();
+    }
+
     /// The `[ ]` / `[x]` of the task on line `n`, as `toggle_task` takes it.
     fn task_range(e: &mut Editor, n: usize) -> std::ops::Range<usize> {
         let caret = e.buffer.len_bytes();
