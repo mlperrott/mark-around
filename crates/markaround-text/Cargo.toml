@@ -1,0 +1,11 @@
+[package]
+name = "markaround-text"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ropey = "1"
+
+[dev-dependencies]
+proptest = "1"
