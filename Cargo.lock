@@ -3970,7 +3970,6 @@ name = "markaround-app"
 version = "0.0.1"
 dependencies = [
  "gpui-kit",
- "markaround-syntax",
  "markaround-text",
 ]
 
