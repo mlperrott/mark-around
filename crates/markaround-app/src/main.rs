@@ -1,5 +1,6 @@
-//! MarkAround app shell. Source Mode editor (v0.1 step): typing, caret,
-//! selection, undo/redo, clipboard, explicit save and crash-recovery journal.
+//! MarkAround app shell (v0.1 step): one Document per window, with typing,
+//! caret, selection, undo/redo, clipboard, explicit save, the crash-recovery
+//! journal and external-change handling.
 
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
@@ -23,6 +24,9 @@ mod preview;
 // key-down listeners, so Tab must be an action bound in the Editor context.
 actions!(markaround, [InsertTab]);
 mod ime;
+mod lifecycle;
+
+use lifecycle::{DiskStamp, External};
 
 struct Editor {
     path: Option<PathBuf>,
@@ -51,9 +55,20 @@ struct Editor {
     /// The last line shaped for IME bounds queries, which come in bursts.
     ime_line: Option<(preview::LineView, ShapedLine)>,
     live: live::LiveState,
+    /// The file as last read or saved; `None` if it did not exist.
+    disk: Option<DiskStamp>,
+    /// An external change waiting for the user (the banner).
+    external: Option<External>,
+    /// The "Save changes?" prompt is up.
+    closing: bool,
+    subscriptions: Vec<Subscription>,
 }
 
 fn journal_dir() -> PathBuf {
+    // Tests never touch the user's real journal.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("markaround-test-{}", std::process::id()));
+    }
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
@@ -67,6 +82,7 @@ impl Editor {
         let mut status = None;
         let mut buffer = Buffer::new();
         let mut base_hash = content_hash(b"");
+        let disk = path.as_deref().and_then(|p| DiskStamp::of(p).ok());
         let journal = path.as_ref().map(|p| {
             Journal::new(
                 &journal_dir(),
@@ -141,6 +157,10 @@ impl Editor {
             marked: None,
             ime_line: None,
             live: live::LiveState::new(mode),
+            disk,
+            external: None,
+            closing: false,
+            subscriptions: vec![],
         }
     }
 
@@ -291,12 +311,37 @@ impl Editor {
         }
     }
 
+    /// Save to the Document's file, unless the file changed on disk since
+    /// the version this Document is based on: then show the banner instead.
     fn save(&mut self) {
         if self.read_only.is_some() {
             return;
         }
         let Some(path) = self.path.clone() else {
             return;
+        };
+        if let Ok(bytes) = std::fs::read(&path) {
+            let hash = content_hash(&bytes);
+            if hash != self.base_hash {
+                self.disk = DiskStamp::of(&path).ok();
+                self.external = Some(External::Changed(hash));
+                self.status = Some(
+                    "Not saved: the file changed on disk. Reload, or Keep mine to overwrite it."
+                        .into(),
+                );
+                return;
+            }
+        }
+        self.write_file();
+    }
+
+    /// Write the buffer to its file. Returns true on success.
+    fn write_file(&mut self) -> bool {
+        if self.read_only.is_some() {
+            return false;
+        }
+        let Some(path) = self.path.clone() else {
+            return false;
         };
         self.end_composition();
         self.buffer.commit_group();
@@ -318,19 +363,23 @@ impl Editor {
             Ok(()) => {
                 self.buffer.mark_saved();
                 self.base_hash = content_hash(&bytes);
+                self.disk = DiskStamp::of(&path).ok();
+                self.external = None;
                 self.status = None;
                 if let Some(j) = &self.journal {
                     let _ = j.clear();
                 }
+                true
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 self.status = Some(format!("Save failed: {e}"));
+                false
             }
         }
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // AltGr arrives as Ctrl+Alt on Windows; it is text, not a shortcut.
         if ev.prefer_character_input {
             return;
@@ -340,7 +389,8 @@ impl Editor {
         let cmd = (m.control || m.platform) && !m.alt;
         let shift = m.shift;
         match (cmd, k.key.as_str()) {
-            (true, "s") => self.save(),
+            (true, "s") if shift => self.save_as(false, window, cx),
+            (true, "s") => self.save_or_ask(window, cx),
             (true, "e") => self.toggle_view_mode(),
             (true, "z") if shift => self.redo(),
             (true, "z") => self.undo(),
@@ -434,7 +484,7 @@ impl Render for Editor {
             .id("editor")
             .key_context("Editor")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev, _, cx| this.on_key(ev, cx)))
+            .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
             .on_action(cx.listener(|this, _: &InsertTab, _, cx| {
                 this.insert("\t", true);
                 cx.notify();
@@ -473,6 +523,7 @@ impl Render for Editor {
                             .map(|n| div().text_color(rgb(0x92400e)).child(n)),
                     ),
             )
+            .children(self.banner(cx))
             .child(div().flex_1().min_h(px(0.)).child(canvas))
     }
 }
@@ -485,7 +536,17 @@ fn main() {
         let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             let focus = cx.focus_handle();
             focus.focus(window, cx);
-            cx.new(|_| Editor::open(path, focus))
+            let editor = cx.new(|cx| {
+                let mut e = Editor::open(path, focus);
+                e.watch(window, cx);
+                e
+            });
+            let weak = editor.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                weak.update(cx, |e, cx| e.should_close(window, cx))
+                    .unwrap_or(true)
+            });
+            editor
         });
         if let Err(e) = opened {
             eprintln!("markaround: could not open a window: {e}");

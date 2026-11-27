@@ -46,7 +46,7 @@ impl LineEnding {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum OpenError {
     /// UTF-16 or invalid UTF-8: caller opens read-only in Source Mode.
     NotUtf8,
@@ -70,6 +70,24 @@ pub struct Buffer {
 struct Group {
     id: u64,
     edits: Vec<Edit>,
+    /// The file format before and after, when the group changed it (only a
+    /// reload can).
+    format: Option<(Format, Format)>,
+}
+
+/// What a Document's bytes carry besides its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Format {
+    bom: bool,
+    line_ending: LineEnding,
+}
+
+/// The one text change a reload made, for callers that track edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    pub start: usize,
+    pub removed: String,
+    pub inserted_len: usize,
 }
 
 /// A byte range that is out of bounds, inverted, or not on a char boundary.
@@ -194,6 +212,7 @@ impl Buffer {
             self.undo.push(Group {
                 id,
                 edits: std::mem::take(&mut self.open_group),
+                format: None,
             });
         }
     }
@@ -223,6 +242,73 @@ impl Buffer {
         self.saved_id = self.current_id();
     }
 
+    fn format(&self) -> Format {
+        Format {
+            bom: self.bom,
+            line_ending: self.line_ending,
+        }
+    }
+
+    fn set_format(&mut self, f: Format) {
+        self.bom = f.bom;
+        self.line_ending = f.line_ending;
+    }
+
+    /// Replace the whole Document with `bytes` read from disk, as one undo
+    /// step that leaves the buffer clean (PRD 4.1: an external reload is one
+    /// undoable step). Only the span that differs is replaced, so undo
+    /// history before it stays valid and callers can treat it as one edit.
+    /// Bytes that are not UTF-8 text are refused and nothing changes.
+    pub fn reload(&mut self, bytes: &[u8]) -> Result<Option<Replaced>, OpenError> {
+        let new = Buffer::open(bytes)?;
+        self.commit_group();
+        let (old, text) = (self.rope.to_string(), new.rope.to_string());
+        let (a, b) = (old.as_bytes(), text.as_bytes());
+        let mut pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        while !old.is_char_boundary(pre) || !text.is_char_boundary(pre) {
+            pre -= 1;
+        }
+        let room = a.len().min(b.len()) - pre;
+        let mut suf = a
+            .iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take(room)
+            .take_while(|(x, y)| x == y)
+            .count();
+        while !old.is_char_boundary(a.len() - suf) || !text.is_char_boundary(b.len() - suf) {
+            suf -= 1;
+        }
+        let (start, old_end, new_end) = (pre, a.len() - suf, b.len() - suf);
+        let changed = start != old_end || start != new_end;
+        let format = (self.format() != new.format()).then(|| (self.format(), new.format()));
+        let mut replaced = None;
+        if changed || format.is_some() {
+            let mut edits = vec![];
+            if changed {
+                let inserted = new.rope.byte_slice(start..new_end).to_string();
+                let removed = self.raw_replace(start..old_end, &inserted);
+                replaced = Some(Replaced {
+                    start,
+                    removed: removed.clone(),
+                    inserted_len: inserted.len(),
+                });
+                edits.push(Edit {
+                    start,
+                    removed,
+                    inserted,
+                });
+            }
+            self.set_format(new.format());
+            self.redo.clear();
+            let id = self.next_id;
+            self.next_id += 1;
+            self.undo.push(Group { id, edits, format });
+        }
+        self.saved_id = self.current_id();
+        Ok(replaced)
+    }
+
     /// Record that the content differs from disk (e.g. recovered from a journal).
     pub fn mark_unsaved(&mut self) {
         self.saved_id = u64::MAX - 1;
@@ -243,6 +329,9 @@ impl Buffer {
             self.raw_replace(e.start..e.start + e.inserted.len(), &e.removed);
             caret = e.start + e.removed.len();
         }
+        if let Some((before, _)) = group.format {
+            self.set_format(before);
+        }
         self.redo.push(group);
         Some(caret)
     }
@@ -257,6 +346,9 @@ impl Buffer {
         for e in &group.edits {
             self.raw_replace(e.start..e.start + e.removed.len(), &e.inserted);
             caret = e.start + e.inserted.len();
+        }
+        if let Some((_, after)) = group.format {
+            self.set_format(after);
         }
         self.undo.push(group);
         Some(caret)
@@ -464,6 +556,86 @@ mod tests {
             let b = Buffer::open(&bytes).unwrap();
             prop_assert_eq!(b.save_bytes(), bytes);
         }
+
+        /// A reload yields the disk bytes exactly, clean; undo gives back the
+        /// previous bytes (Dirty) and redo the disk bytes again (clean).
+        #[test]
+        fn reload_round_trips_through_undo(
+            old in "(é|a|b|\r\n|\n| )*",
+            new in "(é|a|b|\r\n|\n| )*",
+            old_bom in any::<bool>(),
+            new_bom in any::<bool>(),
+        ) {
+            let with_bom = |bom: bool, s: &str| {
+                let mut v = if bom { BOM.to_vec() } else { vec![] };
+                v.extend_from_slice(s.as_bytes());
+                v
+            };
+            let (old, new) = (with_bom(old_bom, &old), with_bom(new_bom, &new));
+            let mut b = Buffer::open(&old).unwrap();
+            b.replace(0..0, "x").unwrap();
+            let edited = b.save_bytes();
+            let r = b.reload(&new).unwrap();
+            prop_assert_eq!(b.save_bytes(), new.clone());
+            prop_assert!(!b.is_dirty());
+            if let Some(r) = r {
+                // The reported edit turns the edited text into the new text.
+                let mut t = b.text();
+                t.replace_range(r.start..r.start + r.inserted_len, &r.removed);
+                prop_assert_eq!(with_bom(edited.starts_with(BOM), &t), edited.clone());
+            }
+            if edited != new {
+                b.undo();
+                prop_assert_eq!(b.save_bytes(), edited);
+                prop_assert!(b.is_dirty());
+                b.redo();
+                prop_assert_eq!(b.save_bytes(), new);
+                prop_assert!(!b.is_dirty());
+            }
+        }
+    }
+
+    #[test]
+    fn reload_replaces_only_the_changed_span() {
+        let mut b = Buffer::open("one\r\ntwo é\r\nthree".as_bytes()).unwrap();
+        let r = b.reload("one\r\ntwo è\r\nthree".as_bytes()).unwrap();
+        assert_eq!(
+            r,
+            Some(Replaced {
+                start: 9,
+                removed: "é".into(),
+                inserted_len: 2
+            })
+        );
+        assert_eq!(b.reload("one\r\ntwo è\r\nthree".as_bytes()).unwrap(), None);
+        assert_eq!(b.undo(), Some(11));
+        assert_eq!(b.text(), "one\r\ntwo é\r\nthree");
+    }
+
+    #[test]
+    fn reload_refuses_non_utf8_and_keeps_the_buffer() {
+        let mut b = Buffer::open(b"abc").unwrap();
+        b.replace(0..0, "x").unwrap();
+        assert_eq!(b.reload(b"\xFF\xFEa\x00"), Err(OpenError::NotUtf8));
+        assert_eq!(b.text(), "xabc");
+        assert!(b.is_dirty());
+    }
+
+    #[test]
+    fn reload_restores_bom_and_line_ending_on_undo() {
+        let mut b = Buffer::open(b"a\nb\n").unwrap();
+        b.reload(b"\xEF\xBB\xBFa\r\nb\r\n").unwrap();
+        assert!(b.has_bom());
+        assert_eq!(b.line_ending(), LineEnding::CrLf);
+        b.undo();
+        assert!(!b.has_bom());
+        assert_eq!(b.line_ending(), LineEnding::Lf);
+        assert_eq!(b.save_bytes(), b"a\nb\n");
+        // A BOM-only change is still an undo step.
+        let mut b = Buffer::open(b"a").unwrap();
+        b.reload(b"\xEF\xBB\xBFa").unwrap();
+        assert!(b.undo().is_some());
+        assert_eq!(b.save_bytes(), b"a");
     }
 
     #[test]
