@@ -4,7 +4,7 @@
 //! pulldown-cmark's offsets (ADR-0003); nothing here changes the text.
 
 use crate::dialect_options;
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,14 +50,38 @@ pub struct Mark {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Decorations {
+    /// Sorted by start.
     pub spans: Vec<Span>,
+    /// Sorted by start. A mark never spans a line break.
     pub marks: Vec<Mark>,
+    /// The longest inline span, so a line can find the inline spans that
+    /// reach it with a binary search.
+    pub max_inline_len: usize,
+}
+
+impl Style {
+    /// Inline styles live inside one paragraph or heading; the others
+    /// cover whole blocks.
+    pub fn is_inline(self) -> bool {
+        !matches!(self, Style::Heading(_) | Style::Quote | Style::CodeBlock)
+    }
 }
 
 struct Frame {
     range: Range<usize>,
     /// The extent of the frame's children, once one is seen.
     inner: Option<Range<usize>>,
+    /// A fenced (not indented) code block.
+    fenced: bool,
+    /// Nested inside a container (quote or list item).
+    nested: bool,
+    tag: FrameTag,
+}
+
+enum FrameTag {
+    /// A block quote, list or list item.
+    Container,
+    Other,
 }
 
 fn widen(inner: &mut Option<Range<usize>>, r: &Range<usize>) {
@@ -94,6 +118,8 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
     let mut d = Decorations::default();
     let mut stack: Vec<Frame> = vec![];
     let mut quote_depth = 0usize;
+    // Deepest quote nesting inside the current outermost quote.
+    let mut quote_max = 0usize;
     let inline = |d: &mut Decorations, range: Range<usize>, token: &Range<usize>| {
         push_split(text, d, range, Reveal::Token(token.clone()), true);
     };
@@ -111,15 +137,22 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
         match ev {
             Event::Start(tag) => {
                 if let Tag::BlockQuote(_) = tag {
-                    // The outermost quote's scan covers nested markers.
                     if quote_depth == 0 {
-                        quote_marks(text, &r, &mut d.marks);
+                        quote_max = 0;
                     }
                     quote_depth += 1;
+                    quote_max = quote_max.max(quote_depth);
                 }
+                let nested = stack.iter().any(|f| matches!(f.tag, FrameTag::Container));
                 stack.push(Frame {
                     range: r,
                     inner: None,
+                    fenced: matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_))),
+                    nested,
+                    tag: match tag {
+                        Tag::BlockQuote(_) | Tag::Item | Tag::List(_) => FrameTag::Container,
+                        _ => FrameTag::Other,
+                    },
                 });
             }
             Event::End(end) => {
@@ -129,6 +162,11 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                 }
                 if let TagEnd::BlockQuote(_) = end {
                     quote_depth = quote_depth.saturating_sub(1);
+                    // The outermost quote's scan covers nested markers, up
+                    // to the deepest nesting it contains.
+                    if quote_depth == 0 {
+                        quote_marks(text, &f.range, quote_max, &mut d.marks);
+                    }
                 }
                 let r = f.range;
                 let style = match end {
@@ -136,16 +174,30 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                     TagEnd::Emphasis => Some(Style::Emphasis),
                     TagEnd::Strikethrough => Some(Style::Strikethrough),
                     TagEnd::Link => Some(Style::Link),
+                    // A heading inside a quote or list is drawn bold at the
+                    // normal size: only top-level headings get taller lines.
+                    TagEnd::Heading(_) if f.nested => Some(Style::Strong),
                     TagEnd::Heading(level) => Some(Style::Heading(level as u8)),
                     TagEnd::BlockQuote(_) => Some(Style::Quote),
                     TagEnd::CodeBlock => Some(Style::CodeBlock),
                     _ => None,
                 };
+                // A setext heading's style stops before its underline.
+                let span_range = match (&end, &f.inner) {
+                    (TagEnd::Heading(_), Some(inner)) if is_setext(text, inner, &r) => {
+                        r.start..inner.end
+                    }
+                    _ => r.clone(),
+                };
                 if let Some(style) = style {
                     d.spans.push(Span {
-                        range: r.clone(),
+                        range: span_range,
                         style,
                     });
+                }
+                if matches!(end, TagEnd::CodeBlock) && f.fenced && f.inner.is_none() {
+                    // An empty fenced block: both lines are fences.
+                    line_mark(&mut d, trim_newlines(text, r.clone()), false);
                 }
                 let Some(inner) = f.inner else { continue };
                 match end {
@@ -158,22 +210,11 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                         // underline after it.
                         line_mark(&mut d, trim_newlines(text, r.start..inner.start), true);
                         let after = trim_newlines(text, inner.end..r.end);
-                        let setext = text
-                            .get(inner.end..after.end)
-                            .is_some_and(|s| s.contains('\n') || s.contains('\r'));
-                        let after = if setext {
-                            trim_newlines(text, after)
-                        } else {
-                            after
-                        };
-                        line_mark(&mut d, after, !setext);
+                        line_mark(&mut d, after, !is_setext(text, &inner, &r));
                     }
                     TagEnd::CodeBlock => {
                         // Dim the fence lines of a fenced block.
-                        let fenced = text
-                            .get(r.clone())
-                            .is_some_and(|s| s.trim_start().starts_with(['`', '~']));
-                        if fenced {
+                        if f.fenced {
                             line_mark(&mut d, trim_newlines(text, r.start..inner.start), false);
                             line_mark(&mut d, trim_newlines(text, inner.end..r.end), false);
                         }
@@ -216,7 +257,23 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
         }
     }
     d.marks.sort_by_key(|m| m.range.start);
+    d.spans.sort_by_key(|s| s.range.start);
+    d.max_inline_len = d
+        .spans
+        .iter()
+        .filter(|s| s.style.is_inline())
+        .map(|s| s.range.len())
+        .max()
+        .unwrap_or(0);
     d
+}
+
+/// A setext heading: its text is followed by a line break, then the
+/// underline.
+fn is_setext(text: &str, inner: &Range<usize>, r: &Range<usize>) -> bool {
+    let after = trim_newlines(text, inner.end..r.end);
+    text.get(inner.end..after.end)
+        .is_some_and(|s| s.contains(['\n', '\r']))
 }
 
 /// Push a mark for each line's part of `range`, without line terminators:
@@ -238,18 +295,25 @@ fn push_split(text: &str, d: &mut Decorations, range: Range<usize>, reveal: Reve
     }
 }
 
-/// The `>` markers (and one following space) on each line of a block quote,
-/// nested ones included. Lazy continuation lines have none.
-fn quote_marks(text: &str, r: &Range<usize>, out: &mut Vec<Mark>) {
+/// The `>` markers (and one following space) on each line of the block
+/// quote at `r`, at most `depth` per line so a literal `>` inside quoted
+/// code stays text. Continuation lines may be indented to the quote's own
+/// column (it can sit inside a list item). Lazy continuation lines have no
+/// markers.
+fn quote_marks(text: &str, r: &Range<usize>, depth: usize, out: &mut Vec<Mark>) {
     let Some(s) = text.get(r.clone()) else { return };
+    let col = text.get(..r.start).map_or(0, |before| {
+        before.len() - before.rfind('\n').map_or(0, |i| i + 1)
+    });
     let mut line_start = r.start;
-    for line in s.split_inclusive('\n') {
+    for (n, line) in s.split_inclusive('\n').enumerate() {
         let b = line.as_bytes();
-        let mut i = 0;
-        let mut end = None;
-        loop {
+        // Indentation allowed before the first marker on this line.
+        let mut indent = if n == 0 { 3 } else { col + 3 };
+        let (mut i, mut end, mut found) = (0, None, 0);
+        while found < depth {
             let mut j = i;
-            while j < b.len() && j - i < 3 && b[j] == b' ' {
+            while j < b.len() && j - i < indent && b[j] == b' ' {
                 j += 1;
             }
             if b.get(j) != Some(&b'>') {
@@ -261,11 +325,12 @@ fn quote_marks(text: &str, r: &Range<usize>, out: &mut Vec<Mark>) {
             }
             i = j;
             end = Some(j);
+            found += 1;
+            indent = 3;
         }
         if let Some(e) = end {
-            let range = line_start..line_start + e;
             out.push(Mark {
-                range,
+                range: line_start..line_start + e,
                 reveal: Reveal::Line,
                 hide: false,
             });
@@ -319,7 +384,7 @@ mod tests {
     fn spans_nest() {
         assert_eq!(
             styles("[**b**](u)"),
-            [(Style::Strong, "**b**"), (Style::Link, "[**b**](u)")]
+            [(Style::Link, "[**b**](u)"), (Style::Strong, "**b**")]
         );
     }
 
@@ -361,6 +426,69 @@ mod tests {
             .spans
             .iter()
             .all(|s| s.style == Style::CodeBlock));
+    }
+
+    #[test]
+    fn indented_code_is_code_not_markdown() {
+        for t in [
+            "    # comment\n    x = **2**\n",
+            "\t`code`\n",
+            "    ~~~ not a fence\n",
+        ] {
+            let d = decorate(t, 0);
+            assert!(
+                d.spans.iter().all(|s| s.style == Style::CodeBlock),
+                "{t:?}: {d:?}"
+            );
+            assert_eq!(d.spans.len(), 1, "{t:?}");
+            assert!(d.marks.is_empty(), "{t:?}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn setext_style_stops_before_the_underline() {
+        let t = "Title\n=====\n";
+        let d = decorate(t, 0);
+        assert_eq!(d.spans[0].style, Style::Heading(1));
+        assert_eq!(&t[d.spans[0].range.clone()], "Title");
+    }
+
+    #[test]
+    fn nested_headings_are_bold_not_sized() {
+        for t in ["> # Quoted\n", "- # Listed\n"] {
+            let d = decorate(t, 0);
+            assert!(
+                !d.spans.iter().any(|s| matches!(s.style, Style::Heading(_))),
+                "{t:?}"
+            );
+            assert!(d.spans.iter().any(|s| s.style == Style::Strong), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn empty_fenced_block_dims_its_fences() {
+        let t = "```rust\n```\n";
+        let d = decorate(t, 0);
+        let m: Vec<_> = d.marks.iter().map(|m| &t[m.range.clone()]).collect();
+        assert_eq!(m, ["```rust", "```"]);
+    }
+
+    #[test]
+    fn quote_markers_respect_depth_and_list_indent() {
+        let t = "> ```\n> > literal\n> ```\n";
+        let d = decorate(t, 0);
+        let m: Vec<_> = d
+            .marks
+            .iter()
+            .filter(|m| !m.hide)
+            .map(|m| &t[m.range.clone()])
+            .collect();
+        assert!(m.contains(&"> "));
+        assert!(!m.contains(&"> > "), "{m:?}");
+        let t = "- a\n  - > q1\n    > q2\n";
+        let d = decorate(t, 0);
+        let m: Vec<_> = d.marks.iter().map(|m| &t[m.range.clone()]).collect();
+        assert_eq!(m, ["> ", "    > "]);
     }
 
     #[test]

@@ -94,61 +94,95 @@ impl BlockIndex {
     /// paragraph or heading re-parse only that block. Anything else falls
     /// back to a full parse (the ADR-0003 safety net).
     pub fn reparse(&mut self, text: &str, start: usize, removed: &str, new_len: usize) {
+        self.reparse_with(
+            |r| text.get(r).map(str::to_owned),
+            || text.to_owned(),
+            start,
+            removed,
+            new_len,
+        );
+    }
+
+    /// Like [`reparse`](Self::reparse), but reads the new text through
+    /// `slice` (a byte range, `None` if invalid) and only builds the `full`
+    /// text when it must parse everything. Returns true when the fast path
+    /// was taken: block kinds and line structure are then unchanged.
+    pub fn reparse_with(
+        &mut self,
+        slice: impl Fn(Range<usize>) -> Option<String>,
+        full: impl FnOnce() -> String,
+        start: usize,
+        removed: &str,
+        new_len: usize,
+    ) -> bool {
+        if self.try_fast_reparse(&slice, start, removed, new_len) {
+            return true;
+        }
+        *self = Self::parse(&full());
+        false
+    }
+
+    fn try_fast_reparse(
+        &mut self,
+        slice: &impl Fn(Range<usize>) -> Option<String>,
+        start: usize,
+        removed: &str,
+        new_len: usize,
+    ) -> bool {
         let old_len = removed.len();
         let global = |t: &str| t.contains(['`', '~', '$', '<']);
-        let Some(inserted) = start.checked_add(new_len).and_then(|e| text.get(start..e)) else {
-            *self = Self::parse(text);
-            return;
+        let Some(inserted) = start.checked_add(new_len).and_then(|e| slice(start..e)) else {
+            return false;
         };
         if removed.contains(['\n', '\r'])
             || inserted.contains(['\n', '\r'])
             || global(removed)
-            || global(inserted)
+            || global(&inserted)
         {
-            *self = Self::parse(text);
-            return;
+            return false;
         }
         let delta = new_len as isize - old_len as isize;
         let shift = |o: usize| (o as isize + delta) as usize;
         // Re-parse just the containing leaf block and splice it back; the
         // result must still be exactly one block of the same kind.
-        let i = self
+        let Some(i) = self
             .blocks
             .iter()
-            .position(|b| b.range.start < start && start + old_len < b.range.end);
-        if let Some(i) = i {
-            let b = &self.blocks[i];
-            // A paragraph directly followed by another block can change what
-            // that block is (e.g. it becomes a table header), so only take the
-            // fast path when something separates them.
-            let adjacent = self
-                .blocks
-                .get(i + 1)
-                .is_some_and(|n| n.range.start <= b.range.end);
-            // Likewise a preceding block can absorb this one (list continuation).
-            let prev_adjacent = i > 0 && self.blocks[i - 1].range.end >= b.range.start;
-            let leaf = !prev_adjacent
-                && match b.kind {
-                    BlockKind::Paragraph => !adjacent,
-                    BlockKind::Heading(_) => true,
-                    _ => false,
-                };
-            if leaf {
-                let (s0, e0) = (b.range.start, shift(b.range.end));
-                let fresh = text
-                    .get(s0..e0)
-                    .map(|t| Self::parse(t).blocks)
-                    .unwrap_or_default();
-                if fresh.len() == 1 && fresh[0].kind == b.kind && fresh[0].range == (0..e0 - s0) {
-                    self.blocks[i].range = s0..e0;
-                    for b in &mut self.blocks[i + 1..] {
-                        b.range = shift(b.range.start)..shift(b.range.end);
-                    }
-                    return;
-                }
-            }
+            .position(|b| b.range.start < start && start + old_len < b.range.end)
+        else {
+            return false;
+        };
+        let b = &self.blocks[i];
+        // A paragraph directly followed by another block can change what
+        // that block is (e.g. it becomes a table header), so only take the
+        // fast path when something separates them.
+        let adjacent = self
+            .blocks
+            .get(i + 1)
+            .is_some_and(|n| n.range.start <= b.range.end);
+        // Likewise a preceding block can absorb this one (list continuation).
+        let prev_adjacent = i > 0 && self.blocks[i - 1].range.end >= b.range.start;
+        let leaf = !prev_adjacent
+            && match b.kind {
+                BlockKind::Paragraph => !adjacent,
+                BlockKind::Heading(_) => true,
+                _ => false,
+            };
+        if !leaf {
+            return false;
         }
-        *self = Self::parse(text);
+        let (s0, e0) = (b.range.start, shift(b.range.end));
+        let fresh = slice(s0..e0)
+            .map(|t| Self::parse(&t).blocks)
+            .unwrap_or_default();
+        if fresh.len() == 1 && fresh[0].kind == b.kind && fresh[0].range == (0..e0 - s0) {
+            self.blocks[i].range = s0..e0;
+            for b in &mut self.blocks[i + 1..] {
+                b.range = shift(b.range.start)..shift(b.range.end);
+            }
+            return true;
+        }
+        false
     }
 
     pub fn blocks(&self) -> &[Block] {

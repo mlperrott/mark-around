@@ -3,7 +3,7 @@
 //! syntax away from the caret is hidden or dimmed; in Source Mode a line is
 //! drawn as it is. Pure logic, so it is tested without a window.
 
-use markaround_syntax::decorate::{Decorations, Reveal, Style};
+use markaround_syntax::decorate::{Decorations, Mark, Reveal, Span, Style};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -79,26 +79,48 @@ impl LineView {
     pub(crate) fn live(text: &str, start: usize, decos: &[&Decorations], cur: &Cursor) -> Self {
         let end = start + text.len();
         let on_line = cur.caret >= start && cur.caret <= end;
-        let revealed = |r: &Reveal| match r {
-            Reveal::Line => on_line,
-            Reveal::Token(t) => {
-                (cur.caret >= t.start && cur.caret <= t.end)
-                    || (cur.sel.start < t.end && cur.sel.end > t.start)
-            }
+        let selected = |r: &Range<usize>| cur.sel.start < r.end && cur.sel.end > r.start;
+        // A block prefix shows on the caret's line or where a selection
+        // crosses it (so a selected prefix is visibly selected).
+        let revealed = |m: &Mark| match &m.reveal {
+            Reveal::Line => on_line || selected(&m.range),
+            Reveal::Token(t) => (cur.caret >= t.start && cur.caret <= t.end) || selected(t),
         };
         let overlaps = |r: &Range<usize>| r.start < end && r.end > start;
-        let spans: Vec<_> = decos
-            .iter()
-            .flat_map(|d| &d.spans)
-            .filter(|s| overlaps(&s.range) || (s.range.start <= start && s.range.end >= end))
-            .collect();
-        // (range, hidden) for each mark on this line.
-        let marks: Vec<(Range<usize>, bool)> = decos
-            .iter()
-            .flat_map(|d| &d.marks)
-            .filter(|m| overlaps(&m.range))
-            .map(|m| (m.range.clone(), m.hide && !revealed(&m.reveal)))
-            .collect();
+        let covers = |r: &Range<usize>| overlaps(r) || (r.start <= start && r.end >= end);
+        let mut spans: Vec<&Span> = vec![];
+        let mut marks: Vec<(Range<usize>, bool)> = vec![];
+        for d in decos {
+            // Inline spans are short: binary-search the ones that can
+            // reach this line. Block spans are few and may be long.
+            let lo = d
+                .spans
+                .partition_point(|s| s.range.start + d.max_inline_len < start);
+            let hi = d.spans.partition_point(|s| s.range.start <= end);
+            spans.extend(
+                d.spans
+                    .get(lo..hi.max(lo))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|s| s.style.is_inline() && covers(&s.range)),
+            );
+            spans.extend(
+                d.spans
+                    .iter()
+                    .filter(|s| !s.style.is_inline() && covers(&s.range)),
+            );
+            // Marks never cross a line break, so the line's marks are those
+            // starting inside it.
+            let lo = d.marks.partition_point(|m| m.range.start < start);
+            let hi = d.marks.partition_point(|m| m.range.start < end);
+            marks.extend(
+                d.marks
+                    .get(lo..hi.max(lo))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|m| (m.range.clone(), m.hide && !revealed(m))),
+            );
+        }
 
         let mut heading = None;
         let mut code_block = false;
@@ -262,6 +284,23 @@ mod tests {
             },
         );
         assert_eq!(v.display, "a **b** c");
+    }
+
+    #[test]
+    fn a_selection_reveals_a_line_prefix_it_crosses() {
+        // The line "# Title" follows "hello\n".
+        let d = decorate("# Title", 6);
+        // Caret on the previous line, selection reaching into `# `.
+        let cur = Cursor {
+            caret: 0,
+            sel: 0..8,
+        };
+        assert_eq!(LineView::live("# Title", 6, &[&d], &cur).display, "# Title");
+        let away = Cursor {
+            caret: 0,
+            sel: 0..0,
+        };
+        assert_eq!(LineView::live("# Title", 6, &[&d], &away).display, "Title");
     }
 
     #[test]

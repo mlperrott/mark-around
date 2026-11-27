@@ -35,12 +35,23 @@ pub(crate) fn heading_scale(level: Option<u8>) -> f32 {
     }
 }
 
+/// What the block index needs to catch up with the buffer.
+enum Pending {
+    Clean,
+    /// One replacement: (start, removed text, inserted length).
+    One(usize, String, usize),
+    /// Anything else: parse everything.
+    Full,
+}
+
+/// Decorations kept for at most this many blocks; scrolling a long
+/// Document must not keep every block's decorations alive.
+const DECO_CACHE: usize = 512;
+
 pub(crate) struct LiveState {
     pub mode: ViewMode,
     blocks: BlockIndex,
-    /// Edits not yet applied to `blocks`, as (start, removed, inserted
-    /// length). `None` means the next update must parse everything.
-    pending: Option<Vec<(usize, String, usize)>>,
+    pending: Pending,
     /// Decorations by block start; cleared on every edit.
     decos: HashMap<usize, Decorations>,
     geometry: Geometry,
@@ -52,7 +63,7 @@ impl LiveState {
         Self {
             mode,
             blocks: BlockIndex::default(),
-            pending: None,
+            pending: Pending::Full,
             decos: HashMap::new(),
             geometry: Geometry::uniform(LINE_H),
             fresh: false,
@@ -62,9 +73,10 @@ impl LiveState {
     /// Record a replacement so the block index can be patched rather than
     /// rebuilt.
     pub(crate) fn note_edit(&mut self, start: usize, removed: String, inserted_len: usize) {
-        if let Some(p) = &mut self.pending {
-            p.push((start, removed, inserted_len));
-        }
+        self.pending = match self.pending {
+            Pending::Clean => Pending::One(start, removed, inserted_len),
+            _ => Pending::Full,
+        };
         self.decos.clear();
         self.fresh = false;
     }
@@ -72,7 +84,7 @@ impl LiveState {
     /// The text changed in a way not described by one edit (undo, redo, a
     /// cancelled composition, a mode switch).
     pub(crate) fn reset(&mut self) {
-        self.pending = None;
+        self.pending = Pending::Full;
         self.decos.clear();
         self.fresh = false;
     }
@@ -92,17 +104,30 @@ impl Editor {
         self.live.fresh = true;
         if self.live.mode == ViewMode::Source {
             // Nothing to maintain; parse from scratch on switching back.
-            self.live.pending = None;
+            self.live.pending = Pending::Full;
+            self.live.blocks = BlockIndex::default();
             self.live.geometry = Geometry::uniform(LINE_H);
             return;
         }
-        let text = self.buffer.text();
-        match self.live.pending.take().as_deref() {
-            Some([]) => {}
-            Some([(start, removed, len)]) => self.live.blocks.reparse(&text, *start, removed, *len),
-            _ => self.live.blocks = BlockIndex::parse(&text),
+        let pending = std::mem::replace(&mut self.live.pending, Pending::Clean);
+        let buffer = &self.buffer;
+        match pending {
+            Pending::Clean => return,
+            Pending::One(start, removed, len) => {
+                // The fast path changes no line breaks and no block kinds,
+                // so the geometry still holds.
+                if self.live.blocks.reparse_with(
+                    |r| buffer.slice(r),
+                    || buffer.text(),
+                    start,
+                    &removed,
+                    len,
+                ) {
+                    return;
+                }
+            }
+            Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
         }
-        self.live.pending = Some(vec![]);
         let mut tall = vec![];
         for b in self.live.blocks.blocks() {
             let BlockKind::Heading(level) = b.kind else {
@@ -114,8 +139,7 @@ impl Editor {
                 .buffer
                 .line_of(b.range.end.saturating_sub(1).max(b.range.start));
             // A setext underline is drawn at normal height.
-            let underline = self.buffer.line_text(last);
-            if last > first && underline.trim().starts_with(['=', '-']) {
+            if last > first && self.buffer.line_text(last).trim().starts_with(['=', '-']) {
                 last -= 1;
             }
             tall.extend((first..=last).map(|l| (l, h)));
@@ -141,10 +165,16 @@ impl Editor {
             .collect();
         for r in &ranges {
             if !self.live.decos.contains_key(&r.start) {
+                if self.live.decos.len() >= DECO_CACHE {
+                    self.live.decos.clear();
+                }
+                // Parse from the start of the block's first line: an
+                // indented code block's range begins after its indent.
+                let from = self.buffer.line_start(self.buffer.line_of(r.start));
                 let d = self
                     .buffer
-                    .slice(r.clone())
-                    .map(|t| decorate(&t, r.start))
+                    .slice(from..r.end)
+                    .map(|t| decorate(&t, from))
                     .unwrap_or_default();
                 self.live.decos.insert(r.start, d);
             }
@@ -168,5 +198,87 @@ impl Editor {
         self.live.reset();
         self.layout = None;
         self.follow_caret = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ViewMode;
+    use crate::{Editor, LINE_H};
+    use gpui_kit::{TestAppContext, WindowHandle};
+    use markaround_text::Buffer;
+
+    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
+        let text = text.to_string();
+        cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e
+        })
+    }
+
+    /// Every line's drawn size agrees with its geometry.
+    fn assert_consistent(e: &mut Editor) {
+        for line in 0..e.buffer.len_lines() {
+            let tall = e.geometry().height(line) > LINE_H;
+            let v = e.line_view(line);
+            let big = crate::live::heading_scale(v.heading) > 1.0;
+            assert_eq!(tall, big, "line {line}: {:?}", e.buffer.line_text(line));
+        }
+    }
+
+    // Lines: 0 `# One`, 2-3 setext, 5 quoted heading, 7 indented code,
+    // 9 list heading, 11 `#### Four`.
+    const DOC: &str = "# One\n\nTitle\n=====\n\n> # Quoted\n\n    # indented code\n\n- ## Listed\n\n#### Four\ntext\n";
+
+    #[gpui_kit::test]
+    fn geometry_matches_line_views(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            assert_consistent(e);
+            // The setext underline and nested headings are normal height.
+            assert_eq!(e.geometry().height(3), LINE_H);
+            assert_eq!(e.geometry().height(5), LINE_H);
+            assert_eq!(e.geometry().height(7), LINE_H);
+            assert_eq!(e.geometry().height(9), LINE_H);
+            assert!(e.geometry().height(2) > LINE_H);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn indented_code_renders_as_code(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            let v = e.line_view(7);
+            assert!(v.code_block);
+            assert_eq!(v.heading, None);
+            assert_eq!(v.display, "    # indented code");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn index_follows_edits_undo_and_mode_switches(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            assert_consistent(e);
+            // A fast-path edit inside a heading, then one that adds a line.
+            e.move_to(3, false, false);
+            e.insert("x", false);
+            assert_consistent(e);
+            e.insert("\n\n## New\n", true);
+            assert_consistent(e);
+            assert!(e.geometry().height(2) > LINE_H);
+            e.undo();
+            assert_consistent(e);
+            e.toggle_view_mode();
+            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.geometry().height(0), LINE_H);
+            e.insert("#", true);
+            e.toggle_view_mode();
+            assert_consistent(e);
+        })
+        .unwrap();
     }
 }
