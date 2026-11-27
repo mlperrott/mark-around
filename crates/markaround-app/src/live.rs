@@ -10,7 +10,7 @@ use markaround_syntax::decorate::{decorate, Decorations};
 use markaround_syntax::{BlockIndex, BlockKind};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ViewMode {
@@ -52,14 +52,15 @@ pub(crate) enum LinkTarget {
 /// Resolve a link destination found in the Document at `doc`.
 pub(crate) fn link_target(dest: &str, doc: Option<&Path>) -> LinkTarget {
     let dest = dest.trim();
-    if let Some((scheme, _)) = dest.split_once(':') {
+    if let Some((scheme, rest)) = dest.split_once(':') {
         let is_scheme = scheme.len() > 1
             && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
         if is_scheme {
-            return if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            let web = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+            return if web && rest.starts_with("//") {
                 LinkTarget::Web(dest.to_string())
             } else {
                 LinkTarget::Unsupported(format!("Only web and .md links can be followed: {dest}"))
@@ -72,7 +73,12 @@ pub(crate) fn link_target(dest: &str, doc: Option<&Path>) -> LinkTarget {
     if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
         return LinkTarget::Unsupported(format!("Only web and .md links can be followed: {dest}"));
     }
-    if path.starts_with(['/', '\\']) || Path::new(&path).is_absolute() {
+    // Not absolute, nor drive-relative (`C:x.md` on Windows), so the link
+    // resolves against the Document's folder.
+    let rooted = Path::new(&path)
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+    if path.starts_with(['/', '\\']) || rooted || path.contains(':') {
         return LinkTarget::Unsupported(format!("Only relative .md links can be followed: {dest}"));
     }
     let Some(dir) = doc.and_then(Path::parent) else {
@@ -287,8 +293,9 @@ impl Editor {
     /// and the caret stays where it is. Refuses a range that no longer
     /// holds a checkbox.
     pub(crate) fn toggle_task(&mut self, r: Range<usize>) -> bool {
+        // pulldown-cmark also takes a tab as an unchecked box.
         let new = match self.buffer.slice(r.clone()).as_deref() {
-            Some("[ ]") => "x",
+            Some("[ ]" | "[\t]") => "x",
             Some("[x]" | "[X]") => " ",
             _ => return false,
         };
@@ -462,6 +469,15 @@ mod tests {
             assert!(!e.buffer.is_dirty());
         })
         .unwrap();
+        // A tab in the box is unchecked too, and the box is `[\t]` alone.
+        let w = editor(cx, "-   \t[\t] tab\n\nend\n");
+        w.update(cx, |e, _, _| {
+            let r = task_range(e, 0);
+            assert_eq!(e.buffer.slice(r.clone()).as_deref(), Some("[\t]"));
+            assert!(e.toggle_task(r));
+            assert_eq!(e.buffer.text(), "-   \t[x] tab\n\nend\n");
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -502,6 +518,9 @@ mod tests {
             "/abs.md",
             "img.png",
             "#h",
+            "http:x.md",
+            "C:x.md",
+            "C:\\x.md",
         ] {
             assert!(
                 matches!(link_target(bad, Some(doc)), LinkTarget::Unsupported(_)),

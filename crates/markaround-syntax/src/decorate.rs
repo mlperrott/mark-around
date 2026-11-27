@@ -4,7 +4,7 @@
 //! pulldown-cmark's offsets (ADR-0003); nothing here changes the text.
 
 use crate::dialect_options;
-use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,8 +184,8 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
     let mut d = Decorations::default();
     let mut stack: Vec<Frame> = vec![];
     let mut quote_depth = 0usize;
-    // Deepest quote nesting inside the current outermost quote.
-    let mut quote_max = 0usize;
+    // Every quote inside the current outermost quote, itself included.
+    let mut quotes: Vec<Range<usize>> = vec![];
     // For each open list: whether it is numbered.
     let mut numbered: Vec<bool> = vec![];
     let inline = |d: &mut Decorations, range: Range<usize>, token: &Range<usize>| {
@@ -206,10 +206,9 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
             Event::Start(tag) => {
                 if let Tag::BlockQuote(_) = tag {
                     if quote_depth == 0 {
-                        quote_max = 0;
+                        quotes.clear();
                     }
                     quote_depth += 1;
-                    quote_max = quote_max.max(quote_depth);
                 }
                 let nested = stack.iter().any(|f| f.tag.is_container());
                 let tag_kind = match &tag {
@@ -223,11 +222,20 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                 if let Tag::List(first) = &tag {
                     numbered.push(first.is_some());
                 }
-                if let Tag::Link { dest_url, .. } = &tag {
-                    d.links.push(Link {
-                        range: r.clone(),
-                        dest: dest_url.to_string(),
-                    });
+                // An email autolink's destination has no `mailto:`: it is
+                // not a link to follow.
+                if let Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                } = &tag
+                {
+                    if *link_type != LinkType::Email {
+                        d.links.push(Link {
+                            range: r.clone(),
+                            dest: dest_url.to_string(),
+                        });
+                    }
                 }
                 stack.push(Frame {
                     range: r,
@@ -254,10 +262,11 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                 }
                 if let TagEnd::BlockQuote(_) = end {
                     quote_depth = quote_depth.saturating_sub(1);
-                    // The outermost quote's scan covers nested markers, up
-                    // to the deepest nesting it contains.
+                    quotes.push(f.range.clone());
+                    // The outermost quote's scan covers nested markers:
+                    // on each line, one per quote holding that line.
                     if quote_depth == 0 {
-                        quote_marks(text, &f.range, quote_max, &mut d.marks);
+                        quote_marks(text, &f.range, &quotes, &mut d.marks);
                     }
                 }
                 let r = f.range;
@@ -340,6 +349,12 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                 style: Style::Math,
             }),
             Event::TaskListMarker(checked) => {
+                // The range can start with the spaces after the list
+                // marker; the checkbox is the `[ ]` alone.
+                let lead = text
+                    .get(r.clone())
+                    .map_or(0, |s| s.len() - s.trim_start_matches([' ', '\t']).len());
+                let r = r.start + lead..r.end;
                 // In a loose list the checkbox is inside the item's paragraph.
                 let item = stack
                     .iter_mut()
@@ -423,7 +438,11 @@ fn push_split(text: &str, d: &mut Decorations, range: Range<usize>, reveal: Reve
 /// checkbox the marker is hidden, since the checkbox stands for it. Numbers
 /// stay as they are: they are what a rendered list shows.
 fn item_marks(text: &str, item: &Frame, d: &mut Decorations) {
-    let start = item.range.start;
+    // An item's range starts at its line's indent, before the marker.
+    let indent = text
+        .get(item.range.clone())
+        .map_or(0, |s| s.len() - s.trim_start_matches(' ').len());
+    let start = item.range.start + indent;
     if let Some(task) = &item.task {
         push_split(text, d, start..task.start, Reveal::Line, true);
         return;
@@ -465,18 +484,34 @@ fn alert_label(text: &str, quote: &Range<usize>, kind: Alert, d: &mut Decoration
 }
 
 /// The `>` markers (and one following space) on each line of the block
-/// quote at `r`, at most `depth` per line so a literal `>` inside quoted
-/// code stays text. Continuation lines may be indented to the quote's own
-/// column (it can sit inside a list item). Lazy continuation lines have no
-/// markers.
-fn quote_marks(text: &str, r: &Range<usize>, depth: usize, out: &mut Vec<Mark>) {
-    let Some(s) = text.get(r.clone()) else { return };
-    let col = text.get(..r.start).map_or(0, |before| {
-        before.len() - before.rfind('\n').map_or(0, |i| i + 1)
-    });
-    let mut line_start = r.start;
+/// quote at `r`, as many per line as `quotes` (the quotes nested in it,
+/// itself included) hold that line, so a literal `>` inside quoted code
+/// stays text. Continuation lines may be indented to the quote's own column
+/// (it can sit inside a list item). Lazy continuation lines have no markers.
+fn quote_marks(text: &str, r: &Range<usize>, quotes: &[Range<usize>], out: &mut Vec<Mark>) {
+    let before = text.get(..r.start).unwrap_or("");
+    let line0 = before.rfind('\n').map_or(0, |i| i + 1);
+    // A quote indented by spaces alone is hidden with its indent, like its
+    // continuation lines; one inside a list item starts at its own column.
+    let indented = before
+        .get(line0..)
+        .is_some_and(|p| p.bytes().all(|c| c == b' '));
+    let (from, col) = if indented {
+        (line0, 0)
+    } else {
+        (r.start, r.start - line0)
+    };
+    let Some(s) = text.get(from..r.end) else {
+        return;
+    };
+    let mut line_start = from;
     for (n, line) in s.split_inclusive('\n').enumerate() {
         let b = line.as_bytes();
+        let line_end = line_start + line.len();
+        let depth = quotes
+            .iter()
+            .filter(|q| q.start < line_end && q.end > line_start)
+            .count();
         // Indentation allowed before the first marker on this line.
         let mut indent = if n == 0 { 3 } else { col + 3 };
         let (mut i, mut end, mut found) = (0, None, 0);
@@ -718,6 +753,43 @@ mod tests {
     }
 
     #[test]
+    fn indented_items_keep_their_indent() {
+        // Neon: an item's range starts before its indent.
+        assert_eq!(glyphs("  - a\n"), [("-", Glyph::Bullet)]);
+        let t = "- p\n    - c\n";
+        assert_eq!(glyphs(t), [("-", Glyph::Bullet), ("-", Glyph::Bullet)]);
+        let t = "  - [ ] a\n- [ ] p\n    - [x] c\n";
+        assert_eq!(hidden(t), ["- ", "- ", "- "]);
+        // Spaces or a tab before the checkbox: the box is `[ ]` alone.
+        let t = "-   \t[ ] a\n- [\t] b\n";
+        assert_eq!(
+            glyphs(t),
+            [
+                ("[ ]", Glyph::Checkbox { checked: false }),
+                ("[\t]", Glyph::Checkbox { checked: false })
+            ]
+        );
+    }
+
+    #[test]
+    fn quote_markers_follow_each_lines_depth() {
+        // Neon: a `>` in quoted code after a nested quote stays text.
+        let t = "> > nested\n>\n> ```\n> > literal\n> ```\n";
+        assert_eq!(hidden(t), ["> > ", ">", "> ", "> ", "> "]);
+        // An indented quote hides its indent on every line.
+        assert_eq!(hidden("  > a\n  > b\n"), ["  > ", "  > "]);
+        // Inside a list item the indent before `>` belongs to the item.
+        let t = "- > a\n  > b\n";
+        let m: Vec<_> = decorate(t, 0)
+            .marks
+            .iter()
+            .filter(|m| m.glyph.is_none())
+            .map(|m| &t[m.range.clone()])
+            .collect();
+        assert_eq!(m, ["> ", "  > "]);
+    }
+
+    #[test]
     fn alerts_have_a_kind_and_a_label() {
         let t = "> [!WARNING]\n> Careful.\n";
         let d = decorate(t, 0);
@@ -750,7 +822,10 @@ mod tests {
 
     #[test]
     fn links_carry_their_destination() {
-        let d = decorate("a [x](http://e.com) <https://f.org> [r](doc.md#h)", 3);
+        let d = decorate(
+            "a [x](http://e.com) <https://f.org> [r](doc.md#h) <a@b.md>",
+            3,
+        );
         let l: Vec<_> = d
             .links
             .iter()

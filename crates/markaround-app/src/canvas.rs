@@ -257,11 +257,12 @@ impl Element for EditorCanvas {
                 let start = e.buffer.line_start(line);
                 let end = e.buffer.line_end(line);
                 let x_of = |o: usize| sl.x_for_index(view.disp_of(o.clamp(start, end) - start));
-                if view.code_block {
+                let right = bounds.right() - pad;
+                if view.code_block && right > origin.x - px(6.0) {
                     quads.push(fill(
                         Bounds::from_corners(
                             point(origin.x - px(6.0), origin.y),
-                            point(bounds.right() - pad, origin.y + h),
+                            point(right, origin.y + h),
                         ),
                         rgb(CODE_BLOCK_BG),
                     ));
@@ -394,7 +395,7 @@ impl Element for EditorCanvas {
                         }
                     }
                     if plain && ev.modifiers.secondary(cx) {
-                        let dest = e.offset_at_point(ev.position).and_then(|o| e.link_at(o));
+                        let dest = e.char_at_point(ev.position).and_then(|o| e.link_at(o));
                         if let Some(dest) = dest {
                             e.follow_link(&dest, window, cx);
                             cx.notify();
@@ -467,7 +468,7 @@ fn block_quads(
             rgb(kind.map_or(QUOTE_BAR, alert_color)),
         ));
     }
-    if view.rule {
+    if view.rule && bounds.right() - px(PAD) > origin.x {
         let y = origin.y + h / 2. - px(1.);
         quads.push(fill(
             Bounds::from_corners(
@@ -544,6 +545,23 @@ impl Editor {
         let (line, buf) = (pl.line, t.buf.clone());
         let start = self.buffer.line_start(line);
         Some(start + buf.start..start + buf.end)
+    }
+
+    /// The offset of the character drawn at window position `p`, or None
+    /// off the line's text (padding, quote bars, past its end). Unlike
+    /// `offset_at_point`, which places a caret between characters, this
+    /// finds the character itself, for following a link.
+    fn char_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
+        let left = self.layout.as_ref()?.bounds.left();
+        let pl = self.painted_line_at(p)?;
+        let x = p.x - left - px(PAD) - pl.indent;
+        if x < px(0.) {
+            return None;
+        }
+        let disp = pl.shaped.index_for_x(x)?;
+        let buf = pl.view.buf_at(disp)?;
+        let line = pl.line;
+        Some(self.buffer.line_start(line) + buf)
     }
 
     /// Map a window position to a byte offset using the last painted layout.
