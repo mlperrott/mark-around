@@ -415,7 +415,7 @@ mod tests {
                 prop_assert!(n.range.start <= n.range.end && n.range.end <= s.len() + 5);
                 prop_assert!(s.is_char_boundary(n.range.start - 5));
                 prop_assert!(s.is_char_boundary(n.range.end - 5));
-                let slot = n.parent.map_or(nodes.len(), |p| p);
+                let slot = n.parent.unwrap_or(nodes.len());
                 if let Some(p) = n.parent {
                     prop_assert!(p < i);
                     prop_assert!(nodes[p].range.start <= n.range.start);

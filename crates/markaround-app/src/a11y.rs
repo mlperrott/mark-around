@@ -1061,7 +1061,7 @@ mod tests {
 
     #[test]
     fn accesskit_reads_the_nested_runs_as_the_document_text() {
-        let text = "# Head\n\n- [x] done\n- todo\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let text = "# Héad\n\n- [x] dōne\n- todo\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
         let caret = text.find("todo").unwrap() + 2;
         let tree = accesskit_tree(text, caret - 4, caret, false);
         let state = tree.state();
@@ -1072,8 +1072,8 @@ mod tests {
         let sel = doc.text_selection().unwrap();
         assert_eq!(sel.text(), "- to");
         let focus = doc.text_selection_focus().unwrap();
-        assert_eq!(focus.to_global_usv_index(), text[..caret].chars().count());
-        // The blocks are there with their roles.
+        let chars = text.get(..caret).unwrap().chars().count();
+        assert_eq!(focus.to_global_usv_index(), chars);
         // A list's range takes the blank line after it.
         let roles: Vec<_> = doc.children().map(|c| c.role()).collect();
         assert_eq!(
@@ -1088,7 +1088,7 @@ mod tests {
         );
         let heading = doc.children().next().unwrap();
         assert_eq!(heading.level(), Some(1));
-        assert_eq!(heading.label().as_deref(), Some("Head"));
+        assert_eq!(heading.label().as_deref(), Some("Héad"));
         let items: Vec<_> = doc
             .children()
             .nth(2)
