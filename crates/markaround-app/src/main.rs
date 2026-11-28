@@ -20,6 +20,7 @@ mod canvas;
 mod cells;
 mod geometry;
 mod live;
+mod paste;
 mod preview;
 mod structure;
 mod tables;
@@ -586,9 +587,12 @@ impl Editor {
                     self.insert("", true);
                 }
             }
+            // Shift: plain paste, the text as it is (`paste.rs`).
             (true, "v") => {
                 if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                    self.insert(&t, true);
+                    if let structure::Outcome::Confirm(n) = self.paste_text(&t, shift) {
+                        self.ask_drop_overflow(n, window, cx);
+                    }
                 }
             }
             (true, "home") => self.move_to(0, shift, false),
