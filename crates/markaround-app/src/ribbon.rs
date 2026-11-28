@@ -62,7 +62,8 @@ actions!(
         AlignColumnCenter,
         AlignColumnRight,
         SortAscending,
-        SortDescending
+        SortDescending,
+        CsvToTable
     ]
 );
 
@@ -199,6 +200,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
             SortDescending,
             ctx,
         ),
+        KeyBinding::new(k("cmd-alt-shift-c", "ctrl-alt-shift-c"), CsvToTable, ctx),
     ]);
 }
 
@@ -238,6 +240,10 @@ pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>)
             cx.notify();
         }))
     }
+    let el = el.on_action(cx.listener(|e, _: &CsvToTable, _, cx| {
+        e.csv_to_table();
+        cx.notify();
+    }));
     let el = el.on_action(cx.listener(|e, _: &InsertTable, _, cx| {
         let (rows, cols) = DEFAULT_TABLE;
         e.insert_table(rows, cols);
@@ -324,6 +330,9 @@ pub(crate) struct FormatCache {
     /// The last block parsed, so moving the caret inside a long list does
     /// not parse it again.
     block: Option<(ViewMode, BlockFormat)>,
+    /// Whether CSV/TSV to Table can run, for (the text it would convert,
+    /// the buffer revision).
+    pub(crate) convertible: Option<((std::ops::Range<usize>, u64), bool)>,
 }
 
 impl Editor {
@@ -435,13 +444,19 @@ impl Editor {
                 .bytes()
                 .take_while(|&b| b == b' ' || b == b'\t')
                 .count();
+        let ends_line = p
+            .checked_sub(1)
+            .and_then(|q| self.buffer.slice(q..p))
+            .is_some_and(|c| c == "\n" || c == "\r");
         let idx = self.block_index()?;
         let b = idx
             .block_at(p)
             .or_else(|| {
+                // Just after a block's last character, unless that is a
+                // line break: then `p` is on the line after it.
                 p.checked_sub(1)
                     .and_then(|q| idx.block_at(q))
-                    .filter(|b| b.range.end == p)
+                    .filter(|b| b.range.end == p && !ends_line)
             })
             .or_else(|| {
                 // In the indentation before a block that starts later on
@@ -507,6 +522,8 @@ pub(crate) struct Ribbon {
     /// The table at the caret, while it is in one: Table Tools shows, and
     /// the Home tab's block commands are off (they would break the table).
     table: Option<TableState>,
+    /// CSV/TSV to Table has tabular text to convert at the selection.
+    convertible: bool,
     tab: RibbonTab,
     /// The grid picker's highlighted size: rows (with the header), columns.
     pick: (usize, usize),
@@ -529,6 +546,7 @@ impl Ribbon {
             flags: F::NONE,
             enabled: false,
             table: None,
+            convertible: false,
             tab: RibbonTab::Home,
             pick: (1, 1),
             picker_open: false,
@@ -562,25 +580,31 @@ impl Ribbon {
     }
 
     /// Show the state of `editor`, re-rendering only if the flags, the
-    /// enabled state or the table at the caret changed.
+    /// enabled state or the table at the caret changed. Whether CSV/TSV
+    /// to Table can run is read only while the Insert tab, its home, is
+    /// showing.
     pub(crate) fn refresh(&mut self, editor: Option<&Entity<Editor>>, cx: &mut Context<Self>) {
-        let (flags, enabled, table, target) = match editor {
+        let insert = self.tab == RibbonTab::Insert;
+        let (flags, enabled, table, convertible, target) = match editor {
             Some(e) => e.update(cx, |e, _| {
                 (
                     e.format_flags(),
                     e.read_only.is_none(),
                     e.table_state(),
+                    insert && e.can_convert_to_table(),
                     Some(e.focus.clone()),
                 )
             }),
-            None => (F::NONE, false, None, None),
+            None => (F::NONE, false, None, false, None),
         };
         self.target = target;
         self.editor = editor.map(|e| e.downgrade());
-        if (self.flags, self.enabled, self.table) != (flags, enabled, table) {
+        let now = (flags, enabled, table, convertible);
+        if (self.flags, self.enabled, self.table, self.convertible) != now {
             self.flags = flags;
             self.enabled = enabled;
             self.table = table;
+            self.convertible = convertible;
             if table.is_none() && self.tab == RibbonTab::Table {
                 self.tab = RibbonTab::Home;
             }
@@ -595,6 +619,11 @@ impl Ribbon {
     #[cfg(test)]
     pub(crate) fn table(&self) -> Option<TableState> {
         self.table
+    }
+
+    #[cfg(test)]
+    pub(crate) fn convertible(&self) -> bool {
+        self.convertible
     }
 
     #[cfg(test)]
@@ -615,6 +644,11 @@ impl Ribbon {
             self.tab = tab;
             // The grid picker belongs to the Insert tab.
             self.picker_open = false;
+            if tab == RibbonTab::Insert {
+                // Not kept up to date while the tab was hidden.
+                let editor = self.editor.as_ref().and_then(WeakEntity::upgrade);
+                self.refresh(editor.as_ref(), cx);
+            }
             cx.notify();
         }
     }
@@ -841,6 +875,17 @@ const fn tb(
         active,
     }
 }
+
+/// The Insert tab's CSV/TSV to Table button: the selection, or the
+/// paragraph at the caret, as a table. On only when that text is tabular.
+pub(crate) const CSV_TO_TABLE: TableButton = tb(
+    "csv-to-table",
+    assets::IconName::FileSpreadsheet,
+    "CSV or TSV to Table",
+    || Box::new(CsvToTable),
+    |_| true,
+    |_| None,
+);
 
 /// The Table Tools tab's groups, in order: (group id, label, buttons).
 pub(crate) const TABLE_GROUPS: &[(&str, &str, &[TableButton])] = &[
@@ -1124,23 +1169,26 @@ impl Render for Ribbon {
                     }
                     bar = bar.content(g);
                 }
-                // The next step: CSV/TSV text to a table.
-                bar = bar.content(sep()).content(
-                    ToolbarGroup::new("convert").label("Convert").child(
-                        Button::new("csv-to-table")
-                            .ghost()
-                            .icon(Icon::new(assets::IconName::FileSpreadsheet))
-                            .accessibility_label("CSV or TSV to Table (not yet available)")
-                            .tooltip("CSV or TSV to Table (not yet available)")
-                            .disabled(true),
-                    ),
-                );
             }
             (RibbonTab::Insert, _) => {
+                // CSV/TSV to Table sits here, not in Table Tools: that tab
+                // shows only with the caret in a table, and the text to
+                // convert is not one yet.
+                let action = CSV_TO_TABLE.action;
+                let convert = Button::new(CSV_TO_TABLE.id)
+                    .ghost()
+                    .icon(Icon::new(CSV_TO_TABLE.icon))
+                    .accessibility_label(CSV_TO_TABLE.label)
+                    .tooltip_with_action(CSV_TO_TABLE.label, &*action(), Some("Editor"))
+                    .disabled(!self.enabled || !self.convertible)
+                    .on_click(
+                        cx.listener(move |r, _, window, cx| r.dispatch(&*action(), window, cx)),
+                    );
                 bar = bar.content(
                     ToolbarGroup::new("tables")
                         .label("Tables")
-                        .content(self.grid_picker(cx)),
+                        .content(self.grid_picker(cx))
+                        .child(convert),
                 );
             }
             _ => {
@@ -1549,10 +1597,13 @@ mod tests {
                 super::HEADING_LEVELS.map(|l| (super::heading_label(l), super::heading_action(l))),
             )
             .chain(tables)
-            .chain([(
-                "Insert Table",
-                Box::new(super::InsertTable) as Box<dyn gpui_kit::Action>,
-            )]);
+            .chain([
+                (
+                    "Insert Table",
+                    Box::new(super::InsertTable) as Box<dyn gpui_kit::Action>,
+                ),
+                (super::CSV_TO_TABLE.label, (super::CSV_TO_TABLE.action)()),
+            ]);
         let mut n = 0;
         for (label, action) in actions {
             let binding = w
@@ -1572,8 +1623,9 @@ mod tests {
         }
         assert_eq!(
             n,
-            11 + 7 + 12 + 1,
-            "the Font and Paragraph buttons, 7 heading levels, Table Tools and Insert Table"
+            11 + 7 + 12 + 2,
+            "the Font and Paragraph buttons, 7 heading levels, Table Tools, Insert Table \
+             and CSV/TSV to Table"
         );
     }
 }
