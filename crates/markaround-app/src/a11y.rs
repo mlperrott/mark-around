@@ -1,26 +1,41 @@
-//! The Document as assistive technology sees it (PRD 4.7, v0.1): its text,
-//! caret and selection, through GPUI's AccessKit integration.
+//! The Document as assistive technology sees it (PRD 4.7): its text,
+//! caret and selection (v0.1), and the role of each block (v0.2), through
+//! GPUI's AccessKit integration.
 //!
-//! The Editor's document area is a `MultilineTextInput` node whose children
-//! are synthetic `TextRun` nodes holding the Document text as it is in the
-//! file (not as Live Preview draws it). The keyboard focus stays on the
+//! The Editor's document area is a `MultilineTextInput` node. Below it is
+//! a tree of block nodes from the parsed structure (ADR-0003): headings
+//! with their level, paragraphs, lists and list items (a task item is
+//! checked or not), block quotes, alerts (labelled with their kind), code
+//! blocks, rules, and tables of rows and cells (row and column index; the
+//! header row's cells are column headers). The leaves are synthetic
+//! `TextRun` nodes holding the Document text as it is in the file, in both
+//! View Modes (not as Live Preview draws it), each run inside the
+//! innermost block around it. AccessKit finds a text input's runs among
+//! all its descendants, in tree order, so the text, caret and selection
+//! read as they did with flat runs. The keyboard focus stays on the
 //! Editor element; the document node claims it as the active descendant,
-//! so screen readers announce the text input and follow its selection.
+//! so screen readers announce the text input and follow its selection. In
+//! Live Preview, where a table is a grid of Cell Edits, a caret in a table
+//! cell makes that cell the document's active descendant, so moving
+//! between cells announces the cell.
 //!
 //! AccessKit counts positions in "characters" of a run, with each
 //! character's UTF-8 length listed, and word starts stored as `u8`. So a
-//! line is split into runs of at most `MAX_RUN_CHARS` characters, a line
-//! break (LF, CR or CRLF, as the Buffer counts lines) is the single last
-//! character of its line's last run, and a Document ending in a line break
-//! has a final empty run for the caret to sit on. Runs of one line are
-//! linked with `next_on_line`, so a long line still reads as one line.
+//! line is split into runs of at most `MAX_RUN_CHARS` characters and where
+//! a block starts or ends, a line break (LF, CR or CRLF, as the Buffer
+//! counts lines) is the single last character of its line's last run, and
+//! a Document ending in a line break has a final empty run for the caret
+//! to sit on. Runs of one line are linked with `next_on_line`, so a line
+//! split into runs still reads as one line.
 //!
 //! Only a window of lines around the caret is exposed (as VS Code does),
 //! so the cost per frame and per edit does not grow with the Document
 //! (PRD section 3). The window moves in blocks of `WINDOW_BLOCK` lines as
-//! the caret moves. The runs are built only while assistive technology is
-//! connected and are cached on (`Buffer::revision`, window), so a frame
-//! without an edit or a window move reuses them.
+//! the caret moves; the blocks are the top-level blocks of the block index
+//! that reach into it, parsed again for what they contain and cut to the
+//! window. The tree is built only while assistive technology is connected
+//! and is cached on (`Buffer::revision`, window), so a frame without an
+//! edit or a window move reuses it.
 
 use gpui_kit::accesskit::{ListStyle, Node, NodeId, Role, TextPosition, TextSelection, Toggled};
 use std::rc::Rc;
@@ -540,11 +555,19 @@ impl Snapshot {
         for (i, b) in tree.blocks.iter().enumerate() {
             depth[i] = b.parent.map_or(0, |p| depth[p] + 1);
         }
+        // GPUI refuses a duplicate id (and asserts in debug builds): a
+        // block that shares its start and depth with another (only a
+        // malformed tree could) is keyed by its index instead.
+        let mut seen = std::collections::HashSet::new();
         let block_ids: Vec<NodeId> = tree
             .blocks
             .iter()
             .zip(&depth)
-            .map(|(b, &d)| builder.node_id((1, b.range.start, d)))
+            .enumerate()
+            .map(|(i, (b, &d))| {
+                let key = (1, b.range.start, d);
+                builder.node_id(if seen.insert(key) { key } else { (2, i, 0) })
+            })
             .collect();
         let id_of = |c: &Child| match *c {
             Child::Run(i) => out[i],
