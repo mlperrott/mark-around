@@ -9,6 +9,8 @@
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
+pub mod tabular;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     None,
@@ -85,6 +87,14 @@ pub enum Structural {
     Align { cols: Range<usize>, align: Align },
     /// Sort the body rows by column `col`; the header stays first.
     Sort { col: usize, descending: bool },
+    /// Fill a block of cells from cell `at` (row, column) with `cells`
+    /// (raw text, rows of it, escaped as a Cell Edit escapes), growing the
+    /// table with empty rows and unaligned columns where the block reaches
+    /// past it: spreadsheet paste.
+    Fill {
+        at: (usize, usize),
+        cells: Vec<Vec<String>>,
+    },
 }
 
 /// The order `Structural::Sort` puts two cells in: numbers before text,
@@ -193,6 +203,20 @@ fn parse_align(seg: &str) -> Option<Align> {
         (false, true) => Align::Right,
         _ => Align::None,
     })
+}
+
+/// Raw text as a cell's text, as a Cell Edit writes it: a line break as
+/// `<br>`, a `|` as `\|`, and the whitespace GFM trims around a cell gone.
+pub fn cell_source(raw: &str) -> String {
+    let one_line = trim_raw(raw)
+        .replace("\r\n", "<br>")
+        .replace(['\n', '\r'], "<br>");
+    escape(&one_line)
+}
+
+/// Raw cell text without the whitespace and line breaks around it.
+fn trim_raw(raw: &str) -> &str {
+    raw.trim_matches(|c| is_ws(c) || c == '\n' || c == '\r')
 }
 
 fn escape(s: &str) -> String {
@@ -326,6 +350,17 @@ impl Table {
             return Err(EditError::OutOfRange);
         }
         let r = self.rows.get(row).ok_or(EditError::OutOfRange)?;
+        Self::splice_row(r, col, within, insert)
+    }
+
+    /// `cell_splice` on row `r` (which need not be one of the table's: a
+    /// row being rewritten cell by cell).
+    fn splice_row(
+        r: &Row,
+        col: usize,
+        within: Range<usize>,
+        insert: &str,
+    ) -> Result<CellPatch, EditError> {
         let mut segs = r.segs.clone();
         // Without a closing pipe, the space after the last cell is its own.
         let open_end = !r.trail && col + 1 == segs.len();
@@ -656,6 +691,25 @@ impl Table {
                 let desc = *descending;
                 g[1..].sort_by(|a, b| sort_order(&a[*col], &b[*col], desc));
             }
+            Structural::Fill { at, cells } => {
+                let w = cells.iter().map(Vec::len).max().unwrap_or(0);
+                if at.0 >= rows || at.1 >= cols || w == 0 {
+                    return Err(EditError::OutOfRange);
+                }
+                let width = cols.max(at.1 + w);
+                for r in &mut g {
+                    r.resize(width, String::new());
+                }
+                al.resize(width, Align::None);
+                while g.len() < at.0 + cells.len() {
+                    g.push(vec![String::new(); width]);
+                }
+                for (i, vals) in cells.iter().enumerate() {
+                    for (j, v) in vals.iter().enumerate() {
+                        g[at.0 + i][at.1 + j] = cell_source(v);
+                    }
+                }
+            }
         }
         if al == self.aligns && g == self.grid() {
             return Err(EditError::NoChange);
@@ -665,6 +719,65 @@ impl Table {
             return Err(EditError::DropsOverflow(n));
         }
         Ok(Self::pad_all(&g, &al, self.indent(), eol))
+    }
+
+    /// A new table holding `cells` (raw text; the first row is the header),
+    /// in the padded form a Structural Table Edit writes, unaligned, with
+    /// lines joined by `eol` and none after the last. Short rows get empty
+    /// cells. None without a row or a column.
+    pub fn from_cells(cells: &[Vec<String>], eol: &str) -> Option<String> {
+        let cols = cells.iter().map(Vec::len).max().unwrap_or(0);
+        if cols == 0 {
+            return None;
+        }
+        let grid: Vec<Vec<String>> = cells
+            .iter()
+            .map(|r| {
+                let mut r: Vec<String> = r.iter().map(|c| cell_source(c)).collect();
+                r.resize(cols, String::new());
+                r
+            })
+            .collect();
+        Some(Self::pad_all(&grid, &vec![Align::None; cols], "", eol))
+    }
+
+    /// Fill the block of cells from `at` (row, column) with `cells` (raw
+    /// text, rows of it) as Cell Edits: each row the block touches is
+    /// rewritten alone (`cell_splice` for each of its cells), keeping its
+    /// indent, pipes, other cells and Overflow Cells. Returns each such
+    /// row's line (in the table text, without its line break) and its new
+    /// text, in row order. `OutOfRange` when the block does not fit in the
+    /// table's rows and columns (that is `Structural::Fill`).
+    pub fn fill_cells(
+        &self,
+        at: (usize, usize),
+        cells: &[Vec<String>],
+    ) -> Result<Vec<(Range<usize>, String)>, EditError> {
+        let w = cells.iter().map(Vec::len).max().unwrap_or(0);
+        if cells.is_empty()
+            || w == 0
+            || at.0 + cells.len() > self.rows.len()
+            || at.1 + w > self.cols
+        {
+            return Err(EditError::OutOfRange);
+        }
+        let mut out = vec![];
+        for (i, vals) in cells.iter().enumerate() {
+            let orig = &self.rows[at.0 + i];
+            let mut row = orig.clone();
+            let mut text = None;
+            for (j, v) in vals.iter().enumerate() {
+                let col = at.1 + j;
+                let len = row.segs.get(col).map_or(0, |s| trim(s).len());
+                let p = Self::splice_row(&row, col, 0..len, trim_raw(v))?;
+                row = split_row(&p.text, 0..p.text.len());
+                text = Some(p.text);
+            }
+            if let Some(text) = text {
+                out.push((orig.line.clone(), text));
+            }
+        }
+        Ok(out)
     }
 
     /// Clear the text of every visible cell in `rows` × `cols`, as Cell
@@ -765,6 +878,64 @@ impl Table {
 #[allow(clippy::string_slice)]
 mod tests {
     use super::*;
+
+    fn strings(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|r| r.iter().map(|c| c.to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_new_table_from_cells_is_padded_and_escaped() {
+        let cells = strings(&[&["Name", "Note"], &["Ada", "a|b\nnext"], &["Bob"]]);
+        assert_eq!(
+            Table::from_cells(&cells, "\r\n").unwrap(),
+            "| Name | Note         |\r\n| ---- | ------------ |\r\n\
+             | Ada  | a\\|b<br>next |\r\n| Bob  |              |"
+        );
+        assert_eq!(Table::from_cells(&[], "\n"), None);
+    }
+
+    #[test]
+    fn filling_cells_is_cell_edits_on_their_rows() {
+        let t = Table::parse(T).unwrap();
+        // Rows 1 and 2, from column 0; row 2 keeps its Overflow Cell.
+        let p = t
+            .fill_cells((1, 0), &strings(&[&["10", "20"], &["p|q", ""]]))
+            .unwrap();
+        assert_eq!(
+            p,
+            [
+                (t.row_line(1).unwrap(), "| 10 | 20 |".to_string()),
+                (t.row_line(2).unwrap(), "| p\\|q |   | z |".to_string()),
+            ]
+        );
+        assert_eq!(
+            t.fill_cells((2, 1), &strings(&[&["a", "b"]])),
+            Err(EditError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn a_fill_past_the_table_grows_it() {
+        let t = Table::parse("| a | b |\n|---|:-:|\n| 1 | 2 |\n").unwrap();
+        let edit = Structural::Fill {
+            at: (1, 1),
+            cells: strings(&[&["x", "y"], &["z"]]),
+        };
+        assert_eq!(
+            t.structural_edit(&edit, "\n", false).unwrap(),
+            "| a   |  b  |     |\n| --- | :-: | --- |\n| 1   |  x  | y   |\n|     |  z  |     |"
+        );
+        let edit = Structural::Fill {
+            at: (2, 0),
+            cells: strings(&[&["x"]]),
+        };
+        assert_eq!(
+            t.structural_edit(&edit, "\n", false),
+            Err(EditError::OutOfRange)
+        );
+    }
 
     const T: &str = "| a  | b |\n|----|:-:|\n| 1  | 2 |\n| x | y | z |\n";
 
@@ -1275,6 +1446,18 @@ mod props {
         .prop_map(|p| p.concat())
     }
 
+    /// Raw text pasted into a cell: GFM cell text, pipes, line breaks and
+    /// whitespace around it.
+    fn raw_cell() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop::sample::select(vec![
+                "a", "é", "1", " ", "x y", "**b**", "|", "\\", "\n", "\r\n", "\t",
+            ]),
+            0..4,
+        )
+        .prop_map(|p| p.concat())
+    }
+
     fn row() -> impl Strategy<Value = String> {
         prop::collection::vec(piece(), 0..12).prop_map(|p| p.concat())
     }
@@ -1498,8 +1681,9 @@ mod props {
         fn structural_edits_keep_cells_and_shape(
             table in gfm_table(),
             crlf in any::<bool>(),
-            op in (0..8usize, any::<(usize, usize)>(), any::<bool>()),
+            op in (0..9usize, any::<(usize, usize)>(), any::<bool>()),
             confirm in any::<bool>(),
+            fill in prop::collection::vec(prop::collection::vec(raw_cell(), 1..3), 1..3),
         ) {
             let (cols, rows) = table;
             let eol = if crlf { "\r\n" } else { "\n" };
@@ -1553,7 +1737,8 @@ mod props {
                     cols: a % nc..a % nc + 1,
                     align: [Align::None, Align::Left, Align::Center, Align::Right][b % 4],
                 },
-                _ => Structural::Sort { col: a % nc, descending: op.2 },
+                7 => Structural::Sort { col: a % nc, descending: op.2 },
+                _ => Structural::Fill { at: (a % nr, b % nc), cells: fill.clone() },
             };
             // What the cells should be: the same edit on the grid.
             let mut g: Vec<Vec<String>> = (0..nr)
@@ -1589,6 +1774,20 @@ mod props {
                 Structural::Sort { col, .. } => {
                     // Checked below as a permutation in order.
                     let _ = col;
+                }
+                Structural::Fill { at, cells } => {
+                    let w = cells.iter().map(Vec::len).max().unwrap_or(0);
+                    let width = nc.max(at.1 + w);
+                    g.iter_mut().for_each(|r| r.resize(width, String::new()));
+                    want_aligns.resize(width, Align::None);
+                    while g.len() < at.0 + cells.len() {
+                        g.push(vec![String::new(); width]);
+                    }
+                    for (i, r) in cells.iter().enumerate() {
+                        for (j, v) in r.iter().enumerate() {
+                            g[at.0 + i][at.1 + j] = cell_source(v);
+                        }
+                    }
                 }
             }
             let dropped = t.overflow_dropped_by(&edit);
@@ -1714,6 +1913,73 @@ mod props {
                     n.rows[r].segs.iter().skip(t.cols()).map(|s| trim(s)).collect::<Vec<_>>(),
                     t.rows[r].segs.iter().skip(t.cols()).map(|s| trim(s)).collect::<Vec<_>>()
                 );
+            }
+        }
+
+        /// Filling a block of cells that fits changes only the rows it
+        /// touches: every other byte (CRLF included) stays, the table keeps
+        /// its shape and Overflow Cells for pulldown-cmark, the filled cells
+        /// hold the pasted text as a Cell Edit writes it, the others keep
+        /// theirs.
+        #[test]
+        fn filling_cells_touches_only_their_rows(
+            table in gfm_table(),
+            crlf in any::<bool>(),
+            pick in any::<(usize, usize)>(),
+            fill in prop::collection::vec(prop::collection::vec(raw_cell(), 1..4), 1..4),
+        ) {
+            let (cols, rows) = table;
+            let eol = if crlf { "\r\n" } else { "\n" };
+            let mut text = String::new();
+            for (i, (lead, trail, indent, cells, extra)) in rows.iter().enumerate() {
+                let lead = *lead || (i == 0 && cols == 1);
+                let mut cells: Vec<&str> = if i == 1 {
+                    vec!["---"; cols]
+                } else {
+                    cells.iter().take(cols).map(String::as_str).collect()
+                };
+                if i >= 2 {
+                    cells.extend(extra.iter().map(String::as_str));
+                }
+                text.push_str(&" ".repeat(*indent));
+                text.push_str(if lead { "|" } else { "" });
+                text.push_str(&cells.join("|"));
+                text.push_str(if *trail { "|" } else { "" });
+                text.push_str(eol);
+            }
+            let Some(t) = Table::parse(&text) else { return Ok(()) };
+            if super::tests::gfm_shape(&text) != Some((t.rows(), t.cols())) {
+                return Ok(());
+            }
+            let at = (pick.0 % t.rows(), pick.1 % t.cols());
+            let w = fill.iter().map(Vec::len).max().unwrap_or(0);
+            let fits = at.0 + fill.len() <= t.rows() && at.1 + w <= t.cols();
+            let patches = match t.fill_cells(at, &fill) {
+                Err(EditError::OutOfRange) if !fits => return Ok(()),
+                r => r.unwrap(),
+            };
+            prop_assert!(fits);
+            let mut new = text.clone();
+            for (line, with) in patches.iter().rev() {
+                prop_assert!(!with.contains(['\n', '\r']));
+                new.replace_range(line.clone(), with);
+            }
+            let first = t.row_line(at.0).unwrap().start;
+            let last = t.row_line(at.0 + fill.len() - 1).unwrap().end;
+            prop_assert_eq!(&new[..first], &text[..first]);
+            let tail = text.len() - last;
+            prop_assert_eq!(&new[new.len() - tail..], &text[last..]);
+            prop_assert_eq!(super::tests::gfm_shape(&new), Some((t.rows(), t.cols())));
+            let n = Table::parse(&new).unwrap();
+            prop_assert_eq!(n.overflow_cells(), t.overflow_cells());
+            for r in 0..t.rows() {
+                for c in 0..t.cols() {
+                    let v = r.checked_sub(at.0)
+                        .and_then(|i| fill.get(i))
+                        .and_then(|row| c.checked_sub(at.1).and_then(|j| row.get(j)));
+                    let want = v.map_or_else(|| t.cell(r, c).unwrap(), |v| cell_source(v));
+                    prop_assert_eq!(n.cell(r, c).unwrap(), want, "{:?}", new);
+                }
             }
         }
     }
