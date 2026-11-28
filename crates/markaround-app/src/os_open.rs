@@ -46,7 +46,11 @@ fn open_one(path: PathBuf, cx: &mut App) -> Result<()> {
         // A pristine window takes the Folder, as Open Folder would.
         return match pristine_loose_window(&windows, cx) {
             Some((h, ws)) => h.update(cx, |_, window, cx| {
-                ws.update(cx, |ws, cx| ws.set_folder(&path, cx));
+                ws.update(cx, |ws, cx| {
+                    // Dismiss, then act: no overlay stays up over the change.
+                    ws.close_overlay(window, cx);
+                    ws.set_folder(&path, cx);
+                });
                 window.activate_window();
             }),
             None => workspace::open_window(Some(path), vec![], cx),

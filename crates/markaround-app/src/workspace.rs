@@ -242,6 +242,8 @@ impl Workspace {
     pub(crate) fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
         self.folder = Some(FolderTree::new(canonical_path(dir)));
         self.sync_tree(cx);
+        // Another Folder's index, or a read of it in flight, must not stay.
+        self.index = Default::default();
         self.load_missing(cx);
         self.folder_poll = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(FOLDER_POLL).await;
@@ -333,6 +335,7 @@ impl Workspace {
     }
 
     fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         if self.opening {
             return;
         }
@@ -380,6 +383,7 @@ impl Workspace {
 
     /// Open `path` in a tab, or switch to the tab that already has it.
     pub(crate) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         let key = canonical_path(&path);
         if let Some(i) = self.tabs.iter().position(|t| t.key.as_ref() == Some(&key)) {
             self.activate(i, window, cx);
@@ -478,6 +482,7 @@ impl Workspace {
     }
 
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         let Some(tab) = self.tabs.get(i) else {
             return;
         };
@@ -511,6 +516,7 @@ impl Workspace {
     /// close another that has moved into its place. Ignored while another
     /// tab is asking "Save changes?".
     fn close_tab_id(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         if self.prompting.is_some() {
             return;
         }
@@ -606,6 +612,7 @@ impl Workspace {
     }
 
     fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         if self.opening {
             return;
         }

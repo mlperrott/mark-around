@@ -1,10 +1,14 @@
 //! The Quick Switcher and the Command Palette in a window (PRD 4.2).
 //!
 //! The Quick Switcher lists the Folder's every file, from an index read on
-//! a background thread (`markaround_search::index`): kept between uses,
-//! and read again each time the switcher opens, so it follows the disk
-//! without a walk per keystroke. Until the first read is done, it lists
-//! what the Folder tree has read. Every file is listed, as in the tree;
+//! a background thread (`markaround_search::index`), with its candidates
+//! made there too: kept between uses, and read again each time the
+//! switcher opens, so it follows the disk without a walk per keystroke; a
+//! read that finds nothing changed leaves the list alone. A read is
+//! cancelled when the Folder changes or the window goes. Until the first
+//! read is done, it lists what the Folder tree has read. A file chosen
+//! after it was deleted is not opened (as a new, empty Document): a notice
+//! says so, and the index is dropped. Every file is listed, as in the tree;
 //! those that do not open (not Markdown) are dimmed, cannot be chosen and
 //! rank after the ones that can. Open and recently shown Documents rank
 //! higher; the one already shown does not. Without a Folder (a Loose
@@ -19,10 +23,13 @@
 //! back to the active Editor.
 
 use super::*;
-use crate::overlay::{Entry, Kind, Overlay, OverlayEvent, Target};
+use crate::overlay::{Entry, Kind, Overlay, OverlayEvent, Source, Target};
 use gpui_kit::component::kbd::Kbd;
 use markaround_search::fuzzy::Candidate;
-use markaround_search::index::{self, FolderIndex};
+use markaround_search::index::{self, FolderIndex, IndexedFile};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// How many recently shown Documents get a boost.
@@ -34,13 +41,59 @@ pub(super) struct Open {
     _events: Subscription,
 }
 
-/// The Folder's file index, kept between Quick Switcher uses.
+/// The Folder's file index, kept between Quick Switcher uses. Replaced
+/// whole when the Folder changes, which cancels a read in flight.
 #[derive(Default)]
 pub(super) struct IndexCache {
-    /// The last read, and the Folder it is of.
-    index: Option<(PathBuf, Arc<FolderIndex>)>,
-    /// A read is in flight.
-    reading: bool,
+    /// The last read.
+    index: Option<Arc<Prepared>>,
+    /// The read in flight.
+    reading: Option<Reading>,
+}
+
+/// A Folder's index with its switcher candidates, made off the UI thread.
+pub(super) struct Prepared {
+    root: PathBuf,
+    index: FolderIndex,
+    /// One per file, unboosted.
+    candidates: Arc<Vec<Candidate>>,
+}
+
+impl Prepared {
+    fn new(root: PathBuf, index: FolderIndex) -> Self {
+        let candidates = index
+            .files
+            .iter()
+            .map(|f| Candidate::path(&f.rel).enabled(f.opens))
+            .collect();
+        Self {
+            root,
+            index,
+            candidates: Arc::new(candidates),
+        }
+    }
+
+    /// The index of the file at canonical path `key`, by its `rel`, which
+    /// the files are sorted by.
+    fn find(&self, key: &Path) -> Option<usize> {
+        let rel = rel_string(key.strip_prefix(&self.root).ok()?);
+        let files = &self.index.files;
+        let i = files.binary_search_by(|f| f.rel.as_str().cmp(&rel)).ok()?;
+        (files[i].path == key).then_some(i)
+    }
+}
+
+struct Reading {
+    root: PathBuf,
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for Reading {
+    /// Stop the walk too: dropping the task only drops its result.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Workspace {
@@ -71,11 +124,11 @@ impl Workspace {
             self.close_overlay(window, cx);
             return;
         }
-        let (entries, hint) = match kind {
-            Kind::Switcher => self.switcher_entries(cx),
-            Kind::Palette => (self.palette_entries(window, cx), None),
+        let (source, hint) = match kind {
+            Kind::Switcher => self.switcher_source(cx),
+            Kind::Palette => (Source::entries(self.palette_entries(window, cx)), None),
         };
-        let view = cx.new(|cx| Overlay::new(kind, entries, hint, window, cx));
+        let view = cx.new(|cx| Overlay::new(kind, source, hint, window, cx));
         let events = cx.subscribe_in(&view, window, |ws, _, ev: &OverlayEvent, window, cx| {
             ws.on_overlay_event(ev.clone(), window, cx)
         });
@@ -90,7 +143,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Close the overlay, if one is up, and give the keyboard back to the
+    /// active Editor. Every Workspace command that changes tabs calls it
+    /// first, so the overlay never stays up over another tab.
+    pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.take().is_some() {
             match self.active_editor() {
                 Some(e) => e.read(cx).focus.clone().focus(window, cx),
@@ -106,7 +162,21 @@ impl Workspace {
             return;
         };
         match target {
-            Target::Open(path) => self.open_path(path, window, cx),
+            Target::Open(path) => {
+                // Deleted since the index was read: opening it would make a
+                // new, empty Document that saving creates again.
+                if path.is_file() && index::is_markdown(&path) {
+                    self.open_path(path, window, cx);
+                } else {
+                    let name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    self.notice = Some(format!("{name} is no longer in the Folder."));
+                    self.index.index = None;
+                    cx.notify();
+                }
+            }
             Target::Reveal(id) => match self.index_of(id) {
                 Some(i) => self.activate(i, window, cx),
                 None => {
@@ -130,78 +200,103 @@ impl Workspace {
     // MARK: Quick Switcher
 
     /// What the switcher lists now, and a note about it.
-    fn switcher_entries(&self, cx: &Context<Self>) -> (Vec<Entry>, Option<SharedString>) {
+    fn switcher_source(&self, cx: &Context<Self>) -> (Source, Option<SharedString>) {
         let Some(root) = self.folder_root() else {
-            return (self.open_documents(cx), Some(no_folder_hint().into()));
+            return (
+                Source::entries(self.open_documents(cx)),
+                Some(no_folder_hint().into()),
+            );
         };
         match &self.index.index {
-            Some((r, index)) if r == root => (self.file_entries(root, index), index_hint(index)),
-            // Not read yet: what the tree has, for now.
+            Some(p) if p.root == root => (self.file_source(p), index_hint(&p.index)),
+            // Not read yet: what the tree has, for now (only the
+            // directories it shows, so few).
             _ => {
                 let rows = self.folder.as_ref().map(|f| f.rows()).unwrap_or_default();
-                let files: Vec<index::IndexedFile> = rows
+                let mut files: Vec<IndexedFile> = rows
                     .iter()
                     .filter(|r| !r.entry.is_dir)
                     .filter_map(|r| {
                         let rel = r.entry.path.strip_prefix(root).ok()?;
-                        Some(index::IndexedFile {
+                        Some(IndexedFile {
                             rel: rel_string(rel),
                             path: r.entry.path.clone(),
                             opens: r.entry.opens(),
                         })
                     })
                     .collect();
+                files.sort_by(|a, b| a.rel.cmp(&b.rel));
                 let index = FolderIndex {
                     files,
                     truncated: false,
                 };
-                (
-                    self.file_entries(root, &index),
-                    Some("Reading the Folder…".into()),
-                )
+                let p = Arc::new(Prepared::new(root.to_path_buf(), index));
+                (self.file_source(&p), Some("Reading the Folder…".into()))
             }
         }
     }
 
     /// Read the Folder's files on a background thread, then show them in
-    /// the switcher if it is still up.
+    /// the switcher if it is still up and they changed.
     fn read_index(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.folder_root().map(Path::to_path_buf) else {
             return;
         };
-        if self.index.reading {
+        if self.index.reading.as_ref().is_some_and(|r| r.root == root) {
             return;
         }
-        self.index.reading = true;
-        let dir = root.clone();
-        let read = cx
-            .background_executor()
-            .spawn(async move { index::walk(&dir, index::MAX_FILES) });
-        cx.spawn(async move |this, cx| {
-            let fresh = Arc::new(read.await);
-            let _ = this.update(cx, |ws, cx| {
-                ws.index.reading = false;
-                ws.index.index = Some((root.clone(), fresh.clone()));
-                let Some(view) = ws.overlay_view() else {
-                    return;
-                };
-                if view.read(cx).kind() == Kind::Switcher && ws.folder_root() == Some(&root) {
-                    let entries = ws.file_entries(&root, &fresh);
-                    view.update(cx, |o, cx| {
-                        o.set_entries(entries, cx);
-                        o.set_hint(index_hint(&fresh), cx);
-                    });
-                }
-            });
-        })
-        .detach();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let last = self.index.index.clone().filter(|p| p.root == root);
+        let (dir, stop) = (root.clone(), cancel.clone());
+        // None: cancelled. Some(None): nothing changed.
+        let read = cx.background_executor().spawn(async move {
+            let index = index::walk(&dir, index::MAX_FILES, &stop)?;
+            if last.is_some_and(|p| p.index == index) {
+                return Some(None);
+            }
+            Some(Some(Arc::new(Prepared::new(dir, index))))
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let Some(fresh) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| ws.index_read(fresh, cx));
+        });
+        self.index.reading = Some(Reading {
+            root,
+            cancel,
+            _task: task,
+        });
     }
 
-    /// How much a Document ranks up for being open or recently shown. The
-    /// one shown now gets nothing: the switcher is for going elsewhere.
-    fn boosts(&self) -> Vec<(PathBuf, u32)> {
+    fn index_read(&mut self, fresh: Option<Arc<Prepared>>, cx: &mut Context<Self>) {
+        // A read for another Folder was dropped with the cache.
+        self.index.reading = None;
+        let Some(fresh) = fresh else {
+            return;
+        };
+        if self.folder_root() != Some(fresh.root.as_path()) {
+            return;
+        }
+        self.index.index = Some(fresh.clone());
+        let Some(view) = self.overlay_view() else {
+            return;
+        };
+        if view.read(cx).kind() == Kind::Switcher {
+            let source = self.file_source(&fresh);
+            view.update(cx, |o, cx| {
+                o.set_source(source, cx);
+                o.set_hint(index_hint(&fresh.index), cx);
+            });
+        }
+    }
+
+    /// How much a Document ranks up for being open or recently shown, by
+    /// canonical path. The one shown now gets nothing: the switcher is for
+    /// going elsewhere.
+    fn boosts(&self) -> HashMap<PathBuf, u32> {
         let current = self.tabs.get(self.active).and_then(|t| t.key.as_ref());
-        let mut boosts: Vec<(PathBuf, u32)> = self
+        let mut boosts: HashMap<PathBuf, u32> = self
             .recent
             .iter()
             .filter(|k| Some(*k) != current)
@@ -211,51 +306,49 @@ impl Workspace {
             .collect();
         for t in &self.tabs {
             if let Some(k) = t.key.as_ref().filter(|k| Some(*k) != current) {
-                if !boosts.iter().any(|(b, _)| b == k) {
-                    boosts.push((k.clone(), 8));
-                }
+                boosts.entry(k.clone()).or_insert(8);
             }
         }
         boosts
     }
 
-    fn file_entries(&self, root: &Path, index: &FolderIndex) -> Vec<Entry> {
+    /// The switcher's list for a Folder: its candidates as read, boosted
+    /// for the tabs now, and a row made only for each file shown.
+    fn file_source(&self, p: &Arc<Prepared>) -> Source {
         // The index's paths are under the canonical root, so they equal the
         // tabs' keys except through a symlink (which then gets no boost).
-        let boosts = self.boosts();
-        index
-            .files
-            .iter()
-            .map(|f| {
-                let boost = boosts
-                    .iter()
-                    .find(|(k, _)| *k == f.path)
-                    .map_or(0, |(_, b)| *b);
-                let candidate = Candidate::path(&f.rel).boosted(boost).enabled(f.opens);
-                let (dir, name) = match f.rel.rfind('/') {
-                    Some(i) => f.rel.split_at(i + 1),
-                    None => ("", f.rel.as_str()),
-                };
-                let title_at = dir.chars().count();
-                Entry {
-                    candidate,
-                    title: name.to_string().into(),
-                    title_at,
-                    subtitle: dir.trim_end_matches('/').to_string().into(),
-                    subtitle_at: Some(0),
-                    shortcut: None,
-                    disabled_note: "only Markdown files open",
-                    target: Target::Open(root.join(&f.rel)),
-                }
-            })
-            .collect()
+        let boosts = self
+            .boosts()
+            .into_iter()
+            .filter_map(|(k, b)| Some((p.find(&k)?, b)))
+            .collect();
+        let rows = p.clone();
+        Source {
+            candidates: p.candidates.clone(),
+            boosts: Arc::new(boosts),
+            entry: Rc::new(move |i| file_entry(&rows.index.files[i], &rows.candidates[i])),
+        }
     }
 
     /// The Documents open in every window, for a window without a Folder.
     fn open_documents(&self, cx: &Context<Self>) -> Vec<Entry> {
+        // Untitled ones too, by the name their tab shows.
         let docs = |tabs: &[Tab]| {
             tabs.iter()
-                .filter_map(|t| Some((t.id, t.path.clone()?, t.key.clone())))
+                .map(|t| {
+                    let (name, dir) = match &t.path {
+                        Some(path) => (
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            path.parent()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                        ),
+                        None => (t.header.0.clone(), String::new()),
+                    };
+                    (t.id, name, dir, t.key.clone())
+                })
                 .collect::<Vec<_>>()
         };
         // This Workspace is being updated: its own tabs come from `self`.
@@ -268,19 +361,8 @@ impl Workspace {
         docs(&self.tabs)
             .into_iter()
             .chain(others)
-            .map(|(id, path, key)| {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let dir = path
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                let boost = boosts
-                    .iter()
-                    .find(|(k, _)| Some(k) == key.as_ref())
-                    .map_or(0, |(_, b)| *b);
+            .map(|(id, name, dir, key)| {
+                let boost = key.and_then(|k| boosts.get(&k).copied()).unwrap_or(0);
                 Entry {
                     candidate: Candidate::text(&name).boosted(boost),
                     title: name.into(),
@@ -313,6 +395,11 @@ impl Workspace {
 
     fn palette_entries(&self, window: &Window, cx: &mut Context<Self>) -> Vec<Entry> {
         let editor = self.active_editor().cloned();
+        // The Ribbon catches up with a tab change only after the next
+        // frame; the palette must not list the last tab's on and off.
+        crate::ribbon::Ribbon::follow(&self.ribbon, editor.as_ref(), cx);
+        self.ribbon
+            .update(cx, |r, cx| r.refresh(editor.as_ref(), cx));
         let convertible = editor
             .as_ref()
             .is_some_and(|e| e.update(cx, |e, _| e.can_convert_to_table()));
@@ -361,6 +448,26 @@ impl Workspace {
     #[cfg(test)]
     pub(crate) fn ribbon(&self) -> &Entity<crate::ribbon::Ribbon> {
         &self.ribbon
+    }
+}
+
+/// A file's switcher row: its name, then its directory dimmed.
+fn file_entry(f: &IndexedFile, candidate: &Candidate) -> Entry {
+    let (dir, name) = match f.rel.rfind('/') {
+        Some(i) => f.rel.split_at(i + 1),
+        None => ("", f.rel.as_str()),
+    };
+    Entry {
+        candidate: candidate.clone(),
+        title: name.to_string().into(),
+        title_at: dir.chars().count(),
+        subtitle: dir.trim_end_matches('/').to_string().into(),
+        subtitle_at: Some(0),
+        shortcut: None,
+        disabled_note: "only Markdown files open",
+        // The path as read, not `rel`, which is lossy for a name that is
+        // not UTF-8.
+        target: Target::Open(f.path.clone()),
     }
 }
 
@@ -762,5 +869,312 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(e.read_with(&cx, |e, _| e.buffer.text().lines().count()), 6);
+    }
+
+    /// The a11y tree's list-box options (label, highlighted) and the
+    /// Status node's text.
+    fn list_state(cx: &mut VisualTestContext) -> (Vec<(String, bool)>, String) {
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::Role;
+        cx.update(|window, _| {
+            let options = window
+                .find_all_by_role(Role::ListBoxOption)
+                .iter()
+                .map(|o| {
+                    let label = o.label().unwrap_or_default().to_string();
+                    (label, o.selected() == Some(true))
+                })
+                .collect();
+            let status = window
+                .find_all_by_role(Role::Status)
+                .iter()
+                .filter_map(|s| s.label().map(str::to_string))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            (options, status)
+        })
+    }
+
+    /// Results that come in later (the Folder read again) highlight their
+    /// best row in the list as in the Status node, and Enter takes that
+    /// row: the list must not keep the row it had by its number.
+    #[gpui_kit::test]
+    fn later_results_highlight_their_first_row_everywhere(cx: &mut TestAppContext) {
+        let d = folder(&["a.md", "b.md", "c.md"]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert_eq!(list_state(&mut cx).1, "b.md, 2 of 3");
+        fs::write(d.path().join("d.md"), "d").unwrap();
+        ws.update(&mut cx, |ws, cx| ws.read_index(cx));
+        cx.run_until_parked();
+        let (options, status) = list_state(&mut cx);
+        let lit: Vec<&str> = options
+            .iter()
+            .filter(|o| o.1)
+            .map(|o| o.0.as_str())
+            .collect();
+        assert_eq!(lit, ["a.md"], "{options:?}");
+        assert_eq!(status, "a.md, 1 of 4");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(tab_names(&ws, &mut cx).0, ["a.md"]);
+    }
+
+    /// PRD 4.2: tab and file commands dismiss the overlay before acting, so
+    /// it is never left up over another tab (where its commands would go).
+    #[gpui_kit::test]
+    fn tab_commands_dismiss_the_overlay_first(cx: &mut TestAppContext) {
+        let d = folder(&["a.md", "b.md", "c.md"]);
+        let (ws, mut cx) = window(
+            cx,
+            Some(d.path().to_path_buf()),
+            vec![d.path().join("a.md"), d.path().join("b.md")],
+        );
+        assert_eq!(tab_names(&ws, &mut cx).1, 1);
+        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), None);
+        assert_eq!(tab_names(&ws, &mut cx).1, 0, "and the tab changed");
+        assert!(editor_focused(&ws, &mut cx));
+        for keys in [format!("{M}-w"), format!("{M}-n")] {
+            cx.simulate_keystrokes(&format!("{M}-o"));
+            cx.run_until_parked();
+            cx.simulate_keystrokes(&keys);
+            cx.run_until_parked();
+            assert_eq!(open_kind(&ws, &mut cx), None, "{keys}");
+            assert!(editor_focused(&ws, &mut cx), "{keys}");
+        }
+        // A file sent by the OS: dismiss, then open.
+        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.run_until_parked();
+        let c = d.path().join("c.md");
+        ws.update_in(&mut cx, |ws, window, cx| ws.open_path(c, window, cx));
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), None);
+        let active = ws.read_with(&cx, |ws, cx| {
+            ws.active_editor().unwrap().read(cx).file_name()
+        });
+        assert_eq!(active, "c.md");
+        assert!(editor_focused(&ws, &mut cx));
+    }
+
+    /// Escape closes the overlay with focus on the focus trap itself too.
+    #[gpui_kit::test]
+    fn escape_closes_it_from_the_focus_trap(cx: &mut TestAppContext) {
+        let d = folder(&["a.md"]);
+        let (ws, mut cx) = window(
+            cx,
+            Some(d.path().to_path_buf()),
+            vec![d.path().join("a.md")],
+        );
+        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.run_until_parked();
+        let trap = ws.read_with(&cx, |ws, cx| {
+            ws.overlay_view().unwrap().read(cx).trap_focus()
+        });
+        cx.update(|window, cx| trap.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), None);
+        assert!(editor_focused(&ws, &mut cx));
+    }
+
+    /// A file deleted since the index was read is not opened as a new,
+    /// empty Document; a notice says so and the index is read again.
+    #[gpui_kit::test]
+    fn a_file_deleted_since_the_index_is_not_opened(cx: &mut TestAppContext) {
+        use crate::overlay::{OverlayEvent, Target};
+        let d = folder(&["a.md", "b.md"]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        assert!(ws.read_with(&cx, |ws, _| ws.index.index.is_some()));
+        let b = canonical(&d.path().join("b.md"));
+        fs::remove_file(&b).unwrap();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            ws.on_overlay_event(OverlayEvent::Choose(Target::Open(b)), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(tab_names(&ws, &mut cx).0.len(), 0, "no new, empty Document");
+        let (notice, cached) =
+            ws.read_with(&cx, |ws, _| (ws.notice.clone(), ws.index.index.is_some()));
+        assert_eq!(notice.as_deref(), Some("b.md is no longer in the Folder."));
+        assert!(!cached, "the index is dropped");
+    }
+
+    /// A file whose name is not UTF-8 opens: the switcher opens the path it
+    /// read, not one rebuilt from its (lossy) display name.
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn a_file_named_in_non_utf8_opens(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let d = folder(&[]);
+        let p = d.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.md"));
+        fs::write(&p, "x\n").unwrap();
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        type_query(&mut cx, "caf");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let key = ws.read_with(&cx, |ws, _| ws.tabs.first().and_then(|t| t.key.clone()));
+        assert_eq!(key, Some(canonical(&p)));
+    }
+
+    /// Highlights land on the matched chars where a grapheme is several
+    /// chars: a ZWJ emoji directory, an NFD name (as macOS stores them).
+    #[gpui_kit::test]
+    fn highlights_land_on_the_matched_chars(cx: &mut TestAppContext) {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let d = folder(&[
+            &format!("{family}/a.md"),
+            "cafe\u{301}/readme.md",
+            "notes/cafe\u{301}.md",
+        ]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        for (query, want_title, want_dir) in [
+            ("a.md", vec!["a", ".", "m", "d"], vec![]),
+            ("read", vec!["r", "e", "a", "d"], vec![]),
+            (
+                "notes cafe",
+                vec!["c", "a", "f", "e"],
+                vec!["n", "o", "t", "e", "s"],
+            ),
+        ] {
+            let parts = ws.update(&mut cx, |ws, cx| {
+                let o = ws.overlay_view().unwrap();
+                o.update(cx, |o, cx| o.set_query_for_tests(query, cx));
+                let o = o.read(cx);
+                let (hit, e) = o.first().unwrap();
+                (
+                    crate::overlay::marked_parts(&e.title, hit, Some(e.title_at)),
+                    crate::overlay::marked_parts(&e.subtitle, hit, e.subtitle_at),
+                )
+            });
+            assert_eq!(parts.0, want_title, "{query}");
+            assert_eq!(parts.1, want_dir, "{query}");
+        }
+    }
+
+    /// The Folder changing mid-read drops that read: its files never
+    /// show as the new Folder's, and the new Folder is read.
+    #[gpui_kit::test]
+    fn a_read_of_another_folder_is_dropped(cx: &mut TestAppContext) {
+        let a = folder(&["from-a.md"]);
+        let b = folder(&["from-b.md"]);
+        let (ws, mut cx) = window(cx, Some(a.path().to_path_buf()), vec![]);
+        ws.update_in(&mut cx, |ws, window, cx| {
+            ws.toggle_overlay(Kind::Switcher, window, cx);
+            assert!(ws.index.reading.is_some());
+            ws.close_overlay(window, cx);
+            ws.set_folder(b.path(), cx);
+            assert!(ws.index.reading.is_none(), "cancelled");
+        });
+        cx.run_until_parked();
+        assert!(ws.read_with(&cx, |ws, _| ws.index.index.is_none()));
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["from-b.md"]);
+        let root = ws.read_with(&cx, |ws, _| ws.index.index.as_ref().map(|p| p.root.clone()));
+        assert_eq!(root, Some(canonical(b.path())));
+    }
+
+    /// The palette lists the active tab's on and off, even straight after a
+    /// tab change, before the Ribbon has drawn it.
+    #[gpui_kit::test]
+    fn the_palette_follows_a_tab_change_at_once(cx: &mut TestAppContext) {
+        let d = folder(&["ok.md"]);
+        let ro = d.path().join("bytes.md");
+        fs::write(&ro, b"\xff\xfe not UTF-8\n").unwrap();
+        let (ws, mut cx) = window(cx, None, vec![ro, d.path().join("ok.md")]);
+        cx.run_until_parked();
+        let bold = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            shown(ws, cx)
+                .into_iter()
+                .find(|t| t.ends_with("Bold"))
+                .unwrap()
+        };
+        ws.update_in(&mut cx, |ws, window, cx| {
+            ws.activate(0, window, cx);
+            ws.toggle_overlay(Kind::Palette, window, cx);
+        });
+        assert_eq!(bold(&ws, &mut cx), "-Bold", "read-only: off");
+        ws.update_in(&mut cx, |ws, window, cx| {
+            ws.activate(1, window, cx);
+            ws.toggle_overlay(Kind::Palette, window, cx);
+        });
+        assert_eq!(bold(&ws, &mut cx), "Bold");
+    }
+
+    /// A window without a Folder lists its untitled Documents too.
+    #[gpui_kit::test]
+    fn untitled_documents_are_listed(cx: &mut TestAppContext) {
+        let d = folder(&["a.md"]);
+        let (ws, mut cx) = window(cx, None, vec![d.path().join("a.md")]);
+        cx.simulate_keystrokes(&format!("{M}-n"));
+        cx.simulate_keystrokes("x");
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["a.md", "Untitled.md"]);
+        type_query(&mut cx, "untitled");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(tab_names(&ws, &mut cx).1, 1);
+    }
+
+    /// PRD 3: with a Folder of 200,000 files already read, opening the
+    /// switcher does no per-file work on the UI thread beyond one pass.
+    #[gpui_kit::test]
+    fn opening_the_switcher_on_a_large_folder_is_quick(cx: &mut TestAppContext) {
+        use markaround_search::index::{FolderIndex, IndexedFile};
+        let d = folder(&["dir0/note-0.md"]);
+        let (ws, mut cx) = window(
+            cx,
+            Some(d.path().to_path_buf()),
+            vec![d.path().join("dir0/note-0.md")],
+        );
+        let root = ws.read_with(&cx, |ws, _| ws.folder_root().unwrap().to_path_buf());
+        let mut files: Vec<IndexedFile> = (0..200_000)
+            .map(|i| {
+                let rel = format!("dir{}/note-{i}.md", i % 100);
+                IndexedFile {
+                    path: root.join(&rel),
+                    opens: i % 10 != 5,
+                    rel,
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        let p = std::sync::Arc::new(super::Prepared::new(
+            root,
+            FolderIndex {
+                files,
+                truncated: false,
+            },
+        ));
+        ws.update(&mut cx, |ws, _| ws.index.index = Some(p));
+        // The new Untitled tab makes the open file a boosted one.
+        cx.simulate_keystrokes(&format!("{M}-n"));
+        cx.run_until_parked();
+        let took = ws.update_in(&mut cx, |ws, window, cx| {
+            let t = std::time::Instant::now();
+            ws.toggle_overlay(Kind::Switcher, window, cx);
+            t.elapsed()
+        });
+        // Under 1 ms when measured; debug builds can be far slower.
+        let budget = if cfg!(debug_assertions) { 50 } else { 8 };
+        eprintln!("opening the switcher on 200,000 files took {took:?}");
+        assert!(took.as_millis() < budget, "took {took:?}");
+        let first = shown(&ws, &mut cx);
+        assert_eq!(first.len(), crate::overlay::MAX_ROWS);
+        assert_eq!(first[0], "note-0.md", "the open file, boosted");
     }
 }
