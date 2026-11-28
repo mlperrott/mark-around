@@ -21,6 +21,8 @@
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Added to a match that lies wholly in the file name: worth about two
 /// matched characters at word starts.
@@ -103,19 +105,26 @@ fn normalize(s: &str) -> String {
 /// matches everything: enabled first, then by boost, then in the order
 /// given.
 pub fn rank(query: &str, candidates: &[Candidate], limit: usize) -> Vec<Hit> {
+    rank_boosted(query, candidates, &HashMap::new(), limit)
+}
+
+/// `rank`, with `boosts[i]` added to candidate `i`'s own boost: a caller
+/// that keeps one list of candidates for many searches (a Folder's files)
+/// boosts the few open or recent ones without copying the list.
+pub fn rank_boosted(
+    query: &str,
+    candidates: &[Candidate],
+    boosts: &HashMap<usize, u32>,
+    limit: usize,
+) -> Vec<Hit> {
+    let boost = |i: usize| candidates[i].boost + boosts.get(&i).copied().unwrap_or(0);
     let query = normalize(query);
     if query.trim().is_empty() {
-        let mut order: Vec<usize> = (0..candidates.len()).collect();
-        order.sort_by_key(|&i| {
-            let c = &candidates[i];
-            (!c.enabled, std::cmp::Reverse(c.boost), i)
-        });
-        order.truncate(limit);
-        return order
+        return top_in_order(candidates, boosts, limit)
             .into_iter()
             .map(|index| Hit {
                 index,
-                score: candidates[index].boost,
+                score: boost(index),
                 positions: vec![],
             })
             .collect();
@@ -135,14 +144,10 @@ pub fn rank(query: &str, candidates: &[Candidate], limit: usize) -> Vec<Hit> {
         .enumerate()
         .filter_map(|(i, c)| {
             let full = pattern.score(Utf32Str::new(&c.text, &mut buf), &mut matcher)?;
-            let name = c
-                .name_start
-                .and_then(|start| {
-                    let name = Utf32Str::new(&c.text, &mut buf).slice(start..);
-                    pattern.score(name, &mut matcher)
-                })
+            let name = name_part(c, &mut buf)
+                .and_then(|name| pattern.score(name, &mut matcher))
                 .map_or(0, |s| s + NAME_BONUS);
-            Some((i, full.max(name) + c.boost))
+            Some((i, full.max(name) + boost(i)))
         })
         .collect();
     scored.sort_by(|&(a, sa), &(b, sb)| {
@@ -160,10 +165,11 @@ pub fn rank(query: &str, candidates: &[Candidate], limit: usize) -> Vec<Hit> {
         .map(|(index, score)| {
             let c = &candidates[index];
             let mut positions: Vec<u32> = vec![];
-            let in_name = c.name_start.filter(|&start| {
-                let name = Utf32Str::new(&c.text, &mut buf).slice(start..);
-                let s = pattern.indices(name, &mut matcher, &mut positions);
-                s.is_some_and(|s| s + NAME_BONUS + c.boost == score)
+            let in_name = c.name_start.filter(|_| {
+                name_part(c, &mut buf).is_some_and(|name| {
+                    let s = pattern.indices(name, &mut matcher, &mut positions);
+                    s.is_some_and(|s| s + NAME_BONUS + boost(index) == score)
+                })
             });
             if let Some(start) = in_name {
                 for p in &mut positions {
@@ -187,6 +193,58 @@ pub fn rank(query: &str, candidates: &[Candidate], limit: usize) -> Vec<Hit> {
             }
         })
         .collect()
+}
+
+/// The file-name part of a path candidate, as nucleo sees it. nucleo counts
+/// chars here because its grapheme segmentation is off (Cargo.toml), so
+/// `name_start`, a char index, indexes it; it is bounds-checked all the same.
+fn name_part<'a>(c: &'a Candidate, buf: &'a mut Vec<char>) -> Option<Utf32Str<'a>> {
+    let start = c.name_start?;
+    let all = Utf32Str::new(&c.text, buf);
+    (start <= all.len()).then(|| all.slice(start..))
+}
+
+/// The empty query's ranking: the first `limit` by (enabled, boost, order),
+/// in one pass with a bounded heap, so a Folder of 200,000 files is not
+/// sorted on every open.
+fn top_in_order(
+    candidates: &[Candidate],
+    boosts: &HashMap<usize, u32>,
+    limit: usize,
+) -> Vec<usize> {
+    if limit == 0 {
+        return vec![];
+    }
+    // The boosted few, in order, met as the scan reaches them: no lookup
+    // per candidate.
+    let mut boosted: Vec<(usize, u32)> = boosts.iter().map(|(&i, &b)| (i, b)).collect();
+    boosted.sort_unstable();
+    let mut boosted = boosted.into_iter().peekable();
+    // Larger is worse: (cannot be chosen, -boost, index).
+    let mut heap: BinaryHeap<(bool, Reverse<u32>, usize)> = BinaryHeap::with_capacity(limit + 1);
+    for (i, c) in candidates.iter().enumerate() {
+        let extra = boosted.next_if(|&(b, _)| b == i).map_or(0, |(_, b)| b);
+        let boost = c.boost + extra;
+        if heap.len() == limit && boost == 0 {
+            // Unboosted and later than every one kept: better than the
+            // worst only if that one cannot be chosen and this one can.
+            if let Some(&(worst_off, _, _)) = heap.peek() {
+                if !(worst_off && c.enabled) {
+                    continue;
+                }
+            }
+        }
+        let k = (!c.enabled, Reverse(boost), i);
+        if heap.len() < limit {
+            heap.push(k);
+        } else if heap.peek().is_some_and(|w| k < *w) {
+            heap.pop();
+            heap.push(k);
+        }
+    }
+    let mut top = heap.into_vec();
+    top.sort_unstable();
+    top.into_iter().map(|(_, _, i)| i).collect()
 }
 
 #[cfg(test)]
@@ -287,6 +345,33 @@ mod tests {
         assert_eq!(h.positions, [4, 5]);
     }
 
+    /// Positions are chars, not grapheme clusters or bytes, so they index
+    /// the text as `Entry` highlighting counts it, even where a grapheme is
+    /// several chars (ZWJ emoji, combining marks, NFD names from macOS).
+    #[test]
+    fn positions_are_chars_in_multi_char_graphemes() {
+        for (path, query, want) in [
+            ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}/a.md", "a", "a"),
+            ("e\u{301}\u{302}/a.md", "a", "a"),
+            ("cafe\u{301}/readme.md", "read", "read"),
+            ("cafe\u{301}/readme.md", "cafe", "cafe"),
+            ("notes/cafe\u{301}.md", "cafe", "cafe"),
+        ] {
+            let c = Candidate::path(path);
+            let hits = rank(query, std::slice::from_ref(&c), 1);
+            assert_eq!(hits.len(), 1, "{path:?} matches {query:?}");
+            assert_eq!(chars_at(c.as_str(), &hits[0].positions), want, "{path:?}");
+        }
+        // In the name: positions after the directory's every char.
+        let c = Candidate::path("cafe\u{301}/readme.md");
+        assert_eq!(
+            rank("read", std::slice::from_ref(&c), 1)[0].positions,
+            [6, 7, 8, 9]
+        );
+        let c = Candidate::path("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}/a.md");
+        assert_eq!(rank("a", std::slice::from_ref(&c), 1)[0].positions, [6]);
+    }
+
     #[test]
     fn boost_and_enabled_reorder_close_matches() {
         let mut c = paths(&["a/notes.md", "b/notes.md"]);
@@ -313,6 +398,63 @@ mod tests {
         ];
         let order: Vec<usize> = rank("  ", &c, 3).iter().map(|h| h.index).collect();
         assert_eq!(order, [2, 1, 3], "and capped at the limit");
+    }
+
+    /// The one-pass empty-query ranking agrees with a full sort.
+    #[test]
+    fn the_empty_query_ranking_matches_a_full_sort() {
+        let mut seed = 0x2545_f491_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..200 {
+            let n = (next() % 300) as usize;
+            let c: Vec<Candidate> = (0..n)
+                .map(|i| {
+                    let r = next();
+                    Candidate::path(&format!("{i}.md"))
+                        .enabled(r % 5 != 0)
+                        .boosted(if r % 7 == 0 { (r % 3) as u32 } else { 0 })
+                })
+                .collect();
+            let boosts: HashMap<usize, u32> = if round % 2 == 0 {
+                HashMap::new()
+            } else {
+                (0..n)
+                    .filter(|_| next() % 10 == 0)
+                    .map(|i| (i, 5))
+                    .collect()
+            };
+            let limit = (next() % 120) as usize;
+            let mut want: Vec<usize> = (0..n).collect();
+            want.sort_by_key(|&i| {
+                let b = c[i].boost + boosts.get(&i).copied().unwrap_or(0);
+                (!c[i].enabled, std::cmp::Reverse(b), i)
+            });
+            want.truncate(limit);
+            let got: Vec<usize> = rank_boosted("", &c, &boosts, limit)
+                .iter()
+                .map(|h| h.index)
+                .collect();
+            assert_eq!(got, want, "round {round}");
+        }
+    }
+
+    #[test]
+    fn caller_boosts_add_to_a_candidates_own() {
+        let c = paths(&["a/notes.md", "b/notes.md", "c/notes.md"]);
+        let boosts = HashMap::from([(2, 10)]);
+        let order = |q: &str| -> Vec<usize> {
+            rank_boosted(q, &c, &boosts, 10)
+                .iter()
+                .map(|h| h.index)
+                .collect()
+        };
+        assert_eq!(order("notes"), [2, 0, 1]);
+        assert_eq!(order(""), [2, 0, 1]);
     }
 
     #[test]
