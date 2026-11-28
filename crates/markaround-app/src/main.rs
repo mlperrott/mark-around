@@ -19,6 +19,7 @@ mod a11y;
 mod canvas;
 mod cells;
 mod geometry;
+mod insert;
 mod live;
 mod paste;
 mod preview;
@@ -104,6 +105,8 @@ struct Editor {
     grip_drag: Option<structure::GripDrag>,
     /// Where a mouse drag that may select cells started.
     drag_cell: Option<structure::DragCell>,
+    /// Focus mode: everything but the block at the caret is dimmed.
+    focus_mode: bool,
 }
 
 fn journal_dir() -> PathBuf {
@@ -213,6 +216,7 @@ impl Editor {
             chrome_hover: None,
             grip_drag: None,
             drag_cell: None,
+            focus_mode: false,
             a11y_runs: None,
             a11y_ids: Default::default(),
             a11y_cell: None,
@@ -240,7 +244,7 @@ impl Editor {
             tree,
             anchor: self.anchor,
             caret: self.caret,
-            read_only: self.read_only.is_some(),
+            read_only: self.locked(),
             cell: self.a11y_cell(),
         }
     }
@@ -298,6 +302,12 @@ impl Editor {
         self.layout
             .as_ref()
             .map_or(PAGE_LINES, |l| l.page_lines as isize)
+    }
+
+    /// Edits are refused: the Document is read-only, or in Reading Mode.
+    /// Selection, copy and saving still work.
+    fn locked(&self) -> bool {
+        self.read_only.is_some() || self.live.mode == live::ViewMode::Reading
     }
 
     fn sel(&self) -> std::ops::Range<usize> {
@@ -378,7 +388,7 @@ impl Editor {
         text: &str,
         boundary: bool,
     ) -> Option<std::ops::Range<usize>> {
-        if self.read_only.is_some() {
+        if self.locked() {
             return None;
         }
         if let Some(done) = self.cell_replace(r.clone(), text, boundary) {
@@ -402,7 +412,7 @@ impl Editor {
         text: &str,
         boundary: bool,
     ) -> Option<std::ops::Range<usize>> {
-        if self.read_only.is_some() {
+        if self.locked() {
             return None;
         }
         if r.is_empty() && text.is_empty() {
@@ -425,7 +435,7 @@ impl Editor {
     }
 
     fn delete(&mut self, forward: bool) {
-        if self.read_only.is_some() {
+        if self.locked() {
             return;
         }
         // Selected cells are cleared; in a table cell, only the cell's text.
@@ -481,6 +491,9 @@ impl Editor {
     }
 
     fn undo(&mut self) {
+        if self.locked() {
+            return;
+        }
         self.end_composition();
         if let Some(c) = self.buffer.undo() {
             self.live.reset();
@@ -490,6 +503,9 @@ impl Editor {
     }
 
     fn redo(&mut self) {
+        if self.locked() {
+            return;
+        }
         self.end_composition();
         if let Some(c) = self.buffer.redo() {
             self.live.reset();
@@ -600,7 +616,6 @@ impl Editor {
         match (cmd, k.key.as_str()) {
             (true, "s") if shift => self.save_as(false, window, cx),
             (true, "s") => self.save_or_ask(window, cx),
-            (true, "e") => self.toggle_view_mode(),
             (true, "z") if shift => self.redo(),
             (true, "z") => self.undo(),
             (true, "y") => self.redo(),
@@ -615,7 +630,7 @@ impl Editor {
                 }
             }
             (true, "x") => {
-                if !self.sel().is_empty() {
+                if !self.sel().is_empty() && !self.locked() {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
                     self.insert("", true);
                 }
