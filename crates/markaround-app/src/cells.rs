@@ -274,7 +274,8 @@ impl Editor {
     /// the key is not for the table.
     pub(crate) fn cell_key(&mut self, key: &str, shift: bool) -> bool {
         if shift && key != "enter" {
-            return false; // extending the selection
+            // Across cells, extending the selection selects cells.
+            return self.extend_cells(key);
         }
         if !self.sel().is_empty() && key != "enter" {
             return false;

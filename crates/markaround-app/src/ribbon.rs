@@ -1,7 +1,11 @@
-//! The Ribbon's Home tab in Compact display mode (PRD 4.5), and the GPUI
-//! Actions behind it. Each button dispatches the same Action as its
-//! shortcut, to the active Editor; the Editor runs the command as one undo
-//! step of minimal text edits (`markaround_syntax::commands`, ADR-0002).
+//! The Ribbon in Compact display mode (PRD 4.5), and the GPUI Actions
+//! behind it: the Home tab, the Insert tab (so far its table grid picker),
+//! and the Table Tools Contextual Tab, shown only while the caret is in a
+//! table, in a slot kept for it so the other tabs never shift. Each button
+//! dispatches the same Action as its shortcut, to the active Editor; the
+//! Editor runs the command as one undo step of minimal text edits
+//! (`markaround_syntax::commands`, ADR-0002), or for Table Tools as one
+//! Structural Table Edit (`structure.rs`).
 //!
 //! Live state: the Ribbon observes the active Editor. Whenever the Editor
 //! notifies (an edit, a caret move), and before the frame is drawn, the
@@ -10,9 +14,11 @@
 //! re-renders only when the flags change.
 
 use crate::live::ViewMode;
+use crate::structure::{TableCommand, TableState};
 use crate::Editor;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,6 +26,7 @@ use gpui_kit::*;
 use markaround_syntax::commands::{self, Command};
 use markaround_syntax::format::{ActiveFormatFlags as F, BlockFormat};
 use markaround_syntax::BlockKind;
+use markaround_table::Align;
 use std::borrow::Cow;
 
 actions!(
@@ -42,9 +49,31 @@ actions!(
         NumberedList,
         TaskList,
         Indent,
-        Outdent
+        Outdent,
+        InsertTable,
+        InsertRowAbove,
+        InsertRowBelow,
+        InsertColumnLeft,
+        InsertColumnRight,
+        DeleteRow,
+        DeleteColumn,
+        DeleteTable,
+        AlignColumnLeft,
+        AlignColumnCenter,
+        AlignColumnRight,
+        SortAscending,
+        SortDescending
     ]
 );
+
+/// The Insert tab's grid picker: the largest table it offers.
+pub(crate) const PICKER_ROWS: usize = 8;
+pub(crate) const PICKER_COLS: usize = 10;
+/// The table the Insert Table shortcut makes: rows (with the header) and
+/// columns.
+pub(crate) const DEFAULT_TABLE: (usize, usize) = (3, 3);
+/// The width kept for the Table Tools tab, shown or not.
+const CONTEXT_TAB_W: f32 = 96.0;
 
 /// The Ribbon's height in Compact mode: one row.
 const RIBBON_H: f32 = 34.0;
@@ -66,7 +95,21 @@ assets::icon_assets!(
         ListOrdered,
         ListTodo,
         ListIndentIncrease,
-        ListIndentDecrease
+        ListIndentDecrease,
+        Table,
+        BetweenHorizontalStart,
+        BetweenHorizontalEnd,
+        BetweenVerticalStart,
+        BetweenVerticalEnd,
+        Rows2,
+        Columns2,
+        Trash,
+        TextAlignStart,
+        TextAlignCenter,
+        TextAlignEnd,
+        ArrowDownAZ,
+        ArrowDownZA,
+        FileSpreadsheet
     ]
 );
 
@@ -117,6 +160,45 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(k("cmd-shift-t", "ctrl-shift-t"), TaskList, ctx),
         KeyBinding::new(k("cmd-]", "ctrl-]"), Indent, ctx),
         KeyBinding::new(k("cmd-[", "ctrl-["), Outdent, ctx),
+        // Tables. Letters with Ctrl+Alt+Shift stay clear of the desktop's
+        // own Ctrl+Alt shortcuts (a terminal, workspaces).
+        KeyBinding::new(k("cmd-alt-shift-i", "ctrl-alt-shift-i"), InsertTable, ctx),
+        KeyBinding::new(k("cmd-alt-up", "alt-shift-up"), InsertRowAbove, ctx),
+        KeyBinding::new(k("cmd-alt-down", "alt-shift-down"), InsertRowBelow, ctx),
+        KeyBinding::new(k("cmd-alt-left", "alt-shift-left"), InsertColumnLeft, ctx),
+        KeyBinding::new(
+            k("cmd-alt-right", "alt-shift-right"),
+            InsertColumnRight,
+            ctx,
+        ),
+        KeyBinding::new(k("cmd-alt-shift-d", "ctrl-alt-shift-d"), DeleteRow, ctx),
+        KeyBinding::new(k("cmd-alt-shift-k", "ctrl-alt-shift-k"), DeleteColumn, ctx),
+        KeyBinding::new(
+            k("cmd-alt-shift-backspace", "ctrl-alt-shift-backspace"),
+            DeleteTable,
+            ctx,
+        ),
+        KeyBinding::new(
+            k("cmd-alt-shift-l", "ctrl-alt-shift-l"),
+            AlignColumnLeft,
+            ctx,
+        ),
+        KeyBinding::new(
+            k("cmd-alt-shift-e", "ctrl-alt-shift-e"),
+            AlignColumnCenter,
+            ctx,
+        ),
+        KeyBinding::new(
+            k("cmd-alt-shift-r", "ctrl-alt-shift-r"),
+            AlignColumnRight,
+            ctx,
+        ),
+        KeyBinding::new(k("cmd-alt-shift-a", "ctrl-alt-shift-a"), SortAscending, ctx),
+        KeyBinding::new(
+            k("cmd-alt-shift-z", "ctrl-alt-shift-z"),
+            SortDescending,
+            ctx,
+        ),
     ]);
 }
 
@@ -145,7 +227,34 @@ pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>)
     let el = on::<NumberedList, _>(el, cx, Command::NumberedList);
     let el = on::<TaskList, _>(el, cx, Command::TaskList);
     let el = on::<Indent, _>(el, cx, Command::Indent);
-    on::<Outdent, _>(el, cx, Command::Outdent)
+    let el = on::<Outdent, _>(el, cx, Command::Outdent);
+    fn table<A: Action, E: InteractiveElement>(
+        el: E,
+        cx: &mut Context<Editor>,
+        cmd: TableCommand,
+    ) -> E {
+        el.on_action(cx.listener(move |e, _: &A, window, cx| {
+            e.run_table_command(cmd, window, cx);
+            cx.notify();
+        }))
+    }
+    let el = el.on_action(cx.listener(|e, _: &InsertTable, _, cx| {
+        let (rows, cols) = DEFAULT_TABLE;
+        e.insert_table(rows, cols);
+        cx.notify();
+    }));
+    let el = table::<InsertRowAbove, _>(el, cx, TableCommand::InsertRowAbove);
+    let el = table::<InsertRowBelow, _>(el, cx, TableCommand::InsertRowBelow);
+    let el = table::<InsertColumnLeft, _>(el, cx, TableCommand::InsertColumnLeft);
+    let el = table::<InsertColumnRight, _>(el, cx, TableCommand::InsertColumnRight);
+    let el = table::<DeleteRow, _>(el, cx, TableCommand::DeleteRows);
+    let el = table::<DeleteColumn, _>(el, cx, TableCommand::DeleteColumns);
+    let el = table::<DeleteTable, _>(el, cx, TableCommand::DeleteTable);
+    let el = table::<AlignColumnLeft, _>(el, cx, TableCommand::Align(Align::Left));
+    let el = table::<AlignColumnCenter, _>(el, cx, TableCommand::Align(Align::Center));
+    let el = table::<AlignColumnRight, _>(el, cx, TableCommand::Align(Align::Right));
+    let el = table::<SortAscending, _>(el, cx, TableCommand::Sort { descending: false });
+    table::<SortDescending, _>(el, cx, TableCommand::Sort { descending: true })
 }
 
 fn heading_action(level: u8) -> Box<dyn Action> {
@@ -293,7 +402,10 @@ impl Editor {
     /// belongs to it. Source Mode keeps no block index: it takes the run of
     /// non-blank lines around `p`, a bounded approximation (a fenced code
     /// block with blank lines inside can fool it).
-    fn block_around(&mut self, p: usize) -> Option<(std::ops::Range<usize>, Option<BlockKind>)> {
+    pub(crate) fn block_around(
+        &mut self,
+        p: usize,
+    ) -> Option<(std::ops::Range<usize>, Option<BlockKind>)> {
         if self.live.mode == ViewMode::Source {
             let line = self.buffer.line_of(p);
             let last_line = self.buffer.len_lines().saturating_sub(1);
@@ -377,11 +489,32 @@ impl Editor {
     }
 }
 
-/// The Home tab, in Compact mode: one row of buttons.
+/// The Ribbon's tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RibbonTab {
+    Home,
+    Insert,
+    /// Table Tools, the Contextual Tab: only while the caret is in a table.
+    Table,
+}
+
+/// The Ribbon, in Compact mode: one row, its tabs then the open tab's
+/// buttons.
 pub(crate) struct Ribbon {
     flags: F,
     /// An editable Document is active.
     enabled: bool,
+    /// The table at the caret, while it is in one: Table Tools shows, and
+    /// the Home tab's block commands are off (they would break the table).
+    table: Option<TableState>,
+    tab: RibbonTab,
+    /// The grid picker's highlighted size: rows (with the header), columns.
+    pick: (usize, usize),
+    /// The grid picker is open.
+    pub(crate) picker_open: bool,
+    /// The active Editor, for the grid picker (which has no Action of its
+    /// own for each size).
+    editor: Option<WeakEntity<Editor>>,
     /// The active Editor, which the buttons' Actions go to. Read when a
     /// button is clicked, so changing it needs no re-render.
     target: Option<FocusHandle>,
@@ -395,6 +528,11 @@ impl Ribbon {
         Self {
             flags: F::NONE,
             enabled: false,
+            table: None,
+            tab: RibbonTab::Home,
+            pick: (1, 1),
+            picker_open: false,
+            editor: None,
             target: None,
             watching: None,
         }
@@ -423,24 +561,74 @@ impl Ribbon {
         });
     }
 
-    /// Show the state of `editor`, re-rendering only if the flags or the
-    /// enabled state changed.
+    /// Show the state of `editor`, re-rendering only if the flags, the
+    /// enabled state or the table at the caret changed.
     pub(crate) fn refresh(&mut self, editor: Option<&Entity<Editor>>, cx: &mut Context<Self>) {
-        let (flags, enabled, target) = match editor {
+        let (flags, enabled, table, target) = match editor {
             Some(e) => e.update(cx, |e, _| {
                 (
                     e.format_flags(),
                     e.read_only.is_none(),
+                    e.table_state(),
                     Some(e.focus.clone()),
                 )
             }),
-            None => (F::NONE, false, None),
+            None => (F::NONE, false, None, None),
         };
         self.target = target;
-        if (self.flags, self.enabled) != (flags, enabled) {
+        self.editor = editor.map(|e| e.downgrade());
+        if (self.flags, self.enabled, self.table) != (flags, enabled, table) {
             self.flags = flags;
             self.enabled = enabled;
+            self.table = table;
+            if table.is_none() && self.tab == RibbonTab::Table {
+                self.tab = RibbonTab::Home;
+            }
+            // The grid picker's trigger is disabled with the rest.
+            if !enabled {
+                self.picker_open = false;
+            }
             cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table(&self) -> Option<TableState> {
+        self.table
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tab(&self) -> RibbonTab {
+        self.tab
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pick(&self) -> (usize, usize) {
+        self.pick
+    }
+
+    pub(crate) fn show_tab(&mut self, tab: RibbonTab, cx: &mut Context<Self>) {
+        if tab == RibbonTab::Table && self.table.is_none() {
+            return;
+        }
+        if self.tab != tab {
+            self.tab = tab;
+            // The grid picker belongs to the Insert tab.
+            self.picker_open = false;
+            cx.notify();
+        }
+    }
+
+    /// The grid picker chose a table of `rows` (with the header) by `cols`.
+    fn insert_table(&mut self, rows: usize, cols: usize, window: &mut Window, cx: &mut App) {
+        if let Some(e) = self.editor.as_ref().and_then(|e| e.upgrade()) {
+            e.update(cx, |e, cx| {
+                e.insert_table(rows, cols);
+                cx.notify();
+            });
+        }
+        if let Some(t) = &self.target {
+            window.focus(t, cx);
         }
     }
 
@@ -483,18 +671,304 @@ impl Ribbon {
         }
     }
 
+    /// Whether a Home button is on: a block command in a table cell would
+    /// break the table.
+    pub(crate) fn home_enabled(&self, b: &HomeButton) -> bool {
+        self.enabled && !(b.block && self.table.is_some())
+    }
+
     fn button(&self, b: &HomeButton, f: F, cx: &mut Context<Self>) -> Button {
         let action = (b.action)();
+        let off = !self.home_enabled(b);
         Button::new(b.id)
             .ghost()
             .icon(Icon::new(b.icon))
             .accessibility_label(b.label)
             .tooltip_with_action(b.label, &*action, Some("Editor"))
             .when_some((b.active)(f), |b, on| b.selected(on).toggled(on))
-            .disabled(!self.enabled)
+            .disabled(off)
             .on_click(cx.listener(move |r, _, window, cx| r.dispatch(&*action, window, cx)))
     }
+
+    fn table_button(&self, b: &TableButton, t: &TableState, cx: &mut Context<Self>) -> Button {
+        let action = (b.action)();
+        Button::new(b.id)
+            .ghost()
+            .icon(Icon::new(b.icon))
+            .accessibility_label(b.label)
+            .tooltip_with_action(b.label, &*action, Some("Editor"))
+            .when_some((b.active)(t), |b, on| b.selected(on).toggled(on))
+            .disabled(!self.enabled || !(b.enabled)(t))
+            .on_click(cx.listener(move |r, _, window, cx| r.dispatch(&*action, window, cx)))
+    }
+
+    fn tab_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tab: RibbonTab,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .ghost()
+            .label(label)
+            .accessibility_label(format!("{label} tab"))
+            .selected(self.tab == tab)
+            .toggled(self.tab == tab)
+            .on_click(cx.listener(move |r, _, _, cx| r.show_tab(tab, cx)))
+    }
+
+    /// The Insert tab's table grid picker: hover to choose a size, click
+    /// to insert that table at the caret.
+    fn grid_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let me = cx.entity().downgrade();
+        let trigger = Button::new("insert-table")
+            .ghost()
+            .icon(Icon::new(assets::IconName::Table))
+            .label("Table")
+            .dropdown_caret(true)
+            .accessibility_label("Insert Table")
+            .tooltip_with_action("Insert Table", &InsertTable, Some("Editor"))
+            .disabled(!self.enabled);
+        let toggled = cx.entity().downgrade();
+        Popover::new("table-picker")
+            .trigger(trigger)
+            .open(self.picker_open)
+            .on_open_change(move |open, _, cx| {
+                let _ = toggled.update(cx, |r, cx| {
+                    r.picker_open = *open;
+                    cx.notify();
+                });
+            })
+            .content(move |_, _, cx| {
+                let popover = cx.entity().downgrade();
+                let (rows, cols) = me.upgrade().map_or((1, 1), |r| r.read(cx).pick);
+                // Cells touch, each with a margin inside it, so there is no
+                // gap the pointer could fall into.
+                let mut grid = div().flex().flex_col();
+                for r in 0..PICKER_ROWS {
+                    let mut line = div().flex();
+                    for c in 0..PICKER_COLS {
+                        let on = r < rows && c < cols;
+                        let (hover, click, pop, pop2) =
+                            (me.clone(), me.clone(), popover.clone(), popover.clone());
+                        let size = (r + 1, c + 1);
+                        line = line.child(
+                            div()
+                                .id(("picker-cell", r * PICKER_COLS + c))
+                                .debug_selector(move || format!("picker-{}x{}", size.0, size.1))
+                                .size(px(18.))
+                                .p(px(1.))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .border_1()
+                                        .rounded(px(2.))
+                                        .border_color(rgb(if on { 0x0969da } else { 0xd0d7de }))
+                                        .bg(rgb(if on { 0xddf4ff } else { 0xffffff })),
+                                )
+                                .on_mouse_move(move |_, _, cx| {
+                                    let changed = hover
+                                        .update(cx, |rb, cx| {
+                                            let changed = rb.pick != size;
+                                            if changed {
+                                                rb.pick = size;
+                                                cx.notify();
+                                            }
+                                            changed
+                                        })
+                                        .unwrap_or(false);
+                                    // Only a new size repaints the grid.
+                                    if changed {
+                                        let _ = pop2.update(cx, |_, cx| cx.notify());
+                                    }
+                                })
+                                .on_click(move |_, window, cx| {
+                                    if let Some(rb) = click.upgrade() {
+                                        rb.update(cx, |rb, cx| {
+                                            rb.picker_open = false;
+                                            rb.insert_table(size.0, size.1, window, cx);
+                                            cx.notify();
+                                        });
+                                    }
+                                    let _ = pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                }),
+                        );
+                    }
+                    grid = grid.child(line);
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p_1()
+                    .text_size(px(12.))
+                    .child(format!(
+                        "{cols} column{} × {rows} row{}",
+                        if cols == 1 { "" } else { "s" },
+                        if rows == 1 { "" } else { "s" }
+                    ))
+                    .child(grid)
+            })
+    }
 }
+
+/// One Table Tools button: its Action is the one its shortcut runs.
+pub(crate) struct TableButton {
+    id: &'static str,
+    icon: assets::IconName,
+    pub(crate) label: &'static str,
+    pub(crate) action: fn() -> Box<dyn Action>,
+    enabled: fn(&TableState) -> bool,
+    /// Shown pressed when this returns `Some(true)`.
+    active: fn(&TableState) -> Option<bool>,
+}
+
+const fn tb(
+    id: &'static str,
+    icon: assets::IconName,
+    label: &'static str,
+    action: fn() -> Box<dyn Action>,
+    enabled: fn(&TableState) -> bool,
+    active: fn(&TableState) -> Option<bool>,
+) -> TableButton {
+    TableButton {
+        id,
+        icon,
+        label,
+        action,
+        enabled,
+        active,
+    }
+}
+
+/// The Table Tools tab's groups, in order: (group id, label, buttons).
+pub(crate) const TABLE_GROUPS: &[(&str, &str, &[TableButton])] = &[
+    (
+        "rows",
+        "Rows",
+        &[
+            tb(
+                "row-above",
+                assets::IconName::BetweenHorizontalStart,
+                "Insert Row Above",
+                || Box::new(InsertRowAbove),
+                |_| true,
+                |_| None,
+            ),
+            tb(
+                "row-below",
+                assets::IconName::BetweenHorizontalEnd,
+                "Insert Row Below",
+                || Box::new(InsertRowBelow),
+                |_| true,
+                |_| None,
+            ),
+            tb(
+                "row-delete",
+                assets::IconName::Rows2,
+                "Delete Row",
+                || Box::new(DeleteRow),
+                |t| t.can_delete_rows,
+                |_| None,
+            ),
+        ],
+    ),
+    (
+        "columns",
+        "Columns",
+        &[
+            tb(
+                "col-left",
+                assets::IconName::BetweenVerticalStart,
+                "Insert Column Left",
+                || Box::new(InsertColumnLeft),
+                |_| true,
+                |_| None,
+            ),
+            tb(
+                "col-right",
+                assets::IconName::BetweenVerticalEnd,
+                "Insert Column Right",
+                || Box::new(InsertColumnRight),
+                |_| true,
+                |_| None,
+            ),
+            tb(
+                "col-delete",
+                assets::IconName::Columns2,
+                "Delete Column",
+                || Box::new(DeleteColumn),
+                |t| t.can_delete_cols,
+                |_| None,
+            ),
+        ],
+    ),
+    (
+        "align",
+        "Alignment",
+        &[
+            tb(
+                "align-left",
+                assets::IconName::TextAlignStart,
+                "Align Left",
+                || Box::new(AlignColumnLeft),
+                |_| true,
+                |t| Some(t.align == Some(Align::Left)),
+            ),
+            tb(
+                "align-center",
+                assets::IconName::TextAlignCenter,
+                "Align Center",
+                || Box::new(AlignColumnCenter),
+                |_| true,
+                |t| Some(t.align == Some(Align::Center)),
+            ),
+            tb(
+                "align-right",
+                assets::IconName::TextAlignEnd,
+                "Align Right",
+                || Box::new(AlignColumnRight),
+                |_| true,
+                |t| Some(t.align == Some(Align::Right)),
+            ),
+        ],
+    ),
+    (
+        "sort",
+        "Sort",
+        &[
+            tb(
+                "sort-up",
+                assets::IconName::ArrowDownAZ,
+                "Sort Ascending",
+                || Box::new(SortAscending),
+                |t| t.rows > 2,
+                |_| None,
+            ),
+            tb(
+                "sort-down",
+                assets::IconName::ArrowDownZA,
+                "Sort Descending",
+                || Box::new(SortDescending),
+                |t| t.rows > 2,
+                |_| None,
+            ),
+        ],
+    ),
+    (
+        "table",
+        "Table",
+        &[tb(
+            "table-delete",
+            assets::IconName::Trash,
+            "Delete Table",
+            || Box::new(DeleteTable),
+            |_| true,
+            |_| None,
+        )],
+    ),
+];
 
 /// One Home-tab button: its Action is the one its shortcut runs.
 pub(crate) struct HomeButton {
@@ -504,6 +978,8 @@ pub(crate) struct HomeButton {
     pub(crate) action: fn() -> Box<dyn Action>,
     /// Shown pressed when this returns `Some(true)`; `None` for a plain button.
     active: fn(F) -> Option<bool>,
+    /// A block command, off in a table cell.
+    pub(crate) block: bool,
 }
 
 const fn home(
@@ -519,7 +995,13 @@ const fn home(
         label,
         action,
         active,
+        block: false,
     }
+}
+
+/// A block command's button (see `HomeButton::block`).
+const fn block(b: HomeButton) -> HomeButton {
+    HomeButton { block: true, ..b }
 }
 
 /// The Font group, in order.
@@ -563,48 +1045,48 @@ pub(crate) const FONT_BUTTONS: &[HomeButton] = &[
 
 /// The Paragraph group after the heading dropdown, in order.
 pub(crate) const PARAGRAPH_BUTTONS: &[HomeButton] = &[
-    home(
+    block(home(
         "quote",
         assets::IconName::TextQuote,
         "Blockquote",
         || Box::new(Blockquote),
         |f| Some(f.contains(F::BLOCKQUOTE)),
-    ),
-    home(
+    )),
+    block(home(
         "bullets",
         assets::IconName::List,
         "Bulleted List",
         || Box::new(BulletedList),
         |f| Some(f.contains(F::BULLETED_LIST) && !f.contains(F::TASK_LIST)),
-    ),
-    home(
+    )),
+    block(home(
         "numbers",
         assets::IconName::ListOrdered,
         "Numbered List",
         || Box::new(NumberedList),
         |f| Some(f.contains(F::NUMBERED_LIST) && !f.contains(F::TASK_LIST)),
-    ),
-    home(
+    )),
+    block(home(
         "tasks",
         assets::IconName::ListTodo,
         "Task List",
         || Box::new(TaskList),
         |f| Some(f.contains(F::TASK_LIST)),
-    ),
-    home(
+    )),
+    block(home(
         "outdent",
         assets::IconName::ListIndentDecrease,
         "Outdent",
         || Box::new(Outdent),
         |_| None,
-    ),
-    home(
+    )),
+    block(home(
         "indent",
         assets::IconName::ListIndentIncrease,
         "Indent",
         || Box::new(Indent),
         |_| None,
-    ),
+    )),
 ];
 
 /// The heading dropdown's entries, in order: Paragraph, then Heading 1-6.
@@ -612,41 +1094,99 @@ pub(crate) const HEADING_LEVELS: std::ops::RangeInclusive<u8> = 0..=6;
 
 impl Render for Ribbon {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let f = self.flags;
-        let level = f.heading();
-        let me = cx.entity().downgrade();
-        let heading = Button::new("heading")
-            .ghost()
-            .label(heading_label(level))
-            .dropdown_caret(true)
-            .accessibility_label(format!("Heading level: {}", heading_label(level)))
-            .tooltip("Heading level")
-            .disabled(!self.enabled)
-            .dropdown_menu(move |mut menu, _, cx| {
-                let (level, target) = me
-                    .upgrade()
-                    .map(|r| {
-                        let r = r.read(cx);
-                        (r.flags.heading(), r.target.clone())
-                    })
-                    .unwrap_or_default();
-                if let Some(t) = target {
-                    menu = menu.action_context(t);
+        // The tab strip. Table Tools has a slot of its own, kept when it is
+        // not shown, so nothing after it moves.
+        let tabs = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .child(self.tab_button("tab-home", "Home", RibbonTab::Home, cx))
+            .child(self.tab_button("tab-insert", "Insert", RibbonTab::Insert, cx))
+            .child(
+                div()
+                    .w(px(CONTEXT_TAB_W))
+                    .flex_shrink_0()
+                    .when(self.table.is_some(), |d| {
+                        d.child(self.tab_button("tab-table", "Table Tools", RibbonTab::Table, cx))
+                    }),
+            );
+        let sep = || div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(0xd0d7de));
+        let mut bar = Toolbar::new("ribbon-tab");
+        match (self.tab, self.table) {
+            (RibbonTab::Table, Some(t)) => {
+                for (i, (id, label, buttons)) in TABLE_GROUPS.iter().enumerate() {
+                    let mut g = ToolbarGroup::new(*id).label(*label);
+                    for b in *buttons {
+                        g = g.child(self.table_button(b, &t, cx));
+                    }
+                    if i > 0 {
+                        bar = bar.content(sep());
+                    }
+                    bar = bar.content(g);
                 }
-                for l in HEADING_LEVELS {
-                    menu = menu.menu_with_check(heading_label(l), l == level, heading_action(l));
+                // The next step: CSV/TSV text to a table.
+                bar = bar.content(sep()).content(
+                    ToolbarGroup::new("convert").label("Convert").child(
+                        Button::new("csv-to-table")
+                            .ghost()
+                            .icon(Icon::new(assets::IconName::FileSpreadsheet))
+                            .accessibility_label("CSV or TSV to Table (not yet available)")
+                            .tooltip("CSV or TSV to Table (not yet available)")
+                            .disabled(true),
+                    ),
+                );
+            }
+            (RibbonTab::Insert, _) => {
+                bar = bar.content(
+                    ToolbarGroup::new("tables")
+                        .label("Tables")
+                        .content(self.grid_picker(cx)),
+                );
+            }
+            _ => {
+                let f = self.flags;
+                let level = f.heading();
+                let me = cx.entity().downgrade();
+                let heading = Button::new("heading")
+                    .ghost()
+                    .label(heading_label(level))
+                    .dropdown_caret(true)
+                    .accessibility_label(format!("Heading level: {}", heading_label(level)))
+                    .tooltip("Heading level")
+                    // Headings are block commands: not in a table cell.
+                    .disabled(!self.enabled || self.table.is_some())
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        let (level, target) = me
+                            .upgrade()
+                            .map(|r| {
+                                let r = r.read(cx);
+                                (r.flags.heading(), r.target.clone())
+                            })
+                            .unwrap_or_default();
+                        if let Some(t) = target {
+                            menu = menu.action_context(t);
+                        }
+                        for l in HEADING_LEVELS {
+                            menu = menu.menu_with_check(
+                                heading_label(l),
+                                l == level,
+                                heading_action(l),
+                            );
+                        }
+                        menu
+                    });
+                let mut font = ToolbarGroup::new("font").label("Font");
+                for b in FONT_BUTTONS {
+                    font = font.child(self.button(b, f, cx));
                 }
-                menu
-            });
-        let mut font = ToolbarGroup::new("font").label("Font");
-        for b in FONT_BUTTONS {
-            font = font.child(self.button(b, f, cx));
-        }
-        let mut paragraph = ToolbarGroup::new("paragraph")
-            .label("Paragraph")
-            .content(heading);
-        for b in PARAGRAPH_BUTTONS {
-            paragraph = paragraph.child(self.button(b, f, cx));
+                let mut paragraph = ToolbarGroup::new("paragraph")
+                    .label("Paragraph")
+                    .content(heading);
+                for b in PARAGRAPH_BUTTONS {
+                    paragraph = paragraph.child(self.button(b, f, cx));
+                }
+                bar = bar.content(font).content(sep()).content(paragraph);
+            }
         }
         div()
             .size_full()
@@ -656,13 +1196,16 @@ impl Render for Ribbon {
             .bg(rgb(0xf6f8fa))
             .border_b_1()
             .border_color(rgb(0xd0d7de))
-            .child(
-                Toolbar::new("ribbon-home")
-                    .content(font)
-                    .content(div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(0xd0d7de)))
-                    .content(paragraph),
-            )
+            .child(tabs)
+            .child(sep())
+            .child(bar)
     }
+}
+
+/// The Ribbon's key bindings, for tests in other modules.
+#[cfg(test)]
+pub(crate) fn bind_keys_for_tests(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(bind_keys);
 }
 
 /// gpui-kit's theme and component state, which the Ribbon's widgets need,
@@ -895,6 +1438,58 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn table_tools_appear_only_in_a_table(cx: &mut TestAppContext) {
+        use super::RibbonTab;
+        let doc = "para\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        let ribbon = cx.new(|_| Ribbon::new());
+        let e = w.root(cx).unwrap();
+        let sync = |cx: &mut TestAppContext, p: usize| {
+            select(cx, w, p, p);
+            ribbon.update(cx, |r, cx| r.refresh(Some(&e), cx));
+        };
+        sync(cx, 2);
+        ribbon.update(cx, |r, cx| {
+            assert_eq!(r.table(), None);
+            // No Table Tools to show outside a table.
+            r.show_tab(RibbonTab::Table, cx);
+            assert_eq!(r.tab(), RibbonTab::Home);
+            assert!(super::PARAGRAPH_BUTTONS.iter().all(|b| r.home_enabled(b)));
+        });
+        sync(cx, doc.find("1 |").unwrap() + 1);
+        ribbon.update(cx, |r, cx| {
+            let t = r.table().expect("the caret is in a table");
+            assert_eq!((t.rows, t.cols), (2, 2));
+            assert!(t.can_delete_rows && t.can_delete_cols);
+            r.show_tab(RibbonTab::Table, cx);
+            assert_eq!(r.tab(), RibbonTab::Table);
+            // In a cell, the block commands are off and the inline ones on.
+            assert!(super::PARAGRAPH_BUTTONS.iter().all(|b| !r.home_enabled(b)));
+            assert!(super::FONT_BUTTONS.iter().all(|b| r.home_enabled(b)));
+        });
+        // Leaving the table hides Table Tools and shows Home again.
+        sync(cx, 2);
+        ribbon.update(cx, |r, _| {
+            assert_eq!(r.table(), None);
+            assert_eq!(r.tab(), RibbonTab::Home);
+        });
+        // A table command from the Ribbon's Action is one undo step.
+        sync(cx, doc.find("1 |").unwrap() + 1);
+        let cx = &mut gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+            .unwrap();
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(super::InsertRowBelow), cx);
+        });
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.buffer.text().lines().count(), 6);
+            e.undo();
+            assert_eq!(e.buffer.text(), doc);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn shortcuts_dispatch_the_ribbon_actions(cx: &mut TestAppContext) {
         cx.update(bind_keys);
         let w = editor(cx, "word\n");
@@ -942,13 +1537,22 @@ mod tests {
                 }
             })
         });
+        let tables = super::TABLE_GROUPS
+            .iter()
+            .flat_map(|g| g.2.iter())
+            .map(|b| (b.label, (b.action)()));
         let actions = super::FONT_BUTTONS
             .iter()
             .chain(super::PARAGRAPH_BUTTONS)
             .map(|b| (b.label, (b.action)()))
             .chain(
                 super::HEADING_LEVELS.map(|l| (super::heading_label(l), super::heading_action(l))),
-            );
+            )
+            .chain(tables)
+            .chain([(
+                "Insert Table",
+                Box::new(super::InsertTable) as Box<dyn gpui_kit::Action>,
+            )]);
         let mut n = 0;
         for (label, action) in actions {
             let binding = w
@@ -968,8 +1572,8 @@ mod tests {
         }
         assert_eq!(
             n,
-            11 + 7,
-            "the Font and Paragraph buttons and 7 heading levels"
+            11 + 7 + 12 + 1,
+            "the Font and Paragraph buttons, 7 heading levels, Table Tools and Insert Table"
         );
     }
 }
