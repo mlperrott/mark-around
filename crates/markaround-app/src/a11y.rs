@@ -2,42 +2,56 @@
 //! caret and selection (v0.1), and the role of each block (v0.2), through
 //! GPUI's AccessKit integration.
 //!
-//! The Editor's document area is a `MultilineTextInput` node. Below it is
-//! a tree of block nodes from the parsed structure (ADR-0003): headings
-//! with their level, paragraphs, lists and list items (a task item is
-//! checked or not), block quotes, alerts (labelled with their kind), code
-//! blocks, rules, and tables of rows and cells (row and column index; the
-//! header row's cells are column headers). The leaves are synthetic
-//! `TextRun` nodes holding the Document text as it is in the file, in both
-//! View Modes (not as Live Preview draws it), each run inside the
-//! innermost block around it. AccessKit finds a text input's runs among
-//! all its descendants, in tree order, so the text, caret and selection
-//! read as they did with flat runs. The keyboard focus stays on the
-//! Editor element; the document node claims it as the active descendant,
-//! so screen readers announce the text input and follow its selection. In
-//! Live Preview, where a table is a grid of Cell Edits, a caret in a table
-//! cell makes that cell the document's active descendant, so moving
-//! between cells announces the cell.
+//! The Editor's document area is a `MultilineTextInput` node. Its
+//! synthetic children are, in order:
+//!
+//! - `TextRun` nodes holding the window's text as it is in the file, in
+//!   both View Modes (not as Live Preview draws it). They are direct
+//!   children of the text input, as v0.1 had them: the Windows and macOS
+//!   adapters announce a text change on a run's immediate parent only,
+//!   and only when that parent is a text input.
+//! - The blocks of the parsed structure (ADR-0003) as a tree of their own,
+//!   with no runs inside: headings with their level, paragraphs, lists and
+//!   list items (a task item is checked or not), block quotes, alerts
+//!   (named by their kind), code blocks, rules, and tables of rows and
+//!   cells (row and column index; the header row's cells are column
+//!   headers). Headings, cells, paragraphs and list items are named by
+//!   their plain text, cut to `LABEL_MAX` characters: a name says which
+//!   block it is when navigating by structure, and the whole text is in
+//!   the runs. AccessKit reads a text input's text from the runs among
+//!   its descendants, so the blocks add nothing to it.
+//! - A polite live region (`Role::Status`). In Live Preview, where a
+//!   table is a grid of Cell Edits, it names the caret's cell (its text,
+//!   column header and position) each time the caret enters a cell.
+//!
+//! The keyboard focus stays on the Editor element; the document node
+//! claims it as the active descendant and keeps it, also in a table:
+//! caret and text events are sent only for the focused text input.
 //!
 //! AccessKit counts positions in "characters" of a run, with each
 //! character's UTF-8 length listed, and word starts stored as `u8`. So a
-//! line is split into runs of at most `MAX_RUN_CHARS` characters and where
-//! a block starts or ends, a line break (LF, CR or CRLF, as the Buffer
-//! counts lines) is the single last character of its line's last run, and
-//! a Document ending in a line break has a final empty run for the caret
-//! to sit on. Runs of one line are linked with `next_on_line`, so a line
-//! split into runs still reads as one line.
+//! line is split into runs of at most `MAX_RUN_CHARS` characters, a line
+//! break (LF, CR or CRLF, as the Buffer counts lines) is the single last
+//! character of its line's last run, and a Document ending in a line
+//! break has a final empty run for the caret to sit on. Runs of one line
+//! are linked with `next_on_line`, so a line split into runs still reads
+//! as one line. Runs and blocks are keyed by line, not offset, so typing
+//! in a line keeps every other node's id.
 //!
 //! Only a window of lines around the caret is exposed (as VS Code does),
 //! so the cost per frame and per edit does not grow with the Document
 //! (PRD section 3). The window moves in blocks of `WINDOW_BLOCK` lines as
 //! the caret moves; the blocks are the top-level blocks of the block index
 //! that reach into it, parsed again for what they contain and cut to the
-//! window. The tree is built only while assistive technology is connected
-//! and is cached on (`Buffer::revision`, window), so a frame without an
-//! edit or a window move reuses it.
+//! window. A top-level block starting far before the window (a long list
+//! or table) is parsed from the window start only (a table with its
+//! header). The tree is built only while assistive technology is
+//! connected and is cached on (`Buffer::revision`, window), so a frame
+//! without an edit or a window move reuses it.
 
-use gpui_kit::accesskit::{ListStyle, Node, NodeId, Role, TextPosition, TextSelection, Toggled};
+use gpui_kit::accesskit::{
+    ListStyle, Live, Node, NodeId, Role, TextPosition, TextSelection, Toggled,
+};
 use std::rc::Rc;
 
 /// The most characters in one run: AccessKit's word starts are `u8`.
@@ -103,17 +117,7 @@ impl DocumentRuns {
 
     /// Runs for `text`, a span of whole lines starting at Document offset
     /// `base`; `at_end` if the span ends the Document.
-    #[cfg(test)]
     pub(crate) fn new(text: &str, base: usize, at_end: bool) -> Self {
-        Self::with_cuts(text, base, at_end, &[])
-    }
-
-    /// Like [`new`](Self::new), and a run also ends at each Document
-    /// offset in `cuts` (ascending), where a block starts or ends, so
-    /// every run lies in one block. A cut inside a line is a soft split,
-    /// as at `MAX_RUN_CHARS`.
-    pub(crate) fn with_cuts(text: &str, base: usize, at_end: bool, cuts: &[usize]) -> Self {
-        let mut cuts = cuts.iter().copied().peekable();
         let mut runs = vec![];
         let mut cur = Run {
             start: base,
@@ -124,9 +128,7 @@ impl DocumentRuns {
         let mut prev: Option<char> = None;
         let mut chars = text.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
-            while cuts.next_if(|&c| c < base + i).is_some() {}
-            let cut = cuts.peek().is_some_and(|&c| c == base + i);
-            if cur.char_lens.len() == MAX_RUN_CHARS || (cut && !cur.char_lens.is_empty()) {
+            if cur.char_lens.len() == MAX_RUN_CHARS {
                 let start = base + i;
                 runs.push(std::mem::replace(
                     &mut cur,
@@ -271,31 +273,54 @@ fn window_span(buffer: &markaround_text::Buffer, caret: usize) -> (usize, usize,
     (start, end, at_end)
 }
 
-/// A child of a block, or of the document node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Child {
-    Run(usize),
-    Block(usize),
-}
-
-/// The window of the Document as a tree: blocks (from the parsed
-/// structure, ADR-0003) holding the runs of their text. Every run lies in
-/// the innermost block around it, or at the top for text between blocks
-/// (blank lines), so reading the tree in order reads the runs in order:
-/// AccessKit finds a text input's runs among all its descendants.
+/// The window of the Document for assistive technology: its text as runs,
+/// and the blocks (from the parsed structure, ADR-0003) that reach into
+/// it, cut to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DocumentTree {
     pub runs: DocumentRuns,
-    /// The blocks that reach into the window, in preorder; their ranges
-    /// are cut to the window, and parents index into this list.
+    /// The Document line the first run starts.
+    pub first_line: usize,
+    /// The blocks in preorder; parents index into this list.
     pub blocks: Vec<TreeNode>,
-    /// The document node's children.
-    pub top: Vec<Child>,
-    /// Each block's children, by block index.
-    pub kids: Vec<Vec<Child>>,
+    /// The top-level blocks, in Document order.
+    pub top: Vec<usize>,
+    /// Each block's child blocks, in Document order.
+    pub kids: Vec<Vec<usize>>,
+    /// How many bytes were parsed to build it: about the window's size,
+    /// however long the blocks around it are.
+    pub parsed: usize,
 }
 
 pub(crate) use markaround_syntax::tree::Node as TreeNode;
+use markaround_syntax::tree::{block_tree, NodeKind};
+use markaround_syntax::BlockKind;
+
+/// A top-level block starting at least this many lines before the window
+/// is parsed from the window start, not from its own.
+const FAR: usize = WINDOW_BLOCK;
+
+/// The end of the line holding the end `o` of a block, past its line
+/// break: a block's range may stop before its last line's break.
+fn through_line_end(buffer: &markaround_text::Buffer, o: usize) -> usize {
+    let line = buffer.line_of(o);
+    if buffer.line_start(line) == o {
+        o
+    } else if line + 1 < buffer.len_lines() {
+        buffer.line_start(line + 1)
+    } else {
+        buffer.len_bytes()
+    }
+}
+
+/// Append `nodes` (as `block_tree` gives them) to `blocks`.
+fn append(blocks: &mut Vec<TreeNode>, nodes: Vec<TreeNode>) {
+    let at = blocks.len();
+    blocks.extend(nodes.into_iter().map(|mut n| {
+        n.parent = n.parent.map(|p| p + at);
+        n
+    }));
+}
 
 impl DocumentTree {
     /// The window around `caret`, with the blocks of `index` (current with
@@ -305,130 +330,225 @@ impl DocumentTree {
         index: &markaround_syntax::BlockIndex,
         caret: usize,
     ) -> Self {
+        let (first, _) = window_lines(buffer, caret);
         let (start, end, at_end) = window_span(buffer, caret);
         let top = index.blocks();
         let a = top.partition_point(|b| b.range.end <= start);
         let b = top.partition_point(|b| b.range.start < end).max(a);
-        let parsed = match (top.get(a), top.get(b.wrapping_sub(1)).filter(|_| b > a)) {
-            (Some(f), Some(l)) => {
-                // Parse from the start of the first block's line: an
-                // indented block's range begins after its indent.
-                let from = buffer.line_start(buffer.line_of(f.range.start));
-                buffer
-                    .slice(from..l.range.end)
-                    .map(|t| markaround_syntax::tree::block_tree(&t, from))
-                    .unwrap_or_default()
+        let mut blocks = vec![];
+        let mut parsed = 0;
+        let mut from = a;
+        if let Some(f) = top.get(a).filter(|_| b > a) {
+            let line = buffer.line_of(f.range.start);
+            if line + FAR <= first {
+                parsed += far_block(buffer, f, line, first, end, &mut blocks);
+                from = a + 1;
             }
-            _ => vec![],
-        };
+        }
+        if from < b {
+            // From the start of the first block's line (an indented
+            // block's range begins after its indent) to the end of the
+            // last one's, or the window's.
+            let lo = buffer.line_start(buffer.line_of(top[from].range.start));
+            let hi = through_line_end(buffer, top[b - 1].range.end).min(end);
+            if let Some(t) = buffer.slice(lo..hi) {
+                parsed += t.len();
+                append(&mut blocks, block_tree(&t, lo));
+            }
+        }
         let text = buffer.slice(start..end).unwrap_or_default();
-        Self::new(&text, start, at_end, parsed)
+        Self::new(&text, start, at_end, first, blocks, parsed)
     }
 
     /// The tree of `text`, a span of whole lines at Document offset `base`
-    /// (`at_end` if it ends the Document), with the parsed `blocks` around
-    /// it (preorder, nested, as `block_tree` gives them).
-    pub(crate) fn new(text: &str, base: usize, at_end: bool, blocks: Vec<TreeNode>) -> Self {
+    /// starting line `first_line` (`at_end` if it ends the Document), with
+    /// the parsed `blocks` around it (preorder, nested, as `block_tree`
+    /// gives them).
+    pub(crate) fn new(
+        text: &str,
+        base: usize,
+        at_end: bool,
+        first_line: usize,
+        blocks: Vec<TreeNode>,
+        parsed: usize,
+    ) -> Self {
         let end = base + text.len();
         // Keep the blocks that reach into the span, cut to it. A block's
-        // ancestors reach at least as far, so they are kept too.
+        // ancestors reach at least as far, except around an empty block at
+        // the edge (a missing cell of a row ending at the window start):
+        // a block whose parent is not kept is not kept either.
         let mut map = vec![None; blocks.len()];
         let mut kept: Vec<TreeNode> = vec![];
         for (i, mut n) in blocks.into_iter().enumerate() {
             let inside = if n.range.is_empty() {
-                (base..=end).contains(&n.range.start)
+                (base..end).contains(&n.range.start) || at_end && n.range.start == end
             } else {
                 n.range.start < end && base < n.range.end
+            };
+            let parent = match n.parent {
+                Some(p) => match map.get(p).copied().flatten() {
+                    Some(q) => Some(q),
+                    None => continue,
+                },
+                None => None,
             };
             if !inside {
                 continue;
             }
             n.range = n.range.start.clamp(base, end)..n.range.end.clamp(base, end);
-            n.parent = n.parent.and_then(|p| map.get(p).copied().flatten());
+            n.parent = parent;
             map[i] = Some(kept.len());
             kept.push(n);
         }
-        let mut cuts: Vec<usize> = kept
-            .iter()
-            .flat_map(|n| [n.range.start, n.range.end])
-            .collect();
-        cuts.sort_unstable();
-        cuts.dedup();
-        let runs = DocumentRuns::with_cuts(text, base, at_end, &cuts);
-
-        // Sweep the blocks and runs in Document order with the chain of
-        // open blocks: a block opens under its parent, and a run goes to
-        // the innermost open block that has not ended before it.
         let mut top = vec![];
         let mut kids = vec![vec![]; kept.len()];
-        let mut open: Vec<usize> = vec![];
-        let mut next = 0;
-        let mut children = |parent: Option<usize>, c: Child| match parent {
-            Some(p) => kids[p].push(c),
-            None => top.push(c),
-        };
-        for (ri, run) in runs.runs.iter().enumerate() {
-            while next < kept.len() && kept[next].range.start <= run.start {
-                open_block(&kept, next, &mut open);
-                children(kept[next].parent, Child::Block(next));
-                next += 1;
+        for (i, n) in kept.iter().enumerate() {
+            match n.parent {
+                Some(p) => kids[p].push(i),
+                None => top.push(i),
             }
-            while open.last().is_some_and(|&o| kept[o].range.end <= run.start) {
-                open.pop();
-            }
-            children(open.last().copied(), Child::Run(ri));
-        }
-        // Blocks after the last run: empty ones at the very end.
-        while next < kept.len() {
-            children(kept[next].parent, Child::Block(next));
-            next += 1;
         }
         Self {
-            runs,
+            runs: DocumentRuns::new(text, base, at_end),
+            first_line,
             blocks: kept,
             top,
             kids,
+            parsed,
         }
     }
 
-    /// The innermost table cell holding `offset` (its ends included).
-    pub(crate) fn cell_at(&self, offset: usize) -> Option<usize> {
-        self.blocks.iter().rposition(|n| {
-            matches!(n.kind, NodeKind::TableCell { .. })
-                && n.range.start <= offset
-                && offset <= n.range.end
-        })
+    /// The Document line of each run.
+    fn run_lines(&self) -> Vec<usize> {
+        let mut line = self.first_line;
+        self.runs
+            .runs
+            .iter()
+            .map(|r| {
+                let l = line;
+                if r.ends_line() {
+                    line += 1;
+                }
+                l
+            })
+            .collect()
     }
 }
 
-use markaround_syntax::tree::NodeKind;
-
-/// Open block `i` on the chain of `open` blocks: under its parent.
-fn open_block(blocks: &[TreeNode], i: usize, open: &mut Vec<usize>) {
-    let parent = blocks[i].parent;
-    while open.last().is_some_and(|&o| Some(o) != parent) {
-        open.pop();
+/// The blocks of top-level block `f`, starting on line `line`, far before
+/// the window starting on line `first` (and ending at `end`), parsed from
+/// the window start only; appended to `blocks`. Returns the bytes parsed.
+///
+/// A table is parsed as its header and delimiter rows followed by the
+/// window's rows, and its rows are numbered as in the whole table. A list
+/// or quote is parsed from the window start: its lines there read on
+/// their own, except that an item's continuation reads as a paragraph.
+/// Any other block is one node of its kind, as its first line tells.
+fn far_block(
+    buffer: &markaround_text::Buffer,
+    f: &markaround_syntax::Block,
+    line: usize,
+    first: usize,
+    end: usize,
+    blocks: &mut Vec<TreeNode>,
+) -> usize {
+    let start = buffer.line_start(first);
+    let block_end = through_line_end(buffer, f.range.end);
+    let to = block_end.min(end);
+    let slice = |r: std::ops::Range<usize>| buffer.slice(r).unwrap_or_default();
+    let lead_start = buffer.line_start(line);
+    let lead_text = slice(lead_start..buffer.line_start(line + 1));
+    let lead = block_tree(&lead_text, lead_start)
+        .into_iter()
+        .next()
+        .map(|n| n.kind);
+    match f.kind {
+        BlockKind::Table => {
+            // The header and delimiter rows, then the window's rows: a
+            // table's rows are its lines.
+            let he = buffer.line_start(line + 2);
+            let head = slice(lead_start..he);
+            let text = head.clone() + &slice(start..to);
+            let skipped = first - (line + 2);
+            let rows = buffer.line_of(block_end.saturating_sub(1).max(f.range.start)) - line;
+            let at = |o: usize, is_end: bool| {
+                if o < head.len() || is_end && o == head.len() {
+                    lead_start + o
+                } else {
+                    start + (o - head.len())
+                }
+            };
+            let mut nodes = block_tree(&text, 0);
+            for n in &mut nodes {
+                let s = at(n.range.start, false);
+                n.range = s..at(n.range.end, true).max(s);
+                match &mut n.kind {
+                    NodeKind::Table { rows: r, .. } => *r = rows,
+                    NodeKind::TableRow { row } | NodeKind::TableCell { row, .. } if *row > 0 => {
+                        *row += skipped;
+                    }
+                    _ => {}
+                }
+            }
+            append(blocks, nodes);
+            text.len()
+        }
+        BlockKind::List | BlockKind::BlockQuote | BlockKind::Alert => {
+            let text = slice(start..to);
+            let mut nodes = block_tree(&text, start);
+            // The alert's marker is on its first line.
+            if let Some(k @ NodeKind::Alert(_)) = lead {
+                for n in nodes.iter_mut().filter(|n| n.parent.is_none()) {
+                    if n.kind == NodeKind::BlockQuote {
+                        n.kind = k.clone();
+                    }
+                }
+            }
+            append(blocks, nodes);
+            text.len()
+        }
+        kind => {
+            let kind = match (kind, lead) {
+                (BlockKind::CodeBlock, Some(k @ NodeKind::CodeBlock { .. })) => k,
+                (BlockKind::CodeBlock, _) => NodeKind::CodeBlock { language: None },
+                (BlockKind::Paragraph, _) => NodeKind::Paragraph,
+                (BlockKind::Heading(l), _) => NodeKind::Heading(l),
+                (BlockKind::Rule, _) => NodeKind::Rule,
+                (BlockKind::Footnote, _) => NodeKind::Footnote,
+                (BlockKind::MathBlock, _) => NodeKind::MathBlock,
+                _ => NodeKind::Html,
+            };
+            blocks.push(TreeNode {
+                kind,
+                range: lead_start..block_end,
+                parent: None,
+                label: None,
+            });
+            lead_text.len()
+        }
     }
-    open.push(i);
+}
+
+/// The name of a block, if it has text.
+fn set_name(node: &mut Node, label: &Option<String>) {
+    if let Some(l) = label.as_deref().filter(|l| !l.is_empty()) {
+        node.set_label(l.to_string());
+    }
 }
 
 /// The AccessKit node for a block, without its children.
 pub(crate) fn block_node(n: &TreeNode) -> Node {
     use markaround_syntax::decorate::Alert;
-    let node = Node::new;
-    match &n.kind {
-        NodeKind::Paragraph => node(Role::Paragraph),
+    let mut node = match &n.kind {
+        NodeKind::Paragraph => Node::new(Role::Paragraph),
         NodeKind::Heading(level) => {
-            let mut h = node(Role::Heading);
+            let mut h = Node::new(Role::Heading);
             h.set_level(usize::from(*level));
-            if let Some(l) = &n.label {
-                h.set_label(l.trim().to_string());
-            }
             h
         }
-        NodeKind::BlockQuote => node(Role::Blockquote),
+        NodeKind::BlockQuote => Node::new(Role::Blockquote),
         NodeKind::Alert(kind) => {
-            let mut a = node(Role::Note);
+            let mut a = Node::new(Role::Note);
             a.set_label(match kind {
                 Alert::Note => "Note",
                 Alert::Tip => "Tip",
@@ -439,7 +559,7 @@ pub(crate) fn block_node(n: &TreeNode) -> Node {
             a
         }
         NodeKind::List { ordered } => {
-            let mut l = node(Role::List);
+            let mut l = Node::new(Role::List);
             l.set_list_style(if *ordered {
                 ListStyle::Numeric
             } else {
@@ -448,7 +568,7 @@ pub(crate) fn block_node(n: &TreeNode) -> Node {
             l
         }
         NodeKind::ListItem { checked } => {
-            let mut i = node(Role::ListItem);
+            let mut i = Node::new(Role::ListItem);
             match checked {
                 Some(true) => i.set_toggled(Toggled::True),
                 Some(false) => i.set_toggled(Toggled::False),
@@ -459,44 +579,65 @@ pub(crate) fn block_node(n: &TreeNode) -> Node {
         NodeKind::CodeBlock { language } => {
             // Not a role description: AT-SPI then reports an extended
             // role, whose name AccessKit's adapter does not give.
-            let mut c = node(Role::Code);
+            let mut c = Node::new(Role::Code);
             c.set_description("code block");
             if let Some(l) = language {
                 c.set_label(l.clone());
             }
             c
         }
-        NodeKind::Rule => node(Role::Splitter),
-        // Raw HTML has no role of its own: its text reads in its parent.
-        NodeKind::Html => node(Role::GenericContainer),
-        NodeKind::Footnote => node(Role::DocFootnote),
-        NodeKind::MathBlock => node(Role::Math),
+        NodeKind::Rule => Node::new(Role::Splitter),
+        // Raw HTML has no role of its own.
+        NodeKind::Html => Node::new(Role::GenericContainer),
+        NodeKind::Footnote => Node::new(Role::DocFootnote),
+        NodeKind::MathBlock => Node::new(Role::Math),
         NodeKind::Table { rows, cols } => {
-            let mut t = node(Role::Table);
+            let mut t = Node::new(Role::Table);
             t.set_row_count(*rows);
             t.set_column_count(*cols);
             t
         }
         NodeKind::TableRow { row } => {
-            let mut r = node(Role::Row);
+            let mut r = Node::new(Role::Row);
             r.set_row_index(*row);
             r
         }
         NodeKind::TableCell { row, col } => {
             // GFM tables have one header row: its cells head their columns.
-            let mut c = node(if *row == 0 {
+            let mut c = Node::new(if *row == 0 {
                 Role::ColumnHeader
             } else {
                 Role::Cell
             });
             c.set_row_index(*row);
             c.set_column_index(*col);
-            if let Some(l) = &n.label {
-                c.set_label(l.trim().to_string());
-            }
             c
         }
+    };
+    set_name(&mut node, &n.label);
+    node
+}
+
+/// What the live region says when the caret enters cell (`row`, `col`)
+/// of table `t`: the cell's text, its column header and its position.
+/// Rows are counted without the header row.
+pub(crate) fn cell_announcement(t: &markaround_table::Table, row: usize, col: usize) -> String {
+    let text = |r: usize| {
+        t.cell(r, col)
+            .map(|s| markaround_syntax::tree::cell_text(&s))
+            .filter(|s| !s.is_empty())
+    };
+    let cell = text(row).unwrap_or_else(|| "blank".into());
+    let column = format!("column {} of {}", col + 1, t.cols());
+    if row == 0 {
+        return format!("{cell}, column header, {column}");
     }
+    let header = text(0).map(|h| format!("{h}, ")).unwrap_or_default();
+    format!(
+        "{cell}, {header}{column}, row {} of {}",
+        row,
+        t.rows().saturating_sub(1)
+    )
 }
 
 /// Where the document node's synthetic children go: GPUI's
@@ -527,53 +668,64 @@ pub(crate) struct Snapshot {
     pub anchor: usize,
     pub caret: usize,
     pub read_only: bool,
-    /// The caret's table cell is the active descendant (Live Preview,
-    /// where a table is a grid of cells).
-    pub cells: bool,
+    /// What the live region says: the caret's table cell, as
+    /// [`cell_announcement`] names it, or nothing outside a grid table.
+    pub cell: Option<String>,
 }
 
 /// The synthetic node ids of the runs, by run index, as the last frame
-/// built them, with the `Buffer::revision` of their text: AccessKit names
-/// positions by node id, and ids from an older text mean nothing now.
-pub(crate) type RunIds = Rc<std::cell::RefCell<(u64, Vec<NodeId>)>>;
+/// built them, with the (`Buffer::revision`, first line) of their window:
+/// AccessKit names positions by node id, and ids from another text or
+/// window mean nothing now.
+pub(crate) type RunIds = Rc<std::cell::RefCell<((u64, usize), Vec<NodeId>)>>;
 
 impl Snapshot {
-    /// Fill in the document node and its tree of blocks and runs.
+    /// Fill in the document node: its runs, its blocks and the live
+    /// region.
     ///
     /// GPUI's builder adds every synthetic node as a child of the document
-    /// node, so the nodes are pushed with their own children set, and the
-    /// document's children are then replaced with the top of the tree.
+    /// node, so the blocks are pushed with their own children set, and the
+    /// document's children are then replaced with the runs, the top-level
+    /// blocks and the live region.
     pub(crate) fn build(self, builder: &mut impl Sink, ids: &RunIds) {
         let tree = &self.tree;
         let runs = &tree.runs.runs;
-        // Keyed by Document offset (and depth, for blocks starting
-        // together), so a node keeps its id while the window moves.
+        // Keyed by line and place in the line, so typing in one line
+        // keeps the ids of the others.
+        let lines = tree.run_lines();
+        let mut piece = 0;
         let out: Vec<NodeId> = runs
             .iter()
-            .map(|r| builder.node_id((0, r.start, 0)))
+            .zip(&lines)
+            .map(|(r, &line)| {
+                let id = builder.node_id((0, line, piece));
+                piece = if r.ends_line() { 0 } else { piece + 1 };
+                id
+            })
             .collect();
+        // A block is keyed by the line it starts on, its depth, and how
+        // many blocks of that depth start on that line before it (cells of
+        // a row; empty missing cells share a start).
         let mut depth = vec![0usize; tree.blocks.len()];
-        for (i, b) in tree.blocks.iter().enumerate() {
-            depth[i] = b.parent.map_or(0, |p| depth[p] + 1);
-        }
-        // GPUI refuses a duplicate id (and asserts in debug builds): a
-        // block that shares its start and depth with another (only a
-        // malformed tree could) is keyed by its index instead.
+        let mut nth = std::collections::HashMap::new();
         let mut seen = std::collections::HashSet::new();
-        let block_ids: Vec<NodeId> = tree
-            .blocks
-            .iter()
-            .zip(&depth)
-            .enumerate()
-            .map(|(i, (b, &d))| {
-                let key = (1, b.range.start, d);
+        let block_ids: Vec<NodeId> = (0..tree.blocks.len())
+            .map(|i| {
+                let b = &tree.blocks[i];
+                depth[i] = b.parent.map_or(0, |p| depth[p] + 1);
+                let ri = runs
+                    .partition_point(|r| r.start <= b.range.start)
+                    .saturating_sub(1);
+                let line = lines.get(ri).copied().unwrap_or(tree.first_line);
+                let n = nth.entry((line, depth[i])).or_insert(0usize);
+                let key = (1, line, depth[i] << 20 | *n);
+                *n += 1;
+                // GPUI refuses a duplicate id (and asserts in debug
+                // builds): only an absurdly deep or wide line could repeat
+                // a key, and is keyed by index instead.
                 builder.node_id(if seen.insert(key) { key } else { (2, i, 0) })
             })
             .collect();
-        let id_of = |c: &Child| match *c {
-            Child::Run(i) => out[i],
-            Child::Block(i) => block_ids[i],
-        };
         for (i, run) in runs.iter().enumerate() {
             let mut node = Node::new(Role::TextRun);
             node.set_value(run.text.clone());
@@ -590,20 +742,30 @@ impl Snapshot {
         }
         for (i, b) in tree.blocks.iter().enumerate() {
             let mut node = block_node(b);
-            node.set_children(tree.kids[i].iter().map(id_of).collect::<Vec<_>>());
+            node.set_children(
+                tree.kids[i]
+                    .iter()
+                    .map(|&k| block_ids[k])
+                    .collect::<Vec<_>>(),
+            );
             builder.push(block_ids[i], node);
         }
-        let cell = (self.cells)
-            .then(|| tree.cell_at(self.caret))
-            .flatten()
-            .filter(|_| self.anchor == self.caret);
+        let live_id = builder.node_id((3, 0, 0));
+        let mut live = Node::new(Role::Status);
+        live.set_live(Live::Polite);
+        if let Some(c) = &self.cell {
+            // Windows and AT-SPI announce the name; macOS the value.
+            live.set_label(c.clone());
+            live.set_value(c.clone());
+        }
+        builder.push(live_id, live);
         let parent = builder.parent();
-        parent.set_children(tree.top.iter().map(id_of).collect::<Vec<_>>());
+        let mut children = out.clone();
+        children.extend(tree.top.iter().map(|&t| block_ids[t]));
+        children.push(live_id);
+        parent.set_children(children);
         if self.read_only {
             parent.set_read_only();
-        }
-        if let Some(c) = cell {
-            parent.set_active_descendant(block_ids[c]);
         }
         // An anchor outside the window shows as a caret.
         let sel = tree
@@ -624,7 +786,7 @@ impl Snapshot {
                 });
             }
         }
-        *ids.borrow_mut() = (self.revision, out);
+        *ids.borrow_mut() = ((self.revision, tree.first_line), out);
     }
 }
 
@@ -644,7 +806,7 @@ pub(crate) fn requested_selection(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use markaround_syntax::tree::NodeKind;
     use proptest::prelude::*;
@@ -795,69 +957,62 @@ mod tests {
         );
     }
 
-    /// The tree of a whole Document.
-    fn tree(text: &str) -> DocumentTree {
+    /// The tree of a whole Document, with the caret at `caret`.
+    fn tree_at(text: &str, caret: usize) -> DocumentTree {
         let b = markaround_text::Buffer::open(text.as_bytes()).unwrap();
         let index = markaround_syntax::BlockIndex::parse(text);
-        DocumentTree::window(&b, &index, 0)
+        DocumentTree::window(&b, &index, caret)
     }
 
-    /// The tree as nested (kind, text) for reading in assertions: a block
-    /// is its kind and children, a run its text.
-    #[derive(Debug, PartialEq)]
-    enum Shape {
-        R(String),
-        B(NodeKind, Vec<Shape>),
+    fn tree(text: &str) -> DocumentTree {
+        tree_at(text, 0)
     }
+
+    /// The blocks as nested kinds, for reading in assertions.
+    #[derive(Debug, PartialEq)]
+    struct Shape(NodeKind, Vec<Shape>);
 
     fn shape(t: &DocumentTree) -> Vec<Shape> {
-        fn of(t: &DocumentTree, c: &[Child]) -> Vec<Shape> {
+        fn of(t: &DocumentTree, c: &[usize]) -> Vec<Shape> {
             c.iter()
-                .map(|c| match *c {
-                    Child::Run(i) => Shape::R(t.runs.runs[i].text.clone()),
-                    Child::Block(i) => Shape::B(t.blocks[i].kind.clone(), of(t, &t.kids[i])),
-                })
+                .map(|&i| Shape(t.blocks[i].kind.clone(), of(t, &t.kids[i])))
                 .collect()
         }
         of(t, &t.top)
     }
 
-    fn r(s: &str) -> Shape {
-        Shape::R(s.into())
+    fn leaf(k: NodeKind) -> Shape {
+        Shape(k, vec![])
     }
 
-    /// Every run appears once, in Document order, reading the tree in order.
-    fn runs_in_tree_order(t: &DocumentTree) -> Vec<usize> {
-        fn walk(t: &DocumentTree, c: &[Child], out: &mut Vec<usize>) {
-            for c in c {
-                match *c {
-                    Child::Run(i) => out.push(i),
-                    Child::Block(i) => walk(t, &t.kids[i], out),
-                }
-            }
-        }
-        let mut out = vec![];
-        walk(t, &t.top, &mut out);
-        out
+    /// The text of block `i` as its (cut) range has it.
+    fn text_of<'a>(text: &'a str, t: &DocumentTree, i: usize) -> &'a str {
+        text.get(t.blocks[i].range.clone()).unwrap()
     }
 
     #[test]
-    fn runs_belong_to_their_blocks() {
+    fn the_runs_are_v0_1_s_and_the_blocks_stand_beside_them() {
         use NodeKind::*;
-        let t = tree("# Title\n\nSome text\nmore\n\n## Sub\n");
+        let text = "# Title\n\nSome text\nmore\n\n## Sub\n";
+        let t = tree(text);
+        // Exactly the flat runs of v0.1: block edges cut no runs.
+        assert_eq!(t.runs, DocumentRuns::full(text));
         assert_eq!(
             shape(&t),
-            [
-                Shape::B(Heading(1), vec![r("# Title\n")]),
-                r("\n"),
-                Shape::B(Paragraph, vec![r("Some text\n"), r("more\n")]),
-                r("\n"),
-                Shape::B(Heading(2), vec![r("## Sub\n")]),
-                r(""),
-            ]
+            [leaf(Heading(1)), leaf(Paragraph), leaf(Heading(2))]
         );
         let labels: Vec<_> = t.blocks.iter().map(|b| b.label.clone()).collect();
-        assert_eq!(labels, [Some("Title".into()), None, Some("Sub".into())]);
+        assert_eq!(
+            labels,
+            [
+                Some("Title".into()),
+                Some("Some text more".into()),
+                Some("Sub".into())
+            ]
+        );
+        // A block takes its whole lines, line breaks included.
+        assert_eq!(text_of(text, &t, 0), "# Title\n");
+        assert_eq!(text_of(text, &t, 1), "Some text\nmore\n");
     }
 
     #[test]
@@ -867,27 +1022,32 @@ mod tests {
         let item = |checked| ListItem { checked };
         assert_eq!(
             shape(&t),
-            [Shape::B(
+            [Shape(
                 List { ordered: false },
                 vec![
-                    Shape::B(
+                    Shape(
                         item(None),
-                        vec![
-                            r("- a\n"),
-                            r("  "),
-                            Shape::B(
-                                List { ordered: false },
-                                vec![Shape::B(item(Some(true)), vec![r("- [x] b\n")])]
-                            ),
-                        ]
+                        vec![Shape(List { ordered: false }, vec![leaf(item(Some(true)))])]
                     ),
-                    Shape::B(item(Some(false)), vec![r("- [ ] c")]),
+                    leaf(item(Some(false))),
                 ]
             )]
         );
-        // The indent before the nested list and the list's own line are
-        // one line split in two: the runs are linked.
-        assert_eq!(t.runs.on_line(1), (None, Some(2)));
+        let names: Vec<_> = t
+            .blocks
+            .iter()
+            .map(|b| block_node(b).label().map(String::from))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                None,
+                Some("a".into()),
+                None,
+                Some("b".into()),
+                Some("c".into())
+            ]
+        );
     }
 
     #[test]
@@ -917,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn table_cells_hold_their_text_with_row_and_column() {
+    fn table_cells_have_row_column_and_text() {
         use NodeKind::*;
         let text = "| a | b |\r\n|---|---|\r\n| 1 | 2 |\r\n";
         let t = tree(text);
@@ -927,59 +1087,47 @@ mod tests {
             (table.row_count(), table.column_count()),
             (Some(2), Some(2))
         );
-        // Each cell holds the run of its own text; pipes and padding stay
-        // in the row, and the delimiter row in the table.
-        let cell_text: Vec<_> = t
+        let cells: Vec<_> = t
             .blocks
             .iter()
-            .enumerate()
-            .filter(|(_, b)| matches!(b.kind, TableCell { .. }))
-            .map(|(i, b)| {
+            .filter(|b| matches!(b.kind, TableCell { .. }))
+            .map(|b| {
                 let n = block_node(b);
-                let text: String = t.kids[i]
-                    .iter()
-                    .map(|c| match *c {
-                        Child::Run(r) => t.runs.runs[r].text.clone(),
-                        Child::Block(_) => panic!("a cell holds only runs"),
-                    })
-                    .collect();
-                (n.role(), n.row_index(), n.column_index(), text)
+                (
+                    n.role(),
+                    n.row_index(),
+                    n.column_index(),
+                    n.label().map(String::from),
+                )
             })
             .collect();
-        let parsed = cell_text_of(text);
-        let expect: Vec<_> = [
-            (Role::ColumnHeader, 0, 0),
-            (Role::ColumnHeader, 0, 1),
-            (Role::Cell, 1, 0),
-            (Role::Cell, 1, 1),
-        ]
-        .into_iter()
-        .zip(parsed)
-        .map(|((role, row, col), s)| (role, Some(row), Some(col), s))
-        .collect();
-        assert_eq!(cell_text, expect);
-        assert!(cell_text.iter().all(|c| !c.3.contains('|')));
-        assert!(t.top.iter().any(|c| matches!(c, Child::Block(0))));
-        let delim = t.kids[0].iter().find_map(|c| match *c {
-            Child::Run(r) => Some(t.runs.runs[r].text.as_str()),
-            Child::Block(_) => None,
-        });
-        assert_eq!(delim, Some("|---|---|\r\n"));
-        // The caret's cell, ends included.
-        let one = text.find('1').unwrap();
-        let c = t.cell_at(one).unwrap();
-        assert_eq!(t.blocks[c].kind, TableCell { row: 1, col: 0 });
-        assert_eq!(t.cell_at(one + 1), Some(c));
-        assert_eq!(t.cell_at(0), None, "the leading pipe is in no cell");
+        let cell = |role, row, col, l: &str| (role, Some(row), Some(col), Some(l.to_string()));
+        assert_eq!(
+            cells,
+            [
+                cell(Role::ColumnHeader, 0, 0, "a"),
+                cell(Role::ColumnHeader, 0, 1, "b"),
+                cell(Role::Cell, 1, 0, "1"),
+                cell(Role::Cell, 1, 1, "2"),
+            ]
+        );
     }
 
-    /// The text of each cell as the tree cuts it, from the parser's ranges.
-    fn cell_text_of(text: &str) -> Vec<String> {
-        markaround_syntax::tree::block_tree(text, 0)
-            .into_iter()
-            .filter(|n| matches!(n.kind, NodeKind::TableCell { .. }))
-            .map(|n| text.get(n.range).unwrap_or_default().to_string())
-            .collect()
+    #[test]
+    fn a_fenced_code_block_takes_its_closing_line_break() {
+        // Found by the Neon review: at the end of the Document the closing
+        // fence's line break was left out of the block.
+        for text in ["```\nx\n```\n", "```\r\nx\r\n```\r\n", "a\n\n```\nx\n```"] {
+            let t = tree(text);
+            let code = *t.top.last().unwrap();
+            assert!(matches!(t.blocks[code].kind, NodeKind::CodeBlock { .. }));
+            assert_eq!(t.blocks[code].range.end, text.len(), "{text:?}");
+        }
+        // A code block running past the window ends at the window's end.
+        let text = format!("```\n{}```\n", "x\n".repeat(3000));
+        let t = tree(&text);
+        assert_eq!(t.blocks[0].range.end, t.runs.runs.last().unwrap().end());
+        assert_eq!(t.top, [0]);
     }
 
     #[test]
@@ -990,24 +1138,226 @@ mod tests {
         let index = markaround_syntax::BlockIndex::parse(&text);
         let caret = b.line_start(1000);
         let t = DocumentTree::window(&b, &index, caret);
-        assert_eq!(t.runs.runs.len(), 1280);
-        assert_eq!(t.top, [Child::Block(0)], "the list, cut to the window");
+        assert_eq!(t.runs, DocumentRuns::window(&b, caret));
+        assert_eq!(t.first_line, 256);
+        assert_eq!(t.top, [0], "the list, cut to the window");
         assert_eq!(t.blocks.len(), 1 + 1280);
         assert_eq!(t.blocks[0].range, b.line_start(256)..b.line_start(1536));
-        assert_eq!(runs_in_tree_order(&t), (0..1280).collect::<Vec<_>>());
-        // Positions agree with the flat runs of the same window.
-        let flat = DocumentRuns::window(&b, caret);
-        let pos = |d: &DocumentRuns, o| d.position(o).map(|(r, i)| (d.runs[r].start, i));
-        for o in [b.line_start(256), caret, caret + 3, b.line_end(1535)] {
-            assert_eq!(pos(&t.runs, o), pos(&flat, o));
+        assert_eq!(t.blocks[1].label.as_deref(), Some("item 256"));
+    }
+
+    #[test]
+    fn a_long_block_around_the_window_is_parsed_only_where_the_window_is() {
+        // Found by the Neon review: a 50,000-line list or table was parsed
+        // whole on every keystroke.
+        let rows: String = (0..50_000).map(|i| format!("| {i} | x |\n")).collect();
+        let table = format!("| n | v |\n|---|---|\n{rows}");
+        let list: String = (0..50_000)
+            .map(|i| format!("{}. item {i}\n", i + 1))
+            .collect();
+        let quote: String = (0..50_000).map(|i| format!("> line {i}\n")).collect();
+        for text in [&table, &list, &quote] {
+            let b = markaround_text::Buffer::open(text.as_bytes()).unwrap();
+            let index = markaround_syntax::BlockIndex::parse(text);
+            for line in [1000, 25_000, 49_990] {
+                let caret = b.line_start(line);
+                let t = DocumentTree::window(&b, &index, caret);
+                let window: usize = t.runs.runs.iter().map(|r| r.text.len()).sum();
+                assert!(
+                    t.parsed <= window + 64,
+                    "parsed {} for a window of {window}",
+                    t.parsed
+                );
+                assert_eq!(t.runs, DocumentRuns::window(&b, caret));
+                assert_eq!(t.top.len(), 1, "{:?}", t.blocks.first());
+            }
         }
+        // The table's rows are numbered as in the whole table, its header
+        // is read from its first line, and it has all its rows.
+        let b = markaround_text::Buffer::open(table.as_bytes()).unwrap();
+        let index = markaround_syntax::BlockIndex::parse(&table);
+        let line = 25_000;
+        let t = DocumentTree::window(&b, &index, b.line_start(line));
+        assert_eq!(
+            t.blocks[0].kind,
+            NodeKind::Table {
+                rows: 50_001,
+                cols: 2
+            }
+        );
+        let start = b.line_start(t.first_line);
+        let first_row = t
+            .blocks
+            .iter()
+            .find(|n| matches!(n.kind, NodeKind::TableRow { .. }))
+            .unwrap();
+        assert_eq!(first_row.range.start, start, "the header is cut away");
+        // Line L holds body row L - 1 (the delimiter row is line 1).
+        assert_eq!(
+            first_row.kind,
+            NodeKind::TableRow {
+                row: t.first_line - 1
+            }
+        );
+        let cell = t
+            .blocks
+            .iter()
+            .find(|n| {
+                n.kind
+                    == NodeKind::TableCell {
+                        row: line - 1,
+                        col: 0,
+                    }
+            })
+            .unwrap();
+        assert_eq!(cell.label.as_deref(), Some(&*format!("{}", line - 2)));
+        assert_eq!(cell.range.start, b.line_start(line) + 1);
+        // The list's items keep their number style.
+        let b = markaround_text::Buffer::open(list.as_bytes()).unwrap();
+        let index = markaround_syntax::BlockIndex::parse(&list);
+        let t = DocumentTree::window(&b, &index, b.line_start(line));
+        assert_eq!(t.blocks[0].kind, NodeKind::List { ordered: true });
+    }
+
+    #[test]
+    fn a_ragged_table_across_the_window_start_keeps_a_sound_tree() {
+        // Found by the Neon review: an empty missing cell at the window
+        // start lost its clipped row and was shown at the top.
+        for (nl, extra) in [
+            ("\n", 0),
+            ("\n", 1),
+            ("\n", 2),
+            ("\r\n", 0),
+            ("\r\n", 1),
+            ("\r\n", 2),
+        ] {
+            // The table starts on line 100 to 102; the window on line 256,
+            // where a row of each shape ends in turn.
+            let mut text = nl.repeat(extra);
+            text += &(0..50).map(|i| format!("p{i}{nl}{nl}")).collect::<String>();
+            text += &format!("| a | b | c |{nl}|---|---|---|{nl}");
+            for i in 0..300 {
+                text += match i % 3 {
+                    0 => "| 1",
+                    1 => "| 1 | 2",
+                    _ => "| 1 | 2 | 3 |",
+                };
+                text += nl;
+            }
+            text += &(0..300)
+                .map(|i| format!("{nl}q{i}{nl}"))
+                .collect::<String>();
+            let b = markaround_text::Buffer::open(text.as_bytes()).unwrap();
+            let index = markaround_syntax::BlockIndex::parse(&text);
+            for line in [800, 900] {
+                let t = DocumentTree::window(&b, &index, b.line_start(line));
+                assert_eq!(t.first_line, 256);
+                assert!(matches!(t.blocks[0].kind, NodeKind::Table { .. }));
+                assert_sound(&t);
+                for (i, n) in t.blocks.iter().enumerate() {
+                    let parent = n.parent.map(|p| &t.blocks[p].kind);
+                    match n.kind {
+                        NodeKind::TableCell { .. } => {
+                            assert!(matches!(parent, Some(NodeKind::TableRow { .. })), "{i}")
+                        }
+                        NodeKind::TableRow { .. } => {
+                            assert!(matches!(parent, Some(NodeKind::Table { .. })), "{i}")
+                        }
+                        _ => {}
+                    }
+                }
+                let ids = nodes_of(&Snapshot::of(&t)).into_iter().map(|(id, _)| id);
+                let mut seen = std::collections::HashSet::new();
+                assert!(ids.into_iter().all(|id| seen.insert(id)), "duplicate ids");
+            }
+        }
+    }
+
+    /// The tree's invariants: its runs are the flat runs of its window,
+    /// parents come first, a block lies inside its parent and the window,
+    /// and siblings are in order.
+    fn assert_sound(t: &DocumentTree) {
+        let lo = t.runs.runs[0].start;
+        let hi = t.runs.runs.last().unwrap().end();
+        let mut last_end = vec![lo; t.blocks.len() + 1];
+        for (i, n) in t.blocks.iter().enumerate() {
+            assert!(lo <= n.range.start && n.range.start <= n.range.end && n.range.end <= hi);
+            let slot = n.parent.unwrap_or(t.blocks.len());
+            if let Some(p) = n.parent {
+                assert!(p < i);
+                assert!(t.blocks[p].range.start <= n.range.start);
+                assert!(n.range.end <= t.blocks[p].range.end);
+                assert!(t.kids[p].contains(&i));
+            } else {
+                assert!(t.top.contains(&i));
+            }
+            assert!(last_end[slot] <= n.range.start, "block {i} {n:?}");
+            last_end[slot] = n.range.end;
+        }
+    }
+
+    impl Snapshot {
+        /// A frame of `t` with the caret at the window start.
+        fn of(t: &DocumentTree) -> Self {
+            let at = t.runs.runs[0].start;
+            Snapshot {
+                revision: 1,
+                tree: Rc::new(t.clone()),
+                anchor: at,
+                caret: at,
+                read_only: false,
+                cell: None,
+            }
+        }
+    }
+
+    /// The nodes a frame pushes, with their ids.
+    fn nodes_of(s: &Snapshot) -> Vec<(NodeId, Node)> {
+        let s = Snapshot {
+            tree: s.tree.clone(),
+            cell: s.cell.clone(),
+            ..*s
+        };
+        let mut sink = TestSink::default();
+        s.build(&mut sink, &RunIds::default());
+        sink.nodes
+    }
+
+    #[test]
+    fn typing_in_a_line_keeps_the_ids_of_the_other_lines() {
+        // Found by the Neon review: ids keyed by offset changed for every
+        // block after the caret on each keystroke.
+        let before = "# Title\n\n- a\n- b\n\n| a | b |\n|---|---|\n| 1 |  |\n";
+        let after = before.replacen("Title", "Title, longer", 1);
+        let ids = |text: &str| -> Vec<(NodeId, Role)> {
+            nodes_of(&Snapshot::of(&tree(text)))
+                .into_iter()
+                .map(|(id, n)| (id, n.role()))
+                .collect()
+        };
+        let (a, b) = (ids(before), ids(&after));
+        assert_eq!(a.len(), b.len());
+        // Only the edited line's run and heading change (in value, not id).
+        assert_eq!(a, b);
+        // Empty cells sharing a start still get ids of their own.
+        let mut seen = std::collections::HashSet::new();
+        assert!(a.iter().all(|(id, _)| seen.insert(*id)));
     }
 
     /// A `Sink` that keeps the nodes, as GPUI's builder does: every pushed
     /// node is also made a child of the document node.
-    struct TestSink {
-        nodes: Vec<(NodeId, Node)>,
-        parent: Node,
+    pub(crate) struct TestSink {
+        pub nodes: Vec<(NodeId, Node)>,
+        pub parent: Node,
+    }
+
+    impl Default for TestSink {
+        fn default() -> Self {
+            Self {
+                nodes: vec![],
+                parent: Node::new(Role::MultilineTextInput),
+            }
+        }
     }
 
     impl Sink for TestSink {
@@ -1029,107 +1379,38 @@ mod tests {
     const ROOT: NodeId = NodeId(0);
     const DOC: NodeId = NodeId(1);
 
-    /// The AccessKit tree a frame would send, as a screen reader's adapter
-    /// reads it.
-    fn accesskit_tree(
-        text: &str,
-        anchor: usize,
-        caret: usize,
-        cells: bool,
-    ) -> accesskit_consumer::Tree {
+    /// The tree update a frame would send.
+    fn update(s: Snapshot) -> gpui_kit::accesskit::TreeUpdate {
         use gpui_kit::accesskit::{Tree, TreeId, TreeUpdate};
-        let mut sink = TestSink {
-            nodes: vec![],
-            parent: Node::new(Role::MultilineTextInput),
-        };
-        let snapshot = Snapshot {
-            revision: 1,
-            tree: Rc::new(tree(text)),
-            anchor,
-            caret,
-            read_only: false,
-            cells,
-        };
-        snapshot.build(&mut sink, &RunIds::default());
+        let mut sink = TestSink::default();
+        s.build(&mut sink, &RunIds::default());
         let mut root = Node::new(Role::Window);
         root.set_children(vec![DOC]);
         let mut nodes = vec![(ROOT, root), (DOC, sink.parent)];
         nodes.extend(sink.nodes);
-        accesskit_consumer::Tree::new(
-            TreeUpdate {
-                nodes,
-                tree: Some(Tree::new(ROOT)),
-                tree_id: TreeId::ROOT,
-                focus: DOC,
-            },
-            true,
-        )
+        TreeUpdate {
+            nodes,
+            tree: Some(Tree::new(ROOT)),
+            tree_id: TreeId::ROOT,
+            focus: DOC,
+        }
     }
 
-    #[test]
-    fn accesskit_reads_the_nested_runs_as_the_document_text() {
-        let text = "# Héad\n\n- [x] dōne\n- todo\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
-        let caret = text.find("todo").unwrap() + 2;
-        let tree = accesskit_tree(text, caret - 4, caret, false);
-        let state = tree.state();
-        let doc = doc(state);
-        assert!(doc.supports_text_ranges());
-        assert_eq!(doc.document_range().text(), text);
-        // The selection maps into the runs nested in the list item.
-        let sel = doc.text_selection().unwrap();
-        assert_eq!(sel.text(), "- to");
-        let focus = doc.text_selection_focus().unwrap();
-        let chars = text.get(..caret).unwrap().chars().count();
-        assert_eq!(focus.to_global_usv_index(), chars);
-        // A list's range takes the blank line after it.
-        let roles: Vec<_> = doc.children().map(|c| c.role()).collect();
-        assert_eq!(
-            roles,
-            [
-                Role::Heading,
-                Role::TextRun,
-                Role::List,
-                Role::Table,
-                Role::TextRun,
-            ]
-        );
-        let heading = doc.children().next().unwrap();
-        assert_eq!(heading.level(), Some(1));
-        assert_eq!(heading.label().as_deref(), Some("Héad"));
-        let items: Vec<_> = doc
-            .children()
-            .nth(2)
-            .unwrap()
-            .children()
-            .map(|i| i.toggled())
-            .collect();
-        assert_eq!(items, [Some(Toggled::True), None]);
-        // Without Live Preview's cells, focus stays on the document.
-        assert_eq!(focused(state), Some(DOC));
+    fn snapshot(text: &str, anchor: usize, caret: usize, cell: Option<&str>) -> Snapshot {
+        Snapshot {
+            revision: 1,
+            tree: Rc::new(tree_at(text, caret)),
+            anchor,
+            caret,
+            read_only: false,
+            cell: cell.map(String::from),
+        }
     }
 
-    #[test]
-    fn the_carets_table_cell_is_the_active_descendant() {
-        let text = "| a | b |\n|---|---|\n| 1 | 2 |\n";
-        let caret = text.find('2').unwrap();
-        let tree = accesskit_tree(text, caret, caret, true);
-        let state = tree.state();
-        let focus = state.focus().unwrap();
-        assert_eq!(focus.role(), Role::Cell);
-        assert_eq!(
-            (focus.data().row_index(), focus.data().column_index()),
-            (Some(1), Some(1))
-        );
-        assert_eq!(focus.label().as_deref(), Some("2"));
-        // The caret is still in the document's text.
-        let doc = doc(state);
-        let at = doc.text_selection_focus().unwrap().to_global_usv_index();
-        assert_eq!(at, caret);
-        // A selection, or a caret outside any cell, leaves focus alone.
-        let tree = accesskit_tree(text, caret - 1, caret, true);
-        assert_eq!(focused(tree.state()), Some(DOC));
-        let tree = accesskit_tree(text, 0, 0, true);
-        assert_eq!(focused(tree.state()), Some(DOC));
+    /// The AccessKit tree a frame would send, as a screen reader's adapter
+    /// reads it.
+    fn accesskit_tree(text: &str, anchor: usize, caret: usize) -> accesskit_consumer::Tree {
+        accesskit_consumer::Tree::new(update(snapshot(text, anchor, caret, None)), true)
     }
 
     /// The document node: the window's only child.
@@ -1142,44 +1423,186 @@ mod tests {
         state.focus().map(|f| f.locate().0)
     }
 
-    proptest! {
-        #[test]
-        fn the_tree_reads_every_run_once_in_order_inside_its_block(
-            s in "([-*>#|` x\\[\\]1.!:$aé]|\r\n|\n){0,300}",
+    const DOCUMENT: &str = "# Héad\n\n- [x] dōne\n- todo\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+
+    #[test]
+    fn accesskit_reads_the_runs_as_the_text_and_the_blocks_as_structure() {
+        use accesskit_consumer::common_filter;
+        let text = DOCUMENT;
+        let caret = text.find("todo").unwrap() + 2;
+        let tree = accesskit_tree(text, caret - 4, caret);
+        let state = tree.state();
+        let doc = doc(state);
+        assert!(doc.supports_text_ranges());
+        assert_eq!(doc.document_range().text(), text);
+        let sel = doc.text_selection().unwrap();
+        assert_eq!(sel.text(), "- to");
+        let focus = doc.text_selection_focus().unwrap();
+        let chars = text.get(..caret).unwrap().chars().count();
+        assert_eq!(focus.to_global_usv_index(), chars);
+        // Every run's parent, as the platform adapters filter the tree, is
+        // the text input: that is where Windows and macOS look to announce
+        // a text change.
+        let runs: Vec<_> = doc
+            .children()
+            .filter(|c| c.role() == Role::TextRun)
+            .collect();
+        assert_eq!(runs.len(), 9);
+        for r in &runs {
+            let p = r.filtered_parent(&common_filter).unwrap();
+            assert_eq!(p.locate().0, DOC);
+            assert!(p.supports_text_ranges());
+        }
+        // The platform sees the blocks and the live region as the text
+        // input's children; the runs are hidden.
+        let roles: Vec<_> = doc
+            .filtered_children(&common_filter)
+            .map(|c| c.role())
+            .collect();
+        assert_eq!(
+            roles,
+            [Role::Heading, Role::List, Role::Table, Role::Status]
+        );
+        let mut kids = doc.filtered_children(&common_filter);
+        let heading = kids.next().unwrap();
+        assert_eq!(heading.level(), Some(1));
+        assert_eq!(heading.label().as_deref(), Some("Héad"));
+        let items: Vec<_> = kids
+            .next()
+            .unwrap()
+            .children()
+            .map(|i| (i.toggled(), i.label()))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                (Some(Toggled::True), Some("dōne".into())),
+                (None, Some("todo".into()))
+            ]
+        );
+        let table = kids.next().unwrap();
+        let cells: Vec<_> = table
+            .children()
+            .flat_map(|r| r.children())
+            .map(|c| (c.role(), c.label()))
+            .collect();
+        assert_eq!(cells.len(), 4);
+        assert_eq!(cells[3], (Role::Cell, Some("2".into())));
+        assert_eq!(focused(state), Some(DOC));
+    }
+
+    /// Mirrors how the Windows and macOS adapters decide to announce a
+    /// text change (`insert_text_change_if_needed`): a changed `TextRun`'s
+    /// filtered parent, if it supports text ranges.
+    #[derive(Default)]
+    struct TextChanges(Vec<NodeId>);
+
+    impl accesskit_consumer::TreeChangeHandler for TextChanges {
+        fn node_added(&mut self, node: &accesskit_consumer::Node) {
+            self.changed(node);
+        }
+        fn node_updated(&mut self, old: &accesskit_consumer::Node, new: &accesskit_consumer::Node) {
+            if old.value() != new.value() {
+                self.changed(new);
+            }
+        }
+        fn focus_moved(
+            &mut self,
+            _: Option<&accesskit_consumer::Node>,
+            _: Option<&accesskit_consumer::Node>,
         ) {
-            let t = tree(&s);
-            let n = t.runs.runs.len();
-            prop_assert_eq!(runs_in_tree_order(&t), (0..n).collect::<Vec<_>>());
-            prop_assert_eq!(joined(&t.runs), s.clone());
-            for (i, b) in t.blocks.iter().enumerate() {
-                for c in &t.kids[i] {
-                    let (lo, hi) = match *c {
-                        Child::Run(r) => (t.runs.runs[r].start, t.runs.runs[r].end()),
-                        Child::Block(k) => (t.blocks[k].range.start, t.blocks[k].range.end),
-                    };
-                    prop_assert!(b.range.start <= lo && hi <= b.range.end, "{:?} outside {:?}", c, b);
-                }
+        }
+        fn node_removed(&mut self, node: &accesskit_consumer::Node) {
+            self.changed(node);
+        }
+    }
+
+    impl TextChanges {
+        fn changed(&mut self, node: &accesskit_consumer::Node) {
+            if node.role() != Role::TextRun {
+                return;
+            }
+            let parent = node.filtered_parent(&accesskit_consumer::common_filter);
+            if let Some(p) = parent.filter(|p| p.supports_text_ranges()) {
+                self.0.push(p.locate().0);
             }
         }
     }
 
+    #[test]
+    fn typing_in_a_heading_an_item_or_a_cell_announces_a_text_change() {
+        // Found by the Neon review: with runs inside blocks, no adapter
+        // but AT-SPI saw a text change.
+        for at in ["Héad", "todo", "2 |"] {
+            let text = DOCUMENT;
+            let o = text.find(at).unwrap() + 1;
+            let edited = format!("{}X{}", text.get(..o).unwrap(), text.get(o..).unwrap());
+            let mut tree = accesskit_consumer::Tree::new(update(snapshot(text, o, o, None)), true);
+            let mut changes = TextChanges::default();
+            tree.update_and_process_changes(
+                update(snapshot(&edited, o + 1, o + 1, None)),
+                &mut changes,
+            );
+            assert!(!changes.0.is_empty(), "{at}");
+            assert!(changes.0.iter().all(|&p| p == DOC));
+            assert_eq!(doc(tree.state()).document_range().text(), edited);
+        }
+    }
+
+    #[test]
+    fn the_live_region_names_the_cell_and_focus_stays_on_the_text() {
+        // Found by the Neon review: making the cell the active descendant
+        // took focus off the text input, and with it caret events.
+        let text = DOCUMENT;
+        let caret = text.find('2').unwrap();
+        let say = "2, b, column 2 of 2, row 1 of 1";
+        let tree =
+            accesskit_consumer::Tree::new(update(snapshot(text, caret, caret, Some(say))), true);
+        let state = tree.state();
+        assert_eq!(focused(state), Some(DOC));
+        let live = doc(state).children().last().unwrap();
+        assert_eq!(live.role(), Role::Status);
+        assert_eq!(live.live(), Live::Polite);
+        assert_eq!(live.label().as_deref(), Some(say));
+        assert_eq!(live.value().as_deref(), Some(say));
+        let t = markaround_table::Table::parse("| a | b |\n|---|---|\n| 1 | 2 |\n").unwrap();
+        assert_eq!(cell_announcement(&t, 1, 1), say);
+        assert_eq!(
+            cell_announcement(&t, 0, 0),
+            "a, column header, column 1 of 2"
+        );
+        let t = markaround_table::Table::parse("| a | |\n|---|---|\n| **x** |\n").unwrap();
+        assert_eq!(
+            cell_announcement(&t, 1, 1),
+            "blank, column 2 of 2, row 1 of 1"
+        );
+        assert_eq!(
+            cell_announcement(&t, 1, 0),
+            "x, a, column 1 of 2, row 1 of 1"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn the_tree_keeps_the_flat_runs_and_nests_its_blocks(
+            s in "([-*>#|` x\\[\\]1.!:$aé]|\r\n|\n){0,300}",
+        ) {
+            let t = tree(&s);
+            prop_assert_eq!(&t.runs, &DocumentRuns::full(&s));
+            assert_sound(&t);
+            let ids = nodes_of(&Snapshot::of(&t)).into_iter().map(|(id, _)| id);
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                prop_assert!(seen.insert(id));
+            }
+        }
+    }
     proptest! {
         #[test]
         fn runs_cover_the_document_and_positions_round_trip(
             s in "(\\PC|\r\n|\n|\r| ){0,600}",
-            cuts in prop::collection::vec(0usize..700, 0..12),
         ) {
-            // Block boundaries are character boundaries, never inside a CRLF.
-            let mut cuts: Vec<usize> = cuts
-                .into_iter()
-                .filter(|&c| s.is_char_boundary(c) && !(s.get(..c).is_some_and(|p| p.ends_with('\r')) && s.get(c..).is_some_and(|r| r.starts_with('\n'))))
-                .collect();
-            cuts.sort_unstable();
-            cuts.dedup();
-            let d = DocumentRuns::with_cuts(&s, 0, true, &cuts);
-            for &c in &cuts {
-                prop_assert!(c == s.len() || d.runs.iter().any(|r| r.start == c), "no run at cut {}", c);
-            }
+            let d = DocumentRuns::full(&s);
             prop_assert_eq!(joined(&d), s.clone());
             let mut at = 0;
             for r in &d.runs {

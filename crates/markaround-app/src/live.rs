@@ -716,7 +716,14 @@ impl Editor {
             ViewMode::Live => ViewMode::Source,
             ViewMode::Source => ViewMode::Live,
         };
+        // Source Mode keeps the block index for assistive technology: the
+        // Live Preview one is as good, with the edits not yet applied.
+        let keep = (self.live.keep_index && self.live.mode == ViewMode::Source)
+            .then(|| std::mem::replace(&mut self.live.pending, Pending::Clean));
         self.live.reset();
+        if let Some(pending) = keep {
+            self.live.pending = pending;
+        }
         self.layout = None;
         self.drop_table_ui();
         self.follow_caret = true;
@@ -845,6 +852,96 @@ mod tests {
             e.geometry();
             assert!(e.live.blocks.blocks().is_empty());
             assert_a11y_fresh(e);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn source_mode_keeps_a_current_a11y_index(cx: &mut TestAppContext) {
+        // Found by the Neon review: switching to Source Mode with
+        // assistive technology connected parsed the Document again.
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            e.a11y_tree();
+            e.move_to(3, false, false);
+            e.insert("x", false);
+            e.toggle_view_mode();
+            assert!(matches!(e.live.pending, super::Pending::One(..)));
+            assert_a11y_fresh(e);
+            e.toggle_view_mode();
+            e.a11y_tree();
+            e.toggle_view_mode();
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            assert_a11y_fresh(e);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_live_region_names_a_cell_when_the_caret_enters_it(cx: &mut TestAppContext) {
+        let w = editor(cx, TABLE);
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.live.mode, ViewMode::Live);
+            e.move_to(0, false, false);
+            assert_eq!(e.a11y_cell(), None);
+            let one = TABLE.find("| 1").unwrap() + 2;
+            e.move_to(one, false, false);
+            let said = "1, a, column 1 of 2, row 1 of 2";
+            assert_eq!(e.a11y_cell().as_deref(), Some(said));
+            // Moving or typing inside the cell says nothing new.
+            e.move_to(one + 1, false, false);
+            assert_eq!(e.a11y_cell().as_deref(), Some(said));
+            e.insert("2", false);
+            assert_eq!(e.a11y_cell().as_deref(), Some(said));
+            assert_eq!(e.a11y_snapshot().cell.as_deref(), Some(said));
+            // Another cell is named, with its column header.
+            let x = e.buffer.text().find("| x").unwrap() + 2;
+            e.move_to(x + 4, false, false);
+            assert_eq!(
+                e.a11y_cell().as_deref(),
+                Some("y, b, column 2 of 2, row 2 of 2")
+            );
+            // Out of the table, and in Source Mode, there is nothing to say.
+            e.move_to(e.buffer.len_bytes(), false, false);
+            assert_eq!(e.a11y_cell(), None);
+            e.move_to(one, false, false);
+            e.toggle_view_mode();
+            assert_eq!(e.a11y_cell(), None);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_request_for_another_window_is_refused(cx: &mut TestAppContext) {
+        // Found by the Neon review: a request made before a moved window
+        // was sent mapped onto the new window's runs.
+        use gpui_kit::accesskit::{TextPosition, TextSelection};
+        let text: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+        let w = editor(cx, &text);
+        w.update(cx, |e, _, _| {
+            let sel = |e: &Editor| {
+                let node = e.a11y_ids.borrow().1[0];
+                let at = TextPosition {
+                    node,
+                    character_index: 1,
+                };
+                TextSelection {
+                    anchor: at,
+                    focus: at,
+                }
+            };
+            let sink = || crate::a11y::tests::TestSink::default();
+            e.a11y_snapshot().build(&mut sink(), &e.a11y_ids);
+            let old = sel(e);
+            let far = e.buffer.line_start(1500);
+            e.move_to(far, false, false);
+            let _ = e.a11y_snapshot();
+            assert!(!e.a11y_select(&old));
+            assert_eq!(e.caret, far);
+            // Once sent, the new window's runs can be named.
+            e.a11y_snapshot().build(&mut sink(), &e.a11y_ids);
+            assert!(e.a11y_select(&sel(e)));
+            assert_eq!(e.caret, e.buffer.line_start(768) + 1);
         })
         .unwrap();
     }

@@ -60,9 +60,83 @@ pub struct Node {
     pub range: Range<usize>,
     /// Index of the enclosing block in the same list.
     pub parent: Option<usize>,
-    /// The plain text of a heading or table cell (no markers, no inline
-    /// syntax), which is what it is called.
+    /// The plain text of a heading, table cell, paragraph or list item
+    /// (no markers, no inline syntax, at most [`LABEL_MAX`] characters),
+    /// which is what it is called. A list item's text is its own, not
+    /// that of a list nested in it; a loose item's text is in its
+    /// paragraphs.
     pub label: Option<String>,
+}
+
+/// The most characters of a label: a label names a block for navigation;
+/// its whole text is in the Document.
+pub const LABEL_MAX: usize = 200;
+
+/// Kinds of block named by their text.
+fn labelled(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Heading(_)
+            | NodeKind::TableCell { .. }
+            | NodeKind::Paragraph
+            | NodeKind::ListItem { .. }
+    )
+}
+
+/// `<br>`, `<br/>` or `<br />`, in any case: a line break in a table cell.
+fn is_br(html: &str) -> bool {
+    let h = html.trim().to_ascii_lowercase();
+    let inner = h
+        .strip_prefix("<br")
+        .and_then(|r| r.strip_suffix('>'))
+        .map(|r| r.trim().trim_end_matches('/').trim());
+    inner == Some("")
+}
+
+/// The plain text of the source of one table cell, as a cell's label.
+pub fn cell_text(source: &str) -> String {
+    let table = format!("| {source} |\n| - |\n");
+    block_tree(&table, 0)
+        .into_iter()
+        .find(|n| matches!(n.kind, NodeKind::TableCell { .. }))
+        .and_then(|n| n.label)
+        .unwrap_or_default()
+}
+
+fn push_label(nodes: &mut [Node], open: &[Option<usize>], s: &str) {
+    // The innermost open block that is named by its text.
+    let Some(i) = open
+        .iter()
+        .rev()
+        .flatten()
+        .copied()
+        .find(|&i| nodes[i].label.is_some())
+    else {
+        return;
+    };
+    if let Some(l) = nodes[i].label.as_mut() {
+        // Enough bytes for LABEL_MAX characters and the hint of more.
+        if l.len() <= 4 * LABEL_MAX + 4 {
+            l.push_str(s);
+        }
+    }
+}
+
+/// Trim labels and cut them to `LABEL_MAX` characters; a paragraph or
+/// item without text has none.
+fn finish_labels(nodes: &mut [Node]) {
+    for n in nodes {
+        let Some(l) = n.label.take() else { continue };
+        let words: Vec<&str> = l.split_whitespace().collect();
+        let mut l = words.join(" ");
+        if let Some((cut, _)) = l.char_indices().nth(LABEL_MAX) {
+            l.truncate(cut);
+            l.push('…');
+        }
+        let unnamed =
+            l.is_empty() && matches!(n.kind, NodeKind::Paragraph | NodeKind::ListItem { .. });
+        n.label = (!unnamed).then_some(l);
+    }
 }
 
 /// The blocks of `text`, which must start at a top-level block boundary
@@ -73,8 +147,6 @@ pub fn block_tree(text: &str, base: usize) -> Vec<Node> {
     // The open tags: the block node they opened, if any (inline tags
     // open none).
     let mut open: Vec<Option<usize>> = vec![];
-    // The innermost open block that collects a label.
-    let mut labelling: Option<usize> = None;
     // Cells seen so far in the open table row.
     let mut cells_in_row = 0;
     let parent_of = |open: &[Option<usize>]| open.iter().rev().find_map(|o| *o);
@@ -143,27 +215,19 @@ pub fn block_tree(text: &str, base: usize) -> Vec<Node> {
                     _ => None,
                 };
                 let ix = kind.map(|kind| {
-                    let labelled =
-                        matches!(kind, NodeKind::Heading(_) | NodeKind::TableCell { .. });
+                    let label = labelled(&kind).then(String::new);
                     nodes.push(Node {
                         kind,
                         range,
                         parent,
-                        label: labelled.then(String::new),
+                        label,
                     });
-                    if labelled {
-                        labelling = Some(nodes.len() - 1);
-                    }
                     nodes.len() - 1
                 });
                 open.push(ix);
             }
             Event::End(_) => {
-                if let Some(Some(ix)) = open.pop() {
-                    if labelling == Some(ix) {
-                        labelling = None;
-                    }
-                }
+                open.pop();
             }
             Event::Rule => nodes.push(Node {
                 kind: NodeKind::Rule,
@@ -202,19 +266,16 @@ pub fn block_tree(text: &str, base: usize) -> Vec<Node> {
                 }
             }
             Event::Text(t) | Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => {
-                if let Some(l) = labelling.and_then(|i| nodes[i].label.as_mut()) {
-                    l.push_str(&t);
-                }
+                push_label(&mut nodes, &open, &t);
             }
-            Event::SoftBreak | Event::HardBreak => {
-                if let Some(l) = labelling.and_then(|i| nodes[i].label.as_mut()) {
-                    l.push(' ');
-                }
-            }
+            Event::SoftBreak | Event::HardBreak => push_label(&mut nodes, &open, " "),
+            // A `<br>` (how a table cell holds a line break) separates words.
+            Event::InlineHtml(h) if is_br(&h) => push_label(&mut nodes, &open, " "),
             _ => {}
         }
     }
     normalize(&mut nodes, text, base);
+    finish_labels(&mut nodes);
     nodes
 }
 
@@ -228,7 +289,8 @@ fn same_trimmed(text: &str, base: usize, a: &Range<usize>, b: &Range<usize>) -> 
     get(a).zip(get(b)).is_some_and(|(a, b)| a == b)
 }
 
-/// Make ranges nest: each block takes the line break it ends at, then lies
+/// Make ranges nest: each block but a table cell takes the line break it
+/// ends at (a cell is inside its line: its row takes the break), then lies
 /// inside its parent and starts no earlier than its previous sibling ends.
 fn normalize(nodes: &mut [Node], text: &str, base: usize) {
     let end = base + text.len();
@@ -237,6 +299,17 @@ fn normalize(nodes: &mut [Node], text: &str, base: usize) {
         let ended = text
             .get(n.range.start - base..n.range.end - base)
             .is_some_and(|t| t.ends_with('\n') || t.ends_with('\r') && !rest.starts_with('\n'));
+        let cell = matches!(n.kind, NodeKind::TableCell { .. });
+        if cell {
+            // A cell never holds a line break, even at the end of a row
+            // without a closing pipe.
+            let t = text
+                .get(n.range.start - base..n.range.end - base)
+                .unwrap_or_default();
+            n.range.end -= t.len() - t.trim_end_matches(['\r', '\n']).len();
+            n.range.end = n.range.end.min(end);
+            continue;
+        }
         if !n.range.is_empty() && !ended {
             if rest.starts_with("\r\n") {
                 n.range.end += 2;
@@ -404,6 +477,73 @@ mod tests {
         let nodes = block_tree(t, 0);
         assert_eq!(&t[nodes[0].range.clone()], "# H\r\n");
         assert_eq!(&t[nodes[1].range.clone()], "para\r\nmore\r\n");
+    }
+
+    #[test]
+    fn cells_of_ragged_crlf_rows_stay_on_their_line() {
+        // Found by the Neon review: a row without a closing pipe gave its
+        // last cell the line break, so the cell reached the next line.
+        let t = "| a | b |\r\n|---|---|\r\n| 1 | 2\r\n| 3\r\n\r\nafter\r\n";
+        let nodes = block_tree(t, 0);
+        for n in &nodes {
+            if let NodeKind::TableCell { .. } = n.kind {
+                let text = &t[n.range.clone()];
+                assert!(!text.contains(['\r', '\n']), "{:?} {text:?}", n.kind);
+                let p = n.parent.unwrap();
+                assert!(n.range.end <= nodes[p].range.end);
+            }
+        }
+        // Rows still take their line break.
+        let rows: Vec<_> = nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::TableRow { .. }))
+            .map(|n| &t[n.range.clone()])
+            .collect();
+        assert!(rows.iter().all(|r| r.ends_with("\r\n")), "{rows:?}");
+        assert!(t[nodes[0].range.clone()].ends_with("| 3\r\n"));
+    }
+
+    #[test]
+    fn a_br_in_a_cell_separates_words() {
+        let t = "| a<br>b | c<BR/>d<br />e |\n|---|---|\n";
+        let labels: Vec<_> = block_tree(t, 0)
+            .into_iter()
+            .filter_map(|n| n.label)
+            .collect();
+        assert_eq!(labels, ["a b", "c d e"]);
+        assert_eq!(cell_text("x<br>**y**"), "x y");
+        assert_eq!(cell_text("`a \\| b`"), "a | b");
+    }
+
+    #[test]
+    fn paragraphs_and_items_are_named_by_their_own_text() {
+        let t = "- one *a*\n  - two\n- [x] three\n\nSome\ntext\n";
+        let labels: Vec<_> = block_tree(t, 0)
+            .into_iter()
+            .map(|n| (n.kind, n.label))
+            .collect();
+        use NodeKind::*;
+        assert_eq!(
+            labels,
+            [
+                (List { ordered: false }, None),
+                (ListItem { checked: None }, Some("one a".into())),
+                (List { ordered: false }, None),
+                (ListItem { checked: None }, Some("two".into())),
+                (
+                    ListItem {
+                        checked: Some(true)
+                    },
+                    Some("three".into())
+                ),
+                (Paragraph, Some("Some text".into())),
+            ]
+        );
+        // A long paragraph is named by its start.
+        let long = "word ".repeat(100);
+        let l = block_tree(&long, 0)[0].label.clone().unwrap();
+        assert_eq!(l.chars().count(), LABEL_MAX + 1);
+        assert!(l.ends_with('…'));
     }
 
     proptest! {
