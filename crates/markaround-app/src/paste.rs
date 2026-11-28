@@ -29,6 +29,11 @@ use std::ops::Range;
 /// whether it can).
 const CONVERT_MAX: usize = 4 << 20;
 
+/// The most text the Ribbon reads, on every caret move, to say whether
+/// CSV/TSV to Table can run. Past it the button is enabled, and the
+/// command decides when it runs.
+const RIBBON_SCAN: usize = 64 << 10;
+
 impl Editor {
     /// Paste `text` at the selection: as a table or into table cells when
     /// it is tabular, unless `plain`. `Confirm(n)` when growing a table
@@ -46,8 +51,20 @@ impl Editor {
                 return done;
             }
         }
+        // Text as it is: its own undo step, which typing after it does
+        // not join.
         self.insert(text, true);
+        self.buffer.commit_group();
         Outcome::Done
+    }
+
+    /// `range` starts or ends strictly inside a table (grid or raw) that
+    /// it does not hold whole: a table put there would split it.
+    fn splits_table(&mut self, range: &Range<usize>) -> bool {
+        [range.start, range.end].into_iter().any(|p| {
+            self.table_span_around(p)
+                .is_some_and(|t| !(range.start <= t.start && t.end <= range.end))
+        })
     }
 
     /// Tabular text into a grid table's cells, from the caret's cell or the
@@ -55,16 +72,21 @@ impl Editor {
     /// table, or the text belongs in one cell.
     fn paste_in_table(&mut self, text: &str) -> Option<Outcome> {
         let (g, rows, cols, _) = self.table_target()?;
-        let block = tabular::cell_block(text)?;
+        let selected = self.cell_selection().is_some();
+        // Text for one cell over a block of selected cells fills its
+        // top-left one, as a spreadsheet does.
+        let block =
+            tabular::cell_block(text).or_else(|| selected.then(|| vec![vec![text.to_string()]]))?;
         let (h, w) = (block.len(), block.first().map_or(0, Vec::len));
         if h == 0 || w == 0 {
             return None;
         }
         let one = h == 1 && w == 1;
-        if one && self.cell_selection().is_none() {
+        if one && !selected {
             // A spreadsheet's single cell: its text at the caret.
             let cell = block.into_iter().flatten().next().unwrap_or_default();
             self.insert(&cell, true);
+            self.buffer.commit_group();
             return Some(Outcome::Done);
         }
         let at = (rows.start, cols.start);
@@ -94,10 +116,15 @@ impl Editor {
 
     /// Tabular text outside a table: a new table on its own block, in place
     /// of the selection, or at the caret as Insert Table puts one. None
-    /// when the text is not a table, or the caret is in code, HTML or math.
+    /// when the text is not a table, the caret is in code, HTML or math,
+    /// or the selection starts or ends inside a table (a selection across
+    /// cells shows it as raw text) that a new table would split.
     fn paste_as_table(&mut self, text: &str) -> Option<Outcome> {
         let grid = tabular::detect(text, Mode::Paste)?;
         let sel = self.sel();
+        if self.splits_table(&sel) {
+            return None;
+        }
         let literal = |e: &mut Self, p: usize| {
             matches!(
                 e.block_around(p).and_then(|b| b.1),
@@ -163,6 +190,16 @@ impl Editor {
     /// paragraph at the caret, and the cells it reads as. None outside
     /// that, in a table cell, or when the text is not tabular.
     fn convert_target(&mut self) -> Option<(Range<usize>, Grid)> {
+        let range = self.convert_range()?;
+        let text = self.buffer.slice(range.clone())?;
+        Some((range, tabular::detect(&text, Mode::Convert)?))
+    }
+
+    /// The text CSV/TSV to Table would read: the selection, or the
+    /// paragraph at the caret. None in a table cell, for a selection
+    /// that starts or ends inside a table it does not hold whole, and
+    /// for text longer than `CONVERT_MAX`.
+    fn convert_range(&mut self) -> Option<Range<usize>> {
         if self.read_only.is_some() || self.cell_cursor().is_some() {
             return None;
         }
@@ -176,23 +213,33 @@ impl Editor {
         } else {
             sel
         };
-        if range.len() > CONVERT_MAX {
+        if range.len() > CONVERT_MAX || self.splits_table(&range) {
             return None;
         }
-        let text = self.buffer.slice(range.clone())?;
-        Some((range, tabular::detect(&text, Mode::Convert)?))
+        Some(range)
     }
 
-    /// Whether CSV/TSV to Table can run here, for the Ribbon. Cached until
-    /// the selection, the View Mode or the text changes.
+    /// Whether CSV/TSV to Table can run here, for the Ribbon. Cached for
+    /// the text it would read (so moving the caret inside one paragraph
+    /// reads it once) until that text changes; past `RIBBON_SCAN` bytes
+    /// it is not read, and the answer is yes.
     pub(crate) fn can_convert_to_table(&mut self) -> bool {
-        let key = (self.anchor, self.caret, self.live.mode);
-        if let Some((k, ok)) = self.format_cache.convertible {
-            if k == key {
-                return ok;
+        let Some(range) = self.convert_range() else {
+            return false;
+        };
+        if range.len() > RIBBON_SCAN {
+            return true;
+        }
+        let key = (range, self.buffer.revision());
+        if let Some((k, ok)) = &self.format_cache.convertible {
+            if *k == key {
+                return *ok;
             }
         }
-        let ok = self.convert_target().is_some();
+        let ok = self
+            .buffer
+            .slice(key.0.clone())
+            .is_some_and(|t| tabular::detect(&t, Mode::Convert).is_some());
         self.format_cache.convertible = Some((key, ok));
         ok
     }
@@ -462,6 +509,91 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn one_cell_of_text_over_selected_cells_fills_the_top_left(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            after(e, "| 6");
+            assert!(e.extend_cells("up"));
+            assert!(e.extend_cells("left"));
+            assert_eq!(e.paste_text("Z", false), Outcome::Done);
+            assert_eq!(grid(e)[1], ["1", "Z", "3"]);
+            assert_eq!(grid(e)[2], ["4", "5", "6"]);
+            e.undo();
+            assert_eq!(e.buffer.text(), DOC);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_across_cells_never_splits_the_table(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            // From inside cell "2" to inside cell "5": the table shows as
+            // raw text, and the paste is text in it, not a new table.
+            let (s, t) = (DOC.find("2 |").unwrap(), DOC.find("5 |").unwrap());
+            e.move_to(s, false, false);
+            e.move_to(t, true, false);
+            assert!(e.grid_table_at(s).is_none(), "raw while selected");
+            assert!(!e.can_convert_to_table());
+            assert!(!e.csv_to_table());
+            assert_eq!(e.paste_text("x\ty\n1\t2\n", false), Outcome::Done);
+            let mut want = DOC.to_string();
+            want.replace_range(s..t, "x\ty\n1\t2\n");
+            assert_eq!(e.buffer.text(), want);
+            e.undo();
+            assert_eq!(e.buffer.text(), DOC);
+            // A selection holding the whole table may become one.
+            let (s, t) = (DOC.find("| a").unwrap(), DOC.find("\r\n\r\nend").unwrap());
+            // (Set directly: a caret moved to a grid table's first byte
+            // goes into its first cell.)
+            (e.anchor, e.caret) = (s, t);
+            assert_eq!(e.paste_text("x\ty\n", false), Outcome::Done);
+            assert!(
+                e.buffer.text().contains("| x   | y   |"),
+                "{:?}",
+                e.buffer.text()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_line_after_a_code_block_at_the_end_is_outside_it(cx: &mut TestAppContext) {
+        for doc in ["```\ncode\n```\n", "$$\nx\n$$\n", "<div>\nhi\n</div>\n"] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                e.move_to(doc.len(), false, false);
+                assert_eq!(e.paste_text("a\tb\n", false), Outcome::Done);
+                assert_eq!(
+                    e.buffer.text(),
+                    format!("{doc}\n| a   | b   |\n| --- | --- |\n"),
+                    "{doc:?}"
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn typing_after_a_paste_is_its_own_undo_step(cx: &mut TestAppContext) {
+        // As text, and as one cell's text in a table.
+        for (doc, at, text, want) in [
+            ("para\n", "para", "Hello, world.", "paraHello, world.\n"),
+            (DOC, "| 2", "z\r\n", &DOC.replace("| 2 |", "| 2z |")),
+        ] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                after(e, at);
+                assert_eq!(e.paste_text(text, false), Outcome::Done);
+                e.insert("q", false);
+                e.undo();
+                assert_eq!(e.buffer.text(), want, "{doc:?}");
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
     fn growing_over_overflow_cells_asks_first(cx: &mut TestAppContext) {
         let doc = "| a | b |\n|---|---|\n| 1 | 2 | 3 |\n";
         let w = editor(cx, doc);
@@ -557,8 +689,24 @@ mod tests {
             ribbon.update(cx, |r, cx| r.refresh(Some(&e), cx));
             ribbon.read_with(cx, |r, _| r.convertible())
         };
+        // Not read while the Insert tab is hidden; read on showing it.
+        assert!(!sync(cx, doc.find('b').unwrap()));
+        assert!(w
+            .update(cx, |e, _, _| e.format_cache.convertible.is_none())
+            .unwrap());
+        ribbon.update(cx, |r, cx| r.show_tab(crate::ribbon::RibbonTab::Insert, cx));
+        assert!(ribbon.read_with(cx, |r, _| r.convertible()));
         assert!(!sync(cx, 2));
         assert!(sync(cx, doc.find('b').unwrap()));
+        // Moving inside the paragraph reads it once: the cache is keyed
+        // by the text it reads, not the caret.
+        let key = |cx: &mut TestAppContext| {
+            w.update(cx, |e, _, _| e.format_cache.convertible.clone())
+                .unwrap()
+        };
+        let before = key(cx);
+        assert!(sync(cx, doc.find('a').unwrap()));
+        assert_eq!(key(cx), before);
         // The Action converts it, as one undo step.
         let cx = &mut VisualTestContext::from_window(w.into(), cx);
         w.update(cx, |e, window, cx| window.focus(&e.focus, cx))

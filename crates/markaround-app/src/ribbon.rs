@@ -330,8 +330,9 @@ pub(crate) struct FormatCache {
     /// The last block parsed, so moving the caret inside a long list does
     /// not parse it again.
     block: Option<(ViewMode, BlockFormat)>,
-    /// Whether CSV/TSV to Table can run, for (anchor, caret, View Mode).
-    pub(crate) convertible: Option<((usize, usize, ViewMode), bool)>,
+    /// Whether CSV/TSV to Table can run, for (the text it would convert,
+    /// the buffer revision).
+    pub(crate) convertible: Option<((std::ops::Range<usize>, u64), bool)>,
 }
 
 impl Editor {
@@ -443,13 +444,19 @@ impl Editor {
                 .bytes()
                 .take_while(|&b| b == b' ' || b == b'\t')
                 .count();
+        let ends_line = p
+            .checked_sub(1)
+            .and_then(|q| self.buffer.slice(q..p))
+            .is_some_and(|c| c == "\n" || c == "\r");
         let idx = self.block_index()?;
         let b = idx
             .block_at(p)
             .or_else(|| {
+                // Just after a block's last character, unless that is a
+                // line break: then `p` is on the line after it.
                 p.checked_sub(1)
                     .and_then(|q| idx.block_at(q))
-                    .filter(|b| b.range.end == p)
+                    .filter(|b| b.range.end == p && !ends_line)
             })
             .or_else(|| {
                 // In the indentation before a block that starts later on
@@ -573,15 +580,18 @@ impl Ribbon {
     }
 
     /// Show the state of `editor`, re-rendering only if the flags, the
-    /// enabled state or the table at the caret changed.
+    /// enabled state or the table at the caret changed. Whether CSV/TSV
+    /// to Table can run is read only while the Insert tab, its home, is
+    /// showing.
     pub(crate) fn refresh(&mut self, editor: Option<&Entity<Editor>>, cx: &mut Context<Self>) {
+        let insert = self.tab == RibbonTab::Insert;
         let (flags, enabled, table, convertible, target) = match editor {
             Some(e) => e.update(cx, |e, _| {
                 (
                     e.format_flags(),
                     e.read_only.is_none(),
                     e.table_state(),
-                    e.can_convert_to_table(),
+                    insert && e.can_convert_to_table(),
                     Some(e.focus.clone()),
                 )
             }),
@@ -634,6 +644,11 @@ impl Ribbon {
             self.tab = tab;
             // The grid picker belongs to the Insert tab.
             self.picker_open = false;
+            if tab == RibbonTab::Insert {
+                // Not kept up to date while the tab was hidden.
+                let editor = self.editor.as_ref().and_then(WeakEntity::upgrade);
+                self.refresh(editor.as_ref(), cx);
+            }
             cx.notify();
         }
     }
