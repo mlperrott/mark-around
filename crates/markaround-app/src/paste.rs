@@ -87,7 +87,8 @@ impl Editor {
                 select,
                 false,
             )),
-            Err(EditError::DropsOverflow(_)) => Some(Outcome::Refused),
+            // A fill that fits is Cell Edits, never refused for these.
+            Err(EditError::DropsOverflow(_) | EditError::NoChange) => Some(Outcome::Refused),
         }
     }
 
