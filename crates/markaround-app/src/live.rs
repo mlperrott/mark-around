@@ -178,6 +178,9 @@ pub(crate) struct LiveState {
     /// cell navigation; ignored once the caret is elsewhere, and dropped on
     /// every edit.
     pub(crate) cell_hint: Option<(usize, usize)>,
+    /// Keep the block index current in Source Mode too: assistive
+    /// technology is connected and reads block roles from it.
+    keep_index: bool,
     fresh: bool,
 }
 
@@ -197,6 +200,7 @@ impl LiveState {
             #[cfg(test)]
             rows_measured: 0,
             cell_hint: None,
+            keep_index: false,
             fresh: false,
         }
     }
@@ -361,12 +365,31 @@ impl Editor {
         }
         self.live.fresh = true;
         if self.live.mode == ViewMode::Source {
-            // Nothing to maintain; parse from scratch on switching back.
-            self.live.pending = Pending::Full;
-            self.live.blocks = BlockIndex::default();
+            // Nothing to draw from; parse from scratch on switching back.
             self.live.sized.clear();
             self.live.tables.clear();
             self.live.geometry_raw = None;
+            if !self.live.keep_index {
+                self.live.pending = Pending::Full;
+                self.live.blocks = BlockIndex::default();
+                return;
+            }
+            // Only the block index, for assistive technology.
+            let buffer = &self.buffer;
+            match std::mem::replace(&mut self.live.pending, Pending::Clean) {
+                Pending::Clean => {}
+                Pending::One(start, removed, len) => {
+                    self.live.blocks.reparse_with(
+                        |r| buffer.slice(r),
+                        || buffer.text(),
+                        buffer.len_bytes(),
+                        start,
+                        &removed,
+                        len,
+                    );
+                }
+                Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
+            }
             return;
         }
         let pending = std::mem::replace(&mut self.live.pending, Pending::Clean);
@@ -663,6 +686,29 @@ impl Editor {
         }
         self.refresh_live();
         Some(&self.live.blocks)
+    }
+
+    /// The window of the Document around the caret as assistive
+    /// technology sees it, from the block index in either View Mode: it is
+    /// kept in Source Mode too until
+    /// [`drop_a11y_index`](Self::drop_a11y_index).
+    pub(crate) fn a11y_tree(&mut self) -> crate::a11y::DocumentTree {
+        if !self.live.keep_index {
+            self.live.keep_index = true;
+            if self.live.mode == ViewMode::Source {
+                // The Source Mode index was dropped: build it again.
+                self.live.pending = Pending::Full;
+                self.live.fresh = false;
+            }
+        }
+        self.refresh_live();
+        crate::a11y::DocumentTree::window(&self.buffer, &self.live.blocks, self.caret)
+    }
+
+    /// Assistive technology went away: Source Mode keeps no index again.
+    pub(crate) fn drop_a11y_index(&mut self) {
+        self.live.keep_index = false;
+        self.live.fresh = false;
     }
 
     pub(crate) fn toggle_view_mode(&mut self) {
