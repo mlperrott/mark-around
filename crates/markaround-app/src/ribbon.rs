@@ -584,6 +584,10 @@ impl Ribbon {
             if table.is_none() && self.tab == RibbonTab::Table {
                 self.tab = RibbonTab::Home;
             }
+            // The grid picker's trigger is disabled with the rest.
+            if !enabled {
+                self.picker_open = false;
+            }
             cx.notify();
         }
     }
@@ -609,6 +613,8 @@ impl Ribbon {
         }
         if self.tab != tab {
             self.tab = tab;
+            // The grid picker belongs to the Insert tab.
+            self.picker_open = false;
             cx.notify();
         }
     }
@@ -762,13 +768,20 @@ impl Ribbon {
                                         .bg(rgb(if on { 0xddf4ff } else { 0xffffff })),
                                 )
                                 .on_mouse_move(move |_, _, cx| {
-                                    let _ = hover.update(cx, |rb, cx| {
-                                        if rb.pick != size {
-                                            rb.pick = size;
-                                            cx.notify();
-                                        }
-                                    });
-                                    let _ = pop2.update(cx, |_, cx| cx.notify());
+                                    let changed = hover
+                                        .update(cx, |rb, cx| {
+                                            let changed = rb.pick != size;
+                                            if changed {
+                                                rb.pick = size;
+                                                cx.notify();
+                                            }
+                                            changed
+                                        })
+                                        .unwrap_or(false);
+                                    // Only a new size repaints the grid.
+                                    if changed {
+                                        let _ = pop2.update(cx, |_, cx| cx.notify());
+                                    }
                                 })
                                 .on_click(move |_, window, cx| {
                                     if let Some(rb) = click.upgrade() {

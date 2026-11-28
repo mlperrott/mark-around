@@ -1323,5 +1323,16 @@ mod tests {
             assert_eq!(e.buffer.text(), "para\n");
         });
         assert!(!ribbon.read_with(&vcx, |r, _| r.picker_open));
+        // Another tab closes the picker; so does the Ribbon turning off.
+        ribbon.update(&mut vcx, |r, cx| {
+            r.show_tab(crate::ribbon::RibbonTab::Insert, cx);
+            r.picker_open = true;
+            r.show_tab(crate::ribbon::RibbonTab::Home, cx);
+            assert!(!r.picker_open);
+            r.show_tab(crate::ribbon::RibbonTab::Insert, cx);
+            r.picker_open = true;
+            r.refresh(None, cx);
+            assert!(!r.picker_open);
+        });
     }
 }
