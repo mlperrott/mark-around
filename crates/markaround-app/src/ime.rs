@@ -75,7 +75,7 @@ impl Editor {
 /// Where byte `at` of `typed` is in `written`, the same text as a Cell
 /// Edit wrote it: a `|` may have become `\|`, a line break `<br>`.
 /// Identical texts map to themselves.
-fn written_offset(typed: &str, written: &str, at: usize) -> usize {
+pub(crate) fn written_offset(typed: &str, written: &str, at: usize) -> usize {
     let (t, w) = (typed.as_bytes(), written.as_bytes());
     let (mut i, mut j) = (0, 0);
     while i < at && j < w.len() {
@@ -146,6 +146,9 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.locked() {
+            return;
+        }
         // Line breaks and tabs are text (dictation, text replacements);
         // other control characters never are.
         if text
@@ -509,5 +512,18 @@ mod tests {
             assert!(!e.buffer.is_dirty());
             assert_eq!(std::fs::read(&path).unwrap(), b"abk");
         });
+    }
+
+    #[gpui_kit::test]
+    fn no_text_arrives_while_locked(cx: &mut TestAppContext) {
+        let w = editor(cx, "a\n");
+        w.update(cx, |e, win, cx| {
+            e.toggle_reading_mode();
+            e.replace_text_in_range(None, "x", win, cx);
+            e.replace_text_in_range(Some(0..1), "\u{7}", win, cx);
+            assert_eq!(e.buffer.text(), "a\n");
+            assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
     }
 }
