@@ -98,9 +98,8 @@ struct Editor {
     chrome_hover: Option<(usize, canvas::Chrome)>,
     /// A row or column grip being dragged.
     grip_drag: Option<structure::GripDrag>,
-    /// Where a mouse drag that may select cells started: (the table's
-    /// first line, its first byte, row, column).
-    drag_cell: Option<(usize, usize, usize, usize)>,
+    /// Where a mouse drag that may select cells started.
+    drag_cell: Option<structure::DragCell>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -282,15 +281,24 @@ impl Editor {
         self.format_cache = Default::default();
         self.dragging = false;
         self.drag_unit = None;
-        self.cell_sel = None;
-        self.grip_drag = None;
-        self.drag_cell = None;
+        self.drop_table_ui();
         self.last_edit = Instant::now();
         // Uncommitted IME preedit is not the user's text yet: don't journal
         // it (and don't fsync on every composition keystroke).
         if self.marked.is_none() {
             self.sync_journal();
         }
+    }
+
+    /// Drop the table UI state that names lines, offsets or a revision of
+    /// the text: on every edit, reload and View Mode change.
+    fn drop_table_ui(&mut self) {
+        self.cell_sel = None;
+        self.grip_drag = None;
+        self.drag_cell = None;
+        self.pending_table = None;
+        self.table_hover = None;
+        self.chrome_hover = None;
     }
 
     /// Keep the recovery journal in step with the buffer: written while the
@@ -412,6 +420,9 @@ impl Editor {
         self.caret = to;
         self.live.cell_hint = None;
         self.cell_sel = None;
+        // A grip drag reorders the table it started in, which the caret
+        // was in; once the caret leaves, there is nothing to drop.
+        self.grip_drag = None;
         if !extend {
             self.anchor = to;
             self.settle_in_cell();

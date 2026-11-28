@@ -64,12 +64,15 @@ pub(crate) struct PendingStructural {
     edit: Structural,
     place: (usize, usize),
     select: Option<(Range<usize>, Range<usize>)>,
+    /// How many Overflow Cells it drops, for the dialog.
+    dropped: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Done,
-    /// Nothing to do: no table at the caret, read-only, or out of range.
+    /// Nothing to do: no table at the caret, read-only, out of range, or
+    /// an edit that would change nothing.
     Refused,
     /// Held: it would drop this many Overflow Cells (`confirm_structural`).
     Confirm(usize),
@@ -93,6 +96,19 @@ pub(crate) struct TableState {
 pub(crate) enum Axis {
     Row,
     Col,
+}
+
+/// A mouse drag that may select cells: where it started, in the grid
+/// table named by its first line and first byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DragCell {
+    pub lines_start: usize,
+    pub span_start: usize,
+    /// The (row, column) pressed in: the cell selection's anchor.
+    pub cell: (usize, usize),
+    /// The caret the press placed, where a text selection starts again
+    /// when the drag comes back into that cell.
+    pub offset: usize,
 }
 
 /// A row or column grip being dragged: `from` moves to `to` on release.
@@ -269,10 +285,11 @@ impl Editor {
                     edit,
                     place,
                     select,
+                    dropped: n,
                 });
                 return Outcome::Confirm(n);
             }
-            Err(EditError::OutOfRange) => return Outcome::Refused,
+            Err(EditError::OutOfRange | EditError::NoChange) => return Outcome::Refused,
         };
         if new != text {
             if self.replace_raw(span.clone(), &new, true).is_none() {
@@ -318,6 +335,13 @@ impl Editor {
         }
     }
 
+    /// The held edit, while the text is still what it was planned on.
+    fn pending_current(&self) -> Option<&PendingStructural> {
+        self.pending_table
+            .as_ref()
+            .filter(|p| p.revision == self.buffer.revision())
+    }
+
     fn ask_drop_overflow(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
         // The dialog layer lives in gpui-kit's Root, which every app window
         // has; without it, say why nothing happened.
@@ -331,13 +355,19 @@ impl Editor {
         }
         // Opened once the event that asked is done: a click on a `+`
         // button would otherwise focus the Editor again, under the dialog.
-        cx.defer_in(window, move |e, window, cx| {
-            e.open_drop_dialog(n, window, cx)
-        });
+        cx.defer_in(window, |e, window, cx| e.open_drop_dialog(window, cx));
     }
 
-    fn open_drop_dialog(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_table.is_none() {
+    /// Ask about the held edit, unless the text changed since it was
+    /// planned (an edit or reload in between) or a dialog is already open:
+    /// a second command before the first dialog opened asks only once, for
+    /// the edit now held.
+    fn open_drop_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(n) = self.pending_current().map(|p| p.dropped) else {
+            self.pending_table = None;
+            return;
+        };
+        if window.has_active_dialog(cx) {
             return;
         }
         let me = cx.entity().downgrade();
@@ -362,11 +392,14 @@ impl Editor {
                     }
                     true
                 })
-                .on_cancel(move |_, _, cx| {
+                .on_cancel(move |_, window, cx| {
                     let _ = cancel.update(cx, |e, cx| {
                         e.cancel_structural();
                         cx.notify();
                     });
+                    if let Some(focus) = cancel.upgrade().map(|e| e.read(cx).focus.clone()) {
+                        window.focus(&focus, cx);
+                    }
                     true
                 })
         });
@@ -479,6 +512,11 @@ impl Editor {
             "down" => ((from.0 + 1).min(t.rows() - 1), from.1),
             _ => return false,
         };
+        if to == from {
+            // At the table's edge: nothing to grow into. Keep the cells or
+            // the text selected as they are.
+            return true;
+        }
         let anchor = sel.as_ref().map_or((cur.row, cur.col), |s| s.anchor);
         let span_start = cur.span.start;
         let lines_start = cur.lines.start;
@@ -515,6 +553,8 @@ impl Editor {
             return Outcome::Refused;
         }
         self.buffer.commit_group();
+        // The caret may now be on the pipe of a table that followed.
+        self.settle_in_cell();
         Outcome::Done
     }
 
@@ -772,6 +812,106 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn shift_arrows_at_the_tables_edge_keep_the_selection(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            // Text selected in the last column's cell, up to its end.
+            let b = e.buffer.text().find("| 2").unwrap() + 2;
+            e.move_to(b, false, false);
+            e.move_to(b + 1, true, false);
+            assert!(e.extend_cells("right"), "handled: no cell to the right");
+            assert_eq!((e.anchor, e.caret), (b, b + 1), "the text stays selected");
+            assert!(e.cell_sel.is_none());
+            // A block of cells at the edge stays as it is.
+            after(e, "| 3");
+            assert!(e.extend_cells("right"));
+            let caret = e.caret;
+            assert!(e.extend_cells("down"), "the last row");
+            let s = e.cell_sel.clone().unwrap();
+            assert_eq!((s.anchor, s.head), ((2, 0), (2, 1)));
+            assert_eq!(e.caret, caret);
+            // The header row: nothing above it.
+            let a = e.buffer.text().find("| a").unwrap() + 2;
+            e.move_to(a, false, false);
+            let caret = e.caret;
+            assert!(e.extend_cells("up"));
+            assert_eq!((e.caret, e.anchor), (caret, caret));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn commands_that_change_nothing_leave_a_compact_table_alone(cx: &mut TestAppContext) {
+        let doc = "| a | b |\n|---|:-:|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            after(e, "| 1");
+            for cmd in [
+                // One body row: nothing to sort (the Ribbon disables these).
+                C::Sort { descending: false },
+                C::Sort { descending: true },
+                C::MoveRow { from: 1, to: 1 },
+                C::MoveColumn { from: 0, to: 0 },
+                C::Align(Align::None),
+            ] {
+                assert_eq!(e.table_command(cmd), Outcome::Refused, "{cmd:?}");
+                assert_eq!(e.buffer.text(), doc, "{cmd:?}");
+                assert!(!e.buffer.is_dirty(), "{cmd:?}");
+            }
+            after(e, "| 2");
+            assert_eq!(e.table_command(C::Align(Align::Center)), Outcome::Refused);
+            assert_eq!(e.table_command(C::Align(Align::Right)), Outcome::Done);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn edits_and_view_mode_changes_drop_held_and_hover_state(cx: &mut TestAppContext) {
+        let doc = "| a | b |\n|---|---|\n| 1 | 2 | 3 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            after(e, "| a");
+            assert_eq!(e.table_command(C::InsertRowBelow), Outcome::Confirm(1));
+            e.table_hover = Some(0);
+            e.chrome_hover = Some((0, crate::canvas::Chrome::AddRow));
+            e.insert("x", true);
+            assert!(e.pending_table.is_none(), "an edit drops the held edit");
+            assert_eq!((e.table_hover, e.chrome_hover), (None, None));
+            after(e, "| 1");
+            e.extend_cells("right");
+            assert_eq!(e.table_command(C::AppendColumn), Outcome::Confirm(1));
+            e.table_hover = Some(0);
+            e.grip_drag = Some(super::GripDrag {
+                lines_start: 0,
+                axis: super::Axis::Row,
+                from: 1,
+                to: 1,
+            });
+            e.toggle_view_mode();
+            assert!(e.cell_sel.is_none());
+            assert!(e.pending_table.is_none());
+            assert!(e.grip_drag.is_none());
+            assert!(e.table_hover.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_table_leaves_the_caret_off_the_next_tables_pipe(cx: &mut TestAppContext) {
+        let doc = "| a |\n|---|\n\n| b |\n|---|\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            after(e, "| a");
+            assert_eq!(e.table_command(C::DeleteTable), Outcome::Done);
+            assert_eq!(e.buffer.text(), "| b |\n|---|\n");
+            // In the cell's text, not on its leading pipe.
+            assert_eq!(e.caret, 2);
+            assert_eq!(cell(e), Some((0, 0)));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn selected_rows_and_columns_are_deleted_together(cx: &mut TestAppContext) {
         let doc = "| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |\n";
         let w = editor(cx, doc);
@@ -869,6 +1009,38 @@ mod tests {
             assert_eq!(e.buffer.text(), doc);
             assert!(e.pending_table.is_none());
         });
+        // Cancelling gives the Editor the keyboard back.
+        let focus = e.read_with(&vcx, |e, _| e.focus.clone());
+        assert!(vcx.update(|window, _| focus.is_focused(window)));
+        // An edit before the dialog opens: nothing is asked, nothing held.
+        vcx.update(|window, cx| {
+            e.update(cx, |e, cx| {
+                after(e, "| a");
+                e.run_table_command(C::InsertRowBelow, window, cx);
+                e.insert("x", true);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+        e.update(&mut vcx, |e, _| {
+            assert!(e.pending_table.is_none());
+            e.undo();
+            assert_eq!(e.buffer.text(), doc);
+        });
+        // Two commands before the dialog opens: it is asked once.
+        vcx.update(|window, cx| {
+            e.update(cx, |e, cx| {
+                after(e, "| a");
+                window.focus(&e.focus, cx);
+                e.run_table_command(C::InsertRowBelow, window, cx);
+                e.run_table_command(C::InsertRowBelow, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
         // Confirming makes the edit, dropping the Overflow Cell.
         ask(&mut vcx);
         vcx.simulate_keystrokes("enter");
