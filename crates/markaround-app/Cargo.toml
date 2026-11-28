@@ -33,6 +33,9 @@ mime_types = ["text/markdown"]
 [dev-dependencies]
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
 tempfile = "3"
+# Reads the AccessKit tree as platform adapters do, in tests (already in
+# GPUI's tree on Linux, at this version).
+accesskit_consumer = "=0.38.0"
 proptest = "1"
 
 [lints]

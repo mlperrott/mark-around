@@ -4159,6 +4159,7 @@ dependencies = [
 name = "markaround-app"
 version = "0.0.1"
 dependencies = [
+ "accesskit_consumer",
  "async-channel",
  "gpui-kit",
  "image",
