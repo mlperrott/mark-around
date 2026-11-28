@@ -122,7 +122,7 @@ pub(crate) struct GripDrag {
 
 /// What a table command acts on: the grid table, the block of cells (rows,
 /// columns), and the cell the caret is in.
-type Target = (GridTable, Range<usize>, Range<usize>, (usize, usize));
+pub(crate) type Target = (GridTable, Range<usize>, Range<usize>, (usize, usize));
 
 /// A table's line breaks: its own first one, else the Document's.
 fn eol_of(text: &str, doc: &'static str) -> &'static str {
@@ -147,7 +147,7 @@ impl Editor {
     /// What a table command acts on: the grid table, and the block of cells
     /// (the cell selection, or the caret's cell), with the cell to keep the
     /// caret in.
-    fn table_target(&mut self) -> Option<Target> {
+    pub(crate) fn table_target(&mut self) -> Option<Target> {
         if let Some((g, s)) = self.cell_selection() {
             return Some((g, s.rows(), s.cols(), s.head));
         }
@@ -261,7 +261,7 @@ impl Editor {
 
     /// Rewrite the table at `span` by `edit`, put the caret in cell `place`
     /// of the result and select `select` there. One undo step.
-    fn apply_structural(
+    pub(crate) fn apply_structural(
         &mut self,
         span: Range<usize>,
         edit: Structural,
@@ -342,7 +342,7 @@ impl Editor {
             .filter(|p| p.revision == self.buffer.revision())
     }
 
-    fn ask_drop_overflow(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ask_drop_overflow(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
         // The dialog layer lives in gpui-kit's Root, which every app window
         // has; without it, say why nothing happened.
         if window.root::<gpui_kit::base::Root>().flatten().is_none() {
@@ -452,18 +452,39 @@ impl Editor {
         let Ok(patches) = g.model.table.clear_cells(s.rows(), s.cols()) else {
             return true;
         };
-        let (Some(first), Some(last)) = (patches.first(), patches.last()) else {
-            return true; // nothing to clear
-        };
         let base = g.span.start;
+        if !self.apply_row_patches(base, &patches) {
+            return true; // nothing to clear
+        }
+        self.place_in_cell(base, s.head);
+        self.cell_sel = Some(CellSel {
+            lines_start: g.lines.start,
+            ..s
+        });
+        true
+    }
+
+    /// Apply Cell Edits to rows of the table starting at `base`: each
+    /// patch is a row's line (in the table text, without its line break)
+    /// and its new text, in row order. One replacement from the first row
+    /// to the last, the bytes between them as they are: one undo step.
+    /// False when nothing changed.
+    pub(crate) fn apply_row_patches(
+        &mut self,
+        base: usize,
+        patches: &[(Range<usize>, String)],
+    ) -> bool {
+        let (Some(first), Some(last)) = (patches.first(), patches.last()) else {
+            return false;
+        };
         let range = base + first.0.start..base + last.0.end;
         let Some(old) = self.buffer.slice(range.clone()) else {
-            return true;
+            return false;
         };
         // The rows' new text, with the bytes between them as they are.
         let mut new = String::new();
         let mut at = first.0.start;
-        for (line, text) in &patches {
+        for (line, text) in patches {
             new.push_str(
                 old.get(at - first.0.start..line.start - first.0.start)
                     .unwrap_or(""),
@@ -471,15 +492,10 @@ impl Editor {
             new.push_str(text);
             at = line.end;
         }
-        if self.replace_raw(range, &new, true).is_none() {
-            return true;
+        if new == old || self.replace_raw(range, &new, true).is_none() {
+            return false;
         }
         self.buffer.commit_group();
-        self.place_in_cell(base, s.head);
-        self.cell_sel = Some(CellSel {
-            lines_start: g.lines.start,
-            ..s
-        });
         true
     }
 
@@ -586,15 +602,32 @@ impl Editor {
         }
         self.end_composition();
         let eol = self.buffer.line_ending().as_str();
-        let header: Vec<String> = (1..=cols).map(|c| format!("Column {c}")).collect();
-        let mut raw = format!("|{}|\n|{}|", header.join("|"), vec!["-"; cols].join("|"));
-        for _ in 1..rows {
-            raw.push_str(&format!("\n|{}|", vec![" "; cols].join("|")));
-        }
-        let Some(table) = Table::parse(&raw).and_then(|t| t.serialize_padded(eol, false).ok())
-        else {
+        let mut cells = vec![(1..=cols).map(|c| format!("Column {c}")).collect()];
+        cells.resize(rows, vec![String::new(); cols]);
+        let Some(table) = Table::from_cells(&cells, eol) else {
             return false;
         };
+        let Some(start) = self.insert_table_block(&table, true) else {
+            return false;
+        };
+        self.buffer.commit_group();
+        // Select the first header cell's text.
+        if let Some(g) = self.grid_table_at(start) {
+            if let Some(r) = g.model.table.cell_range(0, 0) {
+                self.move_to(start + r.start, false, false);
+                self.move_to(start + r.end, true, false);
+            }
+        }
+        true
+    }
+
+    /// Insert `table` (a table's text, without a final line break) at the
+    /// caret on its own block: in place of a blank line, or after the
+    /// block holding the caret, with the blank lines it needs around it in
+    /// the Document's line endings. Returns where the table starts. The
+    /// undo group is left open for the caller to close.
+    pub(crate) fn insert_table_block(&mut self, table: &str, boundary: bool) -> Option<usize> {
+        let eol = self.buffer.line_ending().as_str();
         let n = self.buffer.len_lines();
         let blank = |e: &Self, l: usize| e.buffer.line_text(l).trim().is_empty();
         let line = self.buffer.line_of(self.caret);
@@ -620,18 +653,8 @@ impl Editor {
         let lead = eol.repeat(before);
         let text = format!("{lead}{table}{}", if after { eol } else { "" });
         let start = range.start + lead.len();
-        if self.replace_raw(range, &text, true).is_none() {
-            return false;
-        }
-        self.buffer.commit_group();
-        // Select the first header cell's text.
-        if let Some(g) = self.grid_table_at(start) {
-            if let Some(r) = g.model.table.cell_range(0, 0) {
-                self.move_to(start + r.start, false, false);
-                self.move_to(start + r.end, true, false);
-            }
-        }
-        true
+        self.replace_raw(range, &text, boundary)?;
+        Some(start)
     }
 }
 
