@@ -1,0 +1,18 @@
+[package]
+name = "markaround-search"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# PRD 5: nucleo does fuzzy matching (MPL-2.0, allowed in deny.toml).
+nucleo-matcher = "0.3"
+# Already in GPUI's tree; the Folder walk honours .gitignore like the
+# full-text search will (PRD 5: `ignore` + `grep-searcher`).
+ignore = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
