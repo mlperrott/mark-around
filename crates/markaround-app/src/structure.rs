@@ -342,7 +342,12 @@ impl Editor {
             .filter(|p| p.revision == self.buffer.revision())
     }
 
-    pub(crate) fn ask_drop_overflow(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ask_drop_overflow(
+        &mut self,
+        n: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The dialog layer lives in gpui-kit's Root, which every app window
         // has; without it, say why nothing happened.
         if window.root::<gpui_kit::base::Root>().flatten().is_none() {

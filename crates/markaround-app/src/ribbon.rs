@@ -1166,9 +1166,9 @@ impl Render for Ribbon {
                     .accessibility_label(CSV_TO_TABLE.label)
                     .tooltip_with_action(CSV_TO_TABLE.label, &*action(), Some("Editor"))
                     .disabled(!self.enabled || !self.convertible)
-                    .on_click(cx.listener(move |r, _, window, cx| {
-                        r.dispatch(&*action(), window, cx)
-                    }));
+                    .on_click(
+                        cx.listener(move |r, _, window, cx| r.dispatch(&*action(), window, cx)),
+                    );
                 bar = bar.content(
                     ToolbarGroup::new("tables")
                         .label("Tables")

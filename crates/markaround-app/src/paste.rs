@@ -223,3 +223,356 @@ fn last_cell(grid: &Grid) -> (usize, usize) {
     let w = grid.iter().map(Vec::len).max().unwrap_or(1);
     (grid.len().saturating_sub(1), w.saturating_sub(1))
 }
+
+#[cfg(test)]
+#[allow(clippy::string_slice)]
+mod tests {
+    use crate::structure::Outcome;
+    use crate::Editor;
+    use gpui_kit::{ClipboardItem, TestAppContext, VisualTestContext, WindowHandle};
+    use markaround_text::Buffer;
+
+    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
+        let text = text.to_string();
+        cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
+            e
+        })
+    }
+
+    fn after(e: &mut Editor, s: &str) {
+        let at = e.buffer.text().find(s).unwrap() + s.len();
+        e.move_to(at, false, false);
+    }
+
+    fn cell(e: &mut Editor) -> Option<(usize, usize)> {
+        e.cell_cursor().map(|c| (c.row, c.col))
+    }
+
+    /// The grid table at the caret, as its cells' text.
+    fn grid(e: &mut Editor) -> Vec<Vec<String>> {
+        let g = e.grid_table_at(e.caret).expect("a grid table at the caret");
+        let t = &g.model.table;
+        (0..t.rows())
+            .map(|r| (0..t.cols()).map(|c| t.cell(r, c).unwrap()).collect())
+            .collect()
+    }
+
+    /// Excel's clipboard: CRLF after each row, a quoted cell with a line
+    /// break and a pipe.
+    const SHEET: &str = "Name\tQty\r\nPear\t\"3|4\r\nmore\"\r\n";
+
+    #[gpui_kit::test]
+    fn tabular_text_outside_a_table_becomes_one(cx: &mut TestAppContext) {
+        for (doc, at, want) in [
+            // On a blank line: the table takes its place.
+            (
+                "para\n\nend\n",
+                "para\n",
+                "para\n\n| Name | Qty          |\n| ---- | ------------ |\n\
+                 | Pear | 3\\|4<br>more |\n\nend\n",
+            ),
+            // In a paragraph: after it, on its own block.
+            (
+                "one\ntwo\n\nend",
+                "o",
+                "one\ntwo\n\n| Name | Qty          |\n| ---- | ------------ |\n\
+                 | Pear | 3\\|4<br>more |\n\nend",
+            ),
+            // CRLF: the Document's line endings, the rest byte for byte.
+            (
+                "para\r\n",
+                "para\r\n",
+                "para\r\n\r\n| Name | Qty          |\r\n| ---- | ------------ |\r\n\
+                 | Pear | 3\\|4<br>more |\r\n",
+            ),
+        ] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                after(e, at);
+                assert_eq!(e.paste_text(SHEET, false), Outcome::Done);
+                assert_eq!(e.buffer.text(), want, "{doc:?}");
+                // The caret is in the last cell of the new grid table.
+                assert_eq!(cell(e), Some((1, 1)), "{doc:?}");
+                e.undo();
+                assert_eq!(e.buffer.text(), doc, "one undo step");
+                assert!(!e.buffer.is_dirty());
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_is_replaced_by_the_table(cx: &mut TestAppContext) {
+        for (doc, sel, want) in [
+            // Mid-line: the line is split around the table.
+            (
+                "keep this here\n",
+                "this",
+                "keep \n\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\n here\n",
+            ),
+            // Whole lines, with their line break: kept apart by blank lines.
+            (
+                "top\nold\nbottom\n",
+                "old\n",
+                "top\n\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\nbottom\n",
+            ),
+        ] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                let s = doc.find(sel).unwrap();
+                e.move_to(s, false, false);
+                e.move_to(s + sel.len(), true, false);
+                assert_eq!(e.paste_text("a,b\n1,2\n", false), Outcome::Done);
+                assert_eq!(e.buffer.text(), want, "{doc:?}");
+                e.undo();
+                assert_eq!(e.buffer.text(), doc, "one undo step");
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn other_text_pastes_as_it_is(cx: &mut TestAppContext) {
+        for (doc, at, text) in [
+            ("para\n", "par", "Hello, world.\nGoodbye, moon.\n"),
+            ("para\n", "par", "a,b"),
+            // In code, tabular text is still text.
+            ("```\ncode\n```\n", "co", SHEET),
+        ] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                after(e, at);
+                let p = e.caret;
+                assert_eq!(e.paste_text(text, false), Outcome::Done);
+                let mut want = doc.to_string();
+                want.insert_str(p, text);
+                assert_eq!(e.buffer.text(), want);
+            })
+            .unwrap();
+        }
+        // Plain paste, and Source Mode: the text as it is.
+        let w = editor(cx, "para\n");
+        w.update(cx, |e, _, _| {
+            after(e, "para");
+            e.paste_text(SHEET, true);
+            assert_eq!(e.buffer.text(), format!("para{SHEET}\n"));
+            e.undo();
+            e.toggle_view_mode();
+            after(e, "para");
+            e.paste_text(SHEET, false);
+            assert_eq!(e.buffer.text(), format!("para{SHEET}\n"));
+        })
+        .unwrap();
+    }
+
+    const DOC: &str = "para\r\n\r\n| a | b | c |\r\n|---|---|:-:|\r\n| 1 | 2 | 3 |\r\n| 4 | 5 | 6 |\r\n\r\nend\r\n";
+
+    #[gpui_kit::test]
+    fn a_block_that_fits_fills_cells_as_cell_edits(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            after(e, "| 2");
+            assert_eq!(e.paste_text("x\ty\r\nz|\tw\r\n", false), Outcome::Done);
+            // Only the two rows' cells changed; padding and CRLF kept.
+            assert_eq!(
+                e.buffer.text(),
+                "para\r\n\r\n| a | b | c |\r\n|---|---|:-:|\r\n| 1 | x | y |\r\n| 4 | z\\| | w |\r\n\r\nend\r\n"
+            );
+            assert_eq!(cell(e), Some((2, 2)), "the caret in the last filled cell");
+            let s = e.cell_sel.clone().expect("the filled block is selected");
+            assert_eq!((s.rows(), s.cols()), (1..3, 1..3));
+            e.undo();
+            assert_eq!(e.buffer.text(), DOC, "one undo step");
+            // A column of lines fills down.
+            after(e, "| a");
+            e.paste_text("H\nR\n", false);
+            assert_eq!(grid(e)[0][0], "H");
+            assert_eq!(grid(e)[1][0], "R");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_block_that_does_not_fit_grows_the_table(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            after(e, "| 5");
+            assert_eq!(e.paste_text("p\tq\tr\ns\tt\tu\n", false), Outcome::Done);
+            assert_eq!(
+                grid(e),
+                [
+                    ["a", "b", "c", ""],
+                    ["1", "2", "3", ""],
+                    ["4", "p", "q", "r"],
+                    ["", "s", "t", "u"],
+                ]
+            );
+            let text = e.buffer.text();
+            // One Structural Table Edit: padded, CRLF, alignment kept.
+            assert!(text.contains("| --- | --- | :-: | --- |\r\n"), "{text:?}");
+            assert!(text.starts_with("para\r\n\r\n| a "));
+            assert!(text.ends_with("|\r\n\r\nend\r\n"));
+            assert_eq!(cell(e), Some((3, 3)));
+            e.undo();
+            assert_eq!(e.buffer.text(), DOC, "one undo step");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_cell_selection_fills_from_its_top_left(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            after(e, "| 6");
+            assert!(e.extend_cells("up"));
+            assert!(e.extend_cells("left"));
+            e.paste_text("A\tB\nC\tD", false);
+            assert_eq!(grid(e)[1], ["1", "A", "B"]);
+            assert_eq!(grid(e)[2], ["4", "C", "D"]);
+            e.undo();
+            assert_eq!(e.buffer.text(), DOC);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn one_cell_of_text_is_a_cell_edit_at_the_caret(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            after(e, "| 2");
+            e.paste_text("a, b", false);
+            assert_eq!(grid(e)[1][1], "2a, b");
+            e.undo();
+            // A spreadsheet's single cell ends in a line break.
+            after(e, "| 2");
+            e.paste_text("z\r\n", false);
+            assert_eq!(grid(e)[1][1], "2z");
+            e.undo();
+            // Plain paste in a cell: a line break is `<br>`, as typed.
+            after(e, "| 2");
+            e.paste_text("x\ty\nz", true);
+            assert_eq!(grid(e)[1][1], "2x\ty<br>z");
+            assert_eq!(grid(e).len(), 3);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn growing_over_overflow_cells_asks_first(cx: &mut TestAppContext) {
+        let doc = "| a | b |\n|---|---|\n| 1 | 2 | 3 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            after(e, "| 2");
+            assert_eq!(e.paste_text("x\ty\n", false), Outcome::Confirm(1));
+            assert_eq!(
+                e.buffer.text(),
+                doc,
+                "nothing changes before the user agrees"
+            );
+            assert!(e.confirm_structural());
+            assert_eq!(grid(e)[1], ["1", "x", "y"]);
+            e.undo();
+            assert_eq!(e.buffer.text(), doc);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn csv_to_table_converts_the_paragraph_or_selection(cx: &mut TestAppContext) {
+        let doc = "intro\r\n\r\nname, qty\r\npear, 3\r\n\r\nend\r\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            after(e, "intro");
+            assert!(!e.can_convert_to_table(), "prose");
+            assert!(!e.csv_to_table());
+            after(e, "pe");
+            assert!(e.can_convert_to_table());
+            assert!(e.csv_to_table());
+            assert_eq!(
+                e.buffer.text(),
+                "intro\r\n\r\n| name | qty |\r\n| ---- | --- |\r\n| pear | 3   |\r\n\r\nend\r\n"
+            );
+            assert_eq!(cell(e), Some((0, 0)));
+            // In the table there is nothing to convert.
+            assert!(!e.can_convert_to_table());
+            e.undo();
+            assert_eq!(e.buffer.text(), doc, "one undo step");
+            // A selection within a paragraph: just that text.
+            let doc = "see x\ty here\n";
+            e.buffer = Buffer::open(doc.as_bytes()).unwrap();
+            e.live.reset();
+            e.move_to(4, false, false);
+            e.move_to(7, true, false);
+            assert!(e.csv_to_table());
+            assert_eq!(
+                e.buffer.text(),
+                "see \n\n| x   | y   |\n| --- | --- |\n\n here\n"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_v_pastes_smart_and_ctrl_shift_v_plain(cx: &mut TestAppContext) {
+        cx.update(crate::bind_editor_keys);
+        let w = editor(cx, "para\n\n");
+        let cx = &mut VisualTestContext::from_window(w.into(), cx);
+        w.update(cx, |e, window, cx| {
+            e.move_to(e.buffer.len_bytes(), false, false);
+            window.focus(&e.focus, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("a\tb\n".into()));
+        })
+        .unwrap();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        cx.simulate_keystrokes(&format!("{m}-v"));
+        let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, "para\n\n| a   | b   |\n| --- | --- |\n");
+        w.update(cx, |e, _, _| {
+            e.undo();
+            e.move_to(e.buffer.len_bytes(), false, false);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(&format!("{m}-shift-v"));
+        let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, "para\n\na\tb\n");
+    }
+
+    #[gpui_kit::test]
+    fn the_ribbon_knows_when_text_converts(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let doc = "prose here\n\na\tb\n";
+        let w = editor(cx, doc);
+        let ribbon = cx.new(|_| crate::ribbon::Ribbon::new());
+        let e = w.root(cx).unwrap();
+        let sync = |cx: &mut TestAppContext, p: usize| {
+            w.update(cx, |e, _, _| e.move_to(p, false, false)).unwrap();
+            ribbon.update(cx, |r, cx| r.refresh(Some(&e), cx));
+            ribbon.read_with(cx, |r, _| r.convertible())
+        };
+        assert!(!sync(cx, 2));
+        assert!(sync(cx, doc.find('b').unwrap()));
+        // The Action converts it, as one undo step.
+        let cx = &mut VisualTestContext::from_window(w.into(), cx);
+        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+            .unwrap();
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::ribbon::CsvToTable), cx);
+        });
+        w.update(cx, |e, _, _| {
+            assert_eq!(
+                e.buffer.text(),
+                "prose here\n\n| a   | b   |\n| --- | --- |\n"
+            );
+            e.undo();
+            assert_eq!(e.buffer.text(), doc);
+        })
+        .unwrap();
+    }
+}
