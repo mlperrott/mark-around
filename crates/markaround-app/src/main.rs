@@ -107,6 +107,12 @@ struct Editor {
     drag_cell: Option<structure::DragCell>,
     /// Focus mode: everything but the block at the caret is dimmed.
     focus_mode: bool,
+    /// The lines Focus mode last lit, by the (revision, caret, View Mode)
+    /// they were found for: painting asks every frame.
+    focus_cache: Option<(live::FocusKey, Option<std::ops::Range<usize>>)>,
+    /// Several edits are being made as one (`Editor::edit_together`):
+    /// the journal waits until they all are.
+    journal_held: bool,
 }
 
 fn journal_dir() -> PathBuf {
@@ -217,6 +223,8 @@ impl Editor {
             grip_drag: None,
             drag_cell: None,
             focus_mode: false,
+            focus_cache: None,
+            journal_held: false,
             a11y_runs: None,
             a11y_ids: Default::default(),
             a11y_cell: None,
@@ -329,7 +337,7 @@ impl Editor {
         self.last_edit = Instant::now();
         // Uncommitted IME preedit is not the user's text yet: don't journal
         // it (and don't fsync on every composition keystroke).
-        if self.marked.is_none() {
+        if self.marked.is_none() && !self.journal_held {
             self.sync_journal();
         }
     }

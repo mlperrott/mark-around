@@ -46,6 +46,10 @@ impl ViewMode {
     }
 }
 
+/// What the lines Focus mode lights depend on: the text's revision, the
+/// caret and the View Mode.
+pub(crate) type FocusKey = (u64, usize, ViewMode);
+
 /// The caret as Reading Mode draws lines: outside every token and line.
 const NOWHERE: Cursor = Cursor {
     caret: usize::MAX,
@@ -345,6 +349,22 @@ impl Editor {
             lines: t.lines.clone(),
             model: t.model.clone()?,
         })
+    }
+
+    /// Byte `offset` is on the delimiter row of a table, grid or raw,
+    /// which holds no cell: text put there would break the table. False in
+    /// Source Mode, which keeps no tables.
+    pub(crate) fn in_delimiter_row(&mut self, offset: usize) -> bool {
+        if !self.live.mode.rendered() {
+            return false;
+        }
+        self.refresh_live();
+        let tables = &self.live.tables;
+        let i = tables.partition_point(|t| t.span.end < offset);
+        tables
+            .get(i)
+            .filter(|t| t.span.start <= offset)
+            .is_some_and(|t| self.buffer.line_of(offset) == t.lines.start + 1)
     }
 
     /// The span of the table, grid or raw, that byte `offset` is strictly
@@ -717,6 +737,14 @@ impl Editor {
         Some(&self.live.blocks)
     }
 
+    /// The block index, as `block_index`, with the buffer it indexes.
+    pub(crate) fn block_index_with_text(
+        &mut self,
+    ) -> Option<(&BlockIndex, &markaround_text::Buffer)> {
+        self.block_index()?;
+        Some((&self.live.blocks, &self.buffer))
+    }
+
     /// The window of the Document around the caret as assistive
     /// technology sees it, from the block index in either View Mode: it is
     /// kept in Source Mode too until
@@ -769,6 +797,20 @@ impl Editor {
         if !self.focus_mode {
             return None;
         }
+        // Asked on every frame: found again only when the text, the caret
+        // or the View Mode changed.
+        let key = (self.buffer.revision(), self.caret, self.live.mode);
+        if let Some((k, lit)) = &self.focus_cache {
+            if *k == key {
+                return lit.clone();
+            }
+        }
+        let lit = self.find_focus_lines();
+        self.focus_cache = Some((key, lit.clone()));
+        lit
+    }
+
+    fn find_focus_lines(&mut self) -> Option<Range<usize>> {
         let line = self.buffer.line_of(self.caret);
         let Some((r, _)) = self.block_around(self.caret) else {
             return Some(line..line + 1);
@@ -790,14 +832,24 @@ impl Editor {
         // lock.
         self.end_composition();
         self.buffer.commit_group();
+        let both_rendered = self.live.mode.rendered() && mode.rendered();
         self.live.mode = mode;
-        // Source Mode keeps the block index for assistive technology: the
-        // rendered modes' one is as good, with the edits not yet applied.
-        let keep = (self.live.keep_index && self.live.mode == ViewMode::Source)
-            .then(|| std::mem::replace(&mut self.live.pending, Pending::Clean));
-        self.live.reset();
-        if let Some(pending) = keep {
-            self.live.pending = pending;
+        if both_rendered {
+            // Live Preview and Reading Mode draw from the same block index,
+            // decorations, tables and line sizes: nothing to parse again.
+            // Which tables show raw depends on the mode; the geometry
+            // checks that on every use.
+            self.live.cell_hint = None;
+        } else {
+            // Source Mode keeps the block index for assistive technology:
+            // the rendered modes' one is as good, with the edits not yet
+            // applied.
+            let keep = (self.live.keep_index && self.live.mode == ViewMode::Source)
+                .then(|| std::mem::replace(&mut self.live.pending, Pending::Clean));
+            self.live.reset();
+            if let Some(pending) = keep {
+                self.live.pending = pending;
+            }
         }
         self.layout = None;
         self.format_cache = Default::default();
@@ -1467,6 +1519,54 @@ mod tests {
             assert_eq!(e.focus_lines(), Some(2..4));
             e.toggle_focus_mode();
             assert_eq!(e.focus_lines(), None);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn focus_lines_are_found_again_only_when_needed(cx: &mut TestAppContext) {
+        let doc = "first\n\nsecond\nmore\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            e.toggle_focus_mode();
+            e.move_to(doc.find("second").unwrap(), false, false);
+            assert_eq!(e.focus_lines(), Some(2..4));
+            // A frame with nothing changed reads the cache.
+            let (key, _) = e.focus_cache.clone().unwrap();
+            e.focus_cache = Some((key, Some(0..1)));
+            assert_eq!(e.focus_lines(), Some(0..1));
+            // An edit, a caret move or a View Mode change finds them again.
+            e.insert("x\n\n", true);
+            assert_eq!(e.focus_lines(), Some(4..6));
+            e.move_to(0, false, false);
+            assert_eq!(e.focus_lines(), Some(0..1));
+            e.focus_cache = Some((e.focus_cache.clone().unwrap().0, Some(3..4)));
+            e.toggle_reading_mode();
+            assert_eq!(e.focus_lines(), Some(0..1));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reading_mode_and_back_parse_nothing_again(cx: &mut TestAppContext) {
+        let doc = "# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            assert_consistent(e);
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            for _ in 0..2 {
+                e.toggle_reading_mode();
+                assert!(matches!(e.live.pending, super::Pending::Clean));
+                assert!(e.live.fresh, "kept as it was");
+                assert_eq!(e.live.tables.len(), 1);
+                assert_consistent(e);
+            }
+            // From Source Mode, which keeps nothing to draw from, it is
+            // all parsed again.
+            e.toggle_view_mode();
+            e.toggle_view_mode();
+            assert!(matches!(e.live.pending, super::Pending::Full));
+            assert_consistent(e);
         })
         .unwrap();
     }

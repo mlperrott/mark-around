@@ -526,18 +526,21 @@ impl Editor {
         }
         let line = self.buffer.line_of(p);
         let line_end = self.buffer.line_end(line);
-        let indent_end = self.buffer.line_start(line)
-            + self
-                .buffer
-                .line_text(line)
-                .bytes()
-                .take_while(|&b| b == b' ' || b == b'\t')
-                .count();
-        let ends_line = p
-            .checked_sub(1)
-            .and_then(|q| self.buffer.slice(q..p))
-            .is_some_and(|c| c == "\n" || c == "\r");
-        let idx = self.block_index()?;
+        let (idx, buffer) = self.block_index_with_text()?;
+        // Read only when the block index has no block at `p` itself.
+        let indent_end = || {
+            buffer.line_start(line)
+                + buffer
+                    .line_text(line)
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count()
+        };
+        let ends_line = || {
+            p.checked_sub(1)
+                .and_then(|q| buffer.slice(q..p))
+                .is_some_and(|c| c == "\n" || c == "\r")
+        };
         let b = idx
             .block_at(p)
             .or_else(|| {
@@ -545,11 +548,12 @@ impl Editor {
                 // line break: then `p` is on the line after it.
                 p.checked_sub(1)
                     .and_then(|q| idx.block_at(q))
-                    .filter(|b| b.range.end == p && !ends_line)
+                    .filter(|b| b.range.end == p && !ends_line())
             })
             .or_else(|| {
                 // In the indentation before a block that starts later on
                 // this line.
+                let indent_end = indent_end();
                 (p <= indent_end)
                     .then(|| idx.block_at(indent_end))
                     .flatten()
@@ -781,6 +785,12 @@ impl Ribbon {
         self.pick
     }
 
+    /// The language list's free-text field exists.
+    #[cfg(test)]
+    pub(crate) fn has_lang_input(&self) -> bool {
+        self.lang_input.is_some()
+    }
+
     pub(crate) fn show_tab(&mut self, tab: RibbonTab, cx: &mut Context<Self>) {
         if tab == RibbonTab::Table && self.table.is_none() {
             return;
@@ -930,10 +940,15 @@ impl Ribbon {
     /// The Insert tab's code block button: a list of languages, and a
     /// field for any other, each inserting a fenced block (around the
     /// selected lines, if any).
-    fn language_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let input = match &self.lang_input {
-            Some((i, _)) => i.clone(),
-            None => {
+    fn language_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // The free-text field exists only while the list is open.
+        let input = match (&self.lang_input, self.lang_open && self.enabled) {
+            (_, false) => {
+                self.lang_input = None;
+                None
+            }
+            (Some((i, _)), true) => Some(i.clone()),
+            (None, true) => {
                 let i = cx.new(|cx| InputState::new(window, cx).placeholder("Other language"));
                 let sub = cx.subscribe_in(&i, window, |r, i, ev: &InputEvent, window, cx| {
                     if let InputEvent::PressEnter { .. } = ev {
@@ -943,7 +958,7 @@ impl Ribbon {
                     }
                 });
                 self.lang_input = Some((i.clone(), sub));
-                i
+                Some(i)
             }
         };
         let trigger = Button::new("insert-code-block")
@@ -952,7 +967,13 @@ impl Ribbon {
             .dropdown_caret(true)
             .accessibility_label("Insert Code Block")
             .tooltip_with_action("Code Block", &InsertCodeBlock, Some("Editor"))
+            .debug_selector(|| "insert-code-block".into())
             .disabled(!self.enabled);
+        // Disabled, it opens nothing: a disabled Button still lets the
+        // press through to a Popover around it.
+        if !self.enabled {
+            return trigger.into_any_element();
+        }
         let me = cx.entity().downgrade();
         let toggled = me.clone();
         Popover::new("code-language")
@@ -960,7 +981,7 @@ impl Ribbon {
             .open(self.lang_open)
             .on_open_change(move |open, _, cx| {
                 let _ = toggled.update(cx, |r, cx| {
-                    r.lang_open = *open;
+                    r.lang_open = *open && r.enabled;
                     cx.notify();
                 });
             })
@@ -993,8 +1014,13 @@ impl Ribbon {
                     .text_size(px(12.))
                     .child("Code block language")
                     .child(grid)
-                    .child(Input::new(&input).aria_label("Other language"))
+                    .children(
+                        input
+                            .as_ref()
+                            .map(|i| Input::new(i).aria_label("Other language")),
+                    )
             })
+            .into_any_element()
     }
 
     /// The View tab's View Mode control: one button per mode, the current
@@ -1058,7 +1084,7 @@ impl Ribbon {
 
     /// The Insert tab's table grid picker: hover to choose a size, click
     /// to insert that table at the caret.
-    fn grid_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn grid_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let me = cx.entity().downgrade();
         let trigger = Button::new("insert-table")
             .ghost()
@@ -1067,14 +1093,19 @@ impl Ribbon {
             .dropdown_caret(true)
             .accessibility_label("Insert Table")
             .tooltip_with_action("Insert Table", &InsertTable, Some("Editor"))
+            .debug_selector(|| "insert-table".into())
             .disabled(!self.enabled);
+        // Disabled, it opens nothing (see `language_picker`).
+        if !self.enabled {
+            return trigger.into_any_element();
+        }
         let toggled = cx.entity().downgrade();
         Popover::new("table-picker")
             .trigger(trigger)
             .open(self.picker_open)
             .on_open_change(move |open, _, cx| {
                 let _ = toggled.update(cx, |r, cx| {
-                    r.picker_open = *open;
+                    r.picker_open = *open && r.enabled;
                     cx.notify();
                 });
             })
@@ -1148,6 +1179,7 @@ impl Ribbon {
                     ))
                     .child(grid)
             })
+            .into_any_element()
     }
 }
 

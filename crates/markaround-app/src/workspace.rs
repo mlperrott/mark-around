@@ -1400,4 +1400,67 @@ mod tests {
             assert!(!r.picker_open);
         });
     }
+
+    /// The Insert tab's pickers open nothing while editing is locked, and
+    /// the language field lives only while its list is open.
+    #[gpui_kit::test]
+    fn locked_pickers_open_nothing(cx: &mut TestAppContext) {
+        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+        let (_d, p) = files(&[("a.md", "para\n")]);
+        crate::ribbon::init_for_tests(cx);
+        crate::ribbon::bind_keys_for_tests(cx);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(None, p, window, cx));
+            *keep.borrow_mut() = Some(ws.clone());
+            gpui_kit::base::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let (ribbon, editor) = ws.read_with(&vcx, |ws, _| {
+            (ws.ribbon.clone(), ws.active_editor().cloned().unwrap())
+        });
+        ribbon.update(&mut vcx, |r, cx| {
+            r.show_tab(crate::ribbon::RibbonTab::Insert, cx)
+        });
+        vcx.run_until_parked();
+        assert!(!ribbon.read_with(&vcx, |r, _| r.has_lang_input()));
+        let click = |vcx: &mut VisualTestContext, id: &'static str| {
+            let b = vcx.debug_bounds(id).expect("the button is shown");
+            vcx.simulate_click(b.center(), Modifiers::none());
+            vcx.run_until_parked();
+        };
+        let open = |vcx: &mut VisualTestContext| {
+            ribbon.read_with(vcx, |r, _| (r.lang_open, r.picker_open, r.has_lang_input()))
+        };
+        editor.update(&mut vcx, |e, cx| {
+            e.toggle_reading_mode();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(!ribbon.read_with(&vcx, |r, _| r.enabled()));
+        click(&mut vcx, "insert-code-block");
+        assert_eq!(open(&mut vcx), (false, false, false));
+        click(&mut vcx, "insert-table");
+        assert_eq!(open(&mut vcx), (false, false, false));
+        // Editable again, the code block list opens with its field, which
+        // goes when the list closes.
+        editor.update(&mut vcx, |e, cx| {
+            e.toggle_reading_mode();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        click(&mut vcx, "insert-code-block");
+        assert_eq!(open(&mut vcx), (true, false, true));
+        ribbon.update(&mut vcx, |r, cx| {
+            r.lang_open = false;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert_eq!(open(&mut vcx), (false, false, false));
+        click(&mut vcx, "insert-table");
+        assert_eq!(open(&mut vcx), (false, true, false));
+    }
 }

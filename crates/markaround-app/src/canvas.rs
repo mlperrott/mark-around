@@ -656,6 +656,34 @@ impl Element for EditorCanvas {
                             ));
                         }
                     }
+                    // Reading Mode keeps tables as grids under any
+                    // selection: each cell shows its part of it, a cell
+                    // the selection runs through whole.
+                    if reading && !sel.is_empty() {
+                        let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line));
+                        if sel.start <= end && start <= sel.end {
+                            let d = |o: usize| view.disp_of(o.clamp(start, end) - start);
+                            let (ds, de) = (d(sel.start), d(sel.end));
+                            for c in &cells {
+                                let left = bounds.left() + pad;
+                                let through = ds <= c.disp.start
+                                    && c.disp.end <= de
+                                    && (ds < c.disp.start || c.disp.end < de);
+                                let (a, b) = (ds.max(c.disp.start), de.min(c.disp.end));
+                                let r = if through {
+                                    Bounds::new(point(left + c.x, top), size(c.w, h))
+                                } else if a < b {
+                                    let x = |i: usize| {
+                                        left + c.text_x + c.shaped.x_for_index(i - c.disp.start)
+                                    };
+                                    Bounds::from_corners(point(x(a), top), point(x(b), top + h))
+                                } else {
+                                    continue;
+                                };
+                                quads.push(fill(r, sel_color));
+                            }
+                        }
+                    }
                     // The caret, and a selection or composition, are inside
                     // the caret's cell: anything wider shows the table raw.
                     let here = cell_cursor.filter(|(l, _)| *l == line);
@@ -668,7 +696,7 @@ impl Element for EditorCanvas {
                                 .shaped
                                 .x_for_index(d.clamp(c.disp.start, c.disp.end) - c.disp.start)
                         };
-                        if !sel.is_empty() {
+                        if !sel.is_empty() && !reading {
                             quads.push(fill(
                                 Bounds::from_corners(
                                     point(x_of(sel.start), top),
@@ -780,7 +808,7 @@ impl Element for EditorCanvas {
                     .as_ref()
                     .filter(|g| g.lines_start == b.lines.start);
                 b.place_chrome();
-                if reading {
+                if e.locked() {
                     b.chrome.clear();
                 }
                 // The column grips and the `+` under the table reach onto
@@ -986,8 +1014,9 @@ impl Element for EditorCanvas {
                     }
                     e.dragging = true;
                     e.click(ev.position, ev.click_count, ev.modifiers.shift);
-                    // A drag from a cell to another selects cells.
-                    e.drag_cell = if plain {
+                    // A drag from a cell to another selects cells, to
+                    // edit; while locked, it selects text to copy.
+                    e.drag_cell = if plain && editable {
                         e.table_cell_at(ev.position).map(|(ls, ss, r, c)| {
                             crate::structure::DragCell {
                                 lines_start: ls,
@@ -2110,6 +2139,71 @@ mod tests {
         w.update(&mut vcx, |e, _, _| {
             assert_eq!(e.buffer.text(), doc, "neither table moved a row");
             assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
+    }
+
+    /// Reading Mode: a drag or Shift+arrows across cells select text, not
+    /// cells, and Copy copies it; so does Select All. Tables stay grids.
+    #[gpui_kit::test]
+    fn reading_mode_selects_text_across_cells_to_copy(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, GRID);
+        w.update(&mut vcx, |e, _, _| e.toggle_reading_mode())
+            .unwrap();
+        redraw(w, &mut vcx);
+        let (from, to) = w
+            .update(&mut vcx, |e, _, _| {
+                (at(e, 4, Some(0), 0.0), at(e, 5, Some(1), 0.0))
+            })
+            .unwrap();
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        let selected = w
+            .update(&mut vcx, |e, _, _| {
+                assert!(e.cell_sel.is_none(), "no block of cells");
+                assert!(e.line_view(4).table.is_some(), "still a grid");
+                e.selected_text()
+            })
+            .unwrap();
+        assert_eq!(selected, "1 | 2 |\n| 3 | ");
+        vcx.simulate_keystrokes("ctrl-c");
+        let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some(selected.as_str()));
+        // Shift+arrows from a cell extend the text selection too.
+        w.update(&mut vcx, |e, _, _| {
+            let p = GRID.find('1').unwrap();
+            e.move_to(p, false, false);
+        })
+        .unwrap();
+        vcx.simulate_keystrokes("shift-down shift-right");
+        w.update(&mut vcx, |e, _, _| {
+            assert!(e.cell_sel.is_none());
+            assert_eq!(e.selected_text(), "1 | 2 |\n| 3");
+        })
+        .unwrap();
+        vcx.simulate_keystrokes("ctrl-a ctrl-c");
+        let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some(GRID));
+        w.update(&mut vcx, |e, _, _| assert_eq!(e.buffer.text(), GRID))
+            .unwrap();
+    }
+
+    /// A read-only Document's tables show no grips or `+` buttons.
+    #[gpui_kit::test]
+    fn a_read_only_table_has_no_chrome(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, GRID);
+        w.update(&mut vcx, |e, _, _| {
+            e.read_only = Some("read-only".into());
+            let p = GRID.find('1').unwrap();
+            e.move_to(p, false, false);
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            let t = &e.layout.as_ref().unwrap().tables[0];
+            assert!(t.chrome.is_empty());
         })
         .unwrap();
     }
