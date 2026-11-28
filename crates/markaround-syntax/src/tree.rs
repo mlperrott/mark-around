@@ -87,11 +87,13 @@ pub fn block_tree(text: &str, base: usize) -> Vec<Node> {
                     Tag::Paragraph => Some(NodeKind::Paragraph),
                     Tag::Heading { level, .. } => Some(NodeKind::Heading(*level as u8)),
                     Tag::BlockQuote(kind) => Some(match kind {
-                        Some(k @ (BlockQuoteKind::Note
-                        | BlockQuoteKind::Tip
-                        | BlockQuoteKind::Important
-                        | BlockQuoteKind::Warning
-                        | BlockQuoteKind::Caution)) => NodeKind::Alert(Alert::from(*k)),
+                        Some(
+                            k @ (BlockQuoteKind::Note
+                            | BlockQuoteKind::Tip
+                            | BlockQuoteKind::Important
+                            | BlockQuoteKind::Warning
+                            | BlockQuoteKind::Caution),
+                        ) => NodeKind::Alert(Alert::from(*k)),
                         None => NodeKind::BlockQuote,
                     }),
                     Tag::CodeBlock(k) => Some(NodeKind::CodeBlock {
@@ -141,7 +143,8 @@ pub fn block_tree(text: &str, base: usize) -> Vec<Node> {
                     _ => None,
                 };
                 let ix = kind.map(|kind| {
-                    let labelled = matches!(kind, NodeKind::Heading(_) | NodeKind::TableCell { .. });
+                    let labelled =
+                        matches!(kind, NodeKind::Heading(_) | NodeKind::TableCell { .. });
                     nodes.push(Node {
                         kind,
                         range,
@@ -308,13 +311,28 @@ mod tests {
                 (ListItem { checked: None }, Some(0)),
                 (List { ordered: true }, Some(1)),
                 (ListItem { checked: None }, Some(2)),
-                (ListItem { checked: Some(true) }, Some(2)),
-                (ListItem { checked: Some(false) }, Some(0)),
+                (
+                    ListItem {
+                        checked: Some(true)
+                    },
+                    Some(2)
+                ),
+                (
+                    ListItem {
+                        checked: Some(false)
+                    },
+                    Some(0)
+                ),
             ]
         );
         // A loose task item: the marker is in its paragraph.
         let loose = kinds("- [x] a\n\n- b\n");
-        assert_eq!(loose[1].0, ListItem { checked: Some(true) });
+        assert_eq!(
+            loose[1].0,
+            ListItem {
+                checked: Some(true)
+            }
+        );
         assert_eq!(loose[2], (Paragraph, Some(1)));
     }
 
