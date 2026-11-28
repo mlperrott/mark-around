@@ -35,6 +35,7 @@ mod icon;
 mod ime;
 mod lifecycle;
 mod os_open;
+mod overlay;
 mod ribbon;
 mod workspace;
 

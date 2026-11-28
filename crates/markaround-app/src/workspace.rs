@@ -13,6 +13,8 @@ use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod overlays;
+
 actions!(
     markaround,
     [OpenFile, OpenFolder, NewFile, CloseTab, NextTab, PrevTab]
@@ -24,15 +26,35 @@ const TREE_ROW_H: f32 = 22.0;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere. (GPUI's `secondary-` needs the OS passed
-    // in, which `KeyBinding::new` doesn't do.)
-    let (o, so, n, w) = if cfg!(target_os = "macos") {
-        ("cmd-o", "cmd-shift-o", "cmd-n", "cmd-w")
+    // in, which `KeyBinding::new` doesn't do.) Cmd/Ctrl+O is the Quick
+    // Switcher and Cmd/Ctrl+P the Command Palette (PRD 4.2), so Open File
+    // takes Shift, and Open Folder Alt+Shift, as the table commands do (a
+    // bare Ctrl+Alt is AltGr on Windows).
+    let (o, p, so, aso, n, w) = if cfg!(target_os = "macos") {
+        (
+            "cmd-o",
+            "cmd-p",
+            "cmd-shift-o",
+            "cmd-alt-shift-o",
+            "cmd-n",
+            "cmd-w",
+        )
     } else {
-        ("ctrl-o", "ctrl-shift-o", "ctrl-n", "ctrl-w")
+        (
+            "ctrl-o",
+            "ctrl-p",
+            "ctrl-shift-o",
+            "ctrl-alt-shift-o",
+            "ctrl-n",
+            "ctrl-w",
+        )
     };
+    crate::overlay::bind_keys(cx);
     cx.bind_keys([
-        KeyBinding::new(o, OpenFile, Some("Workspace")),
-        KeyBinding::new(so, OpenFolder, Some("Workspace")),
+        KeyBinding::new(o, crate::overlay::QuickSwitcher, Some("Workspace")),
+        KeyBinding::new(p, crate::overlay::CommandPalette, Some("Workspace")),
+        KeyBinding::new(so, OpenFile, Some("Workspace")),
+        KeyBinding::new(aso, OpenFolder, Some("Workspace")),
         KeyBinding::new(n, NewFile, Some("Workspace")),
         KeyBinding::new(w, CloseTab, Some("Workspace")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
@@ -84,6 +106,12 @@ pub(crate) struct Workspace {
     /// A background read of never-read Folder directories is in flight.
     loading: bool,
     ribbon: Entity<crate::ribbon::Ribbon>,
+    /// The Quick Switcher or Command Palette, while it is up.
+    overlay: Option<overlays::Open>,
+    /// The Folder's every file, for the Quick Switcher.
+    index: overlays::IndexCache,
+    /// Canonical paths of the Documents last shown, most recent first.
+    recent: Vec<PathBuf>,
 }
 
 /// Every live window's Workspace.
@@ -186,6 +214,9 @@ impl Workspace {
             focus: cx.focus_handle(),
             loading: false,
             ribbon: cx.new(|_| crate::ribbon::Ribbon::new()),
+            overlay: None,
+            index: Default::default(),
+            recent: vec![],
         };
         let me = (window.window_handle(), cx.entity().downgrade());
         let all = &mut cx.default_global::<Workspaces>().0;
@@ -452,6 +483,9 @@ impl Workspace {
         };
         self.active = i;
         tab.editor.read(cx).focus.clone().focus(window, cx);
+        if let Some(key) = tab.key.clone() {
+            self.note_recent(key);
+        }
         cx.notify();
     }
 
@@ -820,6 +854,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus)
             .size_full()
+            .relative()
             .flex()
             .bg(rgb(0xffffff))
             .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
@@ -835,8 +870,19 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx)),
             )
+            .on_action(
+                cx.listener(|ws, _: &crate::overlay::QuickSwitcher, window, cx| {
+                    ws.toggle_overlay(crate::overlay::Kind::Switcher, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|ws, _: &crate::overlay::CommandPalette, window, cx| {
+                    ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
+                }),
+            )
             .children(self.sidebar(cx))
             .child(main)
+            .children(self.overlay_view())
     }
 }
 
