@@ -4,6 +4,7 @@
 pub mod commands;
 pub mod decorate;
 pub mod format;
+pub mod tree;
 
 use pulldown_cmark::{BlockQuoteKind, Event, Options, Parser, Tag};
 use std::ops::Range;

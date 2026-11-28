@@ -81,12 +81,15 @@ struct Editor {
     subscriptions: Vec<Subscription>,
     /// The Ribbon's flags and parsed block; dropped on edits.
     format_cache: ribbon::FormatCache,
-    /// The window of the Document as AccessKit text runs, for the
-    /// (`Buffer::revision`, first line) it was built from; kept only while
-    /// assistive technology is connected.
-    a11y_runs: Option<((u64, usize), std::rc::Rc<a11y::DocumentRuns>)>,
+    /// The window of the Document as AccessKit blocks and text runs, for
+    /// the (`Buffer::revision`, first line) it was built from; kept only
+    /// while assistive technology is connected.
+    a11y_runs: Option<((u64, usize), std::rc::Rc<a11y::DocumentTree>)>,
     /// The runs' node ids as last sent, for selection requests.
     a11y_ids: a11y::RunIds,
+    /// The grid table cell the live region last named: its table's first
+    /// line, row and column, and what it said.
+    a11y_cell: Option<((usize, usize, usize), String)>,
     /// A rectangular block of selected table cells (`structure.rs`).
     cell_sel: Option<structure::CellSel>,
     /// A Structural Table Edit waiting for the user to confirm dropping
@@ -212,30 +215,57 @@ impl Editor {
             drag_cell: None,
             a11y_runs: None,
             a11y_ids: Default::default(),
+            a11y_cell: None,
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();
         e
     }
 
-    /// The Document's AccessKit runs, rebuilt only when the text changed.
+    /// The Document's AccessKit tree, rebuilt only when the text changed
+    /// or the window moved.
     fn a11y_snapshot(&mut self) -> a11y::Snapshot {
         let revision = self.buffer.revision();
         let key = (revision, a11y::window_lines(&self.buffer, self.caret).0);
-        let runs = match &self.a11y_runs {
-            Some((k, runs)) if *k == key => runs.clone(),
+        let tree = match &self.a11y_runs {
+            Some((k, tree)) if *k == key => tree.clone(),
             _ => {
-                let runs = std::rc::Rc::new(a11y::DocumentRuns::window(&self.buffer, self.caret));
-                self.a11y_runs = Some((key, runs.clone()));
-                runs
+                let tree = std::rc::Rc::new(self.a11y_tree());
+                self.a11y_runs = Some((key, tree.clone()));
+                tree
             }
         };
         a11y::Snapshot {
             revision,
-            runs,
+            tree,
             anchor: self.anchor,
             caret: self.caret,
             read_only: self.read_only.is_some(),
+            cell: self.a11y_cell(),
+        }
+    }
+
+    /// What the live region says about the caret's grid table cell (Live
+    /// Preview). It changes only when the caret moves to another cell, so
+    /// moving or typing inside a cell announces nothing.
+    fn a11y_cell(&mut self) -> Option<String> {
+        let caret = self.caret;
+        let at = self.grid_table_at(caret).and_then(|g| {
+            let (row, col) = self.cell_of(&g.model, g.span.start, caret)?;
+            Some((g, row, col))
+        });
+        let Some((g, row, col)) = at else {
+            self.a11y_cell = None;
+            return None;
+        };
+        let key = (g.lines.start, row, col);
+        match &self.a11y_cell {
+            Some((k, said)) if *k == key => Some(said.clone()),
+            _ => {
+                let said = a11y::cell_announcement(&g.model.table, row, col);
+                self.a11y_cell = Some((key, said.clone()));
+                Some(said)
+            }
         }
     }
 
@@ -244,13 +274,16 @@ impl Editor {
     fn a11y_select(&mut self, sel: &accesskit::TextSelection) -> bool {
         let ids = self.a11y_ids.clone();
         let ids = ids.borrow();
-        let (Some(((rev, _), runs)), (built, ids)) = (&self.a11y_runs, &*ids) else {
+        let (Some((key, runs)), (built, ids)) = (&self.a11y_runs, &*ids) else {
             return false;
         };
-        if *rev != self.buffer.revision() || built != rev {
-            return false; // sent for an older text
+        // The ids name the runs of the window they were sent with: another
+        // text, or another window of it (the caret moved after the tree
+        // was built but before it was sent), means nothing now.
+        if key.0 != self.buffer.revision() || built != key {
+            return false;
         }
-        let Some((anchor, caret)) = a11y::requested_selection(runs, ids, sel) else {
+        let Some((anchor, caret)) = a11y::requested_selection(&runs.runs, ids, sel) else {
             return false;
         };
         if !self.buffer.is_caret_boundary(anchor) || !self.buffer.is_caret_boundary(caret) {
@@ -693,6 +726,8 @@ impl Render for Editor {
             // Assistive technology went away: don't keep a copy of the text.
             self.a11y_runs = None;
             *self.a11y_ids.borrow_mut() = Default::default();
+            self.a11y_cell = None;
+            self.drop_a11y_index();
         }
         ribbon::on_actions(div().id("editor"), cx)
             .role(Role::Group)

@@ -178,6 +178,9 @@ pub(crate) struct LiveState {
     /// cell navigation; ignored once the caret is elsewhere, and dropped on
     /// every edit.
     pub(crate) cell_hint: Option<(usize, usize)>,
+    /// Keep the block index current in Source Mode too: assistive
+    /// technology is connected and reads block roles from it.
+    keep_index: bool,
     fresh: bool,
 }
 
@@ -197,6 +200,7 @@ impl LiveState {
             #[cfg(test)]
             rows_measured: 0,
             cell_hint: None,
+            keep_index: false,
             fresh: false,
         }
     }
@@ -361,12 +365,31 @@ impl Editor {
         }
         self.live.fresh = true;
         if self.live.mode == ViewMode::Source {
-            // Nothing to maintain; parse from scratch on switching back.
-            self.live.pending = Pending::Full;
-            self.live.blocks = BlockIndex::default();
+            // Nothing to draw from; parse from scratch on switching back.
             self.live.sized.clear();
             self.live.tables.clear();
             self.live.geometry_raw = None;
+            if !self.live.keep_index {
+                self.live.pending = Pending::Full;
+                self.live.blocks = BlockIndex::default();
+                return;
+            }
+            // Only the block index, for assistive technology.
+            let buffer = &self.buffer;
+            match std::mem::replace(&mut self.live.pending, Pending::Clean) {
+                Pending::Clean => {}
+                Pending::One(start, removed, len) => {
+                    self.live.blocks.reparse_with(
+                        |r| buffer.slice(r),
+                        || buffer.text(),
+                        buffer.len_bytes(),
+                        start,
+                        &removed,
+                        len,
+                    );
+                }
+                Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
+            }
             return;
         }
         let pending = std::mem::replace(&mut self.live.pending, Pending::Clean);
@@ -665,12 +688,42 @@ impl Editor {
         Some(&self.live.blocks)
     }
 
+    /// The window of the Document around the caret as assistive
+    /// technology sees it, from the block index in either View Mode: it is
+    /// kept in Source Mode too until
+    /// [`drop_a11y_index`](Self::drop_a11y_index).
+    pub(crate) fn a11y_tree(&mut self) -> crate::a11y::DocumentTree {
+        if !self.live.keep_index {
+            self.live.keep_index = true;
+            if self.live.mode == ViewMode::Source {
+                // The Source Mode index was dropped: build it again.
+                self.live.pending = Pending::Full;
+                self.live.fresh = false;
+            }
+        }
+        self.refresh_live();
+        crate::a11y::DocumentTree::window(&self.buffer, &self.live.blocks, self.caret)
+    }
+
+    /// Assistive technology went away: Source Mode keeps no index again.
+    pub(crate) fn drop_a11y_index(&mut self) {
+        self.live.keep_index = false;
+        self.live.fresh = false;
+    }
+
     pub(crate) fn toggle_view_mode(&mut self) {
         self.live.mode = match self.live.mode {
             ViewMode::Live => ViewMode::Source,
             ViewMode::Source => ViewMode::Live,
         };
+        // Source Mode keeps the block index for assistive technology: the
+        // Live Preview one is as good, with the edits not yet applied.
+        let keep = (self.live.keep_index && self.live.mode == ViewMode::Source)
+            .then(|| std::mem::replace(&mut self.live.pending, Pending::Clean));
         self.live.reset();
+        if let Some(pending) = keep {
+            self.live.pending = pending;
+        }
         self.layout = None;
         self.drop_table_ui();
         self.follow_caret = true;
@@ -755,6 +808,140 @@ mod tests {
             e.insert("#", true);
             e.toggle_view_mode();
             assert_consistent(e);
+        })
+        .unwrap();
+    }
+
+    /// The a11y tree is the one a fresh parse of the text gives.
+    fn assert_a11y_fresh(e: &mut Editor) {
+        let tree = e.a11y_tree();
+        let text = e.buffer.text();
+        let index = markaround_syntax::BlockIndex::parse(&text);
+        let fresh = crate::a11y::DocumentTree::window(&e.buffer, &index, e.caret);
+        assert_eq!(tree, fresh, "{text:?}");
+    }
+
+    #[gpui_kit::test]
+    fn the_a11y_tree_follows_edits_in_both_view_modes(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            assert_a11y_fresh(e);
+            e.toggle_view_mode();
+            assert_eq!(e.live.mode, ViewMode::Source);
+            // Source Mode keeps the index while assistive technology reads
+            // it, and still draws every line at one height.
+            assert_a11y_fresh(e);
+            e.move_to(3, false, false);
+            e.insert("x", false);
+            assert_a11y_fresh(e);
+            e.insert("\n\n- [ ] task\n", true);
+            assert_a11y_fresh(e);
+            assert!(e.a11y_tree().blocks.iter().any(|b| b.kind
+                == markaround_syntax::tree::NodeKind::ListItem {
+                    checked: Some(false)
+                }));
+            assert_eq!(e.geometry().height(0), LINE_H);
+            e.undo();
+            assert_a11y_fresh(e);
+            e.toggle_view_mode();
+            assert_a11y_fresh(e);
+            assert_consistent(e);
+            // Without assistive technology, Source Mode drops the index.
+            e.toggle_view_mode();
+            e.drop_a11y_index();
+            e.geometry();
+            assert!(e.live.blocks.blocks().is_empty());
+            assert_a11y_fresh(e);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn source_mode_keeps_a_current_a11y_index(cx: &mut TestAppContext) {
+        // Found by the Neon review: switching to Source Mode with
+        // assistive technology connected parsed the Document again.
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            e.a11y_tree();
+            e.move_to(3, false, false);
+            e.insert("x", false);
+            e.toggle_view_mode();
+            assert!(matches!(e.live.pending, super::Pending::One(..)));
+            assert_a11y_fresh(e);
+            e.toggle_view_mode();
+            e.a11y_tree();
+            e.toggle_view_mode();
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            assert_a11y_fresh(e);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_live_region_names_a_cell_when_the_caret_enters_it(cx: &mut TestAppContext) {
+        let w = editor(cx, TABLE);
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.live.mode, ViewMode::Live);
+            e.move_to(0, false, false);
+            assert_eq!(e.a11y_cell(), None);
+            let one = TABLE.find("| 1").unwrap() + 2;
+            e.move_to(one, false, false);
+            let said = "1, a, column 1 of 2, row 1 of 2";
+            assert_eq!(e.a11y_cell().as_deref(), Some(said));
+            // Moving or typing inside the cell says nothing new.
+            e.move_to(one + 1, false, false);
+            assert_eq!(e.a11y_cell().as_deref(), Some(said));
+            e.insert("2", false);
+            assert_eq!(e.a11y_cell().as_deref(), Some(said));
+            assert_eq!(e.a11y_snapshot().cell.as_deref(), Some(said));
+            // Another cell is named, with its column header.
+            let x = e.buffer.text().find("| x").unwrap() + 2;
+            e.move_to(x + 4, false, false);
+            assert_eq!(
+                e.a11y_cell().as_deref(),
+                Some("y, b, column 2 of 2, row 2 of 2")
+            );
+            // Out of the table, and in Source Mode, there is nothing to say.
+            e.move_to(e.buffer.len_bytes(), false, false);
+            assert_eq!(e.a11y_cell(), None);
+            e.move_to(one, false, false);
+            e.toggle_view_mode();
+            assert_eq!(e.a11y_cell(), None);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_request_for_another_window_is_refused(cx: &mut TestAppContext) {
+        // Found by the Neon review: a request made before a moved window
+        // was sent mapped onto the new window's runs.
+        use gpui_kit::accesskit::{TextPosition, TextSelection};
+        let text: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+        let w = editor(cx, &text);
+        w.update(cx, |e, _, _| {
+            let sel = |e: &Editor| {
+                let node = e.a11y_ids.borrow().1[0];
+                let at = TextPosition {
+                    node,
+                    character_index: 1,
+                };
+                TextSelection {
+                    anchor: at,
+                    focus: at,
+                }
+            };
+            let sink = || crate::a11y::tests::TestSink::default();
+            e.a11y_snapshot().build(&mut sink(), &e.a11y_ids);
+            let old = sel(e);
+            let far = e.buffer.line_start(1500);
+            e.move_to(far, false, false);
+            let _ = e.a11y_snapshot();
+            assert!(!e.a11y_select(&old));
+            assert_eq!(e.caret, far);
+            // Once sent, the new window's runs can be named.
+            e.a11y_snapshot().build(&mut sink(), &e.a11y_ids);
+            assert!(e.a11y_select(&sel(e)));
+            assert_eq!(e.caret, e.buffer.line_start(768) + 1);
         })
         .unwrap();
     }
