@@ -659,6 +659,7 @@ impl Editor {
         };
         self.live.reset();
         self.layout = None;
+        self.drop_table_ui();
         self.follow_caret = true;
     }
 }
