@@ -320,6 +320,19 @@ impl Editor {
         })
     }
 
+    /// The span of the table, grid or raw, that byte `offset` is strictly
+    /// inside (not at its first byte or its end). None in Source Mode.
+    pub(crate) fn table_span_around(&mut self, offset: usize) -> Option<Range<usize>> {
+        if self.live.mode != ViewMode::Live {
+            return None;
+        }
+        self.refresh_live();
+        let tables = &self.live.tables;
+        let i = tables.partition_point(|t| t.span.end <= offset);
+        let t = tables.get(i).filter(|t| t.span.start < offset)?;
+        Some(t.span.clone())
+    }
+
     /// The cell (row, column) a caret at `caret` in table `t` (whose first
     /// byte is at `start`) is in. None on the delimiter row.
     pub(crate) fn cell_of(
