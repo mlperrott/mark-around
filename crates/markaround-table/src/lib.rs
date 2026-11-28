@@ -58,6 +58,11 @@ pub enum EditError {
     /// The edit would drop this many Overflow Cells; the user must
     /// confirm first.
     DropsOverflow(usize),
+    /// A Structural Table Edit that would leave the cells and alignment
+    /// as they are (sorting a sorted column, moving a row onto itself,
+    /// setting the alignment a column has). It is refused, so the table is
+    /// not rewritten in padded form for nothing.
+    NoChange,
 }
 
 /// A Structural Table Edit: a change to a table's shape or column
@@ -420,11 +425,10 @@ impl Table {
     /// last visible one. (A missing cell of a row without a closing pipe
     /// has no offset of its own: callers keep the column themselves.) None on the delimiter row or outside the table.
     pub fn cell_at(&self, offset: usize) -> Option<(usize, usize)> {
-        let row = self
-            .rows
-            .iter()
-            .position(|r| r.line.start <= offset && offset <= r.line.end)?;
-        let r = &self.rows[row];
+        // Rows are in order and do not overlap: the first one not ending
+        // before `offset` is the only one that may hold it.
+        let row = self.rows.partition_point(|r| r.line.end < offset);
+        let r = self.rows.get(row).filter(|r| r.line.start <= offset)?;
         let col = match r.spans.iter().position(|s| offset <= s.end) {
             Some(c) => c,
             // Without a closing pipe, the space after the last cell is its own.
@@ -652,6 +656,9 @@ impl Table {
                 let desc = *descending;
                 g[1..].sort_by(|a, b| sort_order(&a[*col], &b[*col], desc));
             }
+        }
+        if al == self.aligns && g == self.grid() {
+            return Err(EditError::NoChange);
         }
         let n = self.overflow_dropped_by(edit);
         if n > 0 && !drop_overflow {
@@ -1094,6 +1101,74 @@ mod tests {
     }
 
     #[test]
+    fn structural_edits_that_change_nothing_are_refused() {
+        let s = "| h | i |\n|---|:-:|\n| 1 | 2 |\n";
+        let t = Table::parse(s).unwrap();
+        for same in [
+            Structural::MoveRow { from: 1, to: 1 },
+            Structural::MoveCol { from: 1, to: 1 },
+            Structural::Align {
+                cols: 1..2,
+                align: Align::Center,
+            },
+            // One body row is sorted either way.
+            Structural::Sort {
+                col: 0,
+                descending: true,
+            },
+        ] {
+            assert_eq!(
+                t.structural_edit(&same, "\n", true),
+                Err(EditError::NoChange),
+                "{same:?}"
+            );
+        }
+        let sorted = Table::parse("| a |\n|---|\n| 1 |\n| 2 |\n").unwrap();
+        let up = Structural::Sort {
+            col: 0,
+            descending: false,
+        };
+        assert_eq!(
+            sorted.structural_edit(&up, "\n", true),
+            Err(EditError::NoChange)
+        );
+        // Only the header: nothing to sort.
+        let bare = Table::parse("a|b\n-|-\n").unwrap();
+        assert_eq!(
+            bare.structural_edit(&up, "\n", true),
+            Err(EditError::NoChange)
+        );
+    }
+
+    /// `cell_at` by binary search finds what a scan of every row finds.
+    #[test]
+    fn cell_at_matches_a_scan_of_the_rows() {
+        for s in [
+            "| a | b |\n|---|---|\n| 1 | 2 |\n| 3\n",
+            "  a | b\r\n ---|---\r\n  1 | 22 | 333\r\n\r\n",
+            "|a|\n|-|\n",
+        ] {
+            let t = Table::parse(s).unwrap();
+            for offset in 0..=s.len() + 1 {
+                let want = t
+                    .rows
+                    .iter()
+                    .position(|r| r.line.start <= offset && offset <= r.line.end)
+                    .map(|row| {
+                        let r = &t.rows[row];
+                        let col = match r.spans.iter().position(|sp| offset <= sp.end) {
+                            Some(c) => c,
+                            None if !r.trail => r.segs.len() - 1,
+                            None => r.segs.len(),
+                        };
+                        (row, col.min(t.cols - 1))
+                    });
+                assert_eq!(t.cell_at(offset), want, "{s:?} at {offset}");
+            }
+        }
+    }
+
+    #[test]
     fn moves_carry_cells_and_alignment() {
         let s = "| h | i | j |\n|:--|:-:|--:|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n";
         assert_eq!(
@@ -1518,6 +1593,21 @@ mod props {
             }
             let dropped = t.overflow_dropped_by(&edit);
             let out = match t.structural_edit(&edit, eol, confirm) {
+                // Refused only when the cells and alignment would stay.
+                Err(EditError::NoChange) => {
+                    let before: Vec<Vec<String>> = (0..nr)
+                        .map(|r| (0..nc).map(|c| t.cell(r, c).unwrap()).collect())
+                        .collect();
+                    if let Structural::Sort { col, descending } = edit {
+                        let mut sorted = before.clone();
+                        sorted[1..].sort_by(|a, b| sort_order(&a[col], &b[col], descending));
+                        prop_assert_eq!(sorted, before);
+                    } else {
+                        prop_assert_eq!(g, before);
+                    }
+                    prop_assert_eq!(&want_aligns, &t.aligns);
+                    return Ok(());
+                }
                 Err(EditError::DropsOverflow(n)) => {
                     prop_assert!(!confirm && n > 0 && n == dropped);
                     return Ok(());
