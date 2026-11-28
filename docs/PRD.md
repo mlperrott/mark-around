@@ -135,9 +135,9 @@ Most files these users open belong to other tools and people, often under Git. U
 
 - **Tabs:**
   - **Home:** Bold, Italic, Strikethrough, Inline Code and Clear Formatting; a heading dropdown; Blockquote; Alert; bulleted, numbered and task lists; Indent and Outdent.
-  - **Insert:** a table grid picker; Link; Image; Horizontal Rule; Footnote; Code Block (with a language picker); inline and block Math.
+  - **Insert:** a table grid picker; CSV/TSV to table (it acts on text that is not yet a table, so it cannot live on Table Tools); Link; Image; Horizontal Rule; Footnote; Code Block (with a language picker); inline and block Math.
   - **View:** View Modes; file tree; Outline; Focus mode; Split pane.
-  - **Table Tools (Contextual Tab):** insert or delete rows and columns, delete the table, alignment, sorting, and CSV/TSV to table. It sits in a reserved slot, so other tabs never shift.
+  - **Table Tools (Contextual Tab):** insert or delete rows and columns, delete the table, alignment and sorting. It sits in a reserved slot, so other tabs never shift.
 - **Ribbon Display Modes:** **Compact (default)**, Classic and Collapsed. The choice is remembered per user.
 - **Live state:** buttons show the formatting at the cursor in the same frame. The Ribbon re-renders only when that state changes.
 - **Parity:** every Ribbon button dispatches the same GPUI Action as its shortcut and Command Palette entry. Tooltips show the shortcut.
