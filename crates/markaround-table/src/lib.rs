@@ -693,15 +693,20 @@ impl Table {
             }
             Structural::Fill { at, cells } => {
                 let w = cells.iter().map(Vec::len).max().unwrap_or(0);
+                let (Some(end_row), Some(end_col)) =
+                    (at.0.checked_add(cells.len()), at.1.checked_add(w))
+                else {
+                    return Err(EditError::OutOfRange);
+                };
                 if at.0 >= rows || at.1 >= cols || w == 0 {
                     return Err(EditError::OutOfRange);
                 }
-                let width = cols.max(at.1 + w);
+                let width = cols.max(end_col);
                 for r in &mut g {
                     r.resize(width, String::new());
                 }
                 al.resize(width, Align::None);
-                while g.len() < at.0 + cells.len() {
+                while g.len() < end_row {
                     g.push(vec![String::new(); width]);
                 }
                 for (i, vals) in cells.iter().enumerate() {
@@ -754,10 +759,12 @@ impl Table {
         cells: &[Vec<String>],
     ) -> Result<Vec<(Range<usize>, String)>, EditError> {
         let w = cells.iter().map(Vec::len).max().unwrap_or(0);
+        let fits =
+            |start: usize, n: usize, max: usize| start.checked_add(n).is_some_and(|e| e <= max);
         if cells.is_empty()
             || w == 0
-            || at.0 + cells.len() > self.rows.len()
-            || at.1 + w > self.cols
+            || !fits(at.0, cells.len(), self.rows.len())
+            || !fits(at.1, w, self.cols)
         {
             return Err(EditError::OutOfRange);
         }
@@ -914,6 +921,23 @@ mod tests {
             t.fill_cells((2, 1), &strings(&[&["a", "b"]])),
             Err(EditError::OutOfRange)
         );
+    }
+
+    #[test]
+    fn a_fill_at_a_huge_offset_is_refused_not_a_panic() {
+        let t = Table::parse(T).unwrap();
+        let one = strings(&[&["x"]]);
+        for at in [(usize::MAX, 0), (0, usize::MAX), (usize::MAX, usize::MAX)] {
+            assert_eq!(t.fill_cells(at, &one), Err(EditError::OutOfRange));
+            let edit = Structural::Fill {
+                at,
+                cells: one.clone(),
+            };
+            assert_eq!(
+                t.structural_edit(&edit, "\n", false),
+                Err(EditError::OutOfRange)
+            );
+        }
     }
 
     #[test]
