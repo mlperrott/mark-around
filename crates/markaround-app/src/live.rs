@@ -805,6 +805,50 @@ mod tests {
         .unwrap();
     }
 
+    /// The a11y tree is the one a fresh parse of the text gives.
+    fn assert_a11y_fresh(e: &mut Editor) {
+        let tree = e.a11y_tree();
+        let text = e.buffer.text();
+        let index = markaround_syntax::BlockIndex::parse(&text);
+        let fresh = crate::a11y::DocumentTree::window(&e.buffer, &index, e.caret);
+        assert_eq!(tree, fresh, "{text:?}");
+    }
+
+    #[gpui_kit::test]
+    fn the_a11y_tree_follows_edits_in_both_view_modes(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            assert_a11y_fresh(e);
+            e.toggle_view_mode();
+            assert_eq!(e.live.mode, ViewMode::Source);
+            // Source Mode keeps the index while assistive technology reads
+            // it, and still draws every line at one height.
+            assert_a11y_fresh(e);
+            e.move_to(3, false, false);
+            e.insert("x", false);
+            assert_a11y_fresh(e);
+            e.insert("\n\n- [ ] task\n", true);
+            assert_a11y_fresh(e);
+            assert!(e.a11y_tree().blocks.iter().any(|b| b.kind
+                == markaround_syntax::tree::NodeKind::ListItem {
+                    checked: Some(false)
+                }));
+            assert_eq!(e.geometry().height(0), LINE_H);
+            e.undo();
+            assert_a11y_fresh(e);
+            e.toggle_view_mode();
+            assert_a11y_fresh(e);
+            assert_consistent(e);
+            // Without assistive technology, Source Mode drops the index.
+            e.toggle_view_mode();
+            e.drop_a11y_index();
+            e.geometry();
+            assert!(e.live.blocks.blocks().is_empty());
+            assert_a11y_fresh(e);
+        })
+        .unwrap();
+    }
+
     // Lines: 0 `para`, 2 header, 3 delimiter, 4-5 body, 7 `end`.
     const TABLE: &str = "para\n\n| a | **b** |\n|:--|--:|\n| 1 |\n| x | y | z |\n\nend\n";
 
