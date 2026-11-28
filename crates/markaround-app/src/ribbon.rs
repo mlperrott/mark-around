@@ -1,11 +1,13 @@
 //! The Ribbon in Compact display mode (PRD 4.5), and the GPUI Actions
-//! behind it: the Home tab, the Insert tab (so far its table grid picker),
-//! and the Table Tools Contextual Tab, shown only while the caret is in a
-//! table, in a slot kept for it so the other tabs never shift. Each button
-//! dispatches the same Action as its shortcut, to the active Editor; the
-//! Editor runs the command as one undo step of minimal text edits
-//! (`markaround_syntax::commands`, ADR-0002), or for Table Tools as one
-//! Structural Table Edit (`structure.rs`).
+//! behind it: the Home tab, the Insert tab (`insert.rs`), the View tab
+//! (View Modes, the file tree, Focus mode), and the Table Tools Contextual
+//! Tab, shown only while the caret is in a table, in a slot kept for it so
+//! the other tabs never shift. Each button dispatches the same Action as
+//! its shortcut, to the active Editor (the file tree's goes on up to the
+//! Workspace); the Editor runs the command as one undo step of minimal
+//! text edits (`markaround_syntax::commands`, ADR-0002), or for Table
+//! Tools as one Structural Table Edit (`structure.rs`). In Reading Mode
+//! every editing button is off; the View tab stays on.
 //!
 //! Live state: the Ribbon observes the active Editor. Whenever the Editor
 //! notifies (an edit, a caret move), and before the frame is drawn, the
@@ -17,6 +19,7 @@ use crate::live::ViewMode;
 use crate::structure::{TableCommand, TableState};
 use crate::Editor;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
@@ -63,7 +66,18 @@ actions!(
         AlignColumnRight,
         SortAscending,
         SortDescending,
-        CsvToTable
+        CsvToTable,
+        InsertLink,
+        InsertImage,
+        InsertRule,
+        InsertFootnote,
+        InsertCodeBlock,
+        InsertInlineMath,
+        InsertMathBlock,
+        ToggleSourceMode,
+        ToggleReadingMode,
+        ToggleFocusMode,
+        ToggleFileTree
     ]
 );
 
@@ -110,7 +124,19 @@ assets::icon_assets!(
         TextAlignEnd,
         ArrowDownAZ,
         ArrowDownZA,
-        FileSpreadsheet
+        FileSpreadsheet,
+        Link,
+        Image,
+        SeparatorHorizontal,
+        Superscript,
+        SquareCode,
+        DollarSign,
+        Sigma,
+        FilePenLine,
+        CodeXml,
+        BookOpen,
+        PanelLeft,
+        Focus
     ]
 );
 
@@ -201,6 +227,36 @@ pub(crate) fn bind_keys(cx: &mut App) {
             ctx,
         ),
         KeyBinding::new(k("cmd-alt-shift-c", "ctrl-alt-shift-c"), CsvToTable, ctx),
+        // Insert.
+        KeyBinding::new(k("cmd-k", "ctrl-k"), InsertLink, ctx),
+        KeyBinding::new(k("cmd-shift-i", "ctrl-shift-i"), InsertImage, ctx),
+        KeyBinding::new(k("cmd-alt-shift-h", "ctrl-alt-shift-h"), InsertRule, ctx),
+        KeyBinding::new(
+            k("cmd-alt-shift-n", "ctrl-alt-shift-n"),
+            InsertFootnote,
+            ctx,
+        ),
+        KeyBinding::new(k("cmd-shift-c", "ctrl-shift-c"), InsertCodeBlock, ctx),
+        KeyBinding::new(k("cmd-shift-m", "ctrl-shift-m"), InsertInlineMath, ctx),
+        KeyBinding::new(
+            k("cmd-alt-shift-m", "ctrl-alt-shift-m"),
+            InsertMathBlock,
+            ctx,
+        ),
+        // View (PRD 4.3: Cmd/Ctrl+E is Source Mode).
+        KeyBinding::new(k("cmd-e", "ctrl-e"), ToggleSourceMode, ctx),
+        KeyBinding::new(k("cmd-shift-e", "ctrl-shift-e"), ToggleReadingMode, ctx),
+        KeyBinding::new(
+            k("cmd-alt-shift-f", "ctrl-alt-shift-f"),
+            ToggleFocusMode,
+            ctx,
+        ),
+        // The Workspace's, so it works with no tab open too.
+        KeyBinding::new(
+            k("cmd-alt-shift-t", "ctrl-alt-shift-t"),
+            ToggleFileTree,
+            Some("Workspace"),
+        ),
     ]);
 }
 
@@ -260,7 +316,40 @@ pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>)
     let el = table::<AlignColumnCenter, _>(el, cx, TableCommand::Align(Align::Center));
     let el = table::<AlignColumnRight, _>(el, cx, TableCommand::Align(Align::Right));
     let el = table::<SortAscending, _>(el, cx, TableCommand::Sort { descending: false });
-    table::<SortDescending, _>(el, cx, TableCommand::Sort { descending: true })
+    let el = table::<SortDescending, _>(el, cx, TableCommand::Sort { descending: true });
+    fn edit<A: Action, E: InteractiveElement>(
+        el: E,
+        cx: &mut Context<Editor>,
+        run: fn(&mut Editor) -> bool,
+    ) -> E {
+        el.on_action(cx.listener(move |e, _: &A, _, cx| {
+            run(e);
+            cx.notify();
+        }))
+    }
+    let el = el.on_action(cx.listener(|e, _: &InsertLink, window, cx| {
+        e.open_link_dialog(window, cx);
+    }));
+    let el = el.on_action(cx.listener(|e, _: &InsertImage, window, cx| {
+        e.open_image_dialog(window, cx);
+    }));
+    let el = edit::<InsertRule, _>(el, cx, Editor::insert_rule);
+    let el = edit::<InsertFootnote, _>(el, cx, Editor::insert_footnote);
+    let el = edit::<InsertCodeBlock, _>(el, cx, |e| e.insert_code_block(""));
+    let el = edit::<InsertInlineMath, _>(el, cx, Editor::insert_inline_math);
+    let el = edit::<InsertMathBlock, _>(el, cx, Editor::insert_math_block);
+    let el = edit::<ToggleSourceMode, _>(el, cx, |e| {
+        e.toggle_view_mode();
+        true
+    });
+    let el = edit::<ToggleReadingMode, _>(el, cx, |e| {
+        e.toggle_reading_mode();
+        true
+    });
+    edit::<ToggleFocusMode, _>(el, cx, |e| {
+        e.toggle_focus_mode();
+        true
+    })
 }
 
 fn heading_action(level: u8) -> Box<dyn Action> {
@@ -338,7 +427,7 @@ pub(crate) struct FormatCache {
 impl Editor {
     /// Run a Home command as one undo step.
     pub(crate) fn run_command(&mut self, cmd: Command) {
-        if self.read_only.is_some() {
+        if self.locked() {
             return;
         }
         self.end_composition();
@@ -509,6 +598,7 @@ impl Editor {
 pub(crate) enum RibbonTab {
     Home,
     Insert,
+    View,
     /// Table Tools, the Contextual Tab: only while the caret is in a table.
     Table,
 }
@@ -517,8 +607,21 @@ pub(crate) enum RibbonTab {
 /// buttons.
 pub(crate) struct Ribbon {
     flags: F,
-    /// An editable Document is active.
+    /// An editable Document is active: not read-only, not in Reading Mode.
     enabled: bool,
+    /// A Document is active, editable or not: the View tab works.
+    has_editor: bool,
+    /// The active Document's View Mode, and whether Focus mode is on.
+    mode: ViewMode,
+    focus_mode: bool,
+    /// The Folder tree: `None` without a Folder (a Loose Document's
+    /// window), else whether it is shown. Set by the Workspace.
+    tree: Option<bool>,
+    /// The code block button's language list is open.
+    pub(crate) lang_open: bool,
+    /// Its free-text language field, made on first render (it needs the
+    /// window), and the subscription to its Enter.
+    lang_input: Option<(Entity<InputState>, Subscription)>,
     /// The table at the caret, while it is in one: Table Tools shows, and
     /// the Home tab's block commands are off (they would break the table).
     table: Option<TableState>,
@@ -545,6 +648,12 @@ impl Ribbon {
         Self {
             flags: F::NONE,
             enabled: false,
+            has_editor: false,
+            mode: ViewMode::Live,
+            focus_mode: false,
+            tree: None,
+            lang_open: false,
+            lang_input: None,
             table: None,
             convertible: false,
             tab: RibbonTab::Home,
@@ -585,35 +694,71 @@ impl Ribbon {
     /// showing.
     pub(crate) fn refresh(&mut self, editor: Option<&Entity<Editor>>, cx: &mut Context<Self>) {
         let insert = self.tab == RibbonTab::Insert;
-        let (flags, enabled, table, convertible, target) = match editor {
+        let (flags, enabled, table, convertible, view, target) = match editor {
             Some(e) => e.update(cx, |e, _| {
+                let enabled = !e.locked();
                 (
                     e.format_flags(),
-                    e.read_only.is_none(),
+                    enabled,
                     e.table_state(),
-                    insert && e.can_convert_to_table(),
+                    enabled && insert && e.can_convert_to_table(),
+                    (true, e.live.mode, e.focus_mode),
                     Some(e.focus.clone()),
                 )
             }),
-            None => (F::NONE, false, None, false, None),
+            None => (
+                F::NONE,
+                false,
+                None,
+                false,
+                (false, ViewMode::Live, false),
+                None,
+            ),
         };
         self.target = target;
         self.editor = editor.map(|e| e.downgrade());
-        let now = (flags, enabled, table, convertible);
-        if (self.flags, self.enabled, self.table, self.convertible) != now {
+        let now = (flags, enabled, table, convertible, view);
+        let was = (
+            self.flags,
+            self.enabled,
+            self.table,
+            self.convertible,
+            (self.has_editor, self.mode, self.focus_mode),
+        );
+        if was != now {
             self.flags = flags;
             self.enabled = enabled;
             self.table = table;
             self.convertible = convertible;
+            (self.has_editor, self.mode, self.focus_mode) = view;
             if table.is_none() && self.tab == RibbonTab::Table {
                 self.tab = RibbonTab::Home;
             }
-            // The grid picker's trigger is disabled with the rest.
+            // The pickers' triggers are disabled with the rest.
             if !enabled {
                 self.picker_open = false;
+                self.lang_open = false;
             }
             cx.notify();
         }
+    }
+
+    /// Show the window's Folder tree state (see `tree`).
+    pub(crate) fn set_tree(&mut self, tree: Option<bool>, cx: &mut Context<Self>) {
+        if self.tree != tree {
+            self.tree = tree;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_state(&self) -> (bool, ViewMode, bool, Option<bool>) {
+        (self.has_editor, self.mode, self.focus_mode, self.tree)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
     }
 
     #[cfg(test)]
@@ -642,14 +787,29 @@ impl Ribbon {
         }
         if self.tab != tab {
             self.tab = tab;
-            // The grid picker belongs to the Insert tab.
+            // The pickers belong to the Insert tab.
             self.picker_open = false;
+            self.lang_open = false;
             if tab == RibbonTab::Insert {
                 // Not kept up to date while the tab was hidden.
                 let editor = self.editor.as_ref().and_then(WeakEntity::upgrade);
                 self.refresh(editor.as_ref(), cx);
             }
             cx.notify();
+        }
+    }
+
+    /// The language list chose `lang` for a new code block.
+    fn insert_code_block(&mut self, lang: &str, window: &mut Window, cx: &mut App) {
+        self.lang_open = false;
+        if let Some(e) = self.editor.as_ref().and_then(|e| e.upgrade()) {
+            e.update(cx, |e, cx| {
+                e.insert_code_block(lang);
+                cx.notify();
+            });
+        }
+        if let Some(t) = &self.target {
+            window.focus(t, cx);
         }
     }
 
@@ -702,6 +862,9 @@ impl Ribbon {
         if let Some(t) = &self.target {
             t.dispatch_action(action, window, cx);
             window.focus(t, cx);
+        } else {
+            // No Document: the Workspace's own Actions (the file tree).
+            window.dispatch_action(action.boxed_clone(), cx);
         }
     }
 
@@ -750,6 +913,147 @@ impl Ribbon {
             .selected(self.tab == tab)
             .toggled(self.tab == tab)
             .on_click(cx.listener(move |r, _, _, cx| r.show_tab(tab, cx)))
+    }
+
+    /// A plain command button: its Action is the one its shortcut runs.
+    fn command_button(&self, b: &CommandButton, on: bool, cx: &mut Context<Self>) -> Button {
+        let action = (b.action)();
+        Button::new(b.id)
+            .ghost()
+            .icon(Icon::new(b.icon))
+            .accessibility_label(b.label)
+            .tooltip_with_action(b.label, &*action, Some("Editor"))
+            .disabled(!on)
+            .on_click(cx.listener(move |r, _, window, cx| r.dispatch(&*action, window, cx)))
+    }
+
+    /// The Insert tab's code block button: a list of languages, and a
+    /// field for any other, each inserting a fenced block (around the
+    /// selected lines, if any).
+    fn language_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let input = match &self.lang_input {
+            Some((i, _)) => i.clone(),
+            None => {
+                let i = cx.new(|cx| InputState::new(window, cx).placeholder("Other language"));
+                let sub = cx.subscribe_in(&i, window, |r, i, ev: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = ev {
+                        let lang = i.read(cx).value().to_string();
+                        r.insert_code_block(&lang, window, cx);
+                        cx.notify();
+                    }
+                });
+                self.lang_input = Some((i.clone(), sub));
+                i
+            }
+        };
+        let trigger = Button::new("insert-code-block")
+            .ghost()
+            .icon(Icon::new(assets::IconName::SquareCode))
+            .dropdown_caret(true)
+            .accessibility_label("Insert Code Block")
+            .tooltip_with_action("Code Block", &InsertCodeBlock, Some("Editor"))
+            .disabled(!self.enabled);
+        let me = cx.entity().downgrade();
+        let toggled = me.clone();
+        Popover::new("code-language")
+            .trigger(trigger)
+            .open(self.lang_open)
+            .on_open_change(move |open, _, cx| {
+                let _ = toggled.update(cx, |r, cx| {
+                    r.lang_open = *open;
+                    cx.notify();
+                });
+            })
+            .content(move |_, _, cx| {
+                let popover = cx.entity().downgrade();
+                let mut grid = div().flex().flex_wrap().w(px(300.));
+                for (i, (label, lang)) in crate::insert::language_choices().enumerate() {
+                    let (me, pop) = (me.clone(), popover.clone());
+                    grid = grid.child(
+                        div().w(px(100.)).child(
+                            Button::new(("code-lang", i))
+                                .ghost()
+                                .label(label)
+                                .debug_selector(move || format!("lang-{label}"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = me.update(cx, |r, cx| {
+                                        r.insert_code_block(lang, window, cx);
+                                        cx.notify();
+                                    });
+                                    let _ = pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                }),
+                        ),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p_1()
+                    .text_size(px(12.))
+                    .child("Code block language")
+                    .child(grid)
+                    .child(Input::new(&input).aria_label("Other language"))
+            })
+    }
+
+    /// The View tab's View Mode control: one button per mode, the current
+    /// one pressed. Each dispatches the shortcut Action that leads to its
+    /// mode from the current one.
+    fn view_modes(&self, cx: &mut Context<Self>) -> ToolbarGroup {
+        let mut g = ToolbarGroup::new("view-modes").label("View Modes");
+        for (id, label, icon, mode) in VIEW_MODES {
+            let current = self.mode == *mode;
+            let action = mode_action(self.mode, *mode);
+            g = g.child(
+                Button::new(*id)
+                    .ghost()
+                    .icon(Icon::new(*icon))
+                    .label(*label)
+                    .accessibility_label(*label)
+                    .tooltip_with_action(*label, &*action, Some("Editor"))
+                    .selected(current)
+                    .toggled(current)
+                    .disabled(!self.has_editor)
+                    .on_click(cx.listener(move |r, _, window, cx| {
+                        if !current {
+                            r.dispatch(&*action, window, cx);
+                        }
+                    })),
+            );
+        }
+        g
+    }
+
+    /// The View tab's other buttons: the file tree and Focus mode.
+    fn view_toggles(&self, cx: &mut Context<Self>) -> ToolbarGroup {
+        let tree_label = if self.tree.is_some() {
+            "File Tree"
+        } else {
+            "File Tree (open a Folder to use it)"
+        };
+        let tree = Button::new("file-tree")
+            .ghost()
+            .icon(Icon::new(assets::IconName::PanelLeft))
+            .accessibility_label("File Tree")
+            .tooltip_with_action(tree_label, &ToggleFileTree, Some("Workspace"))
+            .selected(self.tree == Some(true))
+            .toggled(self.tree == Some(true))
+            .disabled(self.tree.is_none())
+            .on_click(cx.listener(|r, _, window, cx| r.dispatch(&ToggleFileTree, window, cx)));
+        let focus = Button::new("focus-mode")
+            .ghost()
+            .icon(Icon::new(assets::IconName::Focus))
+            .accessibility_label("Focus Mode")
+            .tooltip_with_action("Focus Mode", &ToggleFocusMode, Some("Editor"))
+            .selected(self.focus_mode)
+            .toggled(self.focus_mode)
+            .disabled(!self.has_editor)
+            .on_click(cx.listener(|r, _, window, cx| r.dispatch(&ToggleFocusMode, window, cx)));
+        ToolbarGroup::new("view-show")
+            .label("Show")
+            .child(tree)
+            .child(focus)
     }
 
     /// The Insert tab's table grid picker: hover to choose a size, click
@@ -886,6 +1190,112 @@ pub(crate) const CSV_TO_TABLE: TableButton = tb(
     |_| true,
     |_| None,
 );
+
+/// An Insert tab button: its Action is the one its shortcut runs.
+pub(crate) struct CommandButton {
+    id: &'static str,
+    icon: assets::IconName,
+    pub(crate) label: &'static str,
+    pub(crate) action: fn() -> Box<dyn Action>,
+}
+
+const fn cb(
+    id: &'static str,
+    icon: assets::IconName,
+    label: &'static str,
+    action: fn() -> Box<dyn Action>,
+) -> CommandButton {
+    CommandButton {
+        id,
+        icon,
+        label,
+        action,
+    }
+}
+
+/// The Insert tab's groups after Tables, in order: (group id, label,
+/// buttons). The Blocks group also holds the code block's language list.
+pub(crate) const INSERT_GROUPS: &[(&str, &str, &[CommandButton])] = &[
+    (
+        "links",
+        "Links",
+        &[
+            cb("insert-link", assets::IconName::Link, "Link", || {
+                Box::new(InsertLink)
+            }),
+            cb("insert-image", assets::IconName::Image, "Image", || {
+                Box::new(InsertImage)
+            }),
+        ],
+    ),
+    (
+        "blocks",
+        "Blocks",
+        &[
+            cb(
+                "insert-rule",
+                assets::IconName::SeparatorHorizontal,
+                "Horizontal Rule",
+                || Box::new(InsertRule),
+            ),
+            cb(
+                "insert-math-block",
+                assets::IconName::Sigma,
+                "Math Block",
+                || Box::new(InsertMathBlock),
+            ),
+        ],
+    ),
+    (
+        "notes",
+        "Inline",
+        &[
+            cb(
+                "insert-inline-math",
+                assets::IconName::DollarSign,
+                "Inline Math",
+                || Box::new(InsertInlineMath),
+            ),
+            cb(
+                "insert-footnote",
+                assets::IconName::Superscript,
+                "Footnote",
+                || Box::new(InsertFootnote),
+            ),
+        ],
+    ),
+];
+
+/// The View Modes, in the View tab's order: (id, label, icon, mode).
+const VIEW_MODES: &[(&str, &str, assets::IconName, ViewMode)] = &[
+    (
+        "mode-live",
+        "Live Preview",
+        assets::IconName::FilePenLine,
+        ViewMode::Live,
+    ),
+    (
+        "mode-source",
+        "Source",
+        assets::IconName::CodeXml,
+        ViewMode::Source,
+    ),
+    (
+        "mode-reading",
+        "Reading",
+        assets::IconName::BookOpen,
+        ViewMode::Reading,
+    ),
+];
+
+/// The shortcut Action that goes from View Mode `from` to `to`: Source
+/// Mode's toggle or Reading Mode's, which both lead back to Live Preview.
+pub(crate) fn mode_action(from: ViewMode, to: ViewMode) -> Box<dyn Action> {
+    match (from, to) {
+        (_, ViewMode::Source) | (ViewMode::Source, ViewMode::Live) => Box::new(ToggleSourceMode),
+        _ => Box::new(ToggleReadingMode),
+    }
+}
 
 /// The Table Tools tab's groups, in order: (group id, label, buttons).
 pub(crate) const TABLE_GROUPS: &[(&str, &str, &[TableButton])] = &[
@@ -1138,7 +1548,7 @@ pub(crate) const PARAGRAPH_BUTTONS: &[HomeButton] = &[
 pub(crate) const HEADING_LEVELS: std::ops::RangeInclusive<u8> = 0..=6;
 
 impl Render for Ribbon {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The tab strip. Table Tools has a slot of its own, kept when it is
         // not shown, so nothing after it moves.
         let tabs = div()
@@ -1147,6 +1557,7 @@ impl Render for Ribbon {
             .flex_shrink_0()
             .child(self.tab_button("tab-home", "Home", RibbonTab::Home, cx))
             .child(self.tab_button("tab-insert", "Insert", RibbonTab::Insert, cx))
+            .child(self.tab_button("tab-view", "View", RibbonTab::View, cx))
             .child(
                 div()
                     .w(px(CONTEXT_TAB_W))
@@ -1190,6 +1601,22 @@ impl Render for Ribbon {
                         .content(self.grid_picker(cx))
                         .child(convert),
                 );
+                for (id, label, buttons) in INSERT_GROUPS {
+                    let mut g = ToolbarGroup::new(*id).label(*label);
+                    for b in *buttons {
+                        g = g.child(self.command_button(b, self.enabled, cx));
+                        if b.id == "insert-rule" {
+                            g = g.content(self.language_picker(window, cx));
+                        }
+                    }
+                    bar = bar.content(sep()).content(g);
+                }
+            }
+            (RibbonTab::View, _) => {
+                bar = bar
+                    .content(self.view_modes(cx))
+                    .content(sep())
+                    .content(self.view_toggles(cx));
             }
             _ => {
                 let f = self.flags;
@@ -1270,6 +1697,7 @@ pub(crate) fn init_for_tests(cx: &mut gpui_kit::TestAppContext) {
 #[cfg(test)]
 mod tests {
     use super::{bind_keys, Ribbon, F};
+    use crate::live::ViewMode;
     use crate::Editor;
     use gpui_kit::{AppContext as _, TestAppContext, WindowHandle};
     use markaround_syntax::commands::Command;
@@ -1562,23 +1990,34 @@ mod tests {
     }
 
     /// PRD 4.7: every Ribbon command is reachable from the keyboard. Each
-    /// Home button's Action, and each heading level in the dropdown, has a
-    /// binding that a focused Editor resolves to that same Action, with
-    /// the app's other bindings in place to shadow it.
+    /// button's Action, and each heading level in the dropdown, has a
+    /// binding that a focused Editor in a Workspace resolves to that same
+    /// Action, with the app's other bindings in place to shadow it.
     #[gpui_kit::test]
     fn every_ribbon_command_has_a_working_shortcut(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{AppContext as _, VisualTestContext};
         super::init_for_tests(cx);
         cx.update(|cx| {
             crate::workspace::bind_keys(cx);
             bind_keys(cx);
         });
-        let w = editor(cx, "word\n");
-        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
-            .unwrap();
-        cx.run_until_parked();
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let ws = cx.new(|cx| crate::workspace::Workspace::new(None, vec![], window, cx));
+            *keep.borrow_mut() = Some(ws.clone());
+            gpui_kit::base::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let editor = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        let focus = editor.read_with(&vcx, |e, _| e.focus.clone());
+        vcx.update(|window, cx| window.focus(&focus, cx));
+        vcx.run_until_parked();
         let fired: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
         let log = fired.clone();
-        let _watch = cx.update(|cx| {
+        let _watch = vcx.update(|_, cx| {
             cx.observe_keystrokes(move |ev, _, _| {
                 if let Some(a) = &ev.action {
                     log.borrow_mut().push(a.name());
@@ -1589,6 +2028,15 @@ mod tests {
             .iter()
             .flat_map(|g| g.2.iter())
             .map(|b| (b.label, (b.action)()));
+        let inserts = super::INSERT_GROUPS
+            .iter()
+            .flat_map(|g| g.2.iter())
+            .map(|b| (b.label, (b.action)()));
+        let view = [
+            (ViewMode::Live, ViewMode::Source),
+            (ViewMode::Live, ViewMode::Reading),
+        ]
+        .map(|(from, to)| (to.label(), super::mode_action(from, to)));
         let actions = super::FONT_BUTTONS
             .iter()
             .chain(super::PARAGRAPH_BUTTONS)
@@ -1597,36 +2045,137 @@ mod tests {
                 super::HEADING_LEVELS.map(|l| (super::heading_label(l), super::heading_action(l))),
             )
             .chain(tables)
+            .chain(inserts)
+            .chain(view)
             .chain([
                 (
                     "Insert Table",
                     Box::new(super::InsertTable) as Box<dyn gpui_kit::Action>,
                 ),
                 (super::CSV_TO_TABLE.label, (super::CSV_TO_TABLE.action)()),
+                ("Code Block", Box::new(super::InsertCodeBlock)),
+                ("Focus Mode", Box::new(super::ToggleFocusMode)),
+                ("File Tree", Box::new(super::ToggleFileTree)),
             ]);
         let mut n = 0;
         for (label, action) in actions {
-            let binding = w
-                .update(cx, |_, window, _| {
-                    window.highest_precedence_binding_for_action(&*action)
-                })
-                .unwrap();
+            // The last binding takes precedence.
+            let binding =
+                vcx.update(|window, _| window.bindings_for_action_in(&*action, &focus).pop());
             let Some(binding) = binding else {
                 panic!("{label}: no key binding");
             };
             fired.borrow_mut().clear();
             for k in binding.keystrokes() {
-                cx.dispatch_keystroke(w.into(), k.inner().clone());
+                vcx.dispatch_keystroke(w.into(), k.inner().clone());
             }
             assert_eq!(*fired.borrow(), [action.name()], "{label}");
+            // Close what the command opened (the Link and Image dialogs),
+            // and leave Reading Mode, so the next one reaches the Editor.
+            vcx.update(|window, cx| {
+                window.close_all_dialogs(cx);
+                window.focus(&focus, cx);
+            });
+            editor.update(&mut vcx, |e, _| e.set_view_mode(ViewMode::Live));
+            vcx.run_until_parked();
             n += 1;
         }
         assert_eq!(
             n,
-            11 + 7 + 12 + 2,
-            "the Font and Paragraph buttons, 7 heading levels, Table Tools, Insert Table \
-             and CSV/TSV to Table"
+            11 + 7 + 12 + 6 + 2 + 5,
+            "the Font and Paragraph buttons, 7 heading levels, Table Tools, Insert, \
+             two View Modes, and Insert Table, CSV/TSV to Table, Code Block, Focus Mode \
+             and File Tree"
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_view_tab_shows_the_mode_and_locks_editing_in_reading_mode(cx: &mut TestAppContext) {
+        use super::RibbonTab;
+        let w = editor(cx, "word\n");
+        let ribbon = cx.new(|_| Ribbon::new());
+        let e = w.root(cx).unwrap();
+        let sync = |cx: &mut TestAppContext| ribbon.update(cx, |r, cx| r.refresh(Some(&e), cx));
+        sync(cx);
+        ribbon.update(cx, |r, cx| {
+            assert_eq!(r.view_state(), (true, ViewMode::Live, false, None));
+            assert!(r.enabled());
+            r.show_tab(RibbonTab::View, cx);
+            assert_eq!(r.tab(), RibbonTab::View);
+        });
+        w.update(cx, |e, _, _| {
+            e.toggle_reading_mode();
+            e.toggle_focus_mode();
+        })
+        .unwrap();
+        sync(cx);
+        ribbon.update(cx, |r, cx| {
+            assert_eq!(r.view_state(), (true, ViewMode::Reading, true, None));
+            // Every editing button is off; the View tab stays on.
+            assert!(!r.enabled());
+            assert!(super::FONT_BUTTONS.iter().all(|b| !r.home_enabled(b)));
+            r.set_tree(Some(true), cx);
+            assert_eq!(r.view_state().3, Some(true));
+        });
+        // The mode buttons dispatch the toggle that leads to their mode.
+        let name = |from, to| super::mode_action(from, to).name();
+        assert_eq!(
+            name(ViewMode::Reading, ViewMode::Live),
+            "markaround::ToggleReadingMode"
+        );
+        assert_eq!(
+            name(ViewMode::Source, ViewMode::Live),
+            "markaround::ToggleSourceMode"
+        );
+        assert_eq!(
+            name(ViewMode::Reading, ViewMode::Source),
+            "markaround::ToggleSourceMode"
+        );
+        assert_eq!(
+            name(ViewMode::Source, ViewMode::Reading),
+            "markaround::ToggleReadingMode"
+        );
+        w.update(cx, |e, _, _| e.toggle_view_mode()).unwrap();
+        sync(cx);
+        ribbon.update(cx, |r, _| {
+            assert_eq!(r.view_state().1, ViewMode::Source);
+            assert!(r.enabled());
+        });
+        // No Document: nothing to show.
+        ribbon.update(cx, |r, cx| {
+            r.refresh(None, cx);
+            assert_eq!(r.view_state(), (false, ViewMode::Live, false, Some(true)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn view_shortcuts_switch_modes_and_focus(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let w = editor(cx, "word\n");
+        let cx = &mut gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+            .unwrap();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let mode = |cx: &mut gpui_kit::VisualTestContext| {
+            w.update(cx, |e, _, _| (e.live.mode, e.focus_mode)).unwrap()
+        };
+        cx.simulate_keystrokes(&format!("{m}-shift-e"));
+        assert_eq!(mode(cx), (ViewMode::Reading, false));
+        // Edits are refused, shortcuts included.
+        cx.simulate_keystrokes(&format!("{m}-b"));
+        assert_eq!(text(cx, w), "word\n");
+        cx.simulate_keystrokes(&format!("{m}-e"));
+        assert_eq!(mode(cx), (ViewMode::Source, false));
+        cx.simulate_keystrokes(&format!("{m}-e"));
+        assert_eq!(mode(cx), (ViewMode::Live, false));
+        cx.simulate_keystrokes(&format!("{m}-alt-shift-f"));
+        assert_eq!(mode(cx), (ViewMode::Live, true));
+        cx.simulate_keystrokes(&format!("{m}-shift-e {m}-shift-e"));
+        assert_eq!(mode(cx), (ViewMode::Live, true));
     }
 }
 

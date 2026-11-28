@@ -182,7 +182,7 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only.is_some() {
+        if self.locked() {
             return;
         }
         let Some(r) = self.input_target(range_utf16) else {
@@ -296,7 +296,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.read_only.is_none()
+        !self.locked()
     }
 }
 
@@ -438,6 +438,21 @@ mod tests {
             e.replace_text_in_range(None, "x", win, cx);
             assert_eq!(e.buffer.text(), "abc");
             assert!(e.marked.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reading_mode_turns_input_off(cx: &mut TestAppContext) {
+        let w = editor(cx, "abc");
+        with(cx, w, |e, win, cx| {
+            e.toggle_reading_mode();
+            assert!(!e.accepts_text_input(win, cx));
+            e.replace_and_mark_text_in_range(None, "k", None, win, cx);
+            e.replace_text_in_range(None, "x", win, cx);
+            assert_eq!(e.buffer.text(), "abc");
+            assert!(e.marked.is_none());
+            e.toggle_reading_mode();
+            assert!(e.accepts_text_input(win, cx));
         });
     }
 

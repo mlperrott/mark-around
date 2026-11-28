@@ -392,7 +392,7 @@ impl Editor {
             Some((r, c)) => self.go_cell(&cur, r, c, true),
             None if back => {}
             None => {
-                if self.read_only.is_some() {
+                if self.locked() {
                     return true;
                 }
                 let eol = self.buffer.line_ending().as_str();

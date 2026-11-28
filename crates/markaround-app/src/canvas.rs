@@ -48,6 +48,8 @@ const CODE_BLOCK_BG: u32 = 0xf6f8fa;
 const QUOTE_BAR: u32 = 0xd1d9e0;
 const RULE: u32 = 0xd1d9e0;
 const CHECKBOX_BORDER: u32 = 0x8c959f;
+/// Focus mode's veil: the page colour, mostly opaque.
+const FOCUS_DIM: u32 = 0xffffffb8;
 /// Room for one block quote's bar, by which quoted text is indented.
 const QUOTE_STEP: f32 = 16.0;
 const QUOTE_BAR_W: f32 = 3.0;
@@ -484,6 +486,8 @@ pub(crate) struct Prepaint {
     /// Check marks in ticked task checkboxes, drawn over the text.
     checks: Vec<Path>,
     caret: Option<PaintQuad>,
+    /// Focus mode's veils over the lines outside the caret's block.
+    dim: Vec<Bounds<Pixels>>,
     layout: CanvasLayout,
     hitbox: Hitbox,
 }
@@ -553,6 +557,12 @@ impl Element for EditorCanvas {
                 window.invalidate_character_coordinates();
             }
             let focused = e.focus.is_focused(window) && active;
+            // Reading Mode has no caret to type at, nor table chrome.
+            let reading = e.live.mode == crate::live::ViewMode::Reading;
+            let show_caret = focused && !reading;
+            // Focus mode: the lines outside the caret's block are dimmed.
+            let lit = e.focus_lines();
+            let mut dim: Vec<Bounds<Pixels>> = vec![];
             let scroll_y = e.scroll_y;
 
             let first = g.line_at(f32::from(scroll_y - pad), n_lines);
@@ -579,6 +589,16 @@ impl Element for EditorCanvas {
             let mut caret = None;
             for line in first..last {
                 let (top, h) = (g.y_of(line), px(g.height(line)));
+                if lit.as_ref().is_some_and(|l| !l.contains(&line)) {
+                    let y = bounds.top() + pad + px(top) - scroll_y;
+                    match dim.last_mut() {
+                        Some(d) if d.bottom() == y => d.size.height += h,
+                        _ => dim.push(Bounds::new(
+                            point(bounds.left(), y),
+                            size(bounds.size.width, h),
+                        )),
+                    }
+                }
                 let view = e.line_view(line);
                 if let Some(t) = &view.table {
                     let top = bounds.top() + pad + px(top) - scroll_y;
@@ -667,7 +687,7 @@ impl Element for EditorCanvas {
                                 color,
                             ));
                         }
-                        if focused {
+                        if show_caret {
                             caret = Some(fill(
                                 Bounds::new(point(x_of(e.caret), top), size(px(2.0), h)),
                                 rgb(0x2563eb),
@@ -730,7 +750,7 @@ impl Element for EditorCanvas {
                         color,
                     ));
                 }
-                if focused && e.caret >= start && e.caret <= end {
+                if show_caret && e.caret >= start && e.caret <= end {
                     let x = origin.x + x_of(e.caret);
                     caret = Some(fill(
                         Bounds::new(point(x, origin.y), size(px(2.0), h)),
@@ -760,6 +780,9 @@ impl Element for EditorCanvas {
                     .as_ref()
                     .filter(|g| g.lines_start == b.lines.start);
                 b.place_chrome();
+                if reading {
+                    b.chrome.clear();
+                }
                 // The column grips and the `+` under the table reach onto
                 // the lines above and below, which belong to other blocks:
                 // where they would cover text or a checkbox, they are left
@@ -844,6 +867,7 @@ impl Element for EditorCanvas {
                 quads,
                 checks,
                 caret,
+                dim,
                 layout: CanvasLayout {
                     bounds,
                     lines: painted,
@@ -909,6 +933,10 @@ impl Element for EditorCanvas {
             for p in prepaint.checks.drain(..) {
                 window.paint_path(p, rgb(0xffffff));
             }
+            // Over everything but the caret, which stays bright.
+            for d in prepaint.dim.drain(..) {
+                window.paint_quad(fill(d, rgba(FOCUS_DIM)));
+            }
             if let Some(c) = prepaint.caret.take() {
                 window.paint_quad(c);
             }
@@ -923,14 +951,25 @@ impl Element for EditorCanvas {
                 editor.update(cx, |e, cx| {
                     window.focus(&e.focus, cx);
                     let plain = ev.click_count == 1 && !ev.modifiers.shift;
-                    if plain && !ev.modifiers.secondary(cx) {
+                    // In Reading Mode a click follows a link (PRD 4.3);
+                    // checkboxes and table chrome are locked.
+                    if plain && e.live.mode == crate::live::ViewMode::Reading {
+                        let dest = e.char_at_point(ev.position).and_then(|o| e.link_at(o));
+                        if let Some(dest) = dest {
+                            e.follow_link(&dest, window, cx);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    let editable = !e.locked();
+                    if plain && editable && !ev.modifiers.secondary(cx) {
                         if let Some((ls, ss, ch)) = e.chrome_at(ev.position) {
                             e.chrome_click(ls, ss, ch, window, cx);
                             cx.notify();
                             return;
                         }
                     }
-                    if plain && !ev.modifiers.secondary(cx) {
+                    if plain && editable && !ev.modifiers.secondary(cx) {
                         if let Some(r) = e.task_at_point(ev.position) {
                             e.toggle_task(r);
                             cx.notify();
@@ -2073,5 +2112,51 @@ mod tests {
             assert!(!e.buffer.is_dirty());
         })
         .unwrap();
+    }
+
+    /// Reading Mode: a plain click follows a link (with the opener the
+    /// test platform's stub), a checkbox click changes nothing, and
+    /// tables show no grips or `+` buttons.
+    #[gpui_kit::test]
+    fn reading_mode_follows_links_and_locks_checkboxes(cx: &mut TestAppContext) {
+        let doc = "[site](https://e.com) text\n\n- [ ] task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let (w, mut vcx) = painted(cx, doc);
+        w.update(&mut vcx, |e, _, _| e.toggle_reading_mode())
+            .unwrap();
+        redraw(w, &mut vcx);
+        let (link, check) = w
+            .update(&mut vcx, |e, _, _| {
+                assert!(e.layout.as_ref().unwrap().tables[0].chrome.is_empty());
+                let link = at(e, 0, None, 8.0);
+                let o = e.char_at_point(link).expect("the link's text");
+                assert_eq!(e.link_at(o).as_deref(), Some("https://e.com"));
+                // The caret is on the task's line; nothing is revealed, so
+                // its checkbox is drawn.
+                e.move_to(doc.find("task").unwrap(), false, false);
+                let (x0, y) = (at(e, 2, None, -PAD).x, at(e, 2, None, 0.).y);
+                let check = (0..200)
+                    .map(|x| point(x0 + px(x as f32), y))
+                    .find(|&p| e.task_at_point(p).is_some())
+                    .expect("the checkbox");
+                (link, check)
+            })
+            .unwrap();
+        vcx.simulate_click(check, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(e.buffer.text(), doc, "the checkbox is locked");
+            assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
+        assert_eq!(vcx.opened_url(), None);
+        vcx.simulate_click(link, Modifiers::none());
+        assert_eq!(vcx.opened_url().as_deref(), Some("https://e.com"));
+        // Back in Live Preview, a plain click only places the caret.
+        w.update(&mut vcx, |e, _, _| e.toggle_reading_mode())
+            .unwrap();
+        redraw(w, &mut vcx);
+        let link = w.update(&mut vcx, |e, _, _| at(e, 0, None, 8.0)).unwrap();
+        vcx.simulate_click(link, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| assert_eq!(e.buffer.line_of(e.caret), 0))
+            .unwrap();
     }
 }
