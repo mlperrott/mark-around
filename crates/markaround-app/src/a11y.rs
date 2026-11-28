@@ -436,7 +436,6 @@ pub(crate) fn block_node(n: &TreeNode) -> Node {
                 Alert::Warning => "Warning",
                 Alert::Caution => "Caution",
             });
-            a.set_role_description("alert");
             a
         }
         NodeKind::List { ordered } => {
@@ -458,8 +457,10 @@ pub(crate) fn block_node(n: &TreeNode) -> Node {
             i
         }
         NodeKind::CodeBlock { language } => {
+            // Not a role description: AT-SPI then reports an extended
+            // role, whose name AccessKit's adapter does not give.
             let mut c = node(Role::Code);
-            c.set_role_description("code block");
+            c.set_description("code block");
             if let Some(l) = language {
                 c.set_label(l.clone());
             }
@@ -907,6 +908,12 @@ mod tests {
         assert_eq!(alert.role(), Role::Note);
         assert_eq!(alert.label(), Some("Tip"));
         assert_eq!(block_node(&t.blocks[2]).role(), Role::Blockquote);
+        // Found under AT-SPI: a role description makes an extended role,
+        // which AccessKit's Linux adapter cannot name.
+        let code = tree("```rust\nx\n```\n");
+        for n in t.blocks.iter().chain(&code.blocks).map(block_node) {
+            assert_eq!(n.role_description(), None, "{:?}", n.role());
+        }
     }
 
     #[test]
@@ -1133,6 +1140,27 @@ mod tests {
     /// The local id of the node AccessKit reports as focused.
     fn focused(state: &accesskit_consumer::TreeState) -> Option<NodeId> {
         state.focus().map(|f| f.locate().0)
+    }
+
+    proptest! {
+        #[test]
+        fn the_tree_reads_every_run_once_in_order_inside_its_block(
+            s in "([-*>#|` x\\[\\]1.!:$aé]|\r\n|\n){0,300}",
+        ) {
+            let t = tree(&s);
+            let n = t.runs.runs.len();
+            prop_assert_eq!(runs_in_tree_order(&t), (0..n).collect::<Vec<_>>());
+            prop_assert_eq!(joined(&t.runs), s.clone());
+            for (i, b) in t.blocks.iter().enumerate() {
+                for c in &t.kids[i] {
+                    let (lo, hi) = match *c {
+                        Child::Run(r) => (t.runs.runs[r].start, t.runs.runs[r].end()),
+                        Child::Block(k) => (t.blocks[k].range.start, t.blocks[k].range.end),
+                    };
+                    prop_assert!(b.range.start <= lo && hi <= b.range.end, "{:?} outside {:?}", c, b);
+                }
+            }
+        }
     }
 
     proptest! {
