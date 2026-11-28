@@ -3,6 +3,8 @@ name = "markaround-syntax"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+authors.workspace = true
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false }
