@@ -11,6 +11,7 @@ gpui-kit = "=0.11.0"
 markaround-text = { path = "../markaround-text" }
 markaround-syntax = { path = "../markaround-syntax" }
 markaround-table = { path = "../markaround-table" }
+markaround-search = { path = "../markaround-search" }
 # All three are already in GPUI's tree, at these versions: the window icon
 # and the open-documents channel add no new crates.
 async-channel = "2"
@@ -40,6 +41,9 @@ tempfile = "3"
 # GPUI's tree on Linux, at this version).
 accesskit_consumer = "=0.38.0"
 proptest = "1"
+# Reads inserted links back, in tests (already a dependency of the syntax
+# crate, at this version).
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [lints]
 workspace = true

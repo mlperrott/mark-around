@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/markaround-text", "crates/markaround-syntax", "crates/markaround-table", "crates/markaround-app"]
+members = ["crates/markaround-text", "crates/markaround-syntax", "crates/markaround-table", "crates/markaround-search", "crates/markaround-app"]
 
 [workspace.package]
 version = "0.0.1"
@@ -15,6 +15,15 @@ authors = ["Mark Perrott"]
 string_slice = "warn"
 unwrap_used = "warn"
 expect_used = "warn"
+
+# The fuzzy matcher runs per keystroke over up to a Folder's every file:
+# optimized even in debug builds, so the app under test and the budget test
+# (crates/markaround-search/tests/budget.rs) see its real speed.
+[profile.dev.package.nucleo-matcher]
+opt-level = 3
+
+[profile.dev.package.markaround-search]
+opt-level = 3
 
 # The shipped binary (PRD 3: under 20 MB uncompressed). `release` stays the
 # fast-to-build profile the weekly property tests use. Measured on Linux

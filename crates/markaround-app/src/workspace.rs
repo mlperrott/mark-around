@@ -13,6 +13,8 @@ use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod overlays;
+
 actions!(
     markaround,
     [OpenFile, OpenFolder, NewFile, CloseTab, NextTab, PrevTab]
@@ -24,15 +26,35 @@ const TREE_ROW_H: f32 = 22.0;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere. (GPUI's `secondary-` needs the OS passed
-    // in, which `KeyBinding::new` doesn't do.)
-    let (o, so, n, w) = if cfg!(target_os = "macos") {
-        ("cmd-o", "cmd-shift-o", "cmd-n", "cmd-w")
+    // in, which `KeyBinding::new` doesn't do.) Cmd/Ctrl+O is the Quick
+    // Switcher and Cmd/Ctrl+P the Command Palette (PRD 4.2), so Open File
+    // takes Shift, and Open Folder Alt+Shift, as the table commands do (a
+    // bare Ctrl+Alt is AltGr on Windows).
+    let (o, p, so, aso, n, w) = if cfg!(target_os = "macos") {
+        (
+            "cmd-o",
+            "cmd-p",
+            "cmd-shift-o",
+            "cmd-alt-shift-o",
+            "cmd-n",
+            "cmd-w",
+        )
     } else {
-        ("ctrl-o", "ctrl-shift-o", "ctrl-n", "ctrl-w")
+        (
+            "ctrl-o",
+            "ctrl-p",
+            "ctrl-shift-o",
+            "ctrl-alt-shift-o",
+            "ctrl-n",
+            "ctrl-w",
+        )
     };
+    crate::overlay::bind_keys(cx);
     cx.bind_keys([
-        KeyBinding::new(o, OpenFile, Some("Workspace")),
-        KeyBinding::new(so, OpenFolder, Some("Workspace")),
+        KeyBinding::new(o, crate::overlay::QuickSwitcher, Some("Workspace")),
+        KeyBinding::new(p, crate::overlay::CommandPalette, Some("Workspace")),
+        KeyBinding::new(so, OpenFile, Some("Workspace")),
+        KeyBinding::new(aso, OpenFolder, Some("Workspace")),
         KeyBinding::new(n, NewFile, Some("Workspace")),
         KeyBinding::new(w, CloseTab, Some("Workspace")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
@@ -76,12 +98,20 @@ pub(crate) struct Workspace {
     folder: Option<FolderTree>,
     /// Re-reads the Folder; dropping it stops.
     folder_poll: Option<Task<()>>,
+    /// The Folder tree panel is hidden (the View tab's File Tree).
+    tree_hidden: bool,
     tree_scroll: UniformListScrollHandle,
     /// Holds keyboard focus when no tab is open.
     focus: FocusHandle,
     /// A background read of never-read Folder directories is in flight.
     loading: bool,
     ribbon: Entity<crate::ribbon::Ribbon>,
+    /// The Quick Switcher or Command Palette, while it is up.
+    overlay: Option<overlays::Open>,
+    /// The Folder's every file, for the Quick Switcher.
+    index: overlays::IndexCache,
+    /// Canonical paths of the Documents last shown, most recent first.
+    recent: Vec<PathBuf>,
 }
 
 /// Every live window's Workspace.
@@ -179,10 +209,14 @@ impl Workspace {
             notice: None,
             folder: None,
             folder_poll: None,
+            tree_hidden: false,
             tree_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             loading: false,
             ribbon: cx.new(|_| crate::ribbon::Ribbon::new()),
+            overlay: None,
+            index: Default::default(),
+            recent: vec![],
         };
         let me = (window.window_handle(), cx.entity().downgrade());
         let all = &mut cx.default_global::<Workspaces>().0;
@@ -207,6 +241,9 @@ impl Workspace {
     /// Show `dir` as this window's Folder and keep it current.
     pub(crate) fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
         self.folder = Some(FolderTree::new(canonical_path(dir)));
+        self.sync_tree(cx);
+        // Another Folder's index, or a read of it in flight, must not stay.
+        self.index = Default::default();
         self.load_missing(cx);
         self.folder_poll = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(FOLDER_POLL).await;
@@ -230,6 +267,22 @@ impl Workspace {
             }
         }));
         cx.notify();
+    }
+
+    /// Show or hide the Folder tree. A window without a Folder (a Loose
+    /// Document's) has none to show.
+    pub(crate) fn toggle_tree(&mut self, cx: &mut Context<Self>) {
+        if self.folder.is_some() {
+            self.tree_hidden = !self.tree_hidden;
+            self.sync_tree(cx);
+            cx.notify();
+        }
+    }
+
+    /// Tell the Ribbon whether there is a tree, and whether it is shown.
+    fn sync_tree(&self, cx: &mut Context<Self>) {
+        let tree = self.folder.as_ref().map(|_| !self.tree_hidden);
+        self.ribbon.update(cx, |r, cx| r.set_tree(tree, cx));
     }
 
     /// Read, off the UI thread, every shown directory never read yet, until
@@ -282,6 +335,7 @@ impl Workspace {
     }
 
     fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         if self.opening {
             return;
         }
@@ -329,6 +383,7 @@ impl Workspace {
 
     /// Open `path` in a tab, or switch to the tab that already has it.
     pub(crate) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         let key = canonical_path(&path);
         if let Some(i) = self.tabs.iter().position(|t| t.key.as_ref() == Some(&key)) {
             self.activate(i, window, cx);
@@ -427,11 +482,15 @@ impl Workspace {
     }
 
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         let Some(tab) = self.tabs.get(i) else {
             return;
         };
         self.active = i;
         tab.editor.read(cx).focus.clone().focus(window, cx);
+        if let Some(key) = tab.key.clone() {
+            self.note_recent(key);
+        }
         cx.notify();
     }
 
@@ -457,6 +516,7 @@ impl Workspace {
     /// close another that has moved into its place. Ignored while another
     /// tab is asking "Save changes?".
     fn close_tab_id(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         if self.prompting.is_some() {
             return;
         }
@@ -552,6 +612,7 @@ impl Workspace {
     }
 
     fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
         if self.opening {
             return;
         }
@@ -665,7 +726,7 @@ impl Workspace {
 
 impl Workspace {
     fn sidebar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let f = self.folder.as_ref()?;
+        let f = self.folder.as_ref().filter(|_| !self.tree_hidden)?;
         let rows = f.rows();
         let active = self.tabs.get(self.active).and_then(|t| t.key.clone());
         let ws = cx.entity().downgrade();
@@ -800,6 +861,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus)
             .size_full()
+            .relative()
             .flex()
             .bg(rgb(0xffffff))
             .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
@@ -812,8 +874,22 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.cycle(1, window, cx)))
             .on_action(cx.listener(|ws, _: &PrevTab, window, cx| ws.cycle(-1, window, cx)))
+            .on_action(
+                cx.listener(|ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx)),
+            )
+            .on_action(
+                cx.listener(|ws, _: &crate::overlay::QuickSwitcher, window, cx| {
+                    ws.toggle_overlay(crate::overlay::Kind::Switcher, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|ws, _: &crate::overlay::CommandPalette, window, cx| {
+                    ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
+                }),
+            )
             .children(self.sidebar(cx))
             .child(main)
+            .children(self.overlay_view())
     }
 }
 
@@ -1167,6 +1243,48 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_file_tree_hides_and_shows_and_needs_a_folder(cx: &mut TestAppContext) {
+        let (d, p) = files(&[("a.md", "a")]);
+        crate::ribbon::bind_keys_for_tests(cx);
+        let w = folder_window(cx, d.path().to_path_buf());
+        let tree = |cx: &mut TestAppContext| {
+            w.update(cx, |ws, _, cx| {
+                let shown = ws.ribbon.read(cx).view_state().3;
+                assert_eq!(shown == Some(true), ws.sidebar(cx).is_some());
+                shown
+            })
+            .unwrap()
+        };
+        assert_eq!(tree(cx), Some(true));
+        // The View tab's button and its shortcut dispatch the same Action.
+        let mut vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        w.update(&mut vcx, |ws, window, cx| window.focus(&ws.focus, cx))
+            .unwrap();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        vcx.simulate_keystrokes(&format!("{m}-alt-shift-t"));
+        assert_eq!(tree(cx), Some(false));
+        w.update(cx, |ws, window, cx| {
+            window.dispatch_action(Box::new(crate::ribbon::ToggleFileTree), cx);
+            let _ = ws;
+        })
+        .unwrap();
+        assert_eq!(tree(cx), Some(true));
+        // A Loose Document's window has no tree to show.
+        let loose = workspace(cx, p);
+        loose
+            .update(cx, |ws, _, cx| {
+                ws.toggle_tree(cx);
+                assert_eq!(ws.ribbon.read(cx).view_state().3, None);
+                assert!(ws.sidebar(cx).is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn a_folder_window_opens_markdown_from_its_tree(cx: &mut TestAppContext) {
         let (d, _) = files(&[("a.md", "a"), ("pic.png", "")]);
         fs::create_dir(d.path().join("sub")).unwrap();
@@ -1334,5 +1452,68 @@ mod tests {
             r.refresh(None, cx);
             assert!(!r.picker_open);
         });
+    }
+
+    /// The Insert tab's pickers open nothing while editing is locked, and
+    /// the language field lives only while its list is open.
+    #[gpui_kit::test]
+    fn locked_pickers_open_nothing(cx: &mut TestAppContext) {
+        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+        let (_d, p) = files(&[("a.md", "para\n")]);
+        crate::ribbon::init_for_tests(cx);
+        crate::ribbon::bind_keys_for_tests(cx);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(None, p, window, cx));
+            *keep.borrow_mut() = Some(ws.clone());
+            gpui_kit::base::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let (ribbon, editor) = ws.read_with(&vcx, |ws, _| {
+            (ws.ribbon.clone(), ws.active_editor().cloned().unwrap())
+        });
+        ribbon.update(&mut vcx, |r, cx| {
+            r.show_tab(crate::ribbon::RibbonTab::Insert, cx)
+        });
+        vcx.run_until_parked();
+        assert!(!ribbon.read_with(&vcx, |r, _| r.has_lang_input()));
+        let click = |vcx: &mut VisualTestContext, id: &'static str| {
+            let b = vcx.debug_bounds(id).expect("the button is shown");
+            vcx.simulate_click(b.center(), Modifiers::none());
+            vcx.run_until_parked();
+        };
+        let open = |vcx: &mut VisualTestContext| {
+            ribbon.read_with(vcx, |r, _| (r.lang_open, r.picker_open, r.has_lang_input()))
+        };
+        editor.update(&mut vcx, |e, cx| {
+            e.toggle_reading_mode();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(!ribbon.read_with(&vcx, |r, _| r.enabled()));
+        click(&mut vcx, "insert-code-block");
+        assert_eq!(open(&mut vcx), (false, false, false));
+        click(&mut vcx, "insert-table");
+        assert_eq!(open(&mut vcx), (false, false, false));
+        // Editable again, the code block list opens with its field, which
+        // goes when the list closes.
+        editor.update(&mut vcx, |e, cx| {
+            e.toggle_reading_mode();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        click(&mut vcx, "insert-code-block");
+        assert_eq!(open(&mut vcx), (true, false, true));
+        ribbon.update(&mut vcx, |r, cx| {
+            r.lang_open = false;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert_eq!(open(&mut vcx), (false, false, false));
+        click(&mut vcx, "insert-table");
+        assert_eq!(open(&mut vcx), (false, true, false));
     }
 }
