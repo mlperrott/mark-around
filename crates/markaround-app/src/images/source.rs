@@ -6,6 +6,14 @@
 //! Only `http(s)://` destinations are remote, and they load only with the
 //! user's consent. `file://` URLs on this machine are local paths; any
 //! other scheme (`data:`, `ftp:`, `javascript:` ...) is not loaded.
+//!
+//! A path that names another machine is never local: on Windows, opening
+//! `\\host\share\x.png` (or `//host`, `\\?\UNC\`, `\\.\pipe`) connects
+//! to that host over SMB and sends the user's credentials, before any
+//! consent. So, once `%XX` escapes are decoded and `\` read as `/`, a path
+//! that starts with `//` is refused on every system, as is a drive-relative
+//! one (`C:x.png`), which Windows resolves against that drive's current
+//! folder, not the Document's.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -39,10 +47,10 @@ pub(crate) fn resolve(dest: &str, doc: Option<&Path>) -> ImageSource {
             };
         }
         if scheme.eq_ignore_ascii_case("file") {
-            return file_url(rest).map_or_else(
-                || ImageSource::Invalid(format!("Only file URLs on this computer load: {dest}")),
-                ImageSource::Local,
-            );
+            return match file_url(rest) {
+                Ok(p) => ImageSource::Local(p),
+                Err(why) => ImageSource::Invalid(format!("{why}: {dest}")),
+            };
         }
         return ImageSource::Invalid(format!("Images from {scheme}: are not loaded"));
     }
@@ -53,6 +61,9 @@ pub(crate) fn resolve(dest: &str, doc: Option<&Path>) -> ImageSource {
     let path = path.replace('\\', "/");
     if path.is_empty() {
         return ImageSource::Invalid(format!("No image path: {dest}"));
+    }
+    if let Err(why) = check_path(&path) {
+        return ImageSource::Invalid(format!("{why}: {dest}"));
     }
     let p = Path::new(&path);
     if is_absolute(&path) {
@@ -78,25 +89,47 @@ fn scheme_of(dest: &str) -> Option<(&str, &str)> {
 
 /// The path of a `file:` URL's rest (after `file:`) on this machine: no
 /// host, or `localhost`.
-fn file_url(rest: &str) -> Option<PathBuf> {
-    let rest = rest.split(['?', '#']).next().unwrap_or("");
+fn file_url(rest: &str) -> Result<PathBuf, &'static str> {
+    const ELSEWHERE: &str = "Only file URLs on this computer load";
+    let rest = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .replace('\\', "/");
     let path = match rest.strip_prefix("//") {
         Some(r) => {
-            let (host, path) = r.split_at(r.find('/')?);
+            let (host, path) = r.split_at(r.find('/').ok_or(ELSEWHERE)?);
             if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
-                return None;
+                return Err(ELSEWHERE);
             }
             path
         }
-        None => rest,
+        None => &rest,
     };
-    let path = super::super::live::percent_decode(path);
+    let path = super::super::live::percent_decode(path).replace('\\', "/");
     // `file:///C:/x.png` names a Windows drive.
     let path = match path.strip_prefix('/') {
         Some(p) if p.get(1..2) == Some(":") => p.to_string(),
         _ => path,
     };
-    is_absolute(&path).then(|| normalize(Path::new(&path)))
+    check_path(&path)?;
+    if !is_absolute(&path) {
+        return Err(ELSEWHERE);
+    }
+    Ok(normalize(Path::new(&path)))
+}
+
+/// Refuse a path (escapes decoded, `/` separators) that names another
+/// machine or a drive's current folder; see the module docs.
+fn check_path(path: &str) -> Result<(), &'static str> {
+    if path.starts_with("//") {
+        return Err("Images on other computers are not loaded");
+    }
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && b.get(2) != Some(&b'/') {
+        return Err("Write a drive path in full, as C:/folder/image.png");
+    }
+    Ok(())
 }
 
 /// Absolute here, or a Windows drive path (`C:/x`, `C:\x`) on any system.
@@ -185,6 +218,42 @@ mod tests {
             ImageSource::Invalid(_)
         ));
         assert!(matches!(r("file:pic.png"), ImageSource::Invalid(_)));
+    }
+
+    /// Pure string logic, so it runs on every system: on Windows each of
+    /// these would open a connection to `host` (SMB, sending the user's
+    /// credentials) or read a drive's current folder.
+    #[test]
+    fn other_machines_and_drive_relative_paths_are_refused() {
+        let d = Some(doc());
+        let r = |s: &str| resolve(s, d.as_deref());
+        for bad in [
+            "\\\\host\\share\\a.png",
+            "//host/share/a.png",
+            "\\\\?\\UNC\\host\\share\\a.png",
+            "\\\\?\\C:\\a.png",
+            "\\\\.\\pipe\\x",
+            "/\\host/a.png",
+            "%5C%5Chost%5Ca.png",
+            "%2F%2Fhost/a.png",
+            "file:////host/share/a.png",
+            "file://localhost//host/a.png",
+            "file:///%2fhost/a.png",
+            "file:///%5C%5Chost/a.png",
+            "file:\\\\host\\share\\a.png",
+            "file:\\\\localhost\\\\host\\a.png",
+            "C:rel.png",
+            "C:",
+            "c:..\\up.png",
+            "file:///C:rel.png",
+        ] {
+            assert!(matches!(r(bad), ImageSource::Invalid(_)), "{bad}");
+        }
+        // Still local: a single leading slash, a full drive path.
+        assert_eq!(r("/abs/a.png"), local("/abs/a.png"));
+        assert!(matches!(r("C:/x/a.png"), ImageSource::Local(_)));
+        assert!(matches!(r("file:///C:/x/a.png"), ImageSource::Local(_)));
+        assert_eq!(r("a//b.png"), local("/notes/sub/a/b.png"));
     }
 
     #[test]
