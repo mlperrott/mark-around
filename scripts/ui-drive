@@ -15,6 +15,9 @@
 # Set APP to the binary (default target/debug/markaround-app) and DISPLAY_NUM
 # to change the display (default 99). Use a throwaway XDG_STATE_HOME so the
 # recovery journal does not leak between runs. Any failing step stops the run.
+# Xvfb has no window manager, so the window never gets X11 focus and GPUI
+# sees no modifier changes (a lone Alt): give it focus first with
+#   x search --name <file name> windowfocus
 set -euo pipefail
 file="${1:?usage: ui-drive <file.md> <out-dir>}"
 out="${2:?usage: ui-drive <file.md> <out-dir>}"

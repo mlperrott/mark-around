@@ -23,6 +23,7 @@ mod insert;
 mod live;
 mod paste;
 mod preview;
+mod settings;
 mod structure;
 mod tables;
 
@@ -114,6 +115,10 @@ struct Editor {
     /// Several edits are being made as one (`Editor::edit_together`):
     /// the journal waits until they all are.
     journal_held: bool,
+    /// What the live region says for the app rather than the Document
+    /// ("KeyTips on"), and the caret it was said at: moving the caret
+    /// hands the region back to the table cell.
+    a11y_notice: Option<(usize, String)>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -229,6 +234,7 @@ impl Editor {
             a11y_runs: None,
             a11y_ids: Default::default(),
             a11y_cell: None,
+            a11y_notice: None,
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();
@@ -254,7 +260,13 @@ impl Editor {
             anchor: self.anchor,
             caret: self.caret,
             read_only: self.locked(),
-            cell: self.a11y_cell(),
+            cell: match &self.a11y_notice {
+                Some((at, said)) if *at == self.caret => Some(said.clone()),
+                _ => {
+                    self.a11y_notice = None;
+                    self.a11y_cell()
+                }
+            },
         }
     }
 
@@ -916,6 +928,8 @@ fn main() {
     });
     app.run(move |cx| {
         gpui_kit::init(cx);
+        // Before the bindings: the KeyTips shortcut is the user's.
+        cx.set_global(settings::UserSettings::load(settings::settings_path()));
         bind_all_keys(cx);
         // Documents macOS sent with the launch count as named: no
         // untitled window for them to leave behind.
