@@ -184,7 +184,7 @@ impl Editor {
     /// Run a table command. A Structural Table Edit that would drop
     /// Overflow Cells is held and reported, not applied.
     pub(crate) fn table_command(&mut self, cmd: TableCommand) -> Outcome {
-        if self.read_only.is_some() {
+        if self.locked() {
             return Outcome::Refused;
         }
         self.end_composition();
@@ -602,7 +602,7 @@ impl Editor {
     /// or after the block holding the caret. Its header cells are named,
     /// and the first one is selected for typing over. One undo step.
     pub(crate) fn insert_table(&mut self, rows: usize, cols: usize) -> bool {
-        if self.read_only.is_some() || rows == 0 || cols == 0 {
+        if self.locked() || rows == 0 || cols == 0 {
             return false;
         }
         self.end_composition();
@@ -612,7 +612,7 @@ impl Editor {
         let Some(table) = Table::from_cells(&cells, eol) else {
             return false;
         };
-        let Some(start) = self.insert_table_block(&table, true) else {
+        let Some(start) = self.insert_block(&table, true) else {
             return false;
         };
         self.buffer.commit_group();
@@ -626,12 +626,12 @@ impl Editor {
         true
     }
 
-    /// Insert `table` (a table's text, without a final line break) at the
-    /// caret on its own block: in place of a blank line, or after the
-    /// block holding the caret, with the blank lines it needs around it in
-    /// the Document's line endings. Returns where the table starts. The
-    /// undo group is left open for the caller to close.
-    pub(crate) fn insert_table_block(&mut self, table: &str, boundary: bool) -> Option<usize> {
+    /// Insert `block` (a table, or another block's text, without a final
+    /// line break) at the caret on its own block: in place of a blank
+    /// line, or after the block holding the caret, with the blank lines it
+    /// needs around it in the Document's line endings. Returns where the
+    /// block starts. The undo group is left open for the caller to close.
+    pub(crate) fn insert_block(&mut self, block: &str, boundary: bool) -> Option<usize> {
         let eol = self.buffer.line_ending().as_str();
         let n = self.buffer.len_lines();
         let blank = |e: &Self, l: usize| e.buffer.line_text(l).trim().is_empty();
@@ -656,7 +656,7 @@ impl Editor {
             (at..at, 2, after)
         };
         let lead = eol.repeat(before);
-        let text = format!("{lead}{table}{}", if after { eol } else { "" });
+        let text = format!("{lead}{block}{}", if after { eol } else { "" });
         let start = range.start + lead.len();
         self.replace_raw(range, &text, boundary)?;
         Some(start)

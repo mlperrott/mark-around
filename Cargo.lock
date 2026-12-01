@@ -4167,6 +4167,7 @@ dependencies = [
  "markaround-table",
  "markaround-text",
  "proptest",
+ "pulldown-cmark",
  "resvg 0.46.0",
  "tempfile",
 ]

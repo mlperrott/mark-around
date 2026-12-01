@@ -48,6 +48,8 @@ const CODE_BLOCK_BG: u32 = 0xf6f8fa;
 const QUOTE_BAR: u32 = 0xd1d9e0;
 const RULE: u32 = 0xd1d9e0;
 const CHECKBOX_BORDER: u32 = 0x8c959f;
+/// Focus mode's veil: the page colour, mostly opaque.
+const FOCUS_DIM: u32 = 0xffffffb8;
 /// Room for one block quote's bar, by which quoted text is indented.
 const QUOTE_STEP: f32 = 16.0;
 const QUOTE_BAR_W: f32 = 3.0;
@@ -484,6 +486,8 @@ pub(crate) struct Prepaint {
     /// Check marks in ticked task checkboxes, drawn over the text.
     checks: Vec<Path>,
     caret: Option<PaintQuad>,
+    /// Focus mode's veils over the lines outside the caret's block.
+    dim: Vec<Bounds<Pixels>>,
     layout: CanvasLayout,
     hitbox: Hitbox,
 }
@@ -553,6 +557,12 @@ impl Element for EditorCanvas {
                 window.invalidate_character_coordinates();
             }
             let focused = e.focus.is_focused(window) && active;
+            // Reading Mode has no caret to type at, nor table chrome.
+            let reading = e.live.mode == crate::live::ViewMode::Reading;
+            let show_caret = focused && !reading;
+            // Focus mode: the lines outside the caret's block are dimmed.
+            let lit = e.focus_lines();
+            let mut dim: Vec<Bounds<Pixels>> = vec![];
             let scroll_y = e.scroll_y;
 
             let first = g.line_at(f32::from(scroll_y - pad), n_lines);
@@ -579,6 +589,16 @@ impl Element for EditorCanvas {
             let mut caret = None;
             for line in first..last {
                 let (top, h) = (g.y_of(line), px(g.height(line)));
+                if lit.as_ref().is_some_and(|l| !l.contains(&line)) {
+                    let y = bounds.top() + pad + px(top) - scroll_y;
+                    match dim.last_mut() {
+                        Some(d) if d.bottom() == y => d.size.height += h,
+                        _ => dim.push(Bounds::new(
+                            point(bounds.left(), y),
+                            size(bounds.size.width, h),
+                        )),
+                    }
+                }
                 let view = e.line_view(line);
                 if let Some(t) = &view.table {
                     let top = bounds.top() + pad + px(top) - scroll_y;
@@ -636,6 +656,34 @@ impl Element for EditorCanvas {
                             ));
                         }
                     }
+                    // Reading Mode keeps tables as grids under any
+                    // selection: each cell shows its part of it, a cell
+                    // the selection runs through whole.
+                    if reading && !sel.is_empty() {
+                        let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line));
+                        if sel.start <= end && start <= sel.end {
+                            let d = |o: usize| view.disp_of(o.clamp(start, end) - start);
+                            let (ds, de) = (d(sel.start), d(sel.end));
+                            for c in &cells {
+                                let left = bounds.left() + pad;
+                                let through = ds <= c.disp.start
+                                    && c.disp.end <= de
+                                    && (ds < c.disp.start || c.disp.end < de);
+                                let (a, b) = (ds.max(c.disp.start), de.min(c.disp.end));
+                                let r = if through {
+                                    Bounds::new(point(left + c.x, top), size(c.w, h))
+                                } else if a < b {
+                                    let x = |i: usize| {
+                                        left + c.text_x + c.shaped.x_for_index(i - c.disp.start)
+                                    };
+                                    Bounds::from_corners(point(x(a), top), point(x(b), top + h))
+                                } else {
+                                    continue;
+                                };
+                                quads.push(fill(r, sel_color));
+                            }
+                        }
+                    }
                     // The caret, and a selection or composition, are inside
                     // the caret's cell: anything wider shows the table raw.
                     let here = cell_cursor.filter(|(l, _)| *l == line);
@@ -648,7 +696,7 @@ impl Element for EditorCanvas {
                                 .shaped
                                 .x_for_index(d.clamp(c.disp.start, c.disp.end) - c.disp.start)
                         };
-                        if !sel.is_empty() {
+                        if !sel.is_empty() && !reading {
                             quads.push(fill(
                                 Bounds::from_corners(
                                     point(x_of(sel.start), top),
@@ -667,7 +715,7 @@ impl Element for EditorCanvas {
                                 color,
                             ));
                         }
-                        if focused {
+                        if show_caret {
                             caret = Some(fill(
                                 Bounds::new(point(x_of(e.caret), top), size(px(2.0), h)),
                                 rgb(0x2563eb),
@@ -730,7 +778,7 @@ impl Element for EditorCanvas {
                         color,
                     ));
                 }
-                if focused && e.caret >= start && e.caret <= end {
+                if show_caret && e.caret >= start && e.caret <= end {
                     let x = origin.x + x_of(e.caret);
                     caret = Some(fill(
                         Bounds::new(point(x, origin.y), size(px(2.0), h)),
@@ -760,6 +808,9 @@ impl Element for EditorCanvas {
                     .as_ref()
                     .filter(|g| g.lines_start == b.lines.start);
                 b.place_chrome();
+                if e.locked() {
+                    b.chrome.clear();
+                }
                 // The column grips and the `+` under the table reach onto
                 // the lines above and below, which belong to other blocks:
                 // where they would cover text or a checkbox, they are left
@@ -844,6 +895,7 @@ impl Element for EditorCanvas {
                 quads,
                 checks,
                 caret,
+                dim,
                 layout: CanvasLayout {
                     bounds,
                     lines: painted,
@@ -909,6 +961,10 @@ impl Element for EditorCanvas {
             for p in prepaint.checks.drain(..) {
                 window.paint_path(p, rgb(0xffffff));
             }
+            // Over everything but the caret, which stays bright.
+            for d in prepaint.dim.drain(..) {
+                window.paint_quad(fill(d, rgba(FOCUS_DIM)));
+            }
             if let Some(c) = prepaint.caret.take() {
                 window.paint_quad(c);
             }
@@ -923,14 +979,25 @@ impl Element for EditorCanvas {
                 editor.update(cx, |e, cx| {
                     window.focus(&e.focus, cx);
                     let plain = ev.click_count == 1 && !ev.modifiers.shift;
-                    if plain && !ev.modifiers.secondary(cx) {
+                    // In Reading Mode a click follows a link (PRD 4.3);
+                    // checkboxes and table chrome are locked.
+                    if plain && e.live.mode == crate::live::ViewMode::Reading {
+                        let dest = e.char_at_point(ev.position).and_then(|o| e.link_at(o));
+                        if let Some(dest) = dest {
+                            e.follow_link(&dest, window, cx);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    let editable = !e.locked();
+                    if plain && editable && !ev.modifiers.secondary(cx) {
                         if let Some((ls, ss, ch)) = e.chrome_at(ev.position) {
                             e.chrome_click(ls, ss, ch, window, cx);
                             cx.notify();
                             return;
                         }
                     }
-                    if plain && !ev.modifiers.secondary(cx) {
+                    if plain && editable && !ev.modifiers.secondary(cx) {
                         if let Some(r) = e.task_at_point(ev.position) {
                             e.toggle_task(r);
                             cx.notify();
@@ -947,8 +1014,9 @@ impl Element for EditorCanvas {
                     }
                     e.dragging = true;
                     e.click(ev.position, ev.click_count, ev.modifiers.shift);
-                    // A drag from a cell to another selects cells.
-                    e.drag_cell = if plain {
+                    // A drag from a cell to another selects cells, to
+                    // edit; while locked, it selects text to copy.
+                    e.drag_cell = if plain && editable {
                         e.table_cell_at(ev.position).map(|(ls, ss, r, c)| {
                             crate::structure::DragCell {
                                 lines_start: ls,
@@ -2073,5 +2141,116 @@ mod tests {
             assert!(!e.buffer.is_dirty());
         })
         .unwrap();
+    }
+
+    /// Reading Mode: a drag or Shift+arrows across cells select text, not
+    /// cells, and Copy copies it; so does Select All. Tables stay grids.
+    #[gpui_kit::test]
+    fn reading_mode_selects_text_across_cells_to_copy(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, GRID);
+        w.update(&mut vcx, |e, _, _| e.toggle_reading_mode())
+            .unwrap();
+        redraw(w, &mut vcx);
+        let (from, to) = w
+            .update(&mut vcx, |e, _, _| {
+                (at(e, 4, Some(0), 0.0), at(e, 5, Some(1), 0.0))
+            })
+            .unwrap();
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        let selected = w
+            .update(&mut vcx, |e, _, _| {
+                assert!(e.cell_sel.is_none(), "no block of cells");
+                assert!(e.line_view(4).table.is_some(), "still a grid");
+                e.selected_text()
+            })
+            .unwrap();
+        assert_eq!(selected, "1 | 2 |\n| 3 | ");
+        vcx.simulate_keystrokes("ctrl-c");
+        let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some(selected.as_str()));
+        // Shift+arrows from a cell extend the text selection too.
+        w.update(&mut vcx, |e, _, _| {
+            let p = GRID.find('1').unwrap();
+            e.move_to(p, false, false);
+        })
+        .unwrap();
+        vcx.simulate_keystrokes("shift-down shift-right");
+        w.update(&mut vcx, |e, _, _| {
+            assert!(e.cell_sel.is_none());
+            assert_eq!(e.selected_text(), "1 | 2 |\n| 3");
+        })
+        .unwrap();
+        vcx.simulate_keystrokes("ctrl-a ctrl-c");
+        let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some(GRID));
+        w.update(&mut vcx, |e, _, _| assert_eq!(e.buffer.text(), GRID))
+            .unwrap();
+    }
+
+    /// A read-only Document's tables show no grips or `+` buttons.
+    #[gpui_kit::test]
+    fn a_read_only_table_has_no_chrome(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, GRID);
+        w.update(&mut vcx, |e, _, _| {
+            e.read_only = Some("read-only".into());
+            let p = GRID.find('1').unwrap();
+            e.move_to(p, false, false);
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            let t = &e.layout.as_ref().unwrap().tables[0];
+            assert!(t.chrome.is_empty());
+        })
+        .unwrap();
+    }
+
+    /// Reading Mode: a plain click follows a link (with the opener the
+    /// test platform's stub), a checkbox click changes nothing, and
+    /// tables show no grips or `+` buttons.
+    #[gpui_kit::test]
+    fn reading_mode_follows_links_and_locks_checkboxes(cx: &mut TestAppContext) {
+        let doc = "[site](https://e.com) text\n\n- [ ] task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let (w, mut vcx) = painted(cx, doc);
+        w.update(&mut vcx, |e, _, _| e.toggle_reading_mode())
+            .unwrap();
+        redraw(w, &mut vcx);
+        let (link, check) = w
+            .update(&mut vcx, |e, _, _| {
+                assert!(e.layout.as_ref().unwrap().tables[0].chrome.is_empty());
+                let link = at(e, 0, None, 8.0);
+                let o = e.char_at_point(link).expect("the link's text");
+                assert_eq!(e.link_at(o).as_deref(), Some("https://e.com"));
+                // The caret is on the task's line; nothing is revealed, so
+                // its checkbox is drawn.
+                e.move_to(doc.find("task").unwrap(), false, false);
+                let (x0, y) = (at(e, 2, None, -PAD).x, at(e, 2, None, 0.).y);
+                let check = (0..200)
+                    .map(|x| point(x0 + px(x as f32), y))
+                    .find(|&p| e.task_at_point(p).is_some())
+                    .expect("the checkbox");
+                (link, check)
+            })
+            .unwrap();
+        vcx.simulate_click(check, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(e.buffer.text(), doc, "the checkbox is locked");
+            assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
+        assert_eq!(vcx.opened_url(), None);
+        vcx.simulate_click(link, Modifiers::none());
+        assert_eq!(vcx.opened_url().as_deref(), Some("https://e.com"));
+        // Back in Live Preview, a plain click only places the caret.
+        w.update(&mut vcx, |e, _, _| e.toggle_reading_mode())
+            .unwrap();
+        redraw(w, &mut vcx);
+        let link = w.update(&mut vcx, |e, _, _| at(e, 0, None, 8.0)).unwrap();
+        vcx.simulate_click(link, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| assert_eq!(e.buffer.line_of(e.caret), 0))
+            .unwrap();
     }
 }

@@ -1,6 +1,12 @@
 //! Live Preview state: the View Mode, the block index kept current as the
 //! text changes (ADR-0003), decorations per visible block, and the line
 //! geometry that headings make uneven.
+//!
+//! Reading Mode draws what Live Preview draws, with no syntax revealed
+//! anywhere: every line is drawn as if the caret were outside it, and
+//! tables stay grids whatever the selection. Editing is locked
+//! (`Editor::locked`); selection and copy still work, and a click on a
+//! link follows it.
 
 use crate::geometry::Geometry;
 use crate::preview::{Cursor, LineView};
@@ -21,6 +27,7 @@ pub(crate) const TABLE_RULE_H: f32 = 2.0;
 pub(crate) enum ViewMode {
     Live,
     Source,
+    Reading,
 }
 
 impl ViewMode {
@@ -28,9 +35,26 @@ impl ViewMode {
         match self {
             ViewMode::Live => "Live Preview",
             ViewMode::Source => "Source Mode",
+            ViewMode::Reading => "Reading Mode",
         }
     }
+
+    /// The Document is drawn rendered (Live Preview or Reading Mode), from
+    /// the block index.
+    pub(crate) fn rendered(self) -> bool {
+        self != ViewMode::Source
+    }
 }
+
+/// What the lines Focus mode lights depend on: the text's revision, the
+/// caret and the View Mode.
+pub(crate) type FocusKey = (u64, usize, ViewMode);
+
+/// The caret as Reading Mode draws lines: outside every token and line.
+const NOWHERE: Cursor = Cursor {
+    caret: usize::MAX,
+    sel: usize::MAX..usize::MAX,
+};
 
 /// Font and line-height scale for a heading level.
 pub(crate) fn heading_scale(level: Option<u8>) -> f32 {
@@ -273,6 +297,9 @@ impl Editor {
     /// inside one cell. A caret alone leaves a table drawn as a grid, for
     /// Cell Edits.
     fn raw_tables(&self) -> Range<usize> {
+        if self.live.mode == ViewMode::Reading {
+            return 0..0;
+        }
         let sel = self.sel();
         let (lo, hi) = match &self.marked {
             Some(m) => (sel.start.min(m.start), sel.end.max(m.end)),
@@ -307,7 +334,7 @@ impl Editor {
     /// The grid table holding byte `offset` (its span, ends included).
     /// None in Source Mode, or when the table is shown as raw text.
     pub(crate) fn grid_table_at(&mut self, offset: usize) -> Option<GridTable> {
-        if self.live.mode != ViewMode::Live {
+        if !self.live.mode.rendered() {
             return None;
         }
         self.refresh_live();
@@ -324,10 +351,26 @@ impl Editor {
         })
     }
 
+    /// Byte `offset` is on the delimiter row of a table, grid or raw,
+    /// which holds no cell: text put there would break the table. False in
+    /// Source Mode, which keeps no tables.
+    pub(crate) fn in_delimiter_row(&mut self, offset: usize) -> bool {
+        if !self.live.mode.rendered() {
+            return false;
+        }
+        self.refresh_live();
+        let tables = &self.live.tables;
+        let i = tables.partition_point(|t| t.span.end < offset);
+        tables
+            .get(i)
+            .filter(|t| t.span.start <= offset)
+            .is_some_and(|t| self.buffer.line_of(offset) == t.lines.start + 1)
+    }
+
     /// The span of the table, grid or raw, that byte `offset` is strictly
     /// inside (not at its first byte or its end). None in Source Mode.
     pub(crate) fn table_span_around(&mut self, offset: usize) -> Option<Range<usize>> {
-        if self.live.mode != ViewMode::Live {
+        if !self.live.mode.rendered() {
             return None;
         }
         self.refresh_live();
@@ -518,7 +561,9 @@ impl Editor {
         let m = t.model.as_ref()?;
         let tl = m.lines.get(line - t.lines.start)?;
         let caret = self.caret;
-        let in_table = t.span.start <= caret && caret <= t.span.end;
+        // Reading Mode reveals nothing, in tables too.
+        let in_table =
+            t.span.start <= caret && caret <= t.span.end && self.live.mode != ViewMode::Reading;
         let caret_line = in_table.then(|| self.buffer.line_of(caret));
         // The caret's cell is drawn up to the caret, which may be in
         // whitespace just typed after its text, and up to the end of a
@@ -589,9 +634,13 @@ impl Editor {
             .iter()
             .filter_map(|r| self.live.decos.get(&r.start))
             .collect();
-        let cur = Cursor {
-            caret: self.caret,
-            sel: self.sel(),
+        let cur = if self.live.mode == ViewMode::Reading {
+            NOWHERE
+        } else {
+            Cursor {
+                caret: self.caret,
+                sel: self.sel(),
+            }
         };
         let mut v = LineView::live(&text, start, &decos, &cur);
         v.table = self.table_row(line, &v);
@@ -619,9 +668,9 @@ impl Editor {
         }
     }
 
-    /// Where the link at `offset` points, in Live Preview.
+    /// Where the link at `offset` points, in Live Preview or Reading Mode.
     pub(crate) fn link_at(&mut self, offset: usize) -> Option<String> {
-        if self.live.mode != ViewMode::Live {
+        if !self.live.mode.rendered() {
             return None;
         }
         self.refresh_live();
@@ -688,6 +737,14 @@ impl Editor {
         Some(&self.live.blocks)
     }
 
+    /// The block index, as `block_index`, with the buffer it indexes.
+    pub(crate) fn block_index_with_text(
+        &mut self,
+    ) -> Option<(&BlockIndex, &markaround_text::Buffer)> {
+        self.block_index()?;
+        Some((&self.live.blocks, &self.buffer))
+    }
+
     /// The window of the Document around the caret as assistive
     /// technology sees it, from the block index in either View Mode: it is
     /// kept in Source Mode too until
@@ -711,20 +768,91 @@ impl Editor {
         self.live.fresh = false;
     }
 
+    /// Source Mode, or back to Live Preview from it (Cmd/Ctrl+E).
     pub(crate) fn toggle_view_mode(&mut self) {
-        self.live.mode = match self.live.mode {
-            ViewMode::Live => ViewMode::Source,
+        self.set_view_mode(match self.live.mode {
             ViewMode::Source => ViewMode::Live,
+            ViewMode::Live | ViewMode::Reading => ViewMode::Source,
+        });
+    }
+
+    /// Reading Mode, or back to Live Preview from it (Cmd/Ctrl+Shift+E).
+    pub(crate) fn toggle_reading_mode(&mut self) {
+        self.set_view_mode(match self.live.mode {
+            ViewMode::Reading => ViewMode::Live,
+            ViewMode::Live | ViewMode::Source => ViewMode::Reading,
+        });
+    }
+
+    /// Focus mode on or off.
+    pub(crate) fn toggle_focus_mode(&mut self) {
+        self.focus_mode = !self.focus_mode;
+        self.layout = None;
+    }
+
+    /// The lines Focus mode leaves bright: those of the block at the
+    /// caret, or the caret's line alone between blocks. None while Focus
+    /// mode is off.
+    pub(crate) fn focus_lines(&mut self) -> Option<Range<usize>> {
+        if !self.focus_mode {
+            return None;
+        }
+        // Asked on every frame: found again only when the text, the caret
+        // or the View Mode changed.
+        let key = (self.buffer.revision(), self.caret, self.live.mode);
+        if let Some((k, lit)) = &self.focus_cache {
+            if *k == key {
+                return lit.clone();
+            }
+        }
+        let lit = self.find_focus_lines();
+        self.focus_cache = Some((key, lit.clone()));
+        lit
+    }
+
+    fn find_focus_lines(&mut self) -> Option<Range<usize>> {
+        let line = self.buffer.line_of(self.caret);
+        let Some((r, _)) = self.block_around(self.caret) else {
+            return Some(line..line + 1);
         };
-        // Source Mode keeps the block index for assistive technology: the
-        // Live Preview one is as good, with the edits not yet applied.
-        let keep = (self.live.keep_index && self.live.mode == ViewMode::Source)
-            .then(|| std::mem::replace(&mut self.live.pending, Pending::Clean));
-        self.live.reset();
-        if let Some(pending) = keep {
-            self.live.pending = pending;
+        let first = self.buffer.line_of(r.start).min(line);
+        // A block's range may end after its line break.
+        let last = self
+            .buffer
+            .line_of(r.end.saturating_sub(1).max(r.start))
+            .max(line);
+        Some(first..last + 1)
+    }
+
+    pub(crate) fn set_view_mode(&mut self, mode: ViewMode) {
+        if self.live.mode == mode {
+            return;
+        }
+        // A composition is the user's text: it is kept, then editing may
+        // lock.
+        self.end_composition();
+        self.buffer.commit_group();
+        let both_rendered = self.live.mode.rendered() && mode.rendered();
+        self.live.mode = mode;
+        if both_rendered {
+            // Live Preview and Reading Mode draw from the same block index,
+            // decorations, tables and line sizes: nothing to parse again.
+            // Which tables show raw depends on the mode; the geometry
+            // checks that on every use.
+            self.live.cell_hint = None;
+        } else {
+            // Source Mode keeps the block index for assistive technology:
+            // the rendered modes' one is as good, with the edits not yet
+            // applied.
+            let keep = (self.live.keep_index && self.live.mode == ViewMode::Source)
+                .then(|| std::mem::replace(&mut self.live.pending, Pending::Clean));
+            self.live.reset();
+            if let Some(pending) = keep {
+                self.live.pending = pending;
+            }
         }
         self.layout = None;
+        self.format_cache = Default::default();
         self.drop_table_ui();
         self.follow_caret = true;
     }
@@ -1262,5 +1390,184 @@ mod tests {
             link_target("%zz%e9.md", Some(doc)),
             LinkTarget::File("/notes/%zz%e9.md".into())
         );
+    }
+
+    #[gpui_kit::test]
+    fn reading_mode_reveals_no_syntax(cx: &mut TestAppContext) {
+        let doc = "# Title\n\nsome **bold** text\n\n| a | **b** |\n|---|---|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            // The caret in the bold text and on the heading's line: Live
+            // Preview reveals their syntax there.
+            e.move_to(doc.find("old").unwrap(), false, false);
+            assert_eq!(e.line_view(2).display, "some **bold** text");
+            let away = e.line_view(0);
+            e.move_to(2, false, false);
+            let near = e.line_view(0);
+            assert_ne!(away, near);
+            e.toggle_reading_mode();
+            assert_eq!(e.live.mode, ViewMode::Reading);
+            e.move_to(2, false, false);
+            assert_eq!(
+                e.line_view(0),
+                away,
+                "the heading as if the caret were away"
+            );
+            e.move_to(doc.find("old").unwrap(), false, false);
+            assert_eq!(e.line_view(2).display, "some bold text");
+            // A selection across the table leaves it a grid, its cells'
+            // syntax hidden.
+            e.move_to(0, false, false);
+            e.move_to(doc.len(), true, false);
+            let v = e.line_view(4);
+            assert!(v.table.is_some());
+            assert_eq!(v.display, "| a | b |");
+            // Back to Live Preview; Source Mode's toggle leaves either.
+            e.toggle_reading_mode();
+            assert_eq!(e.live.mode, ViewMode::Live);
+            e.toggle_reading_mode();
+            e.toggle_view_mode();
+            assert_eq!(e.live.mode, ViewMode::Source);
+            e.toggle_reading_mode();
+            assert_eq!(e.live.mode, ViewMode::Reading);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reading_mode_refuses_edits_but_copies(cx: &mut TestAppContext) {
+        use markaround_syntax::commands::Command;
+        let doc = "one two\n\n- [ ] task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            e.move_to(3, false, false);
+            e.insert("!", true);
+            e.toggle_reading_mode();
+            assert!(
+                e.a11y_snapshot().read_only,
+                "AccessKit sees a read-only text"
+            );
+            e.move_to(0, false, false);
+            e.move_to(3, true, false);
+            e.insert("x", true);
+            e.delete(false);
+            e.run_command(Command::Bold);
+            assert!(!e.insert_table(2, 2));
+            assert_eq!(
+                e.paste_text("a\tb\n1\t2\n", false),
+                crate::structure::Outcome::Refused
+            );
+            let task = doc.find("[ ]").unwrap() + 1;
+            assert!(!e.toggle_task(task..task + 3));
+            e.move_to(doc.find('1').unwrap() + 1, false, false);
+            assert_eq!(
+                e.table_command(crate::structure::TableCommand::InsertRowBelow),
+                crate::structure::Outcome::Refused
+            );
+            // Undo is an edit too.
+            e.undo();
+            assert_eq!(
+                e.buffer.text(),
+                "one! two\n\n- [ ] task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+            );
+            e.move_to(0, false, false);
+            e.move_to(4, true, false);
+        })
+        .unwrap();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        w.update(&mut vcx, |e, window, cx| window.focus(&e.focus, cx))
+            .unwrap();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        vcx.simulate_keystrokes(&format!("{m}-c"));
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("one!")
+        );
+        // Cut copies nothing and removes nothing; typing goes nowhere.
+        vcx.simulate_keystrokes(&format!("{m}-x backspace enter"));
+        vcx.simulate_input("typed");
+        w.update(&mut vcx, |e, _, _| {
+            assert!(e.buffer.text().starts_with("one! two\n"));
+            e.toggle_reading_mode();
+            e.undo();
+            assert_eq!(e.buffer.text(), doc, "the history survives Reading Mode");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn focus_mode_lights_the_block_at_the_caret(cx: &mut TestAppContext) {
+        let doc = "# Title\n\nfirst line\nsecond line\n\n- a\n- b\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.focus_lines(), None, "off by default");
+            e.toggle_focus_mode();
+            e.move_to(doc.find("second").unwrap(), false, false);
+            assert_eq!(e.focus_lines(), Some(2..4), "the whole paragraph");
+            e.move_to(doc.find("- b").unwrap(), false, false);
+            assert_eq!(e.focus_lines(), Some(5..7));
+            // Between blocks, the caret's line alone.
+            e.move_to(doc.find("\n\n- a").unwrap() + 1, false, false);
+            assert_eq!(e.focus_lines(), Some(4..5));
+            // Source Mode lights the lines around the caret too.
+            e.toggle_view_mode();
+            e.move_to(doc.find("first").unwrap(), false, false);
+            assert_eq!(e.focus_lines(), Some(2..4));
+            e.toggle_focus_mode();
+            assert_eq!(e.focus_lines(), None);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn focus_lines_are_found_again_only_when_needed(cx: &mut TestAppContext) {
+        let doc = "first\n\nsecond\nmore\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            e.toggle_focus_mode();
+            e.move_to(doc.find("second").unwrap(), false, false);
+            assert_eq!(e.focus_lines(), Some(2..4));
+            // A frame with nothing changed reads the cache.
+            let (key, _) = e.focus_cache.clone().unwrap();
+            e.focus_cache = Some((key, Some(0..1)));
+            assert_eq!(e.focus_lines(), Some(0..1));
+            // An edit, a caret move or a View Mode change finds them again.
+            e.insert("x\n\n", true);
+            assert_eq!(e.focus_lines(), Some(4..6));
+            e.move_to(0, false, false);
+            assert_eq!(e.focus_lines(), Some(0..1));
+            e.focus_cache = Some((e.focus_cache.clone().unwrap().0, Some(3..4)));
+            e.toggle_reading_mode();
+            assert_eq!(e.focus_lines(), Some(0..1));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reading_mode_and_back_parse_nothing_again(cx: &mut TestAppContext) {
+        let doc = "# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            assert_consistent(e);
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            for _ in 0..2 {
+                e.toggle_reading_mode();
+                assert!(matches!(e.live.pending, super::Pending::Clean));
+                assert!(e.live.fresh, "kept as it was");
+                assert_eq!(e.live.tables.len(), 1);
+                assert_consistent(e);
+            }
+            // From Source Mode, which keeps nothing to draw from, it is
+            // all parsed again.
+            e.toggle_view_mode();
+            e.toggle_view_mode();
+            assert!(matches!(e.live.pending, super::Pending::Full));
+            assert_consistent(e);
+        })
+        .unwrap();
     }
 }
