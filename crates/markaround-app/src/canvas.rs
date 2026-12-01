@@ -559,7 +559,10 @@ impl Element for EditorCanvas {
             let geometry = e.geometry_rc();
             let g = &*geometry;
             let total = px(g.y_of(n_lines) + 2.0 * PAD);
-            let (caret_top, caret_h) = (px(g.y_of(caret_line) + PAD), px(g.height(caret_line)));
+            let (caret_top, caret_h) = (
+                px(g.y_of(caret_line) + PAD),
+                px(e.text_row_h(caret_line, g)),
+            );
             let max_scroll = (total - bounds.size.height).max(px(0.));
             e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
             // Wait for a real viewport before consuming the request.
@@ -1340,20 +1343,33 @@ fn block_quads(
 }
 
 impl Editor {
-    /// The painted line at window position `p`, if one is painted there.
+    /// The height of `line`'s row of text: all of it, except on a block
+    /// image's line, whose image is drawn under its one row.
+    pub(crate) fn text_row_h(&mut self, line: usize, g: &Geometry) -> f32 {
+        if self.block_image_at(line).is_some() {
+            LINE_H
+        } else {
+            g.height(line)
+        }
+    }
+
+    /// The painted line whose text row is at window position `p`, if one
+    /// is painted there (not the image under a block image's text).
     fn painted_line_at(&mut self, p: Point<Pixels>) -> Option<&PaintedLine> {
-        let (top, scroll_y) = {
+        let (top, scroll_y, g) = {
             let l = self.layout.as_ref()?;
-            (l.bounds.top(), l.scroll_y)
+            (l.bounds.top(), l.scroll_y, l.geometry.clone())
         };
         let y = f32::from(p.y - top - px(PAD) + scroll_y);
         let n_lines = self.buffer.len_lines();
-        let l = self.layout.as_ref()?;
-        let g = &l.geometry;
         if y < 0.0 || y >= g.y_of(n_lines) {
             return None;
         }
         let line = g.line_at(y, n_lines);
+        if y >= g.y_of(line) + self.text_row_h(line, &g) {
+            return None;
+        }
+        let l = self.layout.as_ref()?;
         l.lines.iter().find(|pl| pl.line == line)
     }
 
@@ -1708,6 +1724,51 @@ mod tests {
             l.bounds.left() + px(PAD) + x + px(dx),
             l.bounds.top() + px(PAD + g.y_of(line) + g.height(line) / 2.) - l.scroll_y,
         )
+    }
+
+    #[gpui_kit::test]
+    fn the_image_under_a_line_is_not_its_text(cx: &mut TestAppContext) {
+        use crate::LINE_H;
+        use gpui_kit::EntityInputHandler as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tall.png"),
+            crate::images::tests_png(300, 600),
+        )
+        .unwrap();
+        let path = dir.path().join("doc.md");
+        std::fs::write(&path, "![tall](tall.png)\n\nend\n").unwrap();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(path), cx.focus_handle()));
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        // Paint, size the image in the background, paint again.
+        for _ in 0..4 {
+            w.update(&mut vcx, |_, _, cx| cx.notify()).unwrap();
+            vcx.run_until_parked();
+        }
+        w.update(&mut vcx, |e, window, cx| {
+            let g = e.geometry_rc();
+            assert!(g.height(0) > 4.0 * LINE_H, "a tall line");
+            // The caret's row, which scrolling keeps in view, is the text's.
+            assert_eq!(e.text_row_h(0, &g), LINE_H);
+            assert_eq!(e.text_row_h(2, &g), g.height(2));
+            let l = e.layout.as_ref().unwrap();
+            let (bounds, scroll_y) = (l.bounds, l.scroll_y);
+            let at = |y: f32| {
+                point(
+                    bounds.left() + px(PAD + 4.0),
+                    bounds.top() + px(PAD + y) - scroll_y,
+                )
+            };
+            // A click on the text row hits it; on the image, no text.
+            let line = |e: &mut Editor, y| e.painted_line_at(at(y)).map(|pl| pl.line);
+            assert_eq!(line(e, LINE_H / 2.0), Some(0));
+            assert_eq!(line(e, LINE_H + 40.0), None);
+            assert_eq!(e.char_at_point(at(LINE_H + 40.0)), None);
+            // The IME candidate window goes by the text row.
+            let r = e.bounds_for_range(0..1, bounds, window, cx).unwrap();
+            assert_eq!(r.size.height, px(LINE_H));
+        })
+        .unwrap();
     }
 
     // Lines: 2 header, 3 delimiter, 4 body (right-aligned second column).
