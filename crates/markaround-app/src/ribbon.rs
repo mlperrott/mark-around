@@ -324,7 +324,8 @@ fn keytips_binding(cx: &App) -> KeyBinding {
             cx,
         )
     };
-    if let Some(keys) = crate::settings::get(cx, KEYTIPS_SETTING) {
+    // An empty value would bind no keys at all.
+    if let Some(keys) = crate::settings::get(cx, KEYTIPS_SETTING).filter(|k| !k.trim().is_empty()) {
         match load(&keys) {
             Ok(b) => return b,
             Err(e) => eprintln!("markaround: {KEYTIPS_SETTING} = {keys}: {e}"),
@@ -334,20 +335,32 @@ fn keytips_binding(cx: &App) -> KeyBinding {
 }
 
 /// Register the Ribbon's own Workspace-wide Actions (Display Modes and
-/// KeyTips) on the Workspace's element.
-pub(crate) fn on_workspace_actions<E: InteractiveElement>(el: E, ribbon: &Entity<Ribbon>) -> E {
+/// KeyTips) on the Workspace's element. `modal`: whether the Quick
+/// Switcher or Command Palette has the keyboard, so KeyTips must not take
+/// it.
+pub(crate) fn on_workspace_actions<E: InteractiveElement>(
+    el: E,
+    ribbon: &Entity<Ribbon>,
+    modal: impl Fn(&App) -> bool + 'static,
+) -> E {
     let r = ribbon.downgrade();
     let toggle = r.clone();
     let alt = r.clone();
+    let modal = std::rc::Rc::new(modal);
+    let modal2 = modal.clone();
     el.on_action(|_: &RibbonCompact, _, cx| DisplayMode::Compact.choose(cx))
         .on_action(|_: &RibbonClassic, _, cx| DisplayMode::Classic.choose(cx))
         .on_action(|_: &RibbonCollapsed, _, cx| DisplayMode::Collapsed.choose(cx))
         .on_action(|_: &CycleRibbonDisplayMode, _, cx| DisplayMode::current(cx).next().choose(cx))
         .on_action(move |_: &ShowKeyTips, window, cx| {
+            if modal(cx) {
+                return;
+            }
             let _ = toggle.update(cx, |r, cx| r.toggle_keytips(window, cx));
         })
         .on_action(move |_: &KeyTipsAlt, window, cx| {
-            let _ = alt.update(cx, |r, cx| r.lone_alt(window, cx));
+            let modal = modal2(cx);
+            let _ = alt.update(cx, |r, cx| r.lone_alt(modal, window, cx));
         })
 }
 
@@ -799,8 +812,13 @@ impl Ribbon {
     /// render; only a change of Editor does anything. The first look at a
     /// new Editor is deferred until the frame being drawn is done, since a
     /// notify during the draw would not reach this cached view.
-    pub(crate) fn follow(this: &Entity<Self>, editor: Option<&Entity<Editor>>, cx: &mut App) {
-        Self::follow_display(this, cx);
+    pub(crate) fn follow(
+        this: &Entity<Self>,
+        editor: Option<&Entity<Editor>>,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        Self::follow_display(this, window, cx);
         let id = editor.map(|e| e.entity_id());
         if this.read(cx).watching.as_ref().map(|w| w.0) == id {
             return;
@@ -878,6 +896,13 @@ impl Ribbon {
             (self.has_editor, self.mode, self.focus_mode) = view;
             if table.is_none() && self.tab == RibbonTab::Table {
                 self.tab = RibbonTab::Home;
+                self.clear_keytip_prefix();
+            }
+            // Table Tools came or went: a typed `J` may start no badge.
+            if table.is_some() != was.2.is_some() {
+                if let keytips::KeyTips::Tabs(_) = self.keytips {
+                    self.clear_keytip_prefix();
+                }
             }
             // The pickers' triggers are disabled with the rest.
             if !enabled {
@@ -938,6 +963,7 @@ impl Ribbon {
         }
         if self.tab != tab {
             self.tab = tab;
+            self.clear_keytip_prefix();
             // The pickers belong to the Insert tab.
             self.picker_open = false;
             self.lang_open = false;
@@ -1889,10 +1915,8 @@ impl Render for Ribbon {
             }));
             // Alt held across a change of window focus is Alt+Tab, not a
             // lone Alt.
-            self.activation_sub = Some(cx.observe_window_activation(window, |r, _, _| {
-                if r.alt_down {
-                    r.alt_spoiled = true;
-                }
+            self.activation_sub = Some(cx.observe_window_activation(window, |r, window, _| {
+                r.activation_changed(window);
             }));
         }
         // The tab strip. Table Tools has a slot of its own, kept when it is

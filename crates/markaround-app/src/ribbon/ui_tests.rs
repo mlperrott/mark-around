@@ -74,6 +74,15 @@ impl Win {
         self.modifiers(Modifiers::none());
     }
 
+    /// The KeyTips shortcut, or a lone Alt for "alt".
+    fn press(&mut self, trigger: &str) {
+        if trigger == "alt" {
+            self.lone_alt();
+        } else {
+            self.keys(trigger);
+        }
+    }
+
     fn keys(&mut self, keys: &str) {
         self.vcx.simulate_keystrokes(keys);
         self.vcx.run_until_parked();
@@ -93,6 +102,28 @@ impl Win {
 
     fn set_display(&mut self, mode: DisplayMode) {
         self.vcx.update(|_, cx| mode.choose(cx));
+        self.vcx.run_until_parked();
+    }
+
+    fn overlay_open(&self) -> bool {
+        self.ribbon.read_with(&self.vcx, |r, _| r.overlay_open())
+    }
+
+    /// The keyboard is in the Document.
+    fn in_document(&mut self) -> bool {
+        let focus = self.editor.read_with(&self.vcx, |e, _| e.focus.clone());
+        self.vcx.update(|window, _| focus.is_focused(window))
+    }
+
+    fn ribbon_has_keyboard(&mut self) -> bool {
+        let r = self.ribbon.clone();
+        self.vcx
+            .update(|window, cx| r.read(cx).has_keyboard(window, cx))
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let at = self.vcx.debug_bounds(selector).expect(selector).center();
+        self.vcx.simulate_click(at, Modifiers::none());
         self.vcx.run_until_parked();
     }
 
@@ -125,6 +156,13 @@ fn the_shortcut_shows_keytips_and_a_command_key_runs_its_action(cx: &mut TestApp
     w.keys("b");
     assert_eq!(w.text(), "**word**\n");
     assert!(w.keytips().is_off());
+    // "KeyTips off" is said after the command, at the caret it moved, so
+    // the live region still says it.
+    let (caret, notice) = w
+        .editor
+        .read_with(&w.vcx, |e, _| (e.caret, e.a11y_notice.clone()));
+    assert_eq!(caret, 4);
+    assert_eq!(notice, Some((caret, "KeyTips off".to_string())));
     // The keyboard is back in the Document.
     w.keys("x");
     assert!(w.text().contains('x'));
@@ -388,4 +426,215 @@ fn every_ribbon_button_has_a_keytip(cx: &mut TestAppContext) {
         };
         assert_eq!(n, want, "{tab:?}: {labels:?}");
     }
+}
+
+/// The `alt` binding takes Alt's release, which then never reaches
+/// `watch_alt`: Alt must not stay down for the Ribbon, or a later change of
+/// window focus spoils the next lone Alt.
+#[gpui_kit::test]
+fn a_lone_alt_works_after_the_window_is_reactivated(cx: &mut TestAppContext) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let (_d, mut w) = window(cx, "word\n");
+    w.vcx.update(|window, _| window.activate_window());
+    w.vcx.run_until_parked();
+    w.lone_alt();
+    w.lone_alt();
+    assert!(w.keytips().is_off());
+    w.vcx.deactivate_window();
+    w.vcx.update(|window, _| window.activate_window());
+    w.vcx.run_until_parked();
+    w.lone_alt();
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
+}
+
+/// A tab header's button keeps the keyboard where it is, so the Ribbon's
+/// blur does not end KeyTips: the click does, and the keyboard goes back
+/// to the Document.
+#[gpui_kit::test]
+fn clicking_a_tab_header_ends_keytips(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Collapsed);
+    w.keys(shortcut());
+    w.keys("h");
+    assert!(w.overlay_open());
+    assert_eq!(w.keytips(), KeyTips::Commands(String::new()));
+    w.click("ribbon-tab-Home");
+    assert!(!w.overlay_open());
+    assert!(w.keytips().is_off());
+    assert!(w.in_document());
+    // Another tab's header opens its overlay, without KeyTips.
+    w.keys(shortcut());
+    w.keys("h");
+    w.click("ribbon-tab-Insert");
+    assert!(w.keytips().is_off());
+    assert!(w.overlay_open());
+    w.keys("escape");
+    assert!(w.in_document());
+    // Compact mode too.
+    w.set_display(DisplayMode::Compact);
+    w.keys(shortcut());
+    w.click("ribbon-tab-View");
+    assert!(w.keytips().is_off());
+    w.keys("x");
+    assert!(w.text().contains('x'));
+}
+
+/// A Display Mode change ends KeyTips (their badges may not be shown in
+/// the new mode) and gives the keyboard back.
+#[gpui_kit::test]
+fn a_display_mode_change_ends_keytips(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.keys(shortcut());
+    w.keys("h");
+    assert_eq!(w.keytips(), KeyTips::Commands(String::new()));
+    w.set_display(DisplayMode::Collapsed);
+    assert!(w.keytips().is_off());
+    assert!(w.in_document());
+    w.keys("x");
+    assert!(w.text().contains('x'));
+}
+
+/// Leaving Collapsed mode with its overlay open closes it and gives the
+/// keyboard back to the Document.
+#[gpui_kit::test]
+fn leaving_collapsed_mode_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Collapsed);
+    w.click("ribbon-tab-Home");
+    assert!(w.overlay_open());
+    assert!(w.ribbon_has_keyboard());
+    w.set_display(DisplayMode::Classic);
+    assert!(!w.overlay_open());
+    assert!(w.in_document());
+    w.keys("x");
+    assert!(w.text().contains('x'));
+}
+
+/// Table Tools going away under a half-typed KeyTip forgets it: it would
+/// start no badge on the Home tab.
+#[gpui_kit::test]
+fn a_tab_change_forgets_a_half_typed_keytip(cx: &mut TestAppContext) {
+    let doc = "para\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let (_d, mut w) = window(cx, doc);
+    let p = doc.find("1 |").unwrap() + 1;
+    w.editor.update(&mut w.vcx, |e, cx| {
+        e.move_to(p, false, false);
+        cx.notify();
+    });
+    w.vcx.run_until_parked();
+    w.keys(shortcut());
+    w.keys("j t r");
+    assert_eq!(w.keytips(), KeyTips::Commands("R".into()));
+    w.editor.update(&mut w.vcx, |e, cx| {
+        e.move_to(0, false, false);
+        cx.notify();
+    });
+    w.vcx.run_until_parked();
+    assert_eq!(w.ribbon.read_with(&w.vcx, |r, _| r.tab()), RibbonTab::Home);
+    assert_eq!(w.keytips(), KeyTips::Commands(String::new()));
+    assert!(w.badge("B"));
+    // A typed `J` with Table Tools gone is forgotten too.
+    w.keys("escape escape");
+    assert!(w.keytips().is_off());
+    let caret = |w: &mut Win, p: usize| {
+        w.editor.update(&mut w.vcx, |e, cx| {
+            e.move_to(p, false, false);
+            cx.notify();
+        });
+        w.vcx.run_until_parked();
+    };
+    caret(&mut w, p);
+    w.keys(shortcut());
+    w.keys("j");
+    assert_eq!(w.keytips(), KeyTips::Tabs("J".into()));
+    caret(&mut w, 0);
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
+    assert!(w.badge("H"));
+}
+
+/// KeyTips do not take the keyboard from the Command Palette, nor from
+/// the code block's language list or the grid picker.
+#[gpui_kit::test]
+fn no_keytips_while_a_modal_or_picker_has_the_keyboard(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.vcx.update(|window, _| window.activate_window());
+    w.vcx
+        .update(|window, cx| window.dispatch_action(Box::new(crate::overlay::CommandPalette), cx));
+    w.vcx.run_until_parked();
+    assert!(!w.in_document(), "the palette has the keyboard");
+    let mut triggers = vec![shortcut()];
+    if !cfg!(target_os = "macos") {
+        triggers.push("alt");
+    }
+    for t in &triggers {
+        w.press(t);
+        assert!(w.keytips().is_off(), "{t} with the palette open");
+        assert!(!w.ribbon_has_keyboard());
+    }
+    w.keys("escape");
+    assert!(w.in_document());
+    for lang in [true, false] {
+        for t in &triggers {
+            w.ribbon.update(&mut w.vcx, |r, cx| {
+                r.show_tab(RibbonTab::Insert, cx);
+                (r.lang_open, r.picker_open) = (lang, !lang);
+                cx.notify();
+            });
+            w.vcx.run_until_parked();
+            w.press(t);
+            assert!(w.keytips().is_off(), "{t}, lang_open {lang}");
+        }
+    }
+}
+
+/// A click in the Document closes the Collapsed overlay and leaves the
+/// keyboard where the click put it, not where it was before the overlay.
+#[gpui_kit::test]
+fn a_click_that_closes_the_overlay_keeps_its_focus(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Collapsed);
+    w.click("ribbon-tab-Home");
+    assert!(w.overlay_open());
+    // As if the overlay had been opened from elsewhere (the file tree).
+    w.vcx.update(|_, cx| {
+        let elsewhere = cx.focus_handle();
+        w.ribbon.update(cx, |r, _| r.prev_focus = Some(elsewhere));
+    });
+    let tab = w.vcx.debug_bounds("ribbon-tab-Home").unwrap();
+    let doc = gpui_kit::point(tab.center().x, tab.center().y + gpui_kit::px(300.));
+    w.vcx.simulate_click(doc, Modifiers::none());
+    w.vcx.run_until_parked();
+    assert!(!w.overlay_open());
+    assert!(w.in_document());
+}
+
+/// A click in the grid picker that misses its cells does not close the
+/// Collapsed overlay the picker belongs to.
+#[gpui_kit::test]
+fn a_click_in_the_grid_picker_keeps_the_overlay(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Collapsed);
+    w.click("ribbon-tab-Insert");
+    w.click("insert-table");
+    assert!(w.ribbon.read_with(&w.vcx, |r, _| r.picker_open));
+    let cell = w.vcx.debug_bounds("picker-1x1").expect("the grid");
+    // Just left of the first cell: the picker's padding.
+    let pad = gpui_kit::point(cell.left() - gpui_kit::px(2.), cell.center().y);
+    w.vcx.simulate_click(pad, Modifiers::none());
+    w.vcx.run_until_parked();
+    assert!(w.overlay_open());
+}
+
+/// An empty KeyTips shortcut in the settings is the default, not a
+/// binding of no keys.
+#[gpui_kit::test]
+fn an_empty_keytips_shortcut_is_the_default(cx: &mut TestAppContext) {
+    let mut u = UserSettings::load(None);
+    u.settings = crate::settings::Settings::parse("keytips_shortcut =\n");
+    cx.update(|cx| cx.set_global(u));
+    let (_d, mut w) = window(cx, "word\n");
+    w.keys(shortcut());
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
 }

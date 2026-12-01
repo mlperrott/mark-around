@@ -109,28 +109,39 @@ impl DisplayMode {
 }
 
 impl Ribbon {
-    /// Follow the user's Display Mode: called on every Workspace render,
-    /// and again whenever the settings change.
-    pub(crate) fn follow_display(this: &Entity<Self>, cx: &mut App) {
+    /// Follow the user's Display Mode: called on every Workspace render;
+    /// the first call reads it, and observes the settings for changes.
+    pub(crate) fn follow_display(this: &Entity<Self>, window: &Window, cx: &mut App) {
         if this.read(cx).settings_sub.is_some() {
             return;
         }
         this.update(cx, |r, cx| {
-            r.settings_sub = Some(cx.observe_global::<settings::UserSettings>(|r, cx| {
-                let mode = DisplayMode::current(cx);
-                r.set_display(mode, cx);
-            }));
-            let mode = DisplayMode::current(cx);
-            r.set_display(mode, cx);
+            r.settings_sub = Some(cx.observe_global_in::<settings::UserSettings>(
+                window,
+                |r, window, cx| {
+                    let mode = DisplayMode::current(cx);
+                    r.set_display(mode, window, cx);
+                },
+            ));
+            // Nothing is open yet, so there is no keyboard to give back.
+            r.display = DisplayMode::current(cx);
         });
     }
 
     /// Show the Ribbon in `mode` (this Ribbon only; `DisplayMode::choose`
-    /// is the user's choice).
-    pub(crate) fn set_display(&mut self, mode: DisplayMode, cx: &mut Context<Self>) {
+    /// is the user's choice). KeyTips and the Collapsed overlay end, and
+    /// the keyboard goes back to where it was: their badges and buttons
+    /// may not be shown in the new mode.
+    pub(crate) fn set_display(
+        &mut self,
+        mode: DisplayMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.display != mode {
+            self.keytips_off(true, window, cx);
+            self.close_overlay(true, window, cx);
             self.display = mode;
-            self.overlay = false;
             cx.notify();
         }
     }
@@ -166,7 +177,9 @@ impl Ribbon {
     }
 
     /// Close the Collapsed overlay. `refocus`: give the keyboard back to
-    /// the Document (not when a command does that itself).
+    /// the Document (not when a command does that itself), if the Ribbon
+    /// still has it: a click that closed the overlay may have put it
+    /// somewhere else.
     pub(crate) fn close_overlay(
         &mut self,
         refocus: bool,
@@ -180,24 +193,31 @@ impl Ribbon {
         self.picker_open = false;
         self.lang_open = false;
         if refocus && self.keytips.is_off() {
-            self.restore_focus(window, cx);
+            if self.has_keyboard(window, cx) {
+                self.restore_focus(window, cx);
+            } else {
+                self.prev_focus = None;
+            }
         }
         cx.notify();
     }
 
     /// A tab header was clicked: in Collapsed mode it opens (or closes)
-    /// that tab's overlay.
+    /// that tab's overlay. A click ends KeyTips (the button keeps the
+    /// keyboard where it was, so the Ribbon's blur does not).
     pub(crate) fn click_tab(
         &mut self,
         tab: RibbonTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_open = self.overlay && self.tab == tab;
+        self.keytips_off(true, window, cx);
         if self.display != DisplayMode::Collapsed {
             self.show_tab(tab, cx);
             return;
         }
-        if self.overlay && self.tab == tab {
+        if was_open {
             self.close_overlay(true, window, cx);
         } else {
             self.open_overlay(tab, window, cx);
@@ -373,9 +393,12 @@ impl Ribbon {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(move |r, ev: &MouseUpEvent, window, cx| {
-                    // A tab click is the tab's; the language field's list
-                    // is the overlay's own.
-                    if strip.get().is_some_and(|b| b.contains(&ev.position)) || r.lang_open {
+                    // A tab click is the tab's; the language list and the
+                    // grid picker are the overlay's own.
+                    if strip.get().is_some_and(|b| b.contains(&ev.position))
+                        || r.lang_open
+                        || r.picker_open
+                    {
                         return;
                     }
                     r.close_overlay(true, window, cx);
