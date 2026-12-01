@@ -420,9 +420,15 @@ impl Workspace {
             .chain(own)
             .map(|(label, tab, action, enabled)| {
                 // The shortcut as the Editor (or the window) would take it.
-                let shortcut = window
-                    .highest_precedence_binding_for_action_in(&*action, &target)
-                    .or_else(|| window.highest_precedence_binding_for_action(&*action))
+                // None for the current View Mode, whose entry does nothing
+                // (NoAction is bound to keys that unbind others).
+                let shortcut = (!is_no_action(&*action))
+                    .then(|| {
+                        window
+                            .highest_precedence_binding_for_action_in(&*action, &target)
+                            .or_else(|| window.highest_precedence_binding_for_action(&*action))
+                    })
+                    .flatten()
                     .map(|b| {
                         b.keystrokes()
                             .iter()
@@ -514,11 +520,7 @@ mod tests {
         paths: Vec<PathBuf>,
     ) -> (Entity<Workspace>, VisualTestContext) {
         crate::ribbon::init_for_tests(cx);
-        cx.update(|cx| {
-            crate::bind_editor_keys(cx);
-            super::super::bind_keys(cx);
-            crate::ribbon::bind_keys(cx);
-        });
+        cx.update(crate::bind_all_keys);
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = slot.clone();
         let w = cx.add_window(move |window, cx| {
@@ -799,7 +801,8 @@ mod tests {
         e.update(&mut cx, |e, _| e.move_to(2, false, false));
         cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
-        // Every command shows its shortcut.
+        // Every command shows its shortcut, but the View Mode already
+        // shown, which does nothing.
         let missing = ws.read_with(&cx, |ws, cx| {
             let o = ws.overlay_view().unwrap();
             o.read(cx)
@@ -809,7 +812,7 @@ mod tests {
                 .map(|e| e.title.to_string())
                 .collect::<Vec<_>>()
         });
-        assert!(missing.is_empty(), "no shortcut: {missing:?}");
+        assert_eq!(missing, ["Live Preview"], "no shortcut");
         type_query(&mut cx, "bold");
         let first = ws.read_with(&cx, |ws, cx| {
             let o = ws.overlay_view().unwrap();
@@ -837,6 +840,45 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(tab_names(&ws, &mut cx).0, ["a.md", "Untitled.md"]);
+    }
+
+    /// Choosing Link closes the palette, then opens the Link dialog: the
+    /// two never stack. The palette's key does not reach past the dialog,
+    /// and in Reading Mode Link is dimmed.
+    #[gpui_kit::test]
+    fn the_palette_gives_way_to_an_insert_dialog(cx: &mut TestAppContext) {
+        let d = folder(&[]);
+        let p = d.path().join("a.md");
+        fs::write(&p, "word\n").unwrap();
+        let (ws, mut cx) = window(cx, None, vec![p]);
+        use gpui_kit::component::WindowExt as _;
+        let dialog = |cx: &mut VisualTestContext| cx.update(|w, cx| w.has_active_dialog(cx));
+        cx.simulate_keystrokes(&format!("{M}-p"));
+        type_query(&mut cx, "link");
+        assert_eq!(shown(&ws, &mut cx)[0], "Link");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), None);
+        assert!(dialog(&mut cx));
+        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), None, "no palette over the dialog");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!dialog(&mut cx));
+        // Reading Mode: Link is off, and choosing it opens nothing.
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        e.update(&mut cx, |e, cx| {
+            e.set_view_mode(crate::live::ViewMode::Reading);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(&format!("{M}-p"));
+        type_query(&mut cx, "link");
+        assert_eq!(shown(&ws, &mut cx)[0], "-Link");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!dialog(&mut cx));
     }
 
     #[gpui_kit::test]
