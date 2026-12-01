@@ -113,29 +113,19 @@ impl Ribbon {
 }
 
 impl Ribbon {
-    /// The Ribbon's own commands, which are not buttons in a tab: its
-    /// Display Modes (the switcher's menu) and KeyTips. Always on.
+    /// The Ribbon's own commands, which are not buttons in a tab: the next
+    /// Display Mode (the switcher's menu picks one directly) and KeyTips.
+    /// Always on, and each with its shortcut, as every palette entry has.
     pub(crate) fn options(&self) -> Vec<RibbonCommand> {
-        DisplayMode::ALL
-            .into_iter()
-            .map(|m| {
-                let label = match m {
-                    DisplayMode::Compact => "Ribbon Display: Compact",
-                    DisplayMode::Classic => "Ribbon Display: Classic",
-                    DisplayMode::Collapsed => "Ribbon Display: Collapsed",
-                };
-                cmd("Ribbon", label, m.action(), true)
-            })
-            .chain([
-                cmd(
-                    "Ribbon",
-                    "Next Ribbon Display Mode",
-                    Box::new(CycleRibbonDisplayMode),
-                    true,
-                ),
-                cmd("Ribbon", "Show KeyTips", Box::new(ShowKeyTips), true),
-            ])
-            .collect()
+        vec![
+            cmd(
+                "Ribbon",
+                "Next Ribbon Display Mode",
+                Box::new(CycleRibbonDisplayMode),
+                true,
+            ),
+            cmd("Ribbon", "Show KeyTips", Box::new(ShowKeyTips), true),
+        ]
     }
 }
 
