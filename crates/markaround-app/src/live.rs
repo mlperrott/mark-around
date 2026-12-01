@@ -284,6 +284,8 @@ impl LiveState {
 }
 
 impl Editor {
+    /// The current geometry, borrowed: for tests.
+    #[cfg(test)]
     pub(crate) fn geometry(&mut self) -> &Geometry {
         self.geometry_rc();
         &self.live.geometry
@@ -539,13 +541,31 @@ impl Editor {
         }
         self.live.sized = sized;
         self.rebuild_tables_after(edit);
+        // Only a paragraph of one line that starts `![` or `[![` may be one:
+        // looked at in place, without copying each paragraph's text.
+        let buffer = &self.buffer;
         let lines: Vec<usize> = self
             .live
             .blocks
             .blocks()
             .iter()
             .filter(|b| b.kind == BlockKind::Paragraph)
-            .map(|b| self.buffer.line_of(b.range.start))
+            .filter(|b| {
+                let mut c = buffer
+                    .bytes_from(b.range.start)
+                    .skip_while(|c| matches!(c, b' ' | b'\t'));
+                match c.next() {
+                    Some(b'!') => c.next() == Some(b'['),
+                    Some(b'[') => c.next() == Some(b'!') && c.next() == Some(b'['),
+                    _ => false,
+                }
+            })
+            .map(|b| {
+                let last = b.range.end.saturating_sub(1).max(b.range.start);
+                (buffer.line_of(b.range.start), buffer.line_of(last))
+            })
+            .filter(|(first, last)| first == last)
+            .map(|(first, _)| first)
             .collect();
         self.live.images = lines
             .into_iter()
