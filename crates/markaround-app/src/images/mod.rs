@@ -1,0 +1,292 @@
+//! Images in Live Preview and Reading Mode (PRD 4.3).
+//!
+//! - **Block images.** An image that is the whole of a top-level
+//!   paragraph of one line (a link around it aside) is drawn under its
+//!   line, scaled to the text column with its aspect ratio kept: never
+//!   larger than its own size at 1x device pixels (an SVG at its CSS size),
+//!   and at most `MAX_H` tall. Its line keeps one row for its text, which
+//!   is hidden until the caret is on the line, as other syntax is. Until
+//!   its header is read it takes a `CHIP_H` placeholder; then its line
+//!   takes its final height (one relayout), and its pixels are decoded off
+//!   the UI thread once it is drawn.
+//! - **Inline images** (in running text, lists, quotes, tables) are drawn
+//!   as a chip: a picture sign and the alt text, the rest of the syntax
+//!   hidden until the caret enters it (`preview.rs`). They are never read,
+//!   decoded or fetched: a line of text keeps its height, and a remote one
+//!   needs no consent.
+//! - **Paths** (`source.rs`) resolve against the Document's folder, with
+//!   `%XX` escapes decoded and `\` read as `/`. Absolute paths and `file:`
+//!   URLs on this machine are local too; `http(s)` is remote; any other
+//!   scheme is not loaded. An unsaved Document has no folder, so its
+//!   relative images show an error chip.
+//! - **Remote images** load only once the user allows them, from the
+//!   banner (`remote_banner`): once (until the Document closes), always for
+//!   this file, always for this Folder, or always. The "always" answers are
+//!   kept in the state directory (`consent.rs`). Before that, nothing is
+//!   resolved over the network: no DNS lookup, no connection.
+//!   A blocked image's placeholder loads it once when clicked.
+//! - A broken or missing image shows an error chip with its alt text.
+//!
+//! Nothing here changes the text (ADR-0002): images are drawn from it.
+
+mod cache;
+mod consent;
+mod fetch;
+mod source;
+mod store;
+
+pub(crate) use consent::Scope;
+pub(crate) use source::ImageSource;
+pub(crate) use store::{ImageStore, Size, Status};
+
+use crate::Editor;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::*;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// The tallest a block image is drawn, in logical pixels.
+pub(crate) const MAX_H: f32 = 800.0;
+/// The height of a placeholder or error chip.
+pub(crate) const CHIP_H: f32 = 28.0;
+/// The space under a block image's row of text, and under the image.
+pub(crate) const GAP: f32 = 6.0;
+/// The widest a placeholder of unknown size is drawn.
+const CHIP_W: f32 = 320.0;
+
+/// A block image (see the module docs), by its line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockImage {
+    pub line: usize,
+    pub dest: String,
+    pub alt: String,
+    /// Where `dest` points, from the Document's path when this was found.
+    pub src: ImageSource,
+}
+
+/// How a block image is drawn.
+#[derive(Debug, Clone)]
+pub(crate) enum Look {
+    Pixels(Arc<RenderImage>, Size),
+    /// Its size is known; its pixels are on their way.
+    Sized(Size),
+    Loading,
+    Failed(String),
+    /// Remote, and the user has not allowed remote images here.
+    Blocked,
+}
+
+impl Look {
+    /// The box it takes under its line, in logical pixels, for a text
+    /// column `col_w` wide on a display of `scale` device pixels per
+    /// logical pixel.
+    pub(crate) fn fit(&self, col_w: f32, scale: f32) -> (f32, f32) {
+        let size = match self {
+            Look::Pixels(_, s) | Look::Sized(s) => *s,
+            _ => return (CHIP_W.min(col_w).max(1.0), CHIP_H),
+        };
+        let scale = if size.vector { 1.0 } else { scale.max(1.0) };
+        let (w, h) = (size.w as f32 / scale, size.h as f32 / scale);
+        let k = (col_w.max(1.0) / w).min(MAX_H / h).min(1.0);
+        ((w * k).max(1.0), (h * k).max(1.0))
+    }
+}
+
+/// An Editor's image state that is not derived from the text.
+pub(crate) struct EditorImages {
+    store: Option<Rc<ImageStore>>,
+    /// Remote images allowed for this Document until it closes.
+    pub once: bool,
+    /// The Folder open in this Document's window (canonical).
+    pub folder: Option<PathBuf>,
+    /// The text column's width and the display's scale, from the last
+    /// paint: block image heights depend on them.
+    pub metrics: (f32, f32),
+    /// The Document's path, and its canonical form.
+    canon: Option<(PathBuf, Option<PathBuf>)>,
+}
+
+impl Default for EditorImages {
+    fn default() -> Self {
+        Self {
+            store: None,
+            once: false,
+            folder: None,
+            metrics: (600.0, 1.0),
+            canon: None,
+        }
+    }
+}
+
+impl Editor {
+    /// Use the app's image store; done on each paint, which has the app.
+    pub(crate) fn attach_images(&mut self, cx: &mut App) {
+        if self.images.store.is_none() {
+            self.images.store = Some(ImageStore::global(cx));
+        }
+    }
+
+    pub(crate) fn image_source(&self, dest: &str) -> ImageSource {
+        source::resolve(dest, self.path.as_deref())
+    }
+
+    fn canonical_path(&mut self) -> Option<PathBuf> {
+        let path = self.path.clone()?;
+        match &self.images.canon {
+            Some((p, c)) if *p == path => c.clone(),
+            _ => {
+                let c = std::fs::canonicalize(&path).ok();
+                self.images.canon = Some((path, c.clone()));
+                c
+            }
+        }
+    }
+
+    /// The user allowed remote images in this Document.
+    pub(crate) fn remote_allowed(&mut self) -> bool {
+        if self.images.once {
+            return true;
+        }
+        let Some(store) = self.images.store.clone() else {
+            return false;
+        };
+        let doc = self.canonical_path();
+        let ok = store
+            .consent
+            .borrow()
+            .allows(doc.as_deref(), self.images.folder.as_deref());
+        ok
+    }
+
+    /// How the image at `src` is drawn, starting its work if needed:
+    /// `pixels` asks for it to be decoded (it is on screen).
+    pub(crate) fn image_look(&mut self, src: &ImageSource, pixels: bool) -> Look {
+        if matches!(src, ImageSource::Remote(_)) && !self.remote_allowed() {
+            return Look::Blocked;
+        }
+        let Some(store) = self.images.store.clone() else {
+            return Look::Loading;
+        };
+        match store.status(src, pixels) {
+            Status::Ready { image, size } => Look::Pixels(image, size),
+            Status::Loading(Some(size)) => Look::Sized(size),
+            Status::Loading(None) => Look::Loading,
+            Status::Failed(why) => Look::Failed(why),
+        }
+    }
+
+    /// The height of each line holding a block image: a row for its text,
+    /// then the image.
+    pub(crate) fn image_line_heights(&mut self) -> Vec<(usize, f32)> {
+        let (col_w, scale) = self.images.metrics;
+        let images = self.block_images().to_vec();
+        images
+            .iter()
+            .map(|b| {
+                let (_, h) = self.image_look(&b.src, false).fit(col_w, scale);
+                (b.line, crate::LINE_H + h + 2.0 * GAP)
+            })
+            .collect()
+    }
+
+    /// Some block image is remote and blocked.
+    fn blocks_remote(&mut self) -> bool {
+        if !self
+            .block_images()
+            .iter()
+            .any(|b| matches!(b.src, ImageSource::Remote(_)))
+        {
+            return false;
+        }
+        !self.remote_allowed()
+    }
+
+    /// Allow remote images: once, for this Document until it closes
+    /// (`None`), or always for `scope`. An answer that cannot be saved
+    /// still holds until the Document closes, and says so.
+    pub(crate) fn allow_remote(&mut self, scope: Option<Scope>, cx: &mut App) {
+        self.images.once = true;
+        if let Some(scope) = scope {
+            self.attach_images(cx);
+            if let Some(store) = self.images.store.clone() {
+                if let Err(e) = store.consent.borrow_mut().allow(scope) {
+                    self.status = Some(format!(
+                        "Remote images are allowed until this Document closes; the setting could not be saved: {e}"
+                    ));
+                }
+            }
+        }
+        self.layout = None;
+    }
+
+    /// The bar offering to load the Document's remote images, while some
+    /// block image is blocked. The Workspace draws it above the Editor, so
+    /// its buttons are in the focus order: Shift+Tab from the Document
+    /// reaches them.
+    pub(crate) fn remote_banner(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        self.attach_images(cx);
+        if !self.blocks_remote() {
+            return None;
+        }
+        let text = "This Document has remote images. Loading them contacts their servers.";
+        let doc = self.canonical_path();
+        let folder = self.images.folder.clone();
+        let button = |id: &'static str, label: &'static str, scope: Option<Scope>| {
+            Button::new(id)
+                .label(label)
+                .small()
+                .outline()
+                .on_click(cx.listener(move |e, _, window, cx| {
+                    e.allow_remote(scope.clone(), cx);
+                    cx.notify();
+                    // The bar is drawn by the Workspace: draw it again too.
+                    window.refresh();
+                }))
+        };
+        Some(
+            div()
+                .id("remote-images")
+                .role(Role::Group)
+                .aria_label("Remote images")
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(rgb(0xeef4ff))
+                .text_size(px(12.0))
+                .child(text)
+                .child(button("remote-once", "Load remote images", None))
+                .children(
+                    doc.map(|d| {
+                        button("remote-file", "Always for this file", Some(Scope::File(d)))
+                    }),
+                )
+                .children(folder.map(|f| {
+                    button(
+                        "remote-folder",
+                        "Always for this Folder",
+                        Some(Scope::Folder(f)),
+                    )
+                }))
+                .child(button("remote-all", "Always", Some(Scope::Global))),
+        )
+    }
+}
+
+/// The name an image is shown by: its alt text, else its file name.
+pub(crate) fn label(b: &BlockImage) -> String {
+    if !b.alt.trim().is_empty() {
+        return b.alt.trim().to_string();
+    }
+    let path = b.dest.split(['?', '#']).next().unwrap_or("");
+    Path::new(path)
+        .file_name()
+        .map_or_else(|| b.dest.clone(), |n| n.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests;

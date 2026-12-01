@@ -9,6 +9,7 @@
 //! link follows it.
 
 use crate::geometry::Geometry;
+use crate::images::BlockImage;
 use crate::preview::{Cursor, LineView};
 use crate::tables::{CellView, TableModel, TableRow};
 use crate::{Editor, LINE_H};
@@ -118,7 +119,7 @@ pub(crate) fn link_target(dest: &str, doc: Option<&Path>) -> LinkTarget {
 
 /// Decode `%XX` escapes (a link to `my%20notes.md`). Text that does not
 /// decode to UTF-8 is kept as written.
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -187,7 +188,13 @@ pub(crate) struct LiveState {
     /// The tables (indices into `tables`) shown as raw text when the
     /// geometry was built; None when it must be rebuilt.
     geometry_raw: Option<Range<usize>>,
+    /// The block image line heights the geometry was built with.
+    geometry_images: Vec<(usize, f32)>,
     geometry: Rc<Geometry>,
+    /// Block images (`images.rs`), by line.
+    images: Vec<BlockImage>,
+    /// The Document path their sources were resolved against.
+    images_doc: Option<PathBuf>,
     /// Measured column widths by table content key (`TableModel::key`).
     /// Keyed by content, so an edit can't make them stale.
     pub(crate) col_widths: HashMap<u64, Rc<Vec<f32>>>,
@@ -218,7 +225,10 @@ impl LiveState {
             sized: vec![],
             tables: vec![],
             geometry_raw: None,
+            geometry_images: vec![],
             geometry: Rc::new(Geometry::uniform(LINE_H)),
+            images: vec![],
+            images_doc: None,
             col_widths: HashMap::new(),
             row_widths: HashMap::new(),
             #[cfg(test)]
@@ -257,6 +267,12 @@ impl LiveState {
         self.row_widths.insert(key, w);
     }
 
+    /// The block image on `line`, if any, as of the last refresh.
+    fn block_image(&self, line: usize) -> Option<&BlockImage> {
+        let i = self.images.partition_point(|b| b.line < line);
+        self.images.get(i).filter(|b| b.line == line)
+    }
+
     /// The text changed in a way not described by one edit (undo, redo, a
     /// cancelled composition, a mode switch).
     pub(crate) fn reset(&mut self) {
@@ -278,8 +294,11 @@ impl Editor {
     pub(crate) fn geometry_rc(&mut self) -> Rc<Geometry> {
         self.refresh_live();
         let raw = self.raw_tables();
-        if self.live.geometry_raw.as_ref() != Some(&raw) {
+        let images = self.image_line_heights();
+        if self.live.geometry_raw.as_ref() != Some(&raw) || self.live.geometry_images != images {
             let mut sized = self.live.sized.clone();
+            sized.extend(images.iter().copied());
+            self.live.geometry_images = images;
             for (i, t) in self.live.tables.iter().enumerate() {
                 if t.model.is_some() && !raw.contains(&i) {
                     // Line 1 of a table is its delimiter row.
@@ -290,6 +309,19 @@ impl Editor {
             self.live.geometry_raw = Some(raw);
         }
         self.live.geometry.clone()
+    }
+
+    /// The block images, by line, current with the buffer; none in Source
+    /// Mode.
+    pub(crate) fn block_images(&mut self) -> &[BlockImage] {
+        self.refresh_live();
+        &self.live.images
+    }
+
+    /// The block image on `line`, if any, current with the buffer.
+    pub(crate) fn block_image_at(&mut self, line: usize) -> Option<BlockImage> {
+        self.refresh_live();
+        self.live.block_image(line).cloned()
     }
 
     /// The tables (a range of indices into `tables`) shown as raw text:
@@ -403,6 +435,14 @@ impl Editor {
     /// Bring the block index, tables and line sizes up to date with the
     /// buffer.
     fn refresh_live(&mut self) {
+        if self.live.images_doc != self.path {
+            // Saved under another name: relative images resolve again.
+            self.live.images_doc = self.path.clone();
+            for i in 0..self.live.images.len() {
+                let src = self.image_source(&self.live.images[i].dest);
+                self.live.images[i].src = src;
+            }
+        }
         if self.live.fresh {
             return;
         }
@@ -411,6 +451,7 @@ impl Editor {
             // Nothing to draw from; parse from scratch on switching back.
             self.live.sized.clear();
             self.live.tables.clear();
+            self.live.images.clear();
             self.live.geometry_raw = None;
             if !self.live.keep_index {
                 self.live.pending = Pending::Full;
@@ -466,6 +507,14 @@ impl Editor {
                                 ..t.span.end - removed.len() + len;
                         }
                     }
+                    // No line moved; the edited line may have become, or
+                    // stopped being, a block image.
+                    let line = self.buffer.line_of(start);
+                    self.live.images.retain(|b| b.line != line);
+                    if let Some(b) = self.find_block_image(line) {
+                        let i = self.live.images.partition_point(|x| x.line < line);
+                        self.live.images.insert(i, b);
+                    }
                     return;
                 }
                 edit = Some((start, removed.len(), len));
@@ -490,6 +539,59 @@ impl Editor {
         }
         self.live.sized = sized;
         self.rebuild_tables_after(edit);
+        let lines: Vec<usize> = self
+            .live
+            .blocks
+            .blocks()
+            .iter()
+            .filter(|b| b.kind == BlockKind::Paragraph)
+            .map(|b| self.buffer.line_of(b.range.start))
+            .collect();
+        self.live.images = lines
+            .into_iter()
+            .filter_map(|l| self.find_block_image(l))
+            .collect();
+    }
+
+    /// The block image on `line`: a top-level paragraph of that one line
+    /// that is an image (`Image::block`).
+    fn find_block_image(&mut self, line: usize) -> Option<BlockImage> {
+        let text = self.buffer.line_text(line);
+        let t = text.trim();
+        // Most lines are not: decorate only those that may be.
+        if !((t.starts_with("![") || t.starts_with("[![")) && t.ends_with(')')) {
+            return None;
+        }
+        let start = self.buffer.line_start(line);
+        let block = self
+            .live
+            .blocks
+            .block_at(start + (text.len() - text.trim_start().len()))
+            .filter(|b| b.kind == BlockKind::Paragraph)?
+            .range
+            .clone();
+        if self
+            .buffer
+            .line_of(block.end.saturating_sub(1).max(block.start))
+            != line
+        {
+            return None;
+        }
+        self.decorate_blocks(std::slice::from_ref(&block));
+        let img = self
+            .live
+            .decos
+            .get(&block.start)?
+            .images
+            .iter()
+            .find(|i| i.block)?
+            .clone();
+        Some(BlockImage {
+            line,
+            src: self.image_source(&img.dest),
+            dest: img.dest,
+            alt: img.alt,
+        })
     }
 
     /// Read every top-level table block again.
