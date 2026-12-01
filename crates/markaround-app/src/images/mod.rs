@@ -104,8 +104,9 @@ pub(crate) struct EditorImages {
     /// The text column's width and the display's scale, from the last
     /// paint: block image heights depend on them.
     pub metrics: (f32, f32),
-    /// The Document's path, and its canonical form.
-    canon: Option<(PathBuf, Option<PathBuf>)>,
+    /// The Document's path, and its canonical form; dropped when the
+    /// Document takes a new path (`adopt_path`).
+    pub(crate) canon: Option<(PathBuf, PathBuf)>,
 }
 
 impl Default for EditorImages {
@@ -132,14 +133,16 @@ impl Editor {
         source::resolve(dest, self.path.as_deref())
     }
 
+    /// The Document's canonical path; for a file not created yet, its
+    /// canonical folder and its name.
     fn canonical_path(&mut self) -> Option<PathBuf> {
         let path = self.path.clone()?;
         match &self.images.canon {
-            Some((p, c)) if *p == path => c.clone(),
+            Some((p, c)) if *p == path => Some(c.clone()),
             _ => {
-                let c = std::fs::canonicalize(&path).ok();
+                let c = crate::lifecycle::canonical_path(&path);
                 self.images.canon = Some((path, c.clone()));
-                c
+                Some(c)
             }
         }
     }
@@ -232,7 +235,12 @@ impl Editor {
         }
         let text = "This Document has remote images. Loading them contacts their servers.";
         let doc = self.canonical_path();
-        let folder = self.images.folder.clone();
+        // A Folder's answer covers only the files inside it (`allows`).
+        let folder = self
+            .images
+            .folder
+            .clone()
+            .filter(|f| doc.as_ref().is_none_or(|d| d.starts_with(f)));
         let button = |id: &'static str, label: &'static str, scope: Option<Scope>| {
             Button::new(id)
                 .label(label)
@@ -290,3 +298,9 @@ pub(crate) fn label(b: &BlockImage) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// A PNG of `w` x `h` pixels, for tests elsewhere.
+#[cfg(test)]
+pub(crate) fn tests_png(w: u32, h: u32) -> Vec<u8> {
+    store::tests::png(w, h)
+}

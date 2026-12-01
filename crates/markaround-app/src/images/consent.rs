@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What an "always" answer covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +33,7 @@ pub(crate) fn default_path() -> PathBuf {
     crate::state_dir().join("remote-images")
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ConsentStore {
     /// Where it is kept; None keeps it in memory only.
     path: Option<PathBuf>,
@@ -80,28 +81,35 @@ impl ConsentStore {
         (s, None)
     }
 
-    /// Remote images may load in the Document at `doc` (canonical), in
-    /// the Folder at `folder` (canonical), if any.
+    /// Remote images may load in the Document at `doc` (canonical; None
+    /// if untitled), open in the window of the Folder at `folder`
+    /// (canonical), if any. A Folder's answer covers the files inside it,
+    /// and untitled Documents in its window; not a file from elsewhere
+    /// that happens to be open in that window.
     pub(crate) fn allows(&self, doc: Option<&Path>, folder: Option<&Path>) -> bool {
         self.global
-            || doc.is_some_and(|d| {
-                self.files.contains(d) || self.folders.iter().any(|f| d.starts_with(f))
-            })
-            || folder.is_some_and(|f| self.folders.contains(f))
+            || match doc {
+                Some(d) => self.files.contains(d) || self.folders.iter().any(|f| d.starts_with(f)),
+                None => folder.is_some_and(|f| self.folders.contains(f)),
+            }
     }
 
-    /// Remember an "always" answer, and write the file.
+    /// Remember an "always" answer, and write the file. If it cannot be
+    /// written, nothing is remembered.
     pub(crate) fn allow(&mut self, scope: Scope) -> io::Result<()> {
+        let mut next = self.clone();
         match scope {
             Scope::File(p) => {
-                self.files.insert(p);
+                next.files.insert(p);
             }
             Scope::Folder(p) => {
-                self.folders.insert(p);
+                next.folders.insert(p);
             }
-            Scope::Global => self.global = true,
+            Scope::Global => next.global = true,
         }
-        self.save()
+        next.save()?;
+        *self = next;
+        Ok(())
     }
 
     fn save(&self) -> io::Result<()> {
@@ -126,9 +134,16 @@ impl ConsentStore {
             std::fs::create_dir_all(dir)?;
         }
         // Written aside, then moved over: a crash never leaves half a file.
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, path)
+        // The name is this write's own, so two never share one.
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
+        let r = std::fs::write(&tmp, out).and_then(|()| std::fs::rename(&tmp, path));
+        if r.is_err() {
+            // Best effort: what is left is only a stray temporary file.
+            std::fs::remove_file(&tmp).ok();
+        }
+        r
     }
 }
 
@@ -152,6 +167,8 @@ mod tests {
         );
         // A sibling whose name starts the same is not inside.
         assert!(!s.allows(Some(Path::new("/n/gg/c.md")), None));
+        // A file from elsewhere, open in the Folder's window, is not.
+        assert!(!s.allows(Some(Path::new("/elsewhere/x.md")), Some(Path::new("/n/g"))));
         assert!(!s.allows(None, None));
         s.allow(Scope::Global).unwrap();
         assert!(s.allows(None, None));
@@ -182,6 +199,29 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("future thing\n"), "unknown lines are kept");
         assert!(text.contains("file /n/100%25%0Aodd.md\n"));
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_saved_is_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        // The state directory's place is taken by a file.
+        std::fs::write(dir.path().join("state"), "").unwrap();
+        let (mut s, _) = ConsentStore::load(dir.path().join("state/remote-images"));
+        assert!(s.allow(Scope::Global).is_err());
+        assert!(!s.allows(None, None));
+        // And a rename that fails leaves no temporary file behind.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-images");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("x"), "").unwrap();
+        let mut s = ConsentStore {
+            path: Some(path.clone()),
+            ..ConsentStore::default()
+        };
+        assert!(s.allow(Scope::Global).is_err());
+        assert!(!s.allows(None, None));
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "only the directory in the file's place");
     }
 
     #[test]
