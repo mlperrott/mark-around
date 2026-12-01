@@ -24,6 +24,10 @@
 //! Ribbon (`watch_alt`), and the press is ignored. So is one made while
 //! an IME is composing, or while the window lost or gained focus (Alt+Tab
 //! away and back).
+//!
+//! Neither the shortcut nor Alt shows KeyTips while the Quick Switcher or
+//! Command Palette is open, or the code block's language list or the grid
+//! picker: the keyboard is theirs.
 
 use super::display::DisplayMode;
 use super::*;
@@ -216,10 +220,15 @@ impl Ribbon {
     }
 
     /// Show KeyTips, or hide them if they show (Alt again, or the
-    /// shortcut). Not while an IME is composing in the Document.
+    /// shortcut). Not while an IME is composing in the Document, nor while
+    /// the code block's language list or the grid picker is open: the
+    /// keyboard is theirs (the language field takes IME input too).
     pub(crate) fn toggle_keytips(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.keytips.is_off() {
             self.keytips_off(true, window, cx);
+            return;
+        }
+        if self.lang_open || self.picker_open {
             return;
         }
         let composing = self
@@ -237,13 +246,38 @@ impl Ribbon {
     }
 
     /// A lone Alt press and release. Ignored after a click with Alt held,
-    /// or when the window lost or gained focus meanwhile (Alt+Tab away and
-    /// back).
-    pub(crate) fn lone_alt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.alt_spoiled) {
+    /// when the window lost or gained focus meanwhile (Alt+Tab away and
+    /// back), and while `modal` (the Quick Switcher or Command Palette)
+    /// has the keyboard.
+    pub(crate) fn lone_alt(&mut self, modal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Alt is up: GPUI does not pass on the release a binding took, so
+        // `watch_alt` never sees it.
+        self.alt_down = false;
+        if std::mem::take(&mut self.alt_spoiled) || modal {
             return;
         }
         self.toggle_keytips(window, cx);
+    }
+
+    /// The window was activated or deactivated. Alt held across the
+    /// change is Alt+Tab, not a lone Alt; and a release made in another
+    /// window never reaches this one, so Alt is down only if it is now.
+    pub(crate) fn activation_changed(&mut self, window: &Window) {
+        let held = window.is_window_active() && window.modifiers().alt;
+        if self.alt_down || held {
+            self.alt_spoiled = true;
+        }
+        self.alt_down = held;
+    }
+
+    /// The typed part of a KeyTip is forgotten: the tab it was typed on
+    /// changed under it (a tab shown, Table Tools gone), so it may start
+    /// no badge there.
+    pub(crate) fn clear_keytip_prefix(&mut self) {
+        match &mut self.keytips {
+            KeyTips::Off => {}
+            KeyTips::Tabs(t) | KeyTips::Commands(t) => t.clear(),
+        }
     }
 
     /// Hide KeyTips (and the Collapsed overlay they opened). `refocus`:
@@ -350,7 +384,6 @@ impl Ribbon {
                         return;
                     }
                     self.keytips = KeyTips::Off;
-                    self.announce("KeyTips off", cx);
                     match t.action {
                         Some(a) => self.dispatch(&*a, window, cx),
                         None => {
@@ -358,6 +391,9 @@ impl Ribbon {
                             self.restore_focus(window, cx);
                         }
                     }
+                    // After the command: said at the caret it left, so a
+                    // command that moves the caret does not drop it.
+                    self.announce("KeyTips off", cx);
                 } else if tips.iter().any(|(_, k)| k.starts_with(&typed)) {
                     self.keytips = KeyTips::Commands(typed);
                 }
@@ -383,6 +419,13 @@ impl Ribbon {
         if let Some(f) = to {
             window.focus(&f, cx);
         }
+    }
+
+    /// The keyboard is on the Ribbon, or on a field inside it.
+    pub(crate) fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.focus
+            .as_ref()
+            .is_some_and(|f| f.contains_focused(window, cx))
     }
 
     pub(crate) fn focus_handle(&mut self, cx: &mut Context<Self>) -> FocusHandle {
