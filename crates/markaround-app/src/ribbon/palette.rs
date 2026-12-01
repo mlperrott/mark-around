@@ -112,6 +112,33 @@ impl Ribbon {
     }
 }
 
+impl Ribbon {
+    /// The Ribbon's own commands, which are not buttons in a tab: its
+    /// Display Modes (the switcher's menu) and KeyTips. Always on.
+    pub(crate) fn options(&self) -> Vec<RibbonCommand> {
+        DisplayMode::ALL
+            .into_iter()
+            .map(|m| {
+                let label = match m {
+                    DisplayMode::Compact => "Ribbon Display: Compact",
+                    DisplayMode::Classic => "Ribbon Display: Classic",
+                    DisplayMode::Collapsed => "Ribbon Display: Collapsed",
+                };
+                cmd("Ribbon", label, m.action(), true)
+            })
+            .chain([
+                cmd(
+                    "Ribbon",
+                    "Next Ribbon Display Mode",
+                    Box::new(CycleRibbonDisplayMode),
+                    true,
+                ),
+                cmd("Ribbon", "Show KeyTips", Box::new(ShowKeyTips), true),
+            ])
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Ribbon, RibbonTab};

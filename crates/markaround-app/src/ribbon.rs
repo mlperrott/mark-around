@@ -1,4 +1,4 @@
-//! The Ribbon in Compact display mode (PRD 4.5), and the GPUI Actions
+//! The Ribbon (PRD 4.5), and the GPUI Actions
 //! behind it: the Home tab, the Insert tab (`insert.rs`), the View tab
 //! (View Modes, the file tree, Focus mode), and the Table Tools Contextual
 //! Tab, shown only while the caret is in a table, in a slot kept for it so
@@ -14,6 +14,10 @@
 //! Ribbon asks it for the `ActiveFormatFlags` at its selection (cached per
 //! selection and dropped on every edit). The Ribbon is a cached view and
 //! re-renders only when the flags change.
+//!
+//! How much of it shows is the user's Ribbon Display Mode (`display.rs`),
+//! and KeyTips (`keytips.rs`) badge its tabs and buttons for use without
+//! a mouse.
 
 use crate::live::ViewMode;
 use crate::structure::{TableCommand, TableState};
@@ -32,7 +36,12 @@ use markaround_syntax::BlockKind;
 use markaround_table::Align;
 use std::borrow::Cow;
 
+mod display;
+mod keytips;
 mod palette;
+
+pub(crate) use display::DisplayMode;
+pub(crate) use keytips::watch_alt;
 
 actions!(
     markaround,
@@ -79,7 +88,17 @@ actions!(
         ToggleSourceMode,
         ToggleReadingMode,
         ToggleFocusMode,
-        ToggleFileTree
+        ToggleFileTree,
+        // Ribbon Display Modes (`display.rs`).
+        RibbonCompact,
+        RibbonClassic,
+        RibbonCollapsed,
+        CycleRibbonDisplayMode,
+        // KeyTips (`keytips.rs`): the shortcut, a lone Alt, and Escape
+        // while the Ribbon has the keyboard.
+        ShowKeyTips,
+        KeyTipsAlt,
+        RibbonEscape
     ]
 );
 
@@ -259,7 +278,77 @@ pub(crate) fn bind_keys(cx: &mut App) {
             ToggleFileTree,
             Some("Workspace"),
         ),
+        // Ribbon Display Modes and KeyTips: the Workspace's too.
+        KeyBinding::new(
+            k("cmd-alt-shift-b", "ctrl-alt-shift-b"),
+            CycleRibbonDisplayMode,
+            Some("Workspace"),
+        ),
+        KeyBinding::new("escape", RibbonEscape, Some("Ribbon")),
     ]);
+    // Alt alone, pressed and released, on Windows and Linux. On macOS Alt
+    // is Option, which types characters: the shortcut only.
+    if !mac {
+        cx.bind_keys([KeyBinding::new("alt", KeyTipsAlt, Some("Workspace"))]);
+    }
+    cx.bind_keys([keytips_binding(cx)]);
+}
+
+/// The settings file's key for the KeyTips shortcut.
+pub(crate) const KEYTIPS_SETTING: &str = "keytips_shortcut";
+
+/// The KeyTips shortcut when the settings name none: F10 on Windows and
+/// Linux (Office's), Cmd+Alt+K on macOS.
+pub(crate) fn default_keytips_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-alt-k"
+    } else {
+        "f10"
+    }
+}
+
+/// The KeyTips shortcut's binding: the user's (`keytips_shortcut` in the
+/// settings file, in GPUI's keystroke syntax such as `ctrl-alt-k`), or
+/// the default if they set none or one that does not parse.
+fn keytips_binding(cx: &App) -> KeyBinding {
+    let context = KeyBindingContextPredicate::parse("Workspace")
+        .ok()
+        .map(std::rc::Rc::new);
+    let load = |keys: &str| {
+        KeyBinding::load(
+            keys,
+            Box::new(ShowKeyTips),
+            context.clone(),
+            false,
+            None,
+            cx,
+        )
+    };
+    if let Some(keys) = crate::settings::get(cx, KEYTIPS_SETTING) {
+        match load(&keys) {
+            Ok(b) => return b,
+            Err(e) => eprintln!("markaround: {KEYTIPS_SETTING} = {keys}: {e}"),
+        }
+    }
+    KeyBinding::new(default_keytips_shortcut(), ShowKeyTips, Some("Workspace"))
+}
+
+/// Register the Ribbon's own Workspace-wide Actions (Display Modes and
+/// KeyTips) on the Workspace's element.
+pub(crate) fn on_workspace_actions<E: InteractiveElement>(el: E, ribbon: &Entity<Ribbon>) -> E {
+    let r = ribbon.downgrade();
+    let toggle = r.clone();
+    let alt = r.clone();
+    el.on_action(|_: &RibbonCompact, _, cx| DisplayMode::Compact.choose(cx))
+        .on_action(|_: &RibbonClassic, _, cx| DisplayMode::Classic.choose(cx))
+        .on_action(|_: &RibbonCollapsed, _, cx| DisplayMode::Collapsed.choose(cx))
+        .on_action(|_: &CycleRibbonDisplayMode, _, cx| DisplayMode::current(cx).next().choose(cx))
+        .on_action(move |_: &ShowKeyTips, window, cx| {
+            let _ = toggle.update(cx, |r, cx| r.toggle_keytips(window, cx));
+        })
+        .on_action(move |_: &KeyTipsAlt, window, cx| {
+            let _ = alt.update(cx, |r, cx| r.lone_alt(window, cx));
+        })
 }
 
 /// Register the Home commands' Actions on the Editor's element.
@@ -647,6 +736,29 @@ pub(crate) struct Ribbon {
     /// The Editor being followed, and the observation that refreshes the
     /// flags whenever it notifies.
     watching: Option<(EntityId, Subscription)>,
+    /// The user's Ribbon Display Mode, and the observation of their
+    /// settings that keeps it current.
+    display: DisplayMode,
+    settings_sub: Option<Subscription>,
+    /// The Collapsed overlay is open (on `tab`).
+    overlay: bool,
+    /// Where the tab strip was last drawn (Collapsed mode).
+    strip_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    keytips: keytips::KeyTips,
+    /// The Ribbon's own focus, which has the keyboard while KeyTips show or
+    /// the Collapsed overlay is open; where focus was before; and the
+    /// subscription that ends KeyTips when focus leaves. Made on first
+    /// render (it needs the window).
+    focus: Option<FocusHandle>,
+    prev_focus: Option<FocusHandle>,
+    blur_sub: Option<Subscription>,
+    activation_sub: Option<Subscription>,
+    /// Alt is held, and a click was made while it was, so its release is
+    /// not a lone Alt (`keytips::watch_alt`).
+    alt_down: bool,
+    alt_spoiled: bool,
+    /// The active Document's `Buffer::revision` as last seen.
+    revision: Option<u64>,
 }
 
 impl Ribbon {
@@ -668,6 +780,18 @@ impl Ribbon {
             editor: None,
             target: None,
             watching: None,
+            display: DisplayMode::default(),
+            settings_sub: None,
+            overlay: false,
+            strip_bounds: Default::default(),
+            keytips: Default::default(),
+            focus: None,
+            prev_focus: None,
+            blur_sub: None,
+            activation_sub: None,
+            alt_down: false,
+            alt_spoiled: false,
+            revision: None,
         }
     }
 
@@ -676,12 +800,19 @@ impl Ribbon {
     /// new Editor is deferred until the frame being drawn is done, since a
     /// notify during the draw would not reach this cached view.
     pub(crate) fn follow(this: &Entity<Self>, editor: Option<&Entity<Editor>>, cx: &mut App) {
+        Self::follow_display(this, cx);
         let id = editor.map(|e| e.entity_id());
         if this.read(cx).watching.as_ref().map(|w| w.0) == id {
             return;
         }
         let editor = editor.cloned();
         this.update(cx, |r, cx| {
+            // Another Document: the overlay and KeyTips were for the last.
+            if r.overlay || !r.keytips.is_off() {
+                r.overlay = false;
+                r.keytips = keytips::KeyTips::Off;
+                cx.notify();
+            }
             r.watching = editor.as_ref().map(|e| {
                 let sub = cx.observe(e, |r, e, cx| r.refresh(Some(&e), cx));
                 (e.entity_id(), sub)
@@ -700,7 +831,7 @@ impl Ribbon {
     /// showing.
     pub(crate) fn refresh(&mut self, editor: Option<&Entity<Editor>>, cx: &mut Context<Self>) {
         let insert = self.tab == RibbonTab::Insert;
-        let (flags, enabled, table, convertible, view, target) = match editor {
+        let (flags, enabled, table, convertible, view, target, revision) = match editor {
             Some(e) => e.update(cx, |e, _| {
                 let enabled = !e.locked();
                 (
@@ -710,6 +841,7 @@ impl Ribbon {
                     enabled && insert && e.can_convert_to_table(),
                     (true, e.live.mode, e.focus_mode),
                     Some(e.focus.clone()),
+                    Some(e.buffer.revision()),
                 )
             }),
             None => (
@@ -719,8 +851,15 @@ impl Ribbon {
                 false,
                 (false, ViewMode::Live, false),
                 None,
+                None,
             ),
         };
+        // A command run from a menu in the Collapsed overlay (a heading
+        // level) closes it, as one run from a button does.
+        if std::mem::replace(&mut self.revision, revision) != revision && self.overlay {
+            self.overlay = false;
+            cx.notify();
+        }
         self.target = target;
         self.editor = editor.map(|e| e.downgrade());
         let now = (flags, enabled, table, convertible, view);
@@ -845,22 +984,18 @@ impl Ribbon {
     /// replay a reused view's accessibility nodes, so a cached Ribbon
     /// would drop out of the tree on every frame it was not re-rendered
     /// (found by the Neon review).
-    pub(crate) fn view(this: &Entity<Self>, window: &Window) -> AnyElement {
+    pub(crate) fn view(this: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
+        let h = this.read(cx).display.height();
         if window.is_a11y_active() {
             return div()
                 .w_full()
-                .h(px(RIBBON_H))
+                .h(px(h))
                 .flex_shrink_0()
                 .child(this.clone())
                 .into_any_element();
         }
         this.clone()
-            .cached(
-                StyleRefinement::default()
-                    .w_full()
-                    .h(px(RIBBON_H))
-                    .flex_shrink_0(),
-            )
+            .cached(StyleRefinement::default().w_full().h(px(h)).flex_shrink_0())
             .into_any_element()
     }
 
@@ -869,15 +1004,23 @@ impl Ribbon {
         self.flags
     }
 
-    /// Run `action` on the active Editor and give it the keyboard back.
-    fn dispatch(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
-        if let Some(t) = &self.target {
+    /// Run `action` on the active Editor and give it the keyboard back. A
+    /// command run closes KeyTips and the Collapsed overlay.
+    fn dispatch(&mut self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.keytips = keytips::KeyTips::Off;
+        self.close_overlay(false, window, cx);
+        let prev = self.prev_focus.take();
+        if let Some(t) = self.target.clone() {
             t.dispatch_action(action, window, cx);
-            window.focus(t, cx);
+            window.focus(&t, cx);
         } else {
             // No Document: the Workspace's own Actions (the file tree).
             window.dispatch_action(action.boxed_clone(), cx);
+            if let Some(p) = prev {
+                window.focus(&p, cx);
+            }
         }
+        cx.notify();
     }
 
     /// Whether a Home button is on: a block command in a table cell would
@@ -889,9 +1032,7 @@ impl Ribbon {
     fn button(&self, b: &HomeButton, f: F, cx: &mut Context<Self>) -> Button {
         let action = (b.action)();
         let off = !self.home_enabled(b);
-        Button::new(b.id)
-            .ghost()
-            .icon(Icon::new(b.icon))
+        self.face(Button::new(b.id).ghost(), b.icon, b.label)
             .accessibility_label(b.label)
             .tooltip_with_action(b.label, &*action, Some("Editor"))
             .when_some((b.active)(f), |b, on| b.selected(on).toggled(on))
@@ -901,9 +1042,7 @@ impl Ribbon {
 
     fn table_button(&self, b: &TableButton, t: &TableState, cx: &mut Context<Self>) -> Button {
         let action = (b.action)();
-        Button::new(b.id)
-            .ghost()
-            .icon(Icon::new(b.icon))
+        self.face(Button::new(b.id).ghost(), b.icon, b.label)
             .accessibility_label(b.label)
             .tooltip_with_action(b.label, &*action, Some("Editor"))
             .when_some((b.active)(t), |b, on| b.selected(on).toggled(on))
@@ -918,21 +1057,40 @@ impl Ribbon {
         tab: RibbonTab,
         cx: &mut Context<Self>,
     ) -> Button {
+        // In Collapsed mode only the open overlay's tab shows pressed.
+        let on = self.tab == tab && (self.display != DisplayMode::Collapsed || self.overlay);
         Button::new(id)
             .ghost()
             .label(label)
+            .debug_selector(move || format!("ribbon-tab-{label}"))
             .accessibility_label(format!("{label} tab"))
-            .selected(self.tab == tab)
-            .toggled(self.tab == tab)
-            .on_click(cx.listener(move |r, _, _, cx| r.show_tab(tab, cx)))
+            .selected(on)
+            .toggled(on)
+            .when(self.display == DisplayMode::Collapsed, |b| {
+                b.aria_expanded(self.overlay && self.tab == tab)
+            })
+            .on_click(cx.listener(move |r, _, window, cx| r.click_tab(tab, window, cx)))
+    }
+
+    /// A tab header with its KeyTip badge, while KeyTips show the tabs.
+    fn tab_header(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tab: RibbonTab,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let b = self.tab_button(id, label, tab, cx);
+        match self.tab_badge(tab) {
+            Some(badge) => div().relative().child(b).child(badge).into_any_element(),
+            None => b.into_any_element(),
+        }
     }
 
     /// A plain command button: its Action is the one its shortcut runs.
     fn command_button(&self, b: &CommandButton, on: bool, cx: &mut Context<Self>) -> Button {
         let action = (b.action)();
-        Button::new(b.id)
-            .ghost()
-            .icon(Icon::new(b.icon))
+        self.face(Button::new(b.id).ghost(), b.icon, b.label)
             .accessibility_label(b.label)
             .tooltip_with_action(b.label, &*action, Some("Editor"))
             .disabled(!on)
@@ -963,9 +1121,12 @@ impl Ribbon {
                 Some(i)
             }
         };
-        let trigger = Button::new("insert-code-block")
-            .ghost()
-            .icon(Icon::new(assets::IconName::SquareCode))
+        let trigger = self
+            .face(
+                Button::new("insert-code-block").ghost(),
+                assets::IconName::SquareCode,
+                "Code Block",
+            )
             .dropdown_caret(true)
             .accessibility_label("Insert Code Block")
             .tooltip_with_action("Code Block", &InsertCodeBlock, Some("Editor"))
@@ -974,11 +1135,11 @@ impl Ribbon {
         // Disabled, it opens nothing: a disabled Button still lets the
         // press through to a Popover around it.
         if !self.enabled {
-            return trigger.into_any_element();
+            return self.with_badge(trigger, "insert-code-block");
         }
         let me = cx.entity().downgrade();
         let toggled = me.clone();
-        Popover::new("code-language")
+        let popover = Popover::new("code-language")
             .trigger(trigger)
             .open(self.lang_open)
             .on_open_change(move |open, _, cx| {
@@ -1021,8 +1182,8 @@ impl Ribbon {
                             .as_ref()
                             .map(|i| Input::new(i).aria_label("Other language")),
                     )
-            })
-            .into_any_element()
+            });
+        self.with_badge(popover, "insert-code-block")
     }
 
     /// The View tab's View Mode control: one button per mode, the current
@@ -1033,12 +1194,16 @@ impl Ribbon {
         for (id, label, icon, mode) in VIEW_MODES {
             let current = self.mode == *mode;
             let action = mode_action(self.mode, *mode);
-            g = g.child(
-                Button::new(*id)
-                    .ghost()
-                    .icon(Icon::new(*icon))
-                    .label(*label)
-                    .accessibility_label(*label)
+            let b = Button::new(*id).ghost();
+            // Compact shows the icon and the name side by side.
+            let b = if self.display == DisplayMode::Classic {
+                self.face(b, *icon, label)
+            } else {
+                b.icon(Icon::new(*icon)).label(*label)
+            };
+            g = self.put(
+                g,
+                b.accessibility_label(*label)
                     .tooltip_with_action(*label, &*action, Some("Editor"))
                     .selected(current)
                     .toggled(current)
@@ -1048,6 +1213,7 @@ impl Ribbon {
                             r.dispatch(&*action, window, cx);
                         }
                     })),
+                id,
             );
         }
         g
@@ -1060,38 +1226,46 @@ impl Ribbon {
         } else {
             "File Tree (open a Folder to use it)"
         };
-        let tree = Button::new("file-tree")
-            .ghost()
-            .icon(Icon::new(assets::IconName::PanelLeft))
+        let tree = self
+            .face(
+                Button::new("file-tree").ghost(),
+                assets::IconName::PanelLeft,
+                "File Tree",
+            )
             .accessibility_label("File Tree")
             .tooltip_with_action(tree_label, &ToggleFileTree, Some("Workspace"))
             .selected(self.tree == Some(true))
             .toggled(self.tree == Some(true))
             .disabled(self.tree.is_none())
             .on_click(cx.listener(|r, _, window, cx| r.dispatch(&ToggleFileTree, window, cx)));
-        let focus = Button::new("focus-mode")
-            .ghost()
-            .icon(Icon::new(assets::IconName::Focus))
+        let focus = self
+            .face(
+                Button::new("focus-mode").ghost(),
+                assets::IconName::Focus,
+                "Focus Mode",
+            )
             .accessibility_label("Focus Mode")
             .tooltip_with_action("Focus Mode", &ToggleFocusMode, Some("Editor"))
             .selected(self.focus_mode)
             .toggled(self.focus_mode)
             .disabled(!self.has_editor)
             .on_click(cx.listener(|r, _, window, cx| r.dispatch(&ToggleFocusMode, window, cx)));
-        ToolbarGroup::new("view-show")
-            .label("Show")
-            .child(tree)
-            .child(focus)
+        let g = ToolbarGroup::new("view-show").label("Show");
+        let g = self.put(g, tree, "file-tree");
+        self.put(g, focus, "focus-mode")
     }
 
     /// The Insert tab's table grid picker: hover to choose a size, click
     /// to insert that table at the caret.
     fn grid_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let me = cx.entity().downgrade();
-        let trigger = Button::new("insert-table")
-            .ghost()
-            .icon(Icon::new(assets::IconName::Table))
-            .label("Table")
+        let b = Button::new("insert-table").ghost();
+        let b = if self.display == DisplayMode::Classic {
+            self.face(b, assets::IconName::Table, "Table")
+        } else {
+            b.icon(Icon::new(assets::IconName::Table)).label("Table")
+        };
+        let trigger = b
             .dropdown_caret(true)
             .accessibility_label("Insert Table")
             .tooltip_with_action("Insert Table", &InsertTable, Some("Editor"))
@@ -1099,10 +1273,10 @@ impl Ribbon {
             .disabled(!self.enabled);
         // Disabled, it opens nothing (see `language_picker`).
         if !self.enabled {
-            return trigger.into_any_element();
+            return self.with_badge(trigger, "insert-table");
         }
         let toggled = cx.entity().downgrade();
-        Popover::new("table-picker")
+        let popover = Popover::new("table-picker")
             .trigger(trigger)
             .open(self.picker_open)
             .on_open_change(move |open, _, cx| {
@@ -1180,8 +1354,8 @@ impl Ribbon {
                         if rows == 1 { "" } else { "s" }
                     ))
                     .child(grid)
-            })
-            .into_any_element()
+            });
+        self.with_badge(popover, "insert-table")
     }
 }
 
@@ -1581,38 +1755,30 @@ pub(crate) const PARAGRAPH_BUTTONS: &[HomeButton] = &[
 /// The heading dropdown's entries, in order: Paragraph, then Heading 1-6.
 pub(crate) const HEADING_LEVELS: std::ops::RangeInclusive<u8> = 0..=6;
 
-impl Render for Ribbon {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The tab strip. Table Tools has a slot of its own, kept when it is
-        // not shown, so nothing after it moves.
-        let tabs = div()
-            .flex()
-            .items_center()
-            .flex_shrink_0()
-            .child(self.tab_button("tab-home", "Home", RibbonTab::Home, cx))
-            .child(self.tab_button("tab-insert", "Insert", RibbonTab::Insert, cx))
-            .child(self.tab_button("tab-view", "View", RibbonTab::View, cx))
-            .child(
-                div()
-                    .w(px(CONTEXT_TAB_W))
-                    .flex_shrink_0()
-                    .when(self.table.is_some(), |d| {
-                        d.child(self.tab_button("tab-table", "Table Tools", RibbonTab::Table, cx))
-                    }),
-            );
-        let sep = || div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(0xd0d7de));
+impl Ribbon {
+    /// The open tab's commands, in groups.
+    fn command_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Toolbar {
+        // Classic mode's groups are set apart by their captions.
+        let classic = self.display == DisplayMode::Classic;
+        let sep = || {
+            div()
+                .w(px(1.))
+                .h(px(if classic { 52. } else { 18. }))
+                .mx_1()
+                .bg(rgb(0xd0d7de))
+        };
         let mut bar = Toolbar::new("ribbon-tab");
         match (self.tab, self.table) {
             (RibbonTab::Table, Some(t)) => {
                 for (i, (id, label, buttons)) in TABLE_GROUPS.iter().enumerate() {
                     let mut g = ToolbarGroup::new(*id).label(*label);
                     for b in *buttons {
-                        g = g.child(self.table_button(b, &t, cx));
+                        g = self.put(g, self.table_button(b, &t, cx), b.id);
                     }
                     if i > 0 {
                         bar = bar.content(sep());
                     }
-                    bar = bar.content(g);
+                    bar = bar.content(self.group(g, label));
                 }
             }
             (RibbonTab::Insert, _) => {
@@ -1620,37 +1786,41 @@ impl Render for Ribbon {
                 // shows only with the caret in a table, and the text to
                 // convert is not one yet.
                 let action = CSV_TO_TABLE.action;
-                let convert = Button::new(CSV_TO_TABLE.id)
-                    .ghost()
-                    .icon(Icon::new(CSV_TO_TABLE.icon))
+                let convert = self
+                    .face(
+                        Button::new(CSV_TO_TABLE.id).ghost(),
+                        CSV_TO_TABLE.icon,
+                        "CSV to Table",
+                    )
                     .accessibility_label(CSV_TO_TABLE.label)
                     .tooltip_with_action(CSV_TO_TABLE.label, &*action(), Some("Editor"))
                     .disabled(!self.enabled || !self.convertible)
                     .on_click(
                         cx.listener(move |r, _, window, cx| r.dispatch(&*action(), window, cx)),
                     );
-                bar = bar.content(
-                    ToolbarGroup::new("tables")
-                        .label("Tables")
-                        .content(self.grid_picker(cx))
-                        .child(convert),
-                );
+                let tables = ToolbarGroup::new("tables")
+                    .label("Tables")
+                    .content(self.grid_picker(cx));
+                let tables = self.put(tables, convert, CSV_TO_TABLE.id);
+                bar = bar.content(self.group(tables, "Tables"));
                 for (id, label, buttons) in INSERT_GROUPS {
                     let mut g = ToolbarGroup::new(*id).label(*label);
                     for b in *buttons {
-                        g = g.child(self.command_button(b, self.enabled, cx));
+                        g = self.put(g, self.command_button(b, self.enabled, cx), b.id);
                         if b.id == "insert-rule" {
                             g = g.content(self.language_picker(window, cx));
                         }
                     }
-                    bar = bar.content(sep()).content(g);
+                    bar = bar.content(sep()).content(self.group(g, label));
                 }
             }
             (RibbonTab::View, _) => {
+                let modes = self.view_modes(cx);
+                let toggles = self.view_toggles(cx);
                 bar = bar
-                    .content(self.view_modes(cx))
+                    .content(self.group(modes, "View Modes"))
                     .content(sep())
-                    .content(self.view_toggles(cx));
+                    .content(self.group(toggles, "Show"));
             }
             _ => {
                 let f = self.flags;
@@ -1663,7 +1833,7 @@ impl Render for Ribbon {
                     .accessibility_label(format!("Heading level: {}", heading_label(level)))
                     .tooltip("Heading level")
                     // Headings are block commands: not in a table cell.
-                    .disabled(!self.enabled || self.table.is_some())
+                    .disabled(!self.heading_enabled())
                     .dropdown_menu(move |mut menu, _, cx| {
                         let (level, target) = me
                             .upgrade()
@@ -1686,28 +1856,75 @@ impl Render for Ribbon {
                     });
                 let mut font = ToolbarGroup::new("font").label("Font");
                 for b in FONT_BUTTONS {
-                    font = font.child(self.button(b, f, cx));
+                    font = self.put(font, self.button(b, f, cx), b.id);
                 }
+                let heading = div()
+                    .flex()
+                    .items_center()
+                    .child(self.with_badge(heading, "heading"));
                 let mut paragraph = ToolbarGroup::new("paragraph")
                     .label("Paragraph")
                     .content(heading);
                 for b in PARAGRAPH_BUTTONS {
-                    paragraph = paragraph.child(self.button(b, f, cx));
+                    paragraph = self.put(paragraph, self.button(b, f, cx), b.id);
                 }
-                bar = bar.content(font).content(sep()).content(paragraph);
+                bar = bar
+                    .content(self.group(font, "Font"))
+                    .content(sep())
+                    .content(self.group(paragraph, "Paragraph"));
             }
         }
-        div()
-            .size_full()
+        bar
+    }
+}
+
+impl Render for Ribbon {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.focus_handle(cx);
+        if self.blur_sub.is_none() {
+            // Focus leaving the Ribbon (a click anywhere, a dialog) ends
+            // KeyTips; the keyboard is already where it went.
+            self.blur_sub = Some(cx.on_blur(&focus, window, |r, window, cx| {
+                r.keytips_off(false, window, cx);
+            }));
+            // Alt held across a change of window focus is Alt+Tab, not a
+            // lone Alt.
+            self.activation_sub = Some(cx.observe_window_activation(window, |r, _, _| {
+                if r.alt_down {
+                    r.alt_spoiled = true;
+                }
+            }));
+        }
+        // The tab strip. Table Tools has a slot of its own, kept when it is
+        // not shown, so nothing after it moves.
+        let tabs = div()
             .flex()
             .items_center()
-            .px_2()
-            .bg(rgb(0xf6f8fa))
-            .border_b_1()
-            .border_color(rgb(0xd0d7de))
-            .child(tabs)
-            .child(sep())
-            .child(bar)
+            .flex_shrink_0()
+            .child(self.tab_header("tab-home", "Home", RibbonTab::Home, cx))
+            .child(self.tab_header("tab-insert", "Insert", RibbonTab::Insert, cx))
+            .child(self.tab_header("tab-view", "View", RibbonTab::View, cx))
+            .child(
+                div()
+                    .w(px(CONTEXT_TAB_W))
+                    .flex_shrink_0()
+                    .when(self.table.is_some(), |d| {
+                        d.child(self.tab_header("tab-table", "Table Tools", RibbonTab::Table, cx))
+                    }),
+            )
+            .into_any_element();
+        let bar = self.command_bar(window, cx);
+        let label = self.keytips_label();
+        self.layout(tabs, bar, window, cx)
+            .id("ribbon")
+            .key_context("Ribbon")
+            .track_focus(&focus)
+            .role(Role::Group)
+            .aria_label(label)
+            .on_key_down(
+                cx.listener(|r, ev: &KeyDownEvent, window, cx| r.keytip_key(ev, window, cx)),
+            )
+            .on_action(cx.listener(|r, _: &RibbonEscape, window, cx| r.escape(window, cx)))
     }
 }
 
@@ -1716,6 +1933,9 @@ impl Render for Ribbon {
 pub(crate) fn bind_keys_for_tests(cx: &mut gpui_kit::TestAppContext) {
     cx.update(bind_keys);
 }
+
+#[cfg(test)]
+mod ui_tests;
 
 /// gpui-kit's theme and component state, which the Ribbon's widgets need,
 /// for tests that render a Workspace.

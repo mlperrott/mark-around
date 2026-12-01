@@ -411,6 +411,7 @@ impl Workspace {
             .read(cx)
             .commands(convertible)
             .into_iter()
+            .chain(self.ribbon.read(cx).options())
             .map(|c| (c.label, c.tab, c.action, c.enabled));
         let own = self
             .window_commands()

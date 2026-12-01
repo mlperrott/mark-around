@@ -1,0 +1,391 @@
+//! Display Modes and KeyTips in a whole window: a Workspace with its
+//! Ribbon, driven by keystrokes, modifier changes and clicks.
+
+use super::keytips::{tips, KeyTips, TAB_TIPS};
+use super::{DisplayMode, Ribbon, RibbonTab};
+use crate::settings::UserSettings;
+use crate::workspace::Workspace;
+use crate::Editor;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AppContext as _, Entity, Modifiers, ModifiersChangedEvent, MouseButton, Role, TestAppContext,
+    VisualTestContext,
+};
+
+struct Win {
+    vcx: VisualTestContext,
+    ribbon: Entity<Ribbon>,
+    editor: Entity<Editor>,
+}
+
+/// A window on a Document holding `text`, the keyboard in it.
+fn window(cx: &mut TestAppContext, text: &str) -> (tempfile::TempDir, Win) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("a.md");
+    std::fs::write(&p, text).unwrap();
+    super::init_for_tests(cx);
+    super::bind_keys_for_tests(cx);
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let keep = slot.clone();
+    let w = cx.add_window(move |window, cx| {
+        let ws = cx.new(|cx| Workspace::new(None, vec![p], window, cx));
+        *keep.borrow_mut() = Some(ws.clone());
+        gpui_kit::base::Root::new(ws, window, cx)
+    });
+    let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    vcx.run_until_parked();
+    let (ribbon, editor) = ws.read_with(&vcx, |ws, _| {
+        (ws.ribbon().clone(), ws.active_editor().cloned().unwrap())
+    });
+    let focus = editor.read_with(&vcx, |e, _| e.focus.clone());
+    vcx.update(|window, cx| window.focus(&focus, cx));
+    vcx.run_until_parked();
+    (
+        d,
+        Win {
+            vcx,
+            ribbon,
+            editor,
+        },
+    )
+}
+
+impl Win {
+    fn keytips(&self) -> KeyTips {
+        self.ribbon.read_with(&self.vcx, |r, _| r.keytips().clone())
+    }
+
+    fn text(&self) -> String {
+        self.editor.read_with(&self.vcx, |e, _| e.buffer.text())
+    }
+
+    fn modifiers(&mut self, m: Modifiers) {
+        self.vcx.simulate_event(ModifiersChangedEvent {
+            modifiers: m,
+            capslock: Default::default(),
+        });
+        self.vcx.run_until_parked();
+    }
+
+    /// Press and release Alt alone.
+    fn lone_alt(&mut self) {
+        self.modifiers(Modifiers::alt());
+        self.modifiers(Modifiers::none());
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.vcx.simulate_keystrokes(keys);
+        self.vcx.run_until_parked();
+    }
+
+    /// The labels of the buttons in the open tab's bar.
+    fn bar_buttons(&mut self) -> Vec<String> {
+        self.vcx.update(|window, _| {
+            window
+                .within("ribbon-tab")
+                .find_all_by_role(Role::Button)
+                .into_iter()
+                .map(|b| b.label().unwrap_or_default().to_string())
+                .collect()
+        })
+    }
+
+    fn set_display(&mut self, mode: DisplayMode) {
+        self.vcx.update(|_, cx| mode.choose(cx));
+        self.vcx.run_until_parked();
+    }
+
+    fn badge(&mut self, keys: &str) -> bool {
+        self.vcx
+            .debug_bounds(format!("keytip-{keys}").leak())
+            .is_some()
+    }
+}
+
+fn shortcut() -> &'static str {
+    super::default_keytips_shortcut()
+}
+
+#[gpui_kit::test]
+fn the_shortcut_shows_keytips_and_a_command_key_runs_its_action(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.editor
+        .update(&mut w.vcx, |e, _| e.move_to(2, false, false));
+    w.keys(shortcut());
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
+    assert!(w.badge("H") && w.badge("N") && w.badge("W"));
+    // No table at the caret: no Table Tools, so no badge for it.
+    assert!(!w.badge("JT"));
+    // H opens Home and badges its commands; B is Bold, the same Action
+    // as its button.
+    w.keys("h");
+    assert_eq!(w.keytips(), KeyTips::Commands(String::new()));
+    assert!(w.badge("B") && w.badge("0–6"));
+    w.keys("b");
+    assert_eq!(w.text(), "**word**\n");
+    assert!(w.keytips().is_off());
+    // The keyboard is back in the Document.
+    w.keys("x");
+    assert!(w.text().contains('x'));
+}
+
+#[gpui_kit::test]
+fn two_letter_keytips_narrow_and_escape_steps_back(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "- item\n");
+    w.editor
+        .update(&mut w.vcx, |e, _| e.move_to(4, false, false));
+    w.keys(shortcut());
+    w.keys("h a");
+    assert_eq!(w.keytips(), KeyTips::Commands("A".into()));
+    assert!(w.badge("AI") && !w.badge("B"));
+    // Escape first forgets the half-typed KeyTip, then goes back to the
+    // tabs, then closes.
+    w.keys("escape");
+    assert_eq!(w.keytips(), KeyTips::Commands(String::new()));
+    w.keys("escape");
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
+    w.keys("escape");
+    assert!(w.keytips().is_off());
+    w.keys(shortcut());
+    w.keys("h a i");
+    assert_eq!(w.text(), "  - item\n");
+    // Letters no KeyTip starts with do nothing, and type nothing.
+    w.keys(shortcut());
+    w.keys("z h z");
+    assert_eq!(w.keytips(), KeyTips::Commands(String::new()));
+    assert_eq!(w.text(), "  - item\n");
+    // The shortcut again hides them.
+    w.keys(shortcut());
+    assert!(w.keytips().is_off());
+}
+
+#[gpui_kit::test]
+fn disabled_commands_have_dim_badges_and_do_nothing(cx: &mut TestAppContext) {
+    let doc = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let (_d, mut w) = window(cx, doc);
+    let p = doc.find("1 |").unwrap() + 1;
+    w.editor.update(&mut w.vcx, |e, cx| {
+        e.move_to(p, false, false);
+        cx.notify();
+    });
+    w.vcx.run_until_parked();
+    w.keys(shortcut());
+    // In a table, Table Tools has its KeyTip.
+    assert!(w.badge("JT"));
+    w.keys("h");
+    // Block commands are off in a cell: Q (Blockquote) is shown dimmed and
+    // does nothing.
+    let q = w
+        .ribbon
+        .read_with(&w.vcx, |r, _| r.command("quote").unwrap().enabled);
+    assert!(!q);
+    assert!(w.badge("Q"));
+    w.keys("q");
+    assert_eq!(w.text(), doc);
+    assert_eq!(w.keytips(), KeyTips::Commands(String::new()));
+    w.keys("escape j t r b");
+    assert_eq!(w.text().lines().count(), 4, "a row was inserted below");
+}
+
+#[gpui_kit::test]
+fn a_lone_alt_shows_keytips_but_not_alt_with_a_key_or_a_click(cx: &mut TestAppContext) {
+    if cfg!(target_os = "macos") {
+        return; // Option types characters there: the shortcut only.
+    }
+    let (_d, mut w) = window(cx, "word\n");
+    w.vcx.update(|window, _| window.activate_window());
+    w.vcx.run_until_parked();
+    w.lone_alt();
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
+    // Alt again hides them.
+    w.lone_alt();
+    assert!(w.keytips().is_off());
+    // Alt with a key in between is a shortcut, not a lone Alt.
+    w.modifiers(Modifiers::alt());
+    w.keys("alt-z");
+    w.modifiers(Modifiers::none());
+    assert!(w.keytips().is_off());
+    // So is Alt with a click.
+    w.modifiers(Modifiers::alt());
+    let at = w.vcx.debug_bounds("keytip-none").map_or(
+        gpui_kit::point(gpui_kit::px(200.), gpui_kit::px(200.)),
+        |b| b.center(),
+    );
+    w.vcx
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::alt());
+    w.vcx
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::alt());
+    w.modifiers(Modifiers::none());
+    assert!(w.keytips().is_off());
+    // And a clean one after works again.
+    w.lone_alt();
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
+    w.lone_alt();
+    // Alt held while the window loses focus and gets it back (Alt+Tab
+    // away and back) is not a lone Alt either.
+    w.modifiers(Modifiers::alt());
+    w.vcx.deactivate_window();
+    w.vcx.update(|window, _| window.activate_window());
+    w.vcx.run_until_parked();
+    w.modifiers(Modifiers::none());
+    assert!(w.keytips().is_off());
+}
+
+#[gpui_kit::test]
+fn no_keytips_while_an_ime_composes(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.editor.update(&mut w.vcx, |e, _| e.marked = Some(0..1));
+    w.keys(shortcut());
+    if !cfg!(target_os = "macos") {
+        w.lone_alt();
+    }
+    assert!(w.keytips().is_off());
+}
+
+#[gpui_kit::test]
+fn classic_mode_shows_labels_and_group_captions(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    let mut compact = w.bar_buttons();
+    compact.sort();
+    w.set_display(DisplayMode::Classic);
+    assert_eq!(
+        w.ribbon.read_with(&w.vcx, |r, _| r.display()),
+        DisplayMode::Classic
+    );
+    // The same buttons, by the same names.
+    let mut classic = w.bar_buttons();
+    classic.sort();
+    assert_eq!(classic, compact);
+    // The Ribbon is taller, and the captions are drawn: their text is
+    // laid out in the bar.
+    let h = w.ribbon.read_with(&w.vcx, |r, _| r.display().height());
+    assert!(h > DisplayMode::Compact.height() * 2.);
+    let bold = w.vcx.debug_bounds("classic-Bold").expect("Bold's caption");
+    let font = w
+        .vcx
+        .debug_bounds("caption-Font")
+        .expect("the Font group's caption");
+    assert!(
+        font.top() > bold.top(),
+        "group captions sit under the buttons"
+    );
+    // Compact has neither.
+    w.set_display(DisplayMode::Compact);
+    assert!(w.vcx.debug_bounds("classic-Bold").is_none());
+    assert!(w.vcx.debug_bounds("caption-Font").is_none());
+}
+
+#[gpui_kit::test]
+fn collapsed_mode_opens_a_tab_as_an_overlay_that_a_command_closes(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Collapsed);
+    // Only the tabs: no bar.
+    assert!(w.vcx.debug_bounds("face-Bold").is_none());
+    let doc_top = |w: &mut Win| w.vcx.debug_bounds("ribbon-overlay").map(|b| b.top());
+    assert!(doc_top(&mut w).is_none());
+    let tab = w.vcx.debug_bounds("ribbon-tab-Home").expect("the Home tab");
+    w.vcx.simulate_click(tab.center(), Modifiers::none());
+    w.vcx.run_until_parked();
+    assert!(w.ribbon.read_with(&w.vcx, |r, _| r.overlay_open()));
+    assert!(w.bar_buttons().contains(&"Bold".to_string()));
+    // The Ribbon kept its height: the overlay is over the Document.
+    let h = w.ribbon.read_with(&w.vcx, |r, _| r.display().height());
+    assert_eq!(h, DisplayMode::Collapsed.height());
+    // Escape closes it.
+    w.keys("escape");
+    assert!(!w.ribbon.read_with(&w.vcx, |r, _| r.overlay_open()));
+    // A command closes it.
+    w.editor
+        .update(&mut w.vcx, |e, _| e.move_to(2, false, false));
+    w.vcx.simulate_click(tab.center(), Modifiers::none());
+    w.vcx.run_until_parked();
+    let bold = w.vcx.debug_bounds("face-Bold").expect("Bold");
+    w.vcx.simulate_click(bold.center(), Modifiers::none());
+    w.vcx.run_until_parked();
+    assert_eq!(w.text(), "**word**\n");
+    assert!(!w.ribbon.read_with(&w.vcx, |r, _| r.overlay_open()));
+    // A click away closes it.
+    w.vcx.simulate_click(tab.center(), Modifiers::none());
+    w.vcx.run_until_parked();
+    assert!(w.ribbon.read_with(&w.vcx, |r, _| r.overlay_open()));
+    let away = gpui_kit::point(tab.center().x, tab.center().y + gpui_kit::px(300.));
+    w.vcx.simulate_click(away, Modifiers::none());
+    w.vcx.run_until_parked();
+    assert!(!w.ribbon.read_with(&w.vcx, |r, _| r.overlay_open()));
+    // KeyTips open a tab's overlay too.
+    w.keys(shortcut());
+    w.keys("n");
+    assert!(w.ribbon.read_with(&w.vcx, |r, _| r.overlay_open()));
+    assert_eq!(
+        w.ribbon.read_with(&w.vcx, |r, _| r.tab()),
+        RibbonTab::Insert
+    );
+    w.keys("escape");
+    assert!(!w.ribbon.read_with(&w.vcx, |r, _| r.overlay_open()));
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
+}
+
+#[gpui_kit::test]
+fn the_mode_shortcut_cycles_and_the_mode_survives_a_restart(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("settings.conf");
+    cx.update(|cx| cx.set_global(UserSettings::load(Some(path.clone()))));
+    let (_d, mut w) = window(cx, "word\n");
+    let mode = |w: &Win| w.ribbon.read_with(&w.vcx, |r, _| r.display());
+    assert_eq!(mode(&w), DisplayMode::Compact);
+    let m = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    w.keys(&format!("{m}-alt-shift-b"));
+    assert_eq!(mode(&w), DisplayMode::Classic);
+    w.keys(&format!("{m}-alt-shift-b"));
+    assert_eq!(mode(&w), DisplayMode::Collapsed);
+    // The switcher's entries run these Actions.
+    w.vcx
+        .update(|window, cx| window.dispatch_action(Box::new(super::RibbonClassic), cx));
+    w.vcx.run_until_parked();
+    assert_eq!(mode(&w), DisplayMode::Classic);
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("ribbon_display = classic"));
+    // A restart: a new app reads the same file.
+    let back = UserSettings::load(Some(path));
+    assert_eq!(back.settings.get(super::display::SETTING), Some("classic"));
+}
+
+/// Every button on every tab has a KeyTip, and every KeyTip names a
+/// button that exists, so KeyTips reach everything the Ribbon offers.
+#[gpui_kit::test]
+fn every_ribbon_button_has_a_keytip(cx: &mut TestAppContext) {
+    let doc = "para\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let (_d, mut w) = window(cx, doc);
+    let p = doc.find("1 |").unwrap() + 1;
+    w.editor.update(&mut w.vcx, |e, cx| {
+        e.move_to(p, false, false);
+        cx.notify();
+    });
+    w.vcx.run_until_parked();
+    for (tab, _) in TAB_TIPS {
+        w.ribbon.update(&mut w.vcx, |r, cx| r.show_tab(*tab, cx));
+        w.vcx.run_until_parked();
+        let ids: Vec<&str> = tips(*tab).iter().map(|t| t.0).collect();
+        for id in &ids {
+            assert!(
+                w.ribbon.read_with(&w.vcx, |r, _| r.command(id).is_some()),
+                "{tab:?}: KeyTip for unknown button {id}"
+            );
+        }
+        let labels = w.bar_buttons();
+        let n = labels.len();
+        // The heading dropdown is one button for seven KeyTips.
+        let want = if *tab == RibbonTab::Home {
+            ids.len() - 6
+        } else {
+            ids.len()
+        };
+        assert_eq!(n, want, "{tab:?}: {labels:?}");
+    }
+}
