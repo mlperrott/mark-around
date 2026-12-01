@@ -1,0 +1,24 @@
+[package]
+name = "markaround-search"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# PRD 5: nucleo does fuzzy matching (MPL-2.0, allowed in deny.toml).
+# Without grapheme segmentation (a default feature) nucleo matches by char,
+# as `Hit::positions` and the overlay's highlighting count: with it, a
+# ZWJ emoji or a combining mark (NFD names on macOS) shifted every position.
+nucleo-matcher = { version = "0.3", default-features = false, features = [
+    "unicode-casefold",
+    "unicode-normalization",
+] }
+# Already in GPUI's tree; the Folder walk honours .gitignore like the
+# full-text search will (PRD 5: `ignore` + `grep-searcher`).
+ignore = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
