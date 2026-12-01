@@ -11,6 +11,7 @@
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 /// The default cap: 200 MB.
@@ -91,9 +92,15 @@ impl DiskCache {
         data.extend_from_slice(key.as_bytes());
         data.extend_from_slice(bytes);
         // Written aside, then moved in: a reader never sees half an entry.
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, &data)?;
-        fs::rename(&tmp, &path)?;
+        // The name is this write's own: two threads may store one key.
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
+        if let Err(e) = fs::write(&tmp, &data).and_then(|()| fs::rename(&tmp, &path)) {
+            // Best effort: what is left is only a stray temporary file.
+            fs::remove_file(&tmp).ok();
+            return Err(e);
+        }
         self.evict(&path);
         Ok(())
     }
@@ -151,6 +158,47 @@ mod tests {
         let a = c.file("a");
         fs::rename(&a, c.file("b")).unwrap();
         assert_eq!(c.get("b"), None);
+    }
+
+    #[test]
+    fn concurrent_writes_of_one_key_and_failed_ones_leave_no_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = std::sync::Arc::new(DiskCache::new(dir.path().to_path_buf(), 1 << 20));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        let r = c.put("same", &[i; 1000]);
+                        // With a shared temporary name, one write's rename
+                        // finds its file moved by another's. (Windows may
+                        // refuse a rename over a file being replaced.)
+                        if cfg!(unix) {
+                            r.unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let got = c.get("same").unwrap();
+        assert!(
+            got.len() == 1000 && got.iter().all(|b| *b == got[0]),
+            "one whole entry"
+        );
+        // A directory where the entry goes: the rename fails.
+        fs::remove_file(c.file("other")).ok();
+        fs::create_dir(c.file("other")).unwrap();
+        fs::write(c.file("other").join("x"), "").unwrap();
+        assert!(c.put("other", b"bytes").is_err());
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| n.ends_with(".img")), "{names:?}");
     }
 
     #[test]

@@ -459,6 +459,8 @@ impl Editor {
         let key = canonical_path(path);
         self.journal = Some(Journal::new(&journal_dir(), &key));
         self.path = Some(path.to_path_buf());
+        // The file exists now: its canonical path may differ.
+        self.images.canon = None;
     }
 
     pub(crate) fn file_name(&self) -> String {
