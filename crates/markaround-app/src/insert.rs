@@ -552,7 +552,7 @@ pub(crate) fn language_choices() -> impl Iterator<Item = (&'static str, &'static
 #[cfg(test)]
 #[allow(clippy::string_slice)]
 mod tests {
-    use super::{destination, fence_for, info_string, next_footnote, quote_prefix, shown_path};
+    use super::{destination, fence_for, info_string, next_footnote, quote_prefix};
     use crate::Editor;
     use gpui_kit::{TestAppContext, WindowHandle};
     use markaround_text::Buffer;
@@ -667,11 +667,14 @@ mod tests {
         // real one, or the reverse.
         let dir = crate::lifecycle::canonical_path(&link.join("doc.md"));
         let dir = dir.parent();
-        assert_eq!(shown_path(dir, &real.path().join("img/p.png")), "img/p.png");
-        assert_eq!(shown_path(dir, &link.join("img/p.png")), "img/p.png");
+        assert_eq!(
+            super::shown_path(dir, &real.path().join("img/p.png")),
+            "img/p.png"
+        );
+        assert_eq!(super::shown_path(dir, &link.join("img/p.png")), "img/p.png");
         let elsewhere = outer.path().join("x.png");
         std::fs::write(&elsewhere, b"").unwrap();
-        assert!(shown_path(dir, &elsewhere).starts_with('/'));
+        assert!(super::shown_path(dir, &elsewhere).starts_with('/'));
     }
 
     #[test]
