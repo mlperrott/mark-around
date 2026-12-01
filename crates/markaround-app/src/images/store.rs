@@ -21,7 +21,7 @@ use super::fetch::Fetch;
 use super::source::ImageSource;
 use gpui_kit::{App, AsyncApp, BackgroundExecutor, ForegroundExecutor, Global, RenderImage};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read as _};
 use std::path::Path;
 use std::rc::Rc;
@@ -43,6 +43,16 @@ pub(crate) const MAX_W: u32 = 2048;
 pub(crate) const MAX_H: u32 = 1600;
 /// Local files larger than this are not read.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// The most memory one decode may take: a raster image whose RGBA pixels
+/// would need more fails from its header, before any is allocated.
+const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+/// The most header reads, and the most decodes (fetches included), in
+/// flight at once; the rest wait their turn. Each decode may hold up to
+/// `MAX_ALLOC`.
+const MAX_SNIFFS: usize = 8;
+const MAX_DECODES: usize = 3;
+/// How much of a file is read for its header.
+const HEAD: u64 = 64 * 1024;
 
 /// An image's own size, in pixels; for an SVG, in CSS pixels, which are
 /// drawn as logical pixels.
@@ -78,8 +88,12 @@ impl Status {
 
 struct Slot {
     status: Status,
-    /// When it was last asked for, for eviction.
+    /// When it was last asked for, for evicting entries.
     used: Instant,
+    /// When its pixels were last asked for (it was on screen), for
+    /// evicting pixels. Sizes are asked for every layout, on screen or
+    /// not, so `used` would keep every image's pixels.
+    drawn: Instant,
     /// Work in flight: a sniff, or a decode (or fetch).
     busy: bool,
     /// Pixels were asked for: decode when the sniff finishes.
@@ -91,6 +105,9 @@ struct Inner {
     slots: HashMap<ImageSource, Slot>,
     /// Bytes of decoded pixels held.
     mem: usize,
+    /// Work waiting for a turn, and work in flight: `[sniffs, decodes]`.
+    queued: [VecDeque<ImageSource>; 2],
+    running: [usize; 2],
 }
 
 pub(crate) struct ImageStore {
@@ -173,13 +190,16 @@ impl ImageStore {
         let mut inner = self.inner.borrow_mut();
         if !inner.slots.contains_key(src) {
             if inner.slots.len() >= MAX_ENTRIES {
-                inner.evict_entries(&mut vec![]);
+                let mut dropped = vec![];
+                inner.evict_entries(&mut dropped);
+                self.drop_images(dropped);
             }
             inner.slots.insert(
                 src.clone(),
                 Slot {
                     status: Status::Loading(None),
                     used: now,
+                    drawn: now,
                     busy: false,
                     wanted: false,
                 },
@@ -189,6 +209,9 @@ impl ImageStore {
             return Status::Loading(None);
         };
         slot.used = now;
+        if pixels {
+            slot.drawn = now;
+        }
         slot.wanted |= pixels;
         let start = match (&slot.status, slot.busy) {
             (_, true) | (Status::Ready { .. } | Status::Failed(_), _) => None,
@@ -202,10 +225,50 @@ impl ImageStore {
         let status = slot.status.clone();
         if let Some(decode) = start {
             slot.busy = true;
+            inner.queued[usize::from(decode)].push_back(src.clone());
             drop(inner);
-            self.start(src.clone(), decode);
+            self.pump();
         }
         status
+    }
+
+    /// Start queued work while there is room for it.
+    fn pump(self: &Rc<Self>) {
+        for (decode, cap) in [(false, MAX_SNIFFS), (true, MAX_DECODES)] {
+            let k = usize::from(decode);
+            loop {
+                let src = {
+                    let mut inner = self.inner.borrow_mut();
+                    if inner.running[k] >= cap {
+                        break;
+                    }
+                    let Some(src) = inner.queued[k].pop_front() else {
+                        break;
+                    };
+                    inner.running[k] += 1;
+                    src
+                };
+                self.start(src, decode);
+            }
+        }
+    }
+
+    /// Give GPUI back the textures of evicted pixels. Not now: this may
+    /// run while the app is being updated (a paint).
+    fn drop_images(&self, dropped: Vec<Arc<RenderImage>>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let app = self.app.clone();
+        self.fg
+            .spawn(async move {
+                app.update(|cx| {
+                    for image in dropped {
+                        cx.drop_image(image, None);
+                    }
+                });
+            })
+            .detach();
     }
 
     fn start(self: &Rc<Self>, src: ImageSource, decode: bool) {
@@ -231,10 +294,14 @@ impl ImageStore {
                 let work = task.await;
                 let Some(me) = me.upgrade() else { return };
                 let mut dropped = vec![];
-                let decode_next = me.inner.borrow_mut().finish(&src, work, &mut dropped);
-                if decode_next {
-                    me.start(src, true);
+                {
+                    let mut inner = me.inner.borrow_mut();
+                    inner.running[usize::from(decode)] -= 1;
+                    if inner.finish(&src, work, &mut dropped) {
+                        inner.queued[1].push_back(src);
+                    }
                 }
+                me.pump();
                 me.app.update(|cx| {
                     for image in dropped {
                         cx.drop_image(image, None);
@@ -285,8 +352,8 @@ impl Inner {
                 .slots
                 .iter()
                 .filter(|(_, s)| matches!(s.status, Status::Ready { .. }))
-                .filter(|(_, s)| now.duration_since(s.used) >= IN_USE)
-                .min_by_key(|(_, s)| s.used)
+                .filter(|(_, s)| now.duration_since(s.drawn) >= IN_USE)
+                .min_by_key(|(_, s)| s.drawn)
                 .map(|(k, _)| k.clone());
             let Some(slot) = oldest.and_then(|k| self.slots.get_mut(&k)) else {
                 break;
@@ -349,11 +416,14 @@ pub(crate) fn sniff(bytes: &[u8]) -> Result<Size, String> {
     if is_svg(bytes) {
         return Ok(svg_size(&svg_tree(bytes)?));
     }
+    raster_size(bytes).map_err(describe)
+}
+
+fn raster_size(bytes: &[u8]) -> Result<Size, image::ImageError> {
     let (w, h) = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .into_dimensions()
-        .map_err(describe)?;
+        .map_err(image::ImageError::IoError)?
+        .into_dimensions()?;
     Ok(Size {
         w,
         h,
@@ -366,33 +436,39 @@ pub(crate) fn sniff(bytes: &[u8]) -> Result<Size, String> {
 fn sniff_file(path: &Path) -> Result<Size, String> {
     let f = open(path)?;
     let mut head = vec![];
-    f.take(64 * 1024)
+    f.take(HEAD)
         .read_to_end(&mut head)
         .map_err(|e| e.to_string())?;
     if is_svg(&head) {
         return sniff(&read(path)?);
     }
-    match sniff(&head) {
+    match raster_size(&head) {
         Ok(s) => Ok(s),
+        // More of the file cannot help: its format is not one we read, or
+        // the head was all of it.
+        Err(e @ image::ImageError::Unsupported(_)) => Err(describe(e)),
+        Err(e) if (head.len() as u64) < HEAD => Err(describe(e)),
         // The size is further in (a JPEG with a large preamble).
         Err(_) => sniff(&read(path)?),
     }
 }
 
+/// Open a regular file of at most `MAX_FILE` bytes. Its metadata is read
+/// first: opening a FIFO or a device could block, or read forever.
 fn open(path: &Path) -> Result<std::fs::File, String> {
-    let f = std::fs::File::open(path).map_err(|e| match e.kind() {
+    let why = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => "not found".to_string(),
         std::io::ErrorKind::PermissionDenied => "not readable".to_string(),
         _ => e.to_string(),
-    })?;
-    let m = f.metadata().map_err(|e| e.to_string())?;
+    };
+    let m = std::fs::metadata(path).map_err(why)?;
     if !m.is_file() {
         return Err("not a file".into());
     }
     if m.len() > MAX_FILE {
         return Err("too large".into());
     }
-    Ok(f)
+    std::fs::File::open(path).map_err(why)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -412,7 +488,7 @@ fn describe(e: image::ImageError) -> String {
 }
 
 fn svg_tree(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
-    use resvg::usvg::{fontdb, Options};
+    use resvg::usvg::{fontdb, ImageHrefResolver, Options};
     // The system's fonts, for SVG text: read once, on first use (off the
     // UI thread, as all of this is).
     static FONTS: std::sync::OnceLock<Arc<fontdb::Database>> = std::sync::OnceLock::new();
@@ -421,8 +497,17 @@ fn svg_tree(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
         db.load_system_fonts();
         Arc::new(db)
     });
+    // An SVG image is drawn alone: its own `<image>` elements are not
+    // loaded. The default resolver would read any path they name (on
+    // Windows, `\\host\share` connects to that host) and decode
+    // nested images and `data:` URLs without a size limit.
+    let image_href_resolver = ImageHrefResolver {
+        resolve_data: Box::new(|_, _, _| None),
+        resolve_string: Box::new(|_, _| None),
+    };
     let options = Options {
         fontdb: fonts.clone(),
+        image_href_resolver,
         ..Options::default()
     };
     resvg::usvg::Tree::from_data(bytes, &options).map_err(|e| format!("cannot be read: {e}"))
@@ -478,16 +563,16 @@ fn load(
         }
         ImageSource::Remote(url) => {
             let key = format!("remote:{url}");
-            let bytes = match disk.get(&key) {
-                Some(b) => b,
-                None => {
-                    let b = fetch.get(url)?;
-                    // Best effort: without it, the image is fetched again.
-                    disk.put(&key, &b).ok();
-                    b
-                }
+            let (bytes, fetched) = match disk.get(&key) {
+                Some(b) => (b, false),
+                None => (fetch.get(url)?, true),
             };
             let (rgba, size, _) = decode(&bytes)?;
+            if fetched {
+                // Only bytes that decode are kept. Best effort: without
+                // them, the image is fetched again.
+                disk.put(&key, &bytes).ok();
+            }
             Ok((render(rgba), size))
         }
         ImageSource::Invalid(why) => Err(why.clone()),
@@ -540,14 +625,18 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(image::RgbaImage, Size, bool), Str
         let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("cannot be drawn")?;
         return Ok((img, size, false));
     }
+    // A huge image fails from its header instead of taking the memory.
+    let head = raster_size(bytes).map_err(describe)?;
+    if u64::from(head.w) * u64::from(head.h) * 4 > MAX_ALLOC {
+        return Err(format!("too large to show ({} x {})", head.w, head.h));
+    }
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
-    // At most 16k x 16k: a huge image fails instead of taking the memory.
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);
-    limits.max_alloc = Some(1024 * 1024 * 1024);
+    limits.max_alloc = Some(MAX_ALLOC);
     reader.limits(limits);
     let img = reader.decode().map_err(describe)?;
     let size = Size {
@@ -654,5 +743,167 @@ pub(crate) mod tests {
         let p = dir.path().join("a.png");
         std::fs::write(&p, png(5, 6)).unwrap();
         assert_eq!(sniff_file(&p), raster(5, 6));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("pipe.png");
+        let made = std::process::Command::new("mkfifo").arg(&p).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return; // no mkfifo here
+        }
+        // Opening it would block until a writer came.
+        assert_eq!(sniff_file(&p), Err("not a file".into()));
+        assert_eq!(read(&p), Err("not a file".into()));
+    }
+
+    #[test]
+    fn an_unsupported_or_whole_head_is_not_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("junk.png");
+        std::fs::write(&p, vec![b'x'; 200 * 1024]).unwrap();
+        assert_eq!(sniff_file(&p), Err("not a supported image format".into()));
+        // A truncated PNG: its whole file was the head.
+        let p = dir.path().join("cut.png");
+        std::fs::write(&p, &png(5, 6)[..20]).unwrap();
+        assert!(sniff_file(&p).is_err());
+    }
+
+    /// A PNG whose header says `w` x `h`, with no pixels.
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for b in bytes {
+                c ^= u32::from(*b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        (c >> 1) ^ 0xEDB8_8320
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], data: &[u8]| {
+            let body = [kind, data].concat();
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+        };
+        chunk(
+            b"IHDR",
+            &[&w.to_be_bytes()[..], &h.to_be_bytes(), &[8, 6, 0, 0, 0]].concat(),
+        );
+        // An empty zlib stream.
+        chunk(b"IDAT", &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        chunk(b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn a_huge_image_fails_from_its_header() {
+        let bytes = png_header(16000, 16000);
+        assert_eq!(sniff(&bytes), raster(16000, 16000));
+        let err = decode(&bytes).map(|_| ()).unwrap_err();
+        assert!(err.starts_with("too large to show"), "{err}");
+    }
+
+    #[test]
+    fn an_svg_does_not_load_its_own_images() {
+        use std::fmt::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let red = dir.path().join("red.png");
+        std::fs::write(&red, png(4, 4)).unwrap();
+        let b64 = {
+            // A tiny base64 encoder: the test needs no crate for it.
+            const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in png(4, 4).chunks(3) {
+                let n = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+                for i in 0..4 {
+                    if i <= chunk.len() {
+                        out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+                    } else {
+                        out.push('=');
+                    }
+                }
+            }
+            out
+        };
+        for href in [
+            format!("data:image/png;base64,{b64}"),
+            red.to_string_lossy().into_owned(),
+            format!("file://{}", red.display()),
+        ] {
+            let mut svg = String::new();
+            write!(
+                svg,
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><image href="{href}" width="4" height="4"/></svg>"#
+            )
+            .unwrap();
+            let (img, _, _) = decode(svg.as_bytes()).unwrap();
+            assert!(img.pixels().all(|p| p.0[3] == 0), "{href} was not loaded");
+        }
+    }
+
+    #[test]
+    fn only_remote_bytes_that_decode_are_cached() {
+        struct Answer(Vec<u8>);
+        impl Fetch for Answer {
+            fn get(&self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(self.0.clone())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(dir.path().to_path_buf(), 1 << 20);
+        let src = |u: &str| ImageSource::Remote(u.into());
+        let junk = Answer(b"<html>not found</html>".to_vec());
+        assert!(load(&src("https://e.com/a.png"), &disk, &junk).is_err());
+        assert_eq!(disk.get("remote:https://e.com/a.png"), None);
+        let ok = Answer(png(3, 2));
+        assert!(load(&src("https://e.com/b.png"), &disk, &ok).is_ok());
+        assert!(disk.get("remote:https://e.com/b.png").is_some());
+    }
+
+    #[test]
+    fn pixels_not_drawn_lately_are_evicted_though_sized() {
+        let mut inner = Inner::default();
+        let long_ago = Instant::now() - IN_USE * 2;
+        let big = || render(image::RgbaImage::new(2048, 2048));
+        for (i, drawn) in [long_ago, Instant::now()].into_iter().enumerate() {
+            let image = big();
+            inner.mem += bytes_of(&image);
+            inner.slots.insert(
+                ImageSource::Local(format!("/{i}.png").into()),
+                Slot {
+                    status: Status::Ready {
+                        image,
+                        size: raster(2048, 2048).unwrap(),
+                    },
+                    // Both were sized just now, by a layout.
+                    used: Instant::now(),
+                    drawn,
+                    busy: false,
+                    wanted: true,
+                },
+            );
+        }
+        assert!(inner.mem > MEM_CAP);
+        let mut dropped = vec![];
+        inner.evict_pixels(&mut dropped);
+        assert_eq!(dropped.len(), 1);
+        assert!(inner.mem <= MEM_CAP);
+        let old = &inner.slots[&ImageSource::Local("/0.png".into())];
+        assert!(
+            matches!(old.status, Status::Loading(Some(_))),
+            "the one not drawn lately"
+        );
     }
 }
