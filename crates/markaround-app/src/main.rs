@@ -19,6 +19,7 @@ mod a11y;
 mod canvas;
 mod cells;
 mod geometry;
+mod images;
 mod insert;
 mod live;
 mod paste;
@@ -68,6 +69,8 @@ struct Editor {
     /// The last line shaped for IME bounds queries, which come in bursts.
     ime_line: Option<(preview::LineView, ShapedLine)>,
     live: live::LiveState,
+    /// Image state not derived from the text (`images.rs`).
+    images: images::EditorImages,
     /// The file as last read or saved; `None` if it did not exist.
     disk: Option<DiskStamp>,
     /// An external change waiting for the user (the banner).
@@ -121,11 +124,17 @@ fn journal_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("markaround-test-{}", std::process::id()));
     }
+    state_dir().join("journal")
+}
+
+/// MarkAround's state directory: the journal, and settings such as the
+/// remote image answers.
+pub(crate) fn state_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("markaround").join("journal")
+    base.join("markaround")
 }
 
 impl Editor {
@@ -209,6 +218,7 @@ impl Editor {
             marked: None,
             ime_line: None,
             live: live::LiveState::new(mode),
+            images: Default::default(),
             disk,
             external: None,
             closing: false,

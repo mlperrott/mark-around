@@ -50,6 +50,10 @@ const RULE: u32 = 0xd1d9e0;
 const CHECKBOX_BORDER: u32 = 0x8c959f;
 /// Focus mode's veil: the page colour, mostly opaque.
 const FOCUS_DIM: u32 = 0xffffffb8;
+/// A broken image's chip.
+const IMAGE_ERR: u32 = 0xb42318;
+/// An inline image's chip.
+const IMAGE_CHIP_BG: u32 = 0xeef1f5;
 /// Room for one block quote's bar, by which quoted text is indented.
 const QUOTE_STEP: f32 = 16.0;
 const QUOTE_BAR_W: f32 = 3.0;
@@ -258,6 +262,8 @@ pub(crate) struct CanvasLayout {
     pub(crate) page_lines: usize,
     /// The grid tables painted, with their chrome.
     pub(crate) tables: Vec<TableBox>,
+    /// The placeholders of blocked remote images: a click loads them.
+    pub(crate) remote_buttons: Vec<Bounds<Pixels>>,
 }
 
 pub(crate) struct EditorCanvas {
@@ -445,7 +451,9 @@ fn shape_runs(
             if st.italic {
                 f = f.italic();
             }
-            let color = if let Some(kind) = st.alert {
+            let color = if st.image {
+                QUOTE
+            } else if let Some(kind) = st.alert {
                 alert_color(kind)
             } else if st.dim {
                 DIM
@@ -460,7 +468,13 @@ fn shape_runs(
                 len,
                 font: f,
                 color: rgb(color).into(),
-                background_color: st.code.then(|| rgb(CODE_BG).into()),
+                background_color: if st.code {
+                    Some(rgb(CODE_BG).into())
+                } else if st.image {
+                    Some(rgb(IMAGE_CHIP_BG).into())
+                } else {
+                    None
+                },
                 underline: st.link.then(|| UnderlineStyle {
                     thickness: px(1.0),
                     color: Some(rgb(LINK).into()),
@@ -488,6 +502,8 @@ pub(crate) struct Prepaint {
     caret: Option<PaintQuad>,
     /// Focus mode's veils over the lines outside the caret's block.
     dim: Vec<Bounds<Pixels>>,
+    /// Block images' pixels, drawn over the quads.
+    images: Vec<(Bounds<Pixels>, std::sync::Arc<RenderImage>)>,
     layout: CanvasLayout,
     hitbox: Hitbox,
 }
@@ -530,7 +546,13 @@ impl Element for EditorCanvas {
         let pad = px(PAD);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let active = window.is_window_active();
-        self.editor.update(cx, |e, _| {
+        self.editor.update(cx, |e, cx| {
+            e.attach_images(cx);
+            // Block image heights depend on the column and the display.
+            e.images.metrics = (
+                f32::from(bounds.size.width - pad * 2.),
+                window.scale_factor(),
+            );
             let scroll_before = e.scroll_y;
             let n_lines = e.buffer.len_lines();
             let caret_line = e.buffer.line_of(e.caret);
@@ -581,6 +603,8 @@ impl Element for EditorCanvas {
             let mut quads = vec![];
             let mut under = vec![];
             let mut checks = vec![];
+            let mut images = vec![];
+            let mut remote_buttons = vec![];
             let mut painted = vec![];
             // Where the text of lines outside grid tables is drawn, from
             // the text area's left edge (bullets, checkboxes and quote bars
@@ -733,6 +757,9 @@ impl Element for EditorCanvas {
                 }
                 let sl = shape(&view, window);
                 let indent = indent(&view);
+                // A block image's line: a row of text, then the image.
+                let image = e.block_image_at(line);
+                let h = if image.is_some() { line_h } else { h };
                 let origin = point(
                     bounds.left() + pad + indent,
                     bounds.top() + pad + px(top) - scroll_y,
@@ -792,6 +819,11 @@ impl Element for EditorCanvas {
                     ));
                 }
                 lines.push((origin, h, sl.clone()));
+                if let Some(b) = &image {
+                    let at = point(origin.x, origin.y + h + px(crate::images::GAP));
+                    let r = block_image(e, b, at, window, &mut quads, &mut lines, &mut images);
+                    remote_buttons.extend(r);
+                }
                 painted.push(PaintedLine {
                     line,
                     shaped: sl,
@@ -896,6 +928,7 @@ impl Element for EditorCanvas {
                 checks,
                 caret,
                 dim,
+                images,
                 layout: CanvasLayout {
                     bounds,
                     lines: painted,
@@ -904,6 +937,7 @@ impl Element for EditorCanvas {
                     max_scroll,
                     page_lines: ((bounds.size.height / line_h).floor() as usize).max(1),
                     tables: boxes,
+                    remote_buttons,
                 },
                 hitbox,
             }
@@ -931,6 +965,7 @@ impl Element for EditorCanvas {
                 max_scroll: px(0.),
                 page_lines: 1,
                 tables: vec![],
+                remote_buttons: vec![],
             },
         );
         let focus = self.editor.update(cx, |e, _| {
@@ -954,6 +989,13 @@ impl Element for EditorCanvas {
             }
             for q in prepaint.quads.drain(..) {
                 window.paint_quad(q);
+            }
+            for (b, image) in prepaint.images.drain(..) {
+                // A frame the atlas can't take is left out; the next
+                // paint tries again.
+                window
+                    .paint_image(b, b, Corners::default(), image, 0, false)
+                    .ok();
             }
             for (origin, h, line) in &prepaint.lines {
                 let _ = line.paint(*origin, *h, TextAlign::Left, None, window, cx);
@@ -996,6 +1038,13 @@ impl Element for EditorCanvas {
                             cx.notify();
                             return;
                         }
+                    }
+                    if plain && e.remote_button_at(ev.position) {
+                        e.allow_remote(None, cx);
+                        cx.notify();
+                        // The Workspace's remote images bar goes away.
+                        window.refresh();
+                        return;
                     }
                     if plain && editable && !ev.modifiers.secondary(cx) {
                         if let Some(r) = e.task_at_point(ev.position) {
@@ -1093,6 +1142,78 @@ impl Element for EditorCanvas {
             }
         });
     }
+}
+
+/// Draw block image `b` with its top left at `at`: its pixels, a
+/// placeholder its size, or a chip. Returns the bounds of a blocked remote
+/// image's placeholder, which loads it when clicked.
+fn block_image(
+    e: &mut Editor,
+    b: &crate::images::BlockImage,
+    at: Point<Pixels>,
+    window: &Window,
+    quads: &mut Vec<PaintQuad>,
+    lines: &mut Vec<(Point<Pixels>, Pixels, ShapedLine)>,
+    images: &mut Vec<(Bounds<Pixels>, std::sync::Arc<RenderImage>)>,
+) -> Option<Bounds<Pixels>> {
+    use crate::images::{label, Look, CHIP_H};
+    let look = e.image_look(&b.src, true);
+    let (col_w, scale) = e.images.metrics;
+    let (w, h) = look.fit(col_w, scale);
+    let r = Bounds::new(at, size(px(w), px(h)));
+    // A chip's text, `w` wide, in its own colour.
+    let mut chip = |text: &str, color: u32| {
+        let sl = shape_colored(text, color, window);
+        let w = (sl.width + px(20.)).min(px(col_w));
+        lines.push((point(at.x + px(10.), at.y), px(CHIP_H), sl));
+        Bounds::new(at, size(w, px(CHIP_H)))
+    };
+    match look {
+        Look::Pixels(image, _) => images.push((r, image)),
+        Look::Sized(_) | Look::Loading => quads.push(fill(r, rgb(CODE_BLOCK_BG))),
+        Look::Failed(why) => {
+            let r = chip(&format!("{} \u{2014} image {why}", label(b)), IMAGE_ERR);
+            quads.push(quad(
+                r,
+                px(4.),
+                rgb(0xfff5f5),
+                px(1.),
+                rgb(IMAGE_ERR),
+                BorderStyle::Solid,
+            ));
+        }
+        Look::Blocked => {
+            let r = chip(
+                &format!("Remote image: {} \u{2014} Load remote images", label(b)),
+                LINK,
+            );
+            quads.push(quad(
+                r,
+                px(4.),
+                rgb(ADD_BG),
+                px(1.),
+                rgb(GRIP),
+                BorderStyle::Solid,
+            ));
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// `text` in one colour, in the prose font, at chip size.
+fn shape_colored(text: &str, color: u32, window: &Window) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font(prose_family(window)),
+        color: rgb(color).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.to_string().into(), px(FONT_SIZE - 1.0), &[run], None)
 }
 
 /// The grid of one table row whose top is at `top`: stripes, borders and
@@ -1337,6 +1458,13 @@ impl Editor {
     /// beats the hover repaint still lands: any point on it is near its
     /// table, so the pointer is over the table. None of it covers another
     /// block's text (see `prepaint`), so it takes no click meant for that.
+    /// A blocked remote image's placeholder is at `p`.
+    pub(crate) fn remote_button_at(&self, p: Point<Pixels>) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|l| l.remote_buttons.iter().any(|b| b.contains(&p)))
+    }
+
     pub(crate) fn chrome_at(&self, p: Point<Pixels>) -> Option<(usize, usize, Chrome)> {
         let l = self.layout.as_ref()?;
         l.tables.iter().find_map(|b| {

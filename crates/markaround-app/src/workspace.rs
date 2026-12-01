@@ -440,8 +440,11 @@ impl Workspace {
     }
 
     fn add_tab(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.folder_root().map(Path::to_path_buf);
         let editor = cx.new(|cx| {
             let mut e = Editor::open(path, cx.focus_handle());
+            // For remote image consent "always for this Folder".
+            e.images.folder = folder;
             e.watch(window, cx);
             e
         });
@@ -842,6 +845,13 @@ impl Render for Workspace {
                     .bg(rgb(0xfee2e2))
                     .text_size(px(12.0))
                     .child(n)
+            }))
+            // Outside the Editor, so its buttons are in the focus order
+            // and Tab moves between them (in the Editor, Tab is a tab).
+            .children(self.active_editor().cloned().and_then(|e| {
+                e.update(cx, |e, cx| {
+                    e.remote_banner(cx).map(IntoElement::into_any_element)
+                })
             }))
             .child(match self.active_editor().cloned() {
                 Some(e) => div().flex_1().min_h(px(0.)).child(e),
