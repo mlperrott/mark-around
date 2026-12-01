@@ -587,6 +587,8 @@ pub(crate) fn block_node(n: &TreeNode) -> Node {
             c
         }
         NodeKind::Rule => Node::new(Role::Splitter),
+        // Named by its alt text.
+        NodeKind::Image => Node::new(Role::Image),
         // Raw HTML has no role of its own.
         NodeKind::Html => Node::new(Role::GenericContainer),
         NodeKind::Footnote => Node::new(Role::DocFootnote),

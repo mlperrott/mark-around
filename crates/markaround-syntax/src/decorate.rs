@@ -25,6 +25,8 @@ pub enum Style {
     CodeBlock,
     /// A thematic break (`---`), drawn as a rule.
     Rule,
+    /// The alt text of an inline image, drawn as a chip in its place.
+    ImageAlt,
 }
 
 /// The kind of a GitHub alert.
@@ -57,6 +59,8 @@ pub enum Glyph {
     Bullet,
     /// A task list checkbox (`[ ]`, `[x]`).
     Checkbox { checked: bool },
+    /// The `![` of an inline image: a picture sign before its alt text.
+    Image,
 }
 
 /// A styled byte range. Ranges nest (bold inside a link inside a heading).
@@ -95,6 +99,23 @@ pub struct Link {
     pub dest: String,
 }
 
+/// An image (`![alt](dest)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    /// The image, syntax included.
+    pub range: Range<usize>,
+    pub dest: String,
+    /// The alt text, as plain text.
+    pub alt: String,
+    /// The whole of a top-level paragraph of one line (a link around it
+    /// aside): drawn as a block under its line, its syntax hidden on the
+    /// whole line until the caret is on it. Otherwise (in running text, a
+    /// list or a quote) it is drawn inline, as its alt text in a chip.
+    pub block: bool,
+    /// Where the link the image is the whole text of points.
+    pub link: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Decorations {
     /// Sorted by start.
@@ -106,6 +127,8 @@ pub struct Decorations {
     pub max_inline_len: usize,
     /// Sorted by start.
     pub links: Vec<Link>,
+    /// Sorted by start.
+    pub images: Vec<Image>,
 }
 
 impl Style {
@@ -130,6 +153,8 @@ struct Frame {
     tag: FrameTag,
     /// A list item's task checkbox.
     task: Option<Range<usize>>,
+    /// A paragraph.
+    paragraph: bool,
 }
 
 enum FrameTag {
@@ -188,6 +213,9 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
     let mut quotes: Vec<Range<usize>> = vec![];
     // For each open list: whether it is numbered.
     let mut numbered: Vec<bool> = vec![];
+    // The open links (range, destination) and images (destination, alt).
+    let mut links: Vec<(Range<usize>, String)> = vec![];
+    let mut images: Vec<(String, String)> = vec![];
     let inline = |d: &mut Decorations, range: Range<usize>, token: &Range<usize>| {
         push_split(text, d, range, Reveal::Token(token.clone()), true);
     };
@@ -236,6 +264,10 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                             dest: dest_url.to_string(),
                         });
                     }
+                    links.push((r.clone(), dest_url.to_string()));
+                }
+                if let Tag::Image { dest_url, .. } = &tag {
+                    images.push((dest_url.to_string(), String::new()));
                 }
                 stack.push(Frame {
                     range: r,
@@ -244,6 +276,7 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                     nested,
                     tag: tag_kind,
                     task: None,
+                    paragraph: matches!(tag, Tag::Paragraph),
                 });
             }
             Event::End(end) => {
@@ -253,6 +286,15 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                 }
                 if let TagEnd::List(_) = end {
                     numbered.pop();
+                }
+                if let TagEnd::Link = end {
+                    links.pop();
+                }
+                if let TagEnd::Image = end {
+                    if let Some((dest, alt)) = images.pop() {
+                        image_marks(text, &f, dest, alt, (links.last(), &stack), &mut d);
+                    }
+                    continue;
                 }
                 if let TagEnd::Item = end {
                     item_marks(text, &f, &mut d);
@@ -329,6 +371,12 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                     _ => {}
                 }
             }
+            // An image's alt text is plain text, whatever its syntax.
+            Event::Text(t) | Event::Code(t) | Event::InlineMath(t) if !images.is_empty() => {
+                if let Some((_, alt)) = images.last_mut() {
+                    alt.push_str(&t);
+                }
+            }
             Event::Code(_) => {
                 d.spans.push(Span {
                     range: r.clone(),
@@ -396,6 +444,10 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
     for l in &mut d.links {
         l.range = l.range.start + base..l.range.end + base;
     }
+    for i in &mut d.images {
+        i.range = i.range.start + base..i.range.end + base;
+    }
+    d.images.sort_by_key(|i| i.range.start);
     d.marks.sort_by_key(|m| m.range.start);
     d.links.sort_by_key(|l| l.range.start);
     d.spans.sort_by_key(|s| s.range.start);
@@ -435,6 +487,82 @@ fn push_split(text: &str, d: &mut Decorations, range: Range<usize>, reveal: Reve
         }
         at += piece.len() + 1;
     }
+}
+
+/// An image's marks. A block image (see [`Image::block`]) hides its whole
+/// line, the link around it included, until the caret is on the line. An
+/// inline one shows a picture glyph for its `![`, its alt text in a chip,
+/// and hides the rest until the caret enters it.
+///
+/// `around` is the innermost open link and the frames still open (the
+/// image's own is popped).
+fn image_marks(
+    text: &str,
+    f: &Frame,
+    dest: String,
+    alt: String,
+    around: (Option<&(Range<usize>, String)>, &[Frame]),
+    d: &mut Decorations,
+) {
+    let (link, stack) = around;
+    let r = &f.range;
+    let Some(img) = text.get(r.clone()) else {
+        return;
+    };
+    // A link whose whole text is the image.
+    let link = link.filter(|(lr, _)| {
+        text.get(lr.clone())
+            .and_then(|l| l.strip_prefix('['))
+            .and_then(|l| l.strip_prefix(img))
+            .is_some_and(|t| t.starts_with("]("))
+    });
+    let outer = link.map_or(r.clone(), |(lr, _)| lr.clone());
+    // The whole of a top-level paragraph, on one line: the paragraph and,
+    // if any, the link are the only frames open.
+    let alone = match (stack, link) {
+        ([p], None) | ([p, _], Some(_)) => {
+            p.paragraph
+                && text.get(p.range.clone()).map(str::trim) == text.get(outer.clone())
+                && text
+                    .get(outer.clone())
+                    .is_some_and(|o| !o.contains(['\n', '\r']))
+        }
+        _ => false,
+    };
+    if alone {
+        d.marks.push(Mark {
+            range: outer,
+            reveal: Reveal::Line,
+            hide: true,
+            glyph: None,
+        });
+    } else if img.starts_with("![") {
+        let token = Reveal::Token(r.clone());
+        d.marks.push(Mark {
+            range: r.start..r.start + 2,
+            reveal: token,
+            hide: false,
+            glyph: Some(Glyph::Image),
+        });
+        let tail = match &f.inner {
+            Some(inner) => {
+                d.spans.push(Span {
+                    range: inner.clone(),
+                    style: Style::ImageAlt,
+                });
+                inner.end..r.end
+            }
+            None => r.start + 2..r.end,
+        };
+        push_split(text, d, tail, Reveal::Token(r.clone()), true);
+    }
+    d.images.push(Image {
+        range: r.clone(),
+        dest,
+        alt,
+        block: alone,
+        link: link.map(|(_, l)| l.clone()),
+    });
 }
 
 /// A list item's marker. A bullet becomes a bullet glyph; before a task
@@ -888,6 +1016,57 @@ mod tests {
                 (39..52, "doc.md#h")
             ]
         );
+    }
+
+    #[test]
+    fn images_alone_on_a_line_are_blocks() {
+        let t = "![a *b*](p.png)\n\n  [![l](q.svg)](https://e.com)  \n\ntext ![c](r.gif) and [x ![d](s.png)](u)\n\n![e](t.png)\nmore\n";
+        let d = decorate(t, 0);
+        let i: Vec<_> = d
+            .images
+            .iter()
+            .map(|i| (i.dest.as_str(), i.alt.as_str(), i.block, i.link.as_deref()))
+            .collect();
+        assert_eq!(
+            i,
+            [
+                ("p.png", "a b", true, None),
+                ("q.svg", "l", true, Some("https://e.com")),
+                ("r.gif", "c", false, None),
+                ("s.png", "d", false, None),
+                // Alone on its line, but not the whole paragraph.
+                ("t.png", "e", false, None),
+            ]
+        );
+        // In a list or a quote, an image is inline.
+        for t in ["- ![a](p.png)\n", "> ![a](p.png)\n", "# ![a](p.png)\n"] {
+            assert!(!decorate(t, 0).images[0].block, "{t:?}");
+        }
+        // A block image hides its line, the link around it included.
+        let line = |m: &Mark| m.reveal == Reveal::Line && m.hide;
+        let hidden: Vec<_> = d
+            .marks
+            .iter()
+            .filter(|m| line(m))
+            .map(|m| &t[m.range.clone()])
+            .collect();
+        assert_eq!(hidden, ["![a *b*](p.png)", "[![l](q.svg)](https://e.com)"]);
+        // An inline one: a glyph, its alt in a chip, the rest hidden.
+        let c = t.find("![c]").unwrap();
+        let g = d.marks.iter().find(|m| m.range.start == c).unwrap();
+        assert_eq!((g.range.len(), g.glyph), (2, Some(Glyph::Image)));
+        assert!(d
+            .spans
+            .iter()
+            .any(|s| s.style == Style::ImageAlt && &t[s.range.clone()] == "c"));
+        assert!(d
+            .marks
+            .iter()
+            .any(|m| m.hide && &t[m.range.clone()] == "](r.gif)"));
+        // An empty alt still has its glyph.
+        let d = decorate("x ![](e.png)", 0);
+        assert_eq!(d.marks.len(), 2);
+        assert_eq!(d.marks[1].range, 4..12);
     }
 
     #[test]

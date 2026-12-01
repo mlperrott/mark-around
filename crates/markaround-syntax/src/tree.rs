@@ -50,6 +50,9 @@ pub enum NodeKind {
         row: usize,
         col: usize,
     },
+    /// An image, inside the block holding it; named by its alt text,
+    /// which is then not part of that block's name.
+    Image,
 }
 
 /// One block, in preorder: a parent comes before its children, and
@@ -60,7 +63,7 @@ pub struct Node {
     pub range: Range<usize>,
     /// Index of the enclosing block in the same list.
     pub parent: Option<usize>,
-    /// The plain text of a heading, table cell, paragraph or list item
+    /// The plain text of a heading, table cell, paragraph, list item or image
     /// (no markers, no inline syntax, at most [`LABEL_MAX`] characters),
     /// which is what it is called. A list item's text is its own, not
     /// that of a list nested in it; a loose item's text is in its
@@ -80,6 +83,7 @@ fn labelled(kind: &NodeKind) -> bool {
             | NodeKind::TableCell { .. }
             | NodeKind::Paragraph
             | NodeKind::ListItem { .. }
+            | NodeKind::Image
     )
 }
 
@@ -184,6 +188,7 @@ pub fn block_tree(text: &str, base: usize) -> Vec<Node> {
                     }),
                     Tag::Item => Some(NodeKind::ListItem { checked: None }),
                     Tag::FootnoteDefinition(_) => Some(NodeKind::Footnote),
+                    Tag::Image { .. } => Some(NodeKind::Image),
                     Tag::Table(aligns) => Some(NodeKind::Table {
                         rows: 0,
                         cols: aligns.len(),
@@ -289,7 +294,7 @@ fn same_trimmed(text: &str, base: usize, a: &Range<usize>, b: &Range<usize>) -> 
     get(a).zip(get(b)).is_some_and(|(a, b)| a == b)
 }
 
-/// Make ranges nest: each block but a table cell takes the line break it
+/// Make ranges nest: each block but a table cell or image takes the line break it
 /// ends at (a cell is inside its line: its row takes the break), then lies
 /// inside its parent and starts no earlier than its previous sibling ends.
 fn normalize(nodes: &mut [Node], text: &str, base: usize) {
@@ -299,10 +304,10 @@ fn normalize(nodes: &mut [Node], text: &str, base: usize) {
         let ended = text
             .get(n.range.start - base..n.range.end - base)
             .is_some_and(|t| t.ends_with('\n') || t.ends_with('\r') && !rest.starts_with('\n'));
-        let cell = matches!(n.kind, NodeKind::TableCell { .. });
+        let cell = matches!(n.kind, NodeKind::TableCell { .. } | NodeKind::Image);
         if cell {
             // A cell never holds a line break, even at the end of a row
-            // without a closing pipe.
+            // without a closing pipe; nor does an image, which is inline.
             let t = text
                 .get(n.range.start - base..n.range.end - base)
                 .unwrap_or_default();
@@ -544,6 +549,26 @@ mod tests {
         let l = block_tree(&long, 0)[0].label.clone().unwrap();
         assert_eq!(l.chars().count(), LABEL_MAX + 1);
         assert!(l.ends_with('…'));
+    }
+
+    #[test]
+    fn images_are_named_by_their_alt_text() {
+        let t = "see ![a **cat**](c.png)\n\n![](e.png)\n";
+        let n = block_tree(t, 0);
+        let k: Vec<_> = n
+            .iter()
+            .map(|n| (n.kind.clone(), n.label.as_deref(), n.parent))
+            .collect();
+        assert_eq!(
+            k,
+            [
+                (NodeKind::Paragraph, Some("see"), None),
+                (NodeKind::Image, Some("a cat"), Some(0)),
+                (NodeKind::Paragraph, None, None),
+                (NodeKind::Image, Some(""), Some(2)),
+            ]
+        );
+        assert_eq!(&t[n[1].range.clone()], "![a **cat**](c.png)");
     }
 
     proptest! {

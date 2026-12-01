@@ -240,7 +240,18 @@ impl Workspace {
 
     /// Show `dir` as this window's Folder and keep it current.
     pub(crate) fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
-        self.folder = Some(FolderTree::new(canonical_path(dir)));
+        let root = canonical_path(dir);
+        self.folder = Some(FolderTree::new(root.clone()));
+        // Open tabs follow the window's new Folder, for remote image
+        // consent "always for this Folder"; their blocked images may now
+        // load, which changes their heights.
+        for t in &self.tabs {
+            t.editor.update(cx, |e, cx| {
+                e.images.folder = Some(root.clone());
+                e.layout = None;
+                cx.notify();
+            });
+        }
         self.sync_tree(cx);
         // Another Folder's index, or a read of it in flight, must not stay.
         self.index = Default::default();
@@ -440,8 +451,11 @@ impl Workspace {
     }
 
     fn add_tab(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.folder_root().map(Path::to_path_buf);
         let editor = cx.new(|cx| {
             let mut e = Editor::open(path, cx.focus_handle());
+            // For remote image consent "always for this Folder".
+            e.images.folder = folder;
             e.watch(window, cx);
             e
         });
@@ -843,6 +857,13 @@ impl Render for Workspace {
                     .text_size(px(12.0))
                     .child(n)
             }))
+            // Outside the Editor, so its buttons are in the focus order
+            // and Tab moves between them (in the Editor, Tab is a tab).
+            .children(self.active_editor().cloned().and_then(|e| {
+                e.update(cx, |e, cx| {
+                    e.remote_banner(cx).map(IntoElement::into_any_element)
+                })
+            }))
             .child(match self.active_editor().cloned() {
                 Some(e) => div().flex_1().min_h(px(0.)).child(e),
                 None => div()
@@ -1206,6 +1227,20 @@ mod tests {
             // The dialog's answer will land here; an OS-opened file must not.
             ws.opening = true;
             assert!(!ws.is_pristine(cx));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn open_tabs_follow_a_new_folder(cx: &mut TestAppContext) {
+        let (d, p) = files(&[("a.md", "a")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, _, cx| {
+            let e = ws.editors().next().unwrap().clone();
+            assert_eq!(e.read(cx).images.folder, None);
+            ws.set_folder(d.path(), cx);
+            let root = std::fs::canonicalize(d.path()).unwrap();
+            assert_eq!(e.read(cx).images.folder, Some(root));
         })
         .unwrap();
     }
