@@ -15,8 +15,18 @@ markaround-search = { path = "../markaround-search" }
 # All three are already in GPUI's tree, at these versions: the window icon
 # and the open-documents channel add no new crates.
 async-channel = "2"
-image = { version = "0.25", default-features = false }
-resvg = { version = "0.46", default-features = false }
+# Image formats Live Preview renders (PRD 4.3); GPUI enables more, at
+# this version.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# SVG images' text uses the system's fonts; GPUI enables these features
+# too, so they add no crates.
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+# Remote images, only once the user allows them (images/fetch.rs): no
+# cookies, no compression; rustls with ring and the OS trust store
+# (rustls-native-certs; the platform verifier needs CDLA-licensed roots).
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider"] }
+rustls-native-certs = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # cargo-bundle 0.12+ (macOS .app; see packaging/README.md).
 [package.metadata.bundle]

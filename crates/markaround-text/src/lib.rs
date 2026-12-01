@@ -216,6 +216,12 @@ impl Buffer {
         Some(self.rope.byte_slice(range).to_string())
     }
 
+    /// The bytes from `offset` on, without copying the text: for a quick
+    /// look at what starts there. Empty from the end on.
+    pub fn bytes_from(&self, offset: usize) -> impl Iterator<Item = u8> + '_ {
+        self.rope.bytes_at(offset.min(self.rope.len_bytes()))
+    }
+
     /// Close the current undo group (word boundary, ~300 ms pause, a caret
     /// move, a save, or a table edit). Each group is one undo step.
     pub fn commit_group(&mut self) {
@@ -585,6 +591,16 @@ impl Default for Buffer {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn bytes_from_reads_in_place_to_the_end() {
+        let b = Buffer::open("a\u{e9}b\n![x](y)".as_bytes()).unwrap();
+        let at = |o: usize| b.bytes_from(o).collect::<Vec<u8>>();
+        assert_eq!(at(5), b"![x](y)");
+        // Inside a character, and past the end.
+        assert_eq!(at(2), &"\u{e9}b\n![x](y)".as_bytes()[1..]);
+        assert!(at(100).is_empty());
+    }
 
     #[test]
     fn revision_changes_with_every_text_change_and_never_repeats() {

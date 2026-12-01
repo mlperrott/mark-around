@@ -24,11 +24,15 @@ pub(crate) struct RunStyle {
     pub bullet: bool,
     /// An alert's label, in the alert's colour.
     pub alert: Option<Alert>,
+    /// An inline image's chip: its picture sign and alt text.
+    pub image: bool,
 }
 
 /// What a task checkbox's `[ ]` is drawn as: a box over a placeholder.
 pub(crate) const CHECKBOX_TEXT: &str = "\u{2003}";
 pub(crate) const BULLET_TEXT: &str = "\u{2022}";
+/// The picture sign an inline image's chip starts with, for its `![`.
+pub(crate) const IMAGE_TEXT: &str = "\u{25A3}";
 
 /// A task checkbox drawn on the line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +279,13 @@ impl LineView {
                         });
                         (CHECKBOX_TEXT, RunStyle::default())
                     }
+                    Glyph::Image => (
+                        IMAGE_TEXT,
+                        RunStyle {
+                            image: true,
+                            ..RunStyle::default()
+                        },
+                    ),
                 };
                 v.push(a, b, glyph, st, true);
                 continue;
@@ -297,6 +308,7 @@ impl LineView {
                         st.bold = true;
                         st.alert = Some(kind);
                     }
+                    Style::ImageAlt => st.image = true,
                     Style::Rule => {}
                 }
             }

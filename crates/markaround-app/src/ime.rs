@@ -279,8 +279,9 @@ impl EntityInputHandler for Editor {
         // The range's width on its first line (at least a caret's width).
         let x1 = self.x_at(line, b.min(self.buffer.line_end(line)), window);
         let o = element_bounds.origin;
-        let g = self.geometry();
-        let (top, h) = (g.y_of(line), g.height(line));
+        let g = self.geometry_rc();
+        // On a block image's line, its row of text, not the image.
+        let (top, h) = (g.y_of(line), self.text_row_h(line, &g));
         let y = px(PAD + top) - self.scroll_y;
         Some(Bounds::new(
             point(o.x + px(PAD) + x0, o.y + y),
