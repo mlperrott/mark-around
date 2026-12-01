@@ -10,7 +10,7 @@
 | **Development platforms** | macOS, Windows, Linux (Linux builds and runs, but is not a release target) |
 | **Core stack** | Rust, GPUI, gpui-kit |
 | **Brand mascot** | The Bouncy Hash (`#`) Critter (monoline vector style) |
-| **Distribution** | Native binaries working on plain-text `.md` files; licence undecided |
+| **Distribution** | Native binaries working on plain-text `.md` files; Apache-2.0, with attribution to Mark Perrott in `NOTICE` |
 
 Vocabulary is defined in [GLOSSARY.md](../GLOSSARY.md). Key decisions are recorded in [docs/adr/](./adr/).
 
@@ -205,7 +205,7 @@ Most files these users open belong to other tools and people, often under Git. U
 - **Testing:**
   - Core crates use `cargo test`, plus property-based round-trip tests for lossless saving.
   - The UI uses gpui-kit's headless test harness, with 100+ scenarios covering the caret, selection, IME and undo around hidden syntax and table boundaries.
-- **Licensing:** permissive dependencies only, with no GPL or AGPL, enforced in CI with `cargo-deny`.
+- **Licensing:** the project is Apache-2.0 (`LICENSE`), with attribution to Mark Perrott in `NOTICE`. Dependencies are permissive or MPL-2.0 only, with no GPL or AGPL, enforced in CI with `cargo-deny`.
 
 ## 6. Roadmap
 
