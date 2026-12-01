@@ -25,6 +25,8 @@ MarkAround: a native Markdown editor in Rust on GPUI.
 
 ## Pull requests
 
-Before opening a PR that changes code, run the Neon review: [docs/neon-review.md](docs/neon-review.md). Wait for green CI before merging, and merge only when asked.
+Before opening a PR that changes code, run the Neon review: [docs/neon-review.md](docs/neon-review.md).
+
+Greptile reviews every open PR and comments on code quality. Verify each comment against the code: fix what holds up (a bug fix gets a regression test), reply with the reason for what doesn't, and resolve the thread. A PR is ready to merge when CI is green and every Greptile thread is resolved; merge only when asked.
 
 CI minutes are billed, and macOS costs 10x. PR CI runs on Ubuntu only. Add the `full-ci` label to also test macOS and Windows when a change touches platform code (windows, file paths, IME, fonts, OS integration). The weekly workflow runs all three on main.
