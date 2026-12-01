@@ -76,6 +76,8 @@ pub(crate) struct Workspace {
     folder: Option<FolderTree>,
     /// Re-reads the Folder; dropping it stops.
     folder_poll: Option<Task<()>>,
+    /// The Folder tree panel is hidden (the View tab's File Tree).
+    tree_hidden: bool,
     tree_scroll: UniformListScrollHandle,
     /// Holds keyboard focus when no tab is open.
     focus: FocusHandle,
@@ -179,6 +181,7 @@ impl Workspace {
             notice: None,
             folder: None,
             folder_poll: None,
+            tree_hidden: false,
             tree_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             loading: false,
@@ -207,6 +210,7 @@ impl Workspace {
     /// Show `dir` as this window's Folder and keep it current.
     pub(crate) fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
         self.folder = Some(FolderTree::new(canonical_path(dir)));
+        self.sync_tree(cx);
         self.load_missing(cx);
         self.folder_poll = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(FOLDER_POLL).await;
@@ -230,6 +234,22 @@ impl Workspace {
             }
         }));
         cx.notify();
+    }
+
+    /// Show or hide the Folder tree. A window without a Folder (a Loose
+    /// Document's) has none to show.
+    pub(crate) fn toggle_tree(&mut self, cx: &mut Context<Self>) {
+        if self.folder.is_some() {
+            self.tree_hidden = !self.tree_hidden;
+            self.sync_tree(cx);
+            cx.notify();
+        }
+    }
+
+    /// Tell the Ribbon whether there is a tree, and whether it is shown.
+    fn sync_tree(&self, cx: &mut Context<Self>) {
+        let tree = self.folder.as_ref().map(|_| !self.tree_hidden);
+        self.ribbon.update(cx, |r, cx| r.set_tree(tree, cx));
     }
 
     /// Read, off the UI thread, every shown directory never read yet, until
@@ -665,7 +685,7 @@ impl Workspace {
 
 impl Workspace {
     fn sidebar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let f = self.folder.as_ref()?;
+        let f = self.folder.as_ref().filter(|_| !self.tree_hidden)?;
         let rows = f.rows();
         let active = self.tabs.get(self.active).and_then(|t| t.key.clone());
         let ws = cx.entity().downgrade();
@@ -812,6 +832,9 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.cycle(1, window, cx)))
             .on_action(cx.listener(|ws, _: &PrevTab, window, cx| ws.cycle(-1, window, cx)))
+            .on_action(
+                cx.listener(|ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx)),
+            )
             .children(self.sidebar(cx))
             .child(main)
     }
@@ -1167,6 +1190,48 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_file_tree_hides_and_shows_and_needs_a_folder(cx: &mut TestAppContext) {
+        let (d, p) = files(&[("a.md", "a")]);
+        crate::ribbon::bind_keys_for_tests(cx);
+        let w = folder_window(cx, d.path().to_path_buf());
+        let tree = |cx: &mut TestAppContext| {
+            w.update(cx, |ws, _, cx| {
+                let shown = ws.ribbon.read(cx).view_state().3;
+                assert_eq!(shown == Some(true), ws.sidebar(cx).is_some());
+                shown
+            })
+            .unwrap()
+        };
+        assert_eq!(tree(cx), Some(true));
+        // The View tab's button and its shortcut dispatch the same Action.
+        let mut vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        w.update(&mut vcx, |ws, window, cx| window.focus(&ws.focus, cx))
+            .unwrap();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        vcx.simulate_keystrokes(&format!("{m}-alt-shift-t"));
+        assert_eq!(tree(cx), Some(false));
+        w.update(cx, |ws, window, cx| {
+            window.dispatch_action(Box::new(crate::ribbon::ToggleFileTree), cx);
+            let _ = ws;
+        })
+        .unwrap();
+        assert_eq!(tree(cx), Some(true));
+        // A Loose Document's window has no tree to show.
+        let loose = workspace(cx, p);
+        loose
+            .update(cx, |ws, _, cx| {
+                ws.toggle_tree(cx);
+                assert_eq!(ws.ribbon.read(cx).view_state().3, None);
+                assert!(ws.sidebar(cx).is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn a_folder_window_opens_markdown_from_its_tree(cx: &mut TestAppContext) {
         let (d, _) = files(&[("a.md", "a"), ("pic.png", "")]);
         fs::create_dir(d.path().join("sub")).unwrap();
@@ -1334,5 +1399,68 @@ mod tests {
             r.refresh(None, cx);
             assert!(!r.picker_open);
         });
+    }
+
+    /// The Insert tab's pickers open nothing while editing is locked, and
+    /// the language field lives only while its list is open.
+    #[gpui_kit::test]
+    fn locked_pickers_open_nothing(cx: &mut TestAppContext) {
+        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+        let (_d, p) = files(&[("a.md", "para\n")]);
+        crate::ribbon::init_for_tests(cx);
+        crate::ribbon::bind_keys_for_tests(cx);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(None, p, window, cx));
+            *keep.borrow_mut() = Some(ws.clone());
+            gpui_kit::base::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let (ribbon, editor) = ws.read_with(&vcx, |ws, _| {
+            (ws.ribbon.clone(), ws.active_editor().cloned().unwrap())
+        });
+        ribbon.update(&mut vcx, |r, cx| {
+            r.show_tab(crate::ribbon::RibbonTab::Insert, cx)
+        });
+        vcx.run_until_parked();
+        assert!(!ribbon.read_with(&vcx, |r, _| r.has_lang_input()));
+        let click = |vcx: &mut VisualTestContext, id: &'static str| {
+            let b = vcx.debug_bounds(id).expect("the button is shown");
+            vcx.simulate_click(b.center(), Modifiers::none());
+            vcx.run_until_parked();
+        };
+        let open = |vcx: &mut VisualTestContext| {
+            ribbon.read_with(vcx, |r, _| (r.lang_open, r.picker_open, r.has_lang_input()))
+        };
+        editor.update(&mut vcx, |e, cx| {
+            e.toggle_reading_mode();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(!ribbon.read_with(&vcx, |r, _| r.enabled()));
+        click(&mut vcx, "insert-code-block");
+        assert_eq!(open(&mut vcx), (false, false, false));
+        click(&mut vcx, "insert-table");
+        assert_eq!(open(&mut vcx), (false, false, false));
+        // Editable again, the code block list opens with its field, which
+        // goes when the list closes.
+        editor.update(&mut vcx, |e, cx| {
+            e.toggle_reading_mode();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        click(&mut vcx, "insert-code-block");
+        assert_eq!(open(&mut vcx), (true, false, true));
+        ribbon.update(&mut vcx, |r, cx| {
+            r.lang_open = false;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert_eq!(open(&mut vcx), (false, false, false));
+        click(&mut vcx, "insert-table");
+        assert_eq!(open(&mut vcx), (false, true, false));
     }
 }

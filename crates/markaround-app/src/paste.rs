@@ -39,7 +39,7 @@ impl Editor {
     /// it is tabular, unless `plain`. `Confirm(n)` when growing a table
     /// would drop `n` Overflow Cells: the edit is held for the user.
     pub(crate) fn paste_text(&mut self, text: &str, plain: bool) -> Outcome {
-        if self.read_only.is_some() {
+        if self.locked() {
             return Outcome::Refused;
         }
         self.end_composition();
@@ -137,7 +137,7 @@ impl Editor {
         let eol = self.buffer.line_ending().as_str();
         let table = Table::from_cells(&grid, eol)?;
         let start = if sel.is_empty() {
-            self.insert_table_block(&table, true)?
+            self.insert_block(&table, true)?
         } else {
             self.replace_with_block(sel, &table)?
         };
@@ -200,7 +200,7 @@ impl Editor {
     /// that starts or ends inside a table it does not hold whole, and
     /// for text longer than `CONVERT_MAX`.
     fn convert_range(&mut self) -> Option<Range<usize>> {
-        if self.read_only.is_some() || self.cell_cursor().is_some() {
+        if self.locked() || self.cell_cursor().is_some() {
             return None;
         }
         let sel = self.sel();

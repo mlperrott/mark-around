@@ -274,8 +274,9 @@ impl Editor {
     /// the key is not for the table.
     pub(crate) fn cell_key(&mut self, key: &str, shift: bool) -> bool {
         if shift && key != "enter" {
-            // Across cells, extending the selection selects cells.
-            return self.extend_cells(key);
+            // Across cells, extending the selection selects cells, to edit;
+            // while locked, it extends the text selection, to copy.
+            return !self.locked() && self.extend_cells(key);
         }
         if !self.sel().is_empty() && key != "enter" {
             return false;
@@ -392,7 +393,7 @@ impl Editor {
             Some((r, c)) => self.go_cell(&cur, r, c, true),
             None if back => {}
             None => {
-                if self.read_only.is_some() {
+                if self.locked() {
                     return true;
                 }
                 let eol = self.buffer.line_ending().as_str();
