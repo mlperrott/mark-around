@@ -884,6 +884,14 @@ fn bind_editor_keys(cx: &mut App) {
     ]);
 }
 
+/// Every binding of the app's own: the Editor's, the Workspace's (with the
+/// overlays') and the Ribbon's.
+fn bind_all_keys(cx: &mut App) {
+    bind_editor_keys(cx);
+    workspace::bind_keys(cx);
+    ribbon::bind_keys(cx);
+}
+
 fn main() {
     let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let (folders, files) = route(args);
@@ -908,9 +916,7 @@ fn main() {
     });
     app.run(move |cx| {
         gpui_kit::init(cx);
-        bind_editor_keys(cx);
-        workspace::bind_keys(cx);
-        ribbon::bind_keys(cx);
+        bind_all_keys(cx);
         // Documents macOS sent with the launch count as named: no
         // untitled window for them to leave behind.
         let mut sent = vec![];
@@ -985,5 +991,84 @@ mod route_tests {
         let (folders, files) = route(vec![d.path().to_path_buf(), link.clone()]);
         assert_eq!(folders[0].1, [link]);
         assert!(files.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use gpui_kit::{Keystroke, TestAppContext};
+    use std::collections::BTreeMap;
+
+    fn norm(k: &Keystroke) -> String {
+        format!("{:?} {}", k.modifiers, k.key)
+    }
+
+    /// No keystroke runs two different Actions where focus can be: in the
+    /// Editor (inside the Workspace) or in an overlay (also inside it). A
+    /// binding in an inner context shadows an outer one silently, so a
+    /// clash would leave one command without its shortcut. Nor does a
+    /// binding take a key the Editor handles itself (`Editor::on_key`),
+    /// since bindings run first.
+    #[gpui_kit::test]
+    fn no_two_actions_share_a_keystroke(cx: &mut TestAppContext) {
+        cx.update(super::bind_all_keys);
+        let mac = cfg!(target_os = "macos");
+        let m = if mac { "cmd" } else { "ctrl" };
+        let editor_own: Vec<String> = [
+            "s", "shift-s", "z", "shift-z", "y", "a", "c", "x", "v", "shift-v", "home", "end",
+        ]
+        .iter()
+        .map(|k| {
+            let k: &'static str = format!("{m}-{k}").leak();
+            norm(&Keystroke::parse(k).unwrap())
+        })
+        .collect();
+        let stacks = [
+            vec!["Workspace", "Editor"],
+            vec!["Workspace", "Overlay"],
+            vec!["Workspace", "Overlay", "Command"],
+        ];
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let mut total = 0;
+            for stack in &stacks {
+                let contexts: Vec<_> = stack
+                    .iter()
+                    .map(|c| gpui_kit::KeyContext::parse(c).unwrap())
+                    .collect();
+                let mut by_key: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+                for b in keymap.bindings() {
+                    // A predicate is tested at each depth, as dispatch does.
+                    let here = |p: &gpui_kit::KeyBindingContextPredicate| {
+                        (1..=contexts.len()).any(|n| p.eval(&contexts[..n]))
+                    };
+                    if b.predicate().is_some_and(|p| !here(&p)) {
+                        continue;
+                    }
+                    let keys = b
+                        .keystrokes()
+                        .iter()
+                        .map(|k| norm(k.inner()))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let names = by_key.entry(keys).or_default();
+                    if !names.contains(&b.action().name()) {
+                        names.push(b.action().name());
+                    }
+                }
+                for (keys, names) in &by_key {
+                    assert_eq!(names.len(), 1, "{keys} runs {names:?} in {stack:?}");
+                    if stack.contains(&"Editor") {
+                        assert!(
+                            !editor_own.contains(keys),
+                            "{keys} ({names:?}) takes a key the Editor handles itself"
+                        );
+                    }
+                }
+                total += by_key.len();
+            }
+            assert!(total > 70, "the bindings were seen: {total}");
+        });
     }
 }
