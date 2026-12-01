@@ -32,6 +32,8 @@ use markaround_syntax::BlockKind;
 use markaround_table::Align;
 use std::borrow::Cow;
 
+mod palette;
+
 actions!(
     markaround,
     [
