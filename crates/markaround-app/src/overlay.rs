@@ -1,0 +1,757 @@
+//! The modal search overlay (PRD 4.2): a query field over a ranked list,
+//! shared by the Quick Switcher and the Command Palette, and meant for
+//! full-text Folder search next.
+//!
+//! An `Overlay` knows nothing about files or commands. It is given a
+//! `Source`: `Candidate`s to match, and how to make the `Entry` (the text
+//! to show and a `Target` to report) for one, which it asks only for the
+//! at most `MAX_ROWS` rows shown, so a Folder of 200,000 files costs no
+//! 200,000 rows. It ranks them with `markaround_search::fuzzy` as the
+//! query changes: on a background thread when there are many, so typing
+//! never waits on matching. One ranking runs at a time; a query typed
+//! meanwhile is ranked when it is done, and only the newest query's
+//! results are shown. Enter before they come chooses the best of them.
+//! The Workspace that opened it acts on its events: `Choose` with the
+//! chosen entry's Target, or `Dismiss`.
+//!
+//! The list is gpui-kit's Command palette (a ListBox of ListBoxOptions,
+//! arrows, Enter, disabled rows skipped), with ranking turned over to us.
+//! The overlay is a Dialog that traps focus (Tab stays inside), closes on
+//! Escape or a click outside it, and has a Status node that announces the
+//! highlighted entry: GPUI's active-descendant claim needs focus on an
+//! ancestor of the row, and focus is in the query field, which is not.
+
+use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::command::{Command, CommandItem, CommandState};
+use gpui_kit::component::{Disableable as _, IndexPath};
+use gpui_kit::*;
+use markaround_search::fuzzy::{self, Candidate, Hit};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+actions!(markaround, [QuickSwitcher, CommandPalette, DismissOverlay]);
+
+/// The most rows the list shows; the best matches come first.
+pub(crate) const MAX_ROWS: usize = 100;
+/// Up to this many entries are ranked on the UI thread (the commands);
+/// more (a Folder's files) on a background thread.
+const SYNC_RANK: usize = 2_000;
+const WIDTH: f32 = 560.0;
+const LIST_H: f32 = 360.0;
+
+/// Escape closes the overlay at once, with or without a query (gpui-kit's
+/// palette would clear the query first). Bound deeper than the palette's
+/// own Escape, so it runs first; and in the overlay itself, for when focus
+/// is on the focus trap's fallback rather than in the query field.
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", DismissOverlay, Some("Overlay > Command")),
+        KeyBinding::new("escape", DismissOverlay, Some("Overlay")),
+    ]);
+}
+
+/// What choosing an entry does, carried out by the Workspace.
+pub(crate) enum Target {
+    /// Open a file as a tab, or show the tab that has it.
+    Open(PathBuf),
+    /// Show the tab of this Editor, in whichever window has it.
+    Reveal(EntityId),
+    /// Dispatch this Action to the active Editor (Ribbon parity, PRD 4.5).
+    Run(Box<dyn Action>),
+}
+
+impl Clone for Target {
+    fn clone(&self) -> Self {
+        match self {
+            Target::Open(p) => Target::Open(p.clone()),
+            Target::Reveal(id) => Target::Reveal(*id),
+            Target::Run(a) => Target::Run(a.boxed_clone()),
+        }
+    }
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Target::Open(p) => write!(f, "Open({})", p.display()),
+            Target::Reveal(id) => write!(f, "Reveal({id:?})"),
+            Target::Run(a) => write!(f, "Run({})", a.name()),
+        }
+    }
+}
+
+/// One thing the overlay can list.
+#[derive(Clone)]
+pub(crate) struct Entry {
+    /// What the query matches; also whether it can be chosen.
+    pub candidate: Candidate,
+    /// Shown first: a file name, or a command name.
+    pub title: SharedString,
+    /// Where `title` starts in the candidate's text (in chars), so its
+    /// matched chars are highlighted.
+    pub title_at: usize,
+    /// Shown dimmed after the title: a file's directory.
+    pub subtitle: SharedString,
+    /// Where `subtitle` starts in the candidate's text, if it is part of it.
+    pub subtitle_at: Option<usize>,
+    /// Shown at the right: a command's shortcut.
+    pub shortcut: Option<SharedString>,
+    /// Said after the title when the entry cannot be chosen.
+    pub disabled_note: &'static str,
+    pub target: Target,
+}
+
+impl Entry {
+    /// The row's accessible name: everything it shows.
+    fn label(&self) -> SharedString {
+        let mut s = self.title.to_string();
+        for part in [Some(&self.subtitle), self.shortcut.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.is_empty())
+        {
+            s.push_str(", ");
+            s.push_str(part);
+        }
+        if !self.candidate.enabled {
+            s.push_str(", ");
+            s.push_str(self.disabled_note);
+        }
+        s.into()
+    }
+}
+
+/// What an overlay lists.
+#[derive(Clone)]
+pub(crate) struct Source {
+    pub candidates: Arc<Vec<Candidate>>,
+    /// Added to candidate `i`'s boost (open and recent files), so a list
+    /// kept between uses is not copied to boost a few of them.
+    pub boosts: Arc<HashMap<usize, u32>>,
+    /// The row for candidate `i`, made only for the rows shown.
+    pub entry: Rc<dyn Fn(usize) -> Entry>,
+}
+
+impl Source {
+    /// A short list given whole (the commands, the open Documents).
+    pub(crate) fn entries(entries: Vec<Entry>) -> Self {
+        let candidates = Arc::new(entries.iter().map(|e| e.candidate.clone()).collect());
+        let entries = Rc::new(entries);
+        Self {
+            candidates,
+            boosts: Default::default(),
+            entry: Rc::new(move |i| entries[i].clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Switcher,
+    Palette,
+}
+
+impl Kind {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Kind::Switcher => "Quick Switcher",
+            Kind::Palette => "Command Palette",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Kind::Switcher => "Go to a file by name",
+            Kind::Palette => "Run a command",
+        }
+    }
+
+    fn noun(self, n: usize) -> &'static str {
+        match (self, n) {
+            (Kind::Switcher, 1) => "file",
+            (Kind::Switcher, _) => "files",
+            (Kind::Palette, 1) => "command",
+            (Kind::Palette, _) => "commands",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum OverlayEvent {
+    Choose(Target),
+    Dismiss,
+}
+
+pub(crate) struct Overlay {
+    kind: Kind,
+    state: Entity<CommandState>,
+    /// The trap container's own focus, its fallback target.
+    focus: FocusHandle,
+    source: Source,
+    /// The ranked candidates shown, best first, and their rows.
+    hits: Vec<Hit>,
+    rows: Vec<Entry>,
+    query: String,
+    /// Bumped by every query or source change; a background ranking for an
+    /// older one is not shown.
+    generation: u64,
+    /// The generation `hits` were ranked for. A confirm carries the one its
+    /// rows were drawn with, so it never picks a row of another list.
+    shown: u64,
+    /// The one background ranking in flight.
+    ranking: Option<Task<()>>,
+    /// Enter came while ranking: choose the best result once it is in.
+    confirm_when_ranked: bool,
+    /// The highlighted row (index into `hits`), for the Status node.
+    selected: Option<usize>,
+    /// `hits` changed: move the list's own highlight to `selected` once the
+    /// new rows are installed (it keeps a row by its index otherwise).
+    sync_selection: bool,
+    /// Background rankings started, for tests.
+    #[cfg(test)]
+    jobs: usize,
+    /// A note under the list (no Folder, still reading it, ...).
+    hint: Option<SharedString>,
+}
+
+impl EventEmitter<OverlayEvent> for Overlay {}
+
+impl Overlay {
+    pub(crate) fn new(
+        kind: Kind,
+        source: Source,
+        hint: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let mut o = Self {
+            kind,
+            state,
+            focus: cx.focus_handle(),
+            source,
+            hits: vec![],
+            rows: vec![],
+            query: String::new(),
+            generation: 0,
+            shown: 0,
+            ranking: None,
+            confirm_when_ranked: false,
+            selected: Some(0),
+            sync_selection: false,
+            hint,
+            #[cfg(test)]
+            jobs: 0,
+        };
+        o.rank(cx);
+        o
+    }
+
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// Put the keyboard in the query field.
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.state.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// Replace what is listed (a Folder's files, once read), keeping the
+    /// query.
+    pub(crate) fn set_source(&mut self, source: Source, cx: &mut Context<Self>) {
+        self.source = source;
+        self.rank(cx);
+    }
+
+    pub(crate) fn set_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.hint != hint {
+            self.hint = hint;
+            cx.notify();
+        }
+    }
+
+    fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self.query != query {
+            self.query = query.to_string();
+            // An Enter waiting for results was for the query before.
+            self.confirm_when_ranked = false;
+            self.rank(cx);
+        }
+    }
+
+    /// Rank the entries for the query: at once when they are few or the
+    /// query is empty (an O(N) pass), otherwise on a background thread.
+    fn rank(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let many = self.source.candidates.len() > SYNC_RANK;
+        if !many || self.query.trim().is_empty() {
+            self.ranking = None;
+            let Source {
+                candidates, boosts, ..
+            } = &self.source;
+            let hits = fuzzy::rank_boosted(&self.query, candidates, boosts, MAX_ROWS);
+            self.show(hits, self.generation, cx);
+            return;
+        }
+        // One in flight at a time: it ranks this query when it is done.
+        if self.ranking.is_none() {
+            self.rank_in_background(cx);
+        }
+    }
+
+    fn rank_in_background(&mut self, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let query = self.query.clone();
+        let (candidates, boosts) = (self.source.candidates.clone(), self.source.boosts.clone());
+        #[cfg(test)]
+        {
+            self.jobs += 1;
+        }
+        let hits = cx
+            .background_executor()
+            .spawn(async move { fuzzy::rank_boosted(&query, &candidates, &boosts, MAX_ROWS) });
+        self.ranking = Some(cx.spawn(async move |this, cx| {
+            let hits = hits.await;
+            let _ = this.update(cx, |o, cx| {
+                o.ranking = None;
+                if o.generation == generation {
+                    o.show(hits, generation, cx);
+                } else {
+                    // A newer query (or source) came meanwhile.
+                    o.rank_in_background(cx);
+                }
+            });
+        }));
+    }
+
+    fn show(&mut self, hits: Vec<Hit>, generation: u64, cx: &mut Context<Self>) {
+        self.rows = hits.iter().map(|h| (self.source.entry)(h.index)).collect();
+        self.hits = hits;
+        self.shown = generation;
+        self.selected = self.rows.iter().position(|e| e.candidate.enabled);
+        self.sync_selection = true;
+        if std::mem::take(&mut self.confirm_when_ranked) {
+            if let Some(row) = self.selected {
+                self.choose(row, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The entries listed, best first.
+    #[cfg(test)]
+    pub(crate) fn shown(&self) -> Vec<&Entry> {
+        self.rows.iter().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_query_for_tests(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.set_query(query, cx);
+    }
+
+    /// The best row and its hit.
+    #[cfg(test)]
+    pub(crate) fn first(&self) -> Option<(&Hit, &Entry)> {
+        self.hits.first().zip(self.rows.first())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_ranking(&self) -> bool {
+        self.ranking.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hint(&self) -> Option<&SharedString> {
+        self.hint.as_ref()
+    }
+
+    /// The focus trap's fallback, which focus lands on if not in the query.
+    #[cfg(test)]
+    pub(crate) fn trap_focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// The list confirmed row `row` of the rows drawn for generation
+    /// `drawn`.
+    fn confirm(&mut self, drawn: u64, row: usize, cx: &mut Context<Self>) {
+        if self.ranking.is_some() {
+            // The rows on screen are for an older query.
+            self.confirm_when_ranked = true;
+        } else if drawn == self.shown {
+            self.choose(row, cx);
+        }
+    }
+
+    fn choose(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(e) = self.rows.get(row) else {
+            return;
+        };
+        if e.candidate.enabled {
+            cx.emit(OverlayEvent::Choose(e.target.clone()));
+        }
+    }
+
+    /// What the Status node says: the highlighted entry and where it is.
+    fn status(&self) -> String {
+        let n = self.rows.len();
+        match self.selected.and_then(|i| Some((i, self.rows.get(i)?))) {
+            Some((i, e)) => format!("{}, {} of {n}", e.label(), i + 1),
+            None if n == 0 => "No matches".into(),
+            None => format!("{n} {}, none can be chosen", self.kind.noun(n)),
+        }
+    }
+
+    fn row(&self, row: usize, hit: &Hit, e: &Entry) -> CommandItem {
+        let enabled = e.candidate.enabled;
+        let title = marked(&e.title, hit, Some(e.title_at));
+        let subtitle = marked(&e.subtitle, hit, e.subtitle_at);
+        let shortcut = e.shortcut.clone();
+        CommandItem::new()
+            .label(e.label())
+            .disabled(!enabled)
+            .child(move |_, _| {
+                let (fg, dim, mark) = if enabled {
+                    (rgb(0x1f2328), rgb(0x57606a), rgb(0x0969da))
+                } else {
+                    (rgb(0x8c959f), rgb(0xaab1b9), rgb(0x8c959f))
+                };
+                div()
+                    .id(("overlay-row", row))
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap_2()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(fg)
+                            .child(title.clone().render(mark)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_size(px(12.))
+                            .text_color(dim)
+                            .child(subtitle.clone().render(mark)),
+                    )
+                    .children(shortcut.clone().map(|k| {
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(0xd0d7de))
+                            .text_size(px(11.))
+                            .text_color(dim)
+                            .child(k)
+                    }))
+            })
+    }
+}
+
+/// Text with its matched chars marked.
+#[derive(Clone)]
+struct Marked {
+    text: SharedString,
+    marked: Vec<Range<usize>>,
+}
+
+impl Marked {
+    fn render(self, mark: Rgba) -> StyledText {
+        let style = HighlightStyle {
+            color: Some(mark.into()),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        StyledText::new(self.text).with_highlights(self.marked.into_iter().map(|r| (r, style)))
+    }
+}
+
+/// The parts of `text` that `marked` highlights.
+#[cfg(test)]
+pub(crate) fn marked_parts(text: &str, hit: &Hit, at: Option<usize>) -> Vec<String> {
+    let m = marked(&SharedString::from(text.to_string()), hit, at);
+    m.marked
+        .iter()
+        .filter_map(|r| text.get(r.clone()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `text`, which starts at char `at` of the hit's candidate, with the hit's
+/// matched chars as byte ranges of `text`.
+fn marked(text: &SharedString, hit: &Hit, at: Option<usize>) -> Marked {
+    let mut marked = vec![];
+    if let Some(at) = at {
+        for (i, (b, c)) in text.char_indices().enumerate() {
+            if hit.positions.binary_search(&(at + i)).is_ok() {
+                marked.push(b..b + c.len_utf8());
+            }
+        }
+    }
+    Marked {
+        text: text.clone(),
+        marked,
+    }
+}
+
+impl Render for Overlay {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.sync_selection) {
+            // After this frame, when the list has the new rows.
+            let (state, selected) = (self.state.clone(), self.selected);
+            window.defer(cx, move |window, cx| {
+                state.update(cx, |s, cx| {
+                    s.set_selected_index(selected.map(IndexPath::new), window, cx)
+                })
+            });
+        }
+        let me = cx.entity().downgrade();
+        let drawn = self.shown;
+        let (on_query, on_select, on_confirm, on_cancel) =
+            (me.clone(), me.clone(), me.clone(), me.clone());
+        let items: Vec<CommandItem> = self
+            .hits
+            .iter()
+            .zip(&self.rows)
+            .enumerate()
+            .map(|(i, (h, e))| self.row(i, h, e))
+            .collect();
+        let total = self.source.candidates.len();
+        let footer = self.hint.clone().unwrap_or_else(|| {
+            format!("{} of {total} {}", self.hits.len(), self.kind.noun(total)).into()
+        });
+        let palette = Command::new(&self.state)
+            .filterable(false)
+            .bordered(false)
+            .max_h(px(LIST_H))
+            .placeholder(self.kind.placeholder())
+            .items(items)
+            .on_query(move |q, _, cx| {
+                let _ = on_query.update(cx, |o, cx| o.set_query(q, cx));
+            })
+            .on_select(move |ix: IndexPath, _, cx| {
+                let _ = on_select.update(cx, |o, cx| {
+                    o.selected = Some(ix.row);
+                    cx.notify();
+                });
+            })
+            .on_confirm(move |ix: IndexPath, _, cx| {
+                let _ = on_confirm.update(cx, |o, cx| o.confirm(drawn, ix.row, cx));
+            })
+            .on_cancel(move |_, cx| {
+                let _ = on_cancel.update(cx, |_, cx| cx.emit(OverlayEvent::Dismiss));
+            })
+            .empty(|_, _, _| {
+                div()
+                    .py_4()
+                    .w_full()
+                    .text_center()
+                    .text_color(rgb(0x57606a))
+                    .child("No matches")
+            });
+        // A full-window layer: a click outside the panel closes it.
+        div()
+            .id("overlay-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(64.))
+            .bg(hsla(0., 0., 0., 0.12))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(OverlayEvent::Dismiss)),
+            )
+            .child(
+                div()
+                    .id("overlay")
+                    .test_support()
+                    .role(Role::Dialog)
+                    .aria_label(self.kind.title())
+                    .key_context("Overlay")
+                    .on_action(
+                        cx.listener(|_, _: &DismissOverlay, _, cx| cx.emit(OverlayEvent::Dismiss)),
+                    )
+                    // Clicks inside stay inside.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .w(px(WIDTH))
+                    .max_w(relative(0.9))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(0xd0d7de))
+                    .rounded(px(8.))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .text_size(px(13.))
+                    .child(palette)
+                    .child(
+                        div()
+                            .id("overlay-status")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(self.status())
+                            .px_3()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(rgb(0xd0d7de))
+                            .bg(rgb(0xf6f8fa))
+                            .text_size(px(11.))
+                            .text_color(rgb(0x57606a))
+                            .child(footer),
+                    )
+                    .focus_trap("overlay-trap", &self.focus),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, Kind, Overlay, OverlayEvent, Source, Target, MAX_ROWS};
+    use gpui_kit::{Entity, TestAppContext, WindowHandle};
+    use markaround_search::fuzzy::Candidate;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn files(n: usize) -> Vec<Entry> {
+        (0..n)
+            .map(|i| {
+                let rel = format!("dir{}/note-{i}.md", i % 50);
+                Entry {
+                    candidate: Candidate::path(&rel),
+                    title: format!("note-{i}.md").into(),
+                    title_at: rel.find("note").unwrap(),
+                    subtitle: format!("dir{}", i % 50).into(),
+                    subtitle_at: Some(0),
+                    shortcut: None,
+                    disabled_note: "",
+                    target: Target::Open(rel.into()),
+                }
+            })
+            .collect()
+    }
+
+    /// PRD 3: a Folder of 10,000 files is ranked off the UI thread, at most
+    /// `MAX_ROWS` are shown, and a slower, older query's answer never
+    /// replaces a newer one's.
+    #[gpui_kit::test]
+    fn many_entries_rank_in_the_background_and_the_newest_query_wins(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        let w = cx.add_window(|window, cx| {
+            Overlay::new(
+                Kind::Switcher,
+                Source::entries(files(10_000)),
+                None,
+                window,
+                cx,
+            )
+        });
+        w.update(cx, |o, _, cx| {
+            assert_eq!(
+                o.shown().len(),
+                MAX_ROWS,
+                "an empty query lists the first rows at once"
+            );
+            o.set_query("note-1234", cx);
+            assert!(o.is_ranking(), "not on the UI thread");
+            o.set_query("note-9999", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |o, _, _| {
+            assert!(!o.is_ranking());
+            assert_eq!(o.shown()[0].title.as_ref(), "note-9999.md");
+        })
+        .unwrap();
+    }
+
+    fn overlay(cx: &mut TestAppContext, n: usize) -> WindowHandle<Overlay> {
+        crate::ribbon::init_for_tests(cx);
+        cx.add_window(|window, cx| {
+            Overlay::new(Kind::Switcher, Source::entries(files(n)), None, window, cx)
+        })
+    }
+
+    /// What the overlay chose, as the paths of its Open targets.
+    fn chosen(cx: &mut TestAppContext, w: WindowHandle<Overlay>) -> Rc<RefCell<Vec<String>>> {
+        let chosen = Rc::new(RefCell::new(vec![]));
+        let o: Entity<Overlay> = w.update(cx, |_, _, cx| cx.entity()).unwrap();
+        let into = chosen.clone();
+        cx.update(|cx| {
+            cx.subscribe(&o, move |_, ev: &OverlayEvent, _| {
+                if let OverlayEvent::Choose(Target::Open(p)) = ev {
+                    into.borrow_mut().push(p.display().to_string());
+                }
+            })
+            .detach()
+        });
+        chosen
+    }
+
+    /// Enter before a background ranking is in picks no row of the list on
+    /// screen (an older query's): it chooses the best result once it comes.
+    #[gpui_kit::test]
+    fn enter_while_ranking_chooses_the_best_new_result(cx: &mut TestAppContext) {
+        let w = overlay(cx, 10_000);
+        let chosen = chosen(cx, w);
+        w.update(cx, |o, _, cx| {
+            let drawn = o.shown;
+            o.set_query("note-9999", cx);
+            assert!(o.is_ranking());
+            o.confirm(drawn, 0, cx);
+        })
+        .unwrap();
+        assert!(chosen.borrow().is_empty(), "not the old list's first row");
+        cx.run_until_parked();
+        assert_eq!(*chosen.borrow(), ["dir49/note-9999.md"]);
+    }
+
+    /// A confirm from rows drawn for a list since replaced does nothing.
+    #[gpui_kit::test]
+    fn a_confirm_from_an_older_list_is_ignored(cx: &mut TestAppContext) {
+        let w = overlay(cx, 20);
+        let chosen = chosen(cx, w);
+        w.update(cx, |o, _, cx| {
+            let drawn = o.shown;
+            o.set_query("note-7", cx);
+            assert!(!o.is_ranking(), "ranked at once");
+            o.confirm(drawn, 3, cx);
+            assert!(chosen.borrow().is_empty());
+            o.confirm(o.shown, 0, cx);
+        })
+        .unwrap();
+        assert_eq!(*chosen.borrow(), ["dir7/note-7.md"]);
+    }
+
+    /// Typing fast starts one background ranking at a time: queries typed
+    /// meanwhile are ranked once, as the newest, when it is done.
+    #[gpui_kit::test]
+    fn rankings_do_not_pile_up_while_typing(cx: &mut TestAppContext) {
+        let w = overlay(cx, 10_000);
+        w.update(cx, |o, _, cx| {
+            for q in ["n", "no", "note-12", "note-123"] {
+                o.set_query(q, cx);
+            }
+            assert_eq!(o.jobs, 1);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |o, _, _| {
+            assert_eq!(o.jobs, 2, "one more, for the newest query");
+            assert_eq!(o.shown()[0].title.as_ref(), "note-123.md");
+        })
+        .unwrap();
+    }
+}

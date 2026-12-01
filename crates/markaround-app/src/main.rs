@@ -19,6 +19,7 @@ mod a11y;
 mod canvas;
 mod cells;
 mod geometry;
+mod insert;
 mod live;
 mod paste;
 mod preview;
@@ -34,6 +35,7 @@ mod icon;
 mod ime;
 mod lifecycle;
 mod os_open;
+mod overlay;
 mod ribbon;
 mod workspace;
 
@@ -104,6 +106,14 @@ struct Editor {
     grip_drag: Option<structure::GripDrag>,
     /// Where a mouse drag that may select cells started.
     drag_cell: Option<structure::DragCell>,
+    /// Focus mode: everything but the block at the caret is dimmed.
+    focus_mode: bool,
+    /// The lines Focus mode last lit, by the (revision, caret, View Mode)
+    /// they were found for: painting asks every frame.
+    focus_cache: Option<(live::FocusKey, Option<std::ops::Range<usize>>)>,
+    /// Several edits are being made as one (`Editor::edit_together`):
+    /// the journal waits until they all are.
+    journal_held: bool,
 }
 
 fn journal_dir() -> PathBuf {
@@ -213,6 +223,9 @@ impl Editor {
             chrome_hover: None,
             grip_drag: None,
             drag_cell: None,
+            focus_mode: false,
+            focus_cache: None,
+            journal_held: false,
             a11y_runs: None,
             a11y_ids: Default::default(),
             a11y_cell: None,
@@ -240,7 +253,7 @@ impl Editor {
             tree,
             anchor: self.anchor,
             caret: self.caret,
-            read_only: self.read_only.is_some(),
+            read_only: self.locked(),
             cell: self.a11y_cell(),
         }
     }
@@ -300,6 +313,12 @@ impl Editor {
             .map_or(PAGE_LINES, |l| l.page_lines as isize)
     }
 
+    /// Edits are refused: the Document is read-only, or in Reading Mode.
+    /// Selection, copy and saving still work.
+    fn locked(&self) -> bool {
+        self.read_only.is_some() || self.live.mode == live::ViewMode::Reading
+    }
+
     fn sel(&self) -> std::ops::Range<usize> {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
     }
@@ -319,7 +338,7 @@ impl Editor {
         self.last_edit = Instant::now();
         // Uncommitted IME preedit is not the user's text yet: don't journal
         // it (and don't fsync on every composition keystroke).
-        if self.marked.is_none() {
+        if self.marked.is_none() && !self.journal_held {
             self.sync_journal();
         }
     }
@@ -378,7 +397,7 @@ impl Editor {
         text: &str,
         boundary: bool,
     ) -> Option<std::ops::Range<usize>> {
-        if self.read_only.is_some() {
+        if self.locked() {
             return None;
         }
         if let Some(done) = self.cell_replace(r.clone(), text, boundary) {
@@ -402,7 +421,7 @@ impl Editor {
         text: &str,
         boundary: bool,
     ) -> Option<std::ops::Range<usize>> {
-        if self.read_only.is_some() {
+        if self.locked() {
             return None;
         }
         if r.is_empty() && text.is_empty() {
@@ -425,7 +444,7 @@ impl Editor {
     }
 
     fn delete(&mut self, forward: bool) {
-        if self.read_only.is_some() {
+        if self.locked() {
             return;
         }
         // Selected cells are cleared; in a table cell, only the cell's text.
@@ -481,6 +500,9 @@ impl Editor {
     }
 
     fn undo(&mut self) {
+        if self.locked() {
+            return;
+        }
         self.end_composition();
         if let Some(c) = self.buffer.undo() {
             self.live.reset();
@@ -490,6 +512,9 @@ impl Editor {
     }
 
     fn redo(&mut self) {
+        if self.locked() {
+            return;
+        }
         self.end_composition();
         if let Some(c) = self.buffer.redo() {
             self.live.reset();
@@ -600,7 +625,6 @@ impl Editor {
         match (cmd, k.key.as_str()) {
             (true, "s") if shift => self.save_as(false, window, cx),
             (true, "s") => self.save_or_ask(window, cx),
-            (true, "e") => self.toggle_view_mode(),
             (true, "z") if shift => self.redo(),
             (true, "z") => self.undo(),
             (true, "y") => self.redo(),
@@ -615,7 +639,7 @@ impl Editor {
                 }
             }
             (true, "x") => {
-                if !self.sel().is_empty() {
+                if !self.sel().is_empty() && !self.locked() {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
                     self.insert("", true);
                 }
@@ -860,6 +884,14 @@ fn bind_editor_keys(cx: &mut App) {
     ]);
 }
 
+/// Every binding of the app's own: the Editor's, the Workspace's (with the
+/// overlays') and the Ribbon's.
+fn bind_all_keys(cx: &mut App) {
+    bind_editor_keys(cx);
+    workspace::bind_keys(cx);
+    ribbon::bind_keys(cx);
+}
+
 fn main() {
     let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let (folders, files) = route(args);
@@ -884,9 +916,7 @@ fn main() {
     });
     app.run(move |cx| {
         gpui_kit::init(cx);
-        bind_editor_keys(cx);
-        workspace::bind_keys(cx);
-        ribbon::bind_keys(cx);
+        bind_all_keys(cx);
         // Documents macOS sent with the launch count as named: no
         // untitled window for them to leave behind.
         let mut sent = vec![];
@@ -961,5 +991,84 @@ mod route_tests {
         let (folders, files) = route(vec![d.path().to_path_buf(), link.clone()]);
         assert_eq!(folders[0].1, [link]);
         assert!(files.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use gpui_kit::{Keystroke, TestAppContext};
+    use std::collections::BTreeMap;
+
+    fn norm(k: &Keystroke) -> String {
+        format!("{:?} {}", k.modifiers, k.key)
+    }
+
+    /// No keystroke runs two different Actions where focus can be: in the
+    /// Editor (inside the Workspace) or in an overlay (also inside it). A
+    /// binding in an inner context shadows an outer one silently, so a
+    /// clash would leave one command without its shortcut. Nor does a
+    /// binding take a key the Editor handles itself (`Editor::on_key`),
+    /// since bindings run first.
+    #[gpui_kit::test]
+    fn no_two_actions_share_a_keystroke(cx: &mut TestAppContext) {
+        cx.update(super::bind_all_keys);
+        let mac = cfg!(target_os = "macos");
+        let m = if mac { "cmd" } else { "ctrl" };
+        let editor_own: Vec<String> = [
+            "s", "shift-s", "z", "shift-z", "y", "a", "c", "x", "v", "shift-v", "home", "end",
+        ]
+        .iter()
+        .map(|k| {
+            let k: &'static str = format!("{m}-{k}").leak();
+            norm(&Keystroke::parse(k).unwrap())
+        })
+        .collect();
+        let stacks = [
+            vec!["Workspace", "Editor"],
+            vec!["Workspace", "Overlay"],
+            vec!["Workspace", "Overlay", "Command"],
+        ];
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let mut total = 0;
+            for stack in &stacks {
+                let contexts: Vec<_> = stack
+                    .iter()
+                    .map(|c| gpui_kit::KeyContext::parse(c).unwrap())
+                    .collect();
+                let mut by_key: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+                for b in keymap.bindings() {
+                    // A predicate is tested at each depth, as dispatch does.
+                    let here = |p: &gpui_kit::KeyBindingContextPredicate| {
+                        (1..=contexts.len()).any(|n| p.eval(&contexts[..n]))
+                    };
+                    if b.predicate().is_some_and(|p| !here(&p)) {
+                        continue;
+                    }
+                    let keys = b
+                        .keystrokes()
+                        .iter()
+                        .map(|k| norm(k.inner()))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let names = by_key.entry(keys).or_default();
+                    if !names.contains(&b.action().name()) {
+                        names.push(b.action().name());
+                    }
+                }
+                for (keys, names) in &by_key {
+                    assert_eq!(names.len(), 1, "{keys} runs {names:?} in {stack:?}");
+                    if stack.contains(&"Editor") {
+                        assert!(
+                            !editor_own.contains(keys),
+                            "{keys} ({names:?}) takes a key the Editor handles itself"
+                        );
+                    }
+                }
+                total += by_key.len();
+            }
+            assert!(total > 70, "the bindings were seen: {total}");
+        });
     }
 }
