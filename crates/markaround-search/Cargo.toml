@@ -3,6 +3,8 @@ name = "markaround-search"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+authors.workspace = true
 
 [dependencies]
 # PRD 5: nucleo does fuzzy matching (MPL-2.0, allowed in deny.toml).
