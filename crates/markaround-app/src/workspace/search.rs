@@ -22,15 +22,17 @@
 //! selected.
 //!
 //! The overlay's Match Case and Regular Expression toggles come with each
-//! query (`QueryOptions`); a regular expression that does not parse lists
-//! nothing and says why.
+//! query (`QueryOptions`). The query is built after the pause, off the UI
+//! thread, as a large regular expression takes a while; one that does not
+//! parse, or is too large (`fulltext::MAX_PATTERN_BYTES`), lists nothing and
+//! says why.
 //!
 //! Without a Folder there is nothing to search, and the overlay says so.
 
 use super::*;
 use crate::overlay::{Entry, Kind, Overlay, Spot, Target};
 use markaround_search::fulltext::{
-    self, FileHits, LineMatch, Query, QueryOptions, Summary, MAX_RESULTS,
+    self, FileHits, LineMatch, Query, QueryError, QueryOptions, Summary, MAX_RESULTS,
 };
 use markaround_search::fuzzy::Candidate;
 use markaround_text::Snapshot;
@@ -168,30 +170,42 @@ impl Workspace {
             });
             return;
         };
-        let query = match Query::with_options(&text, options) {
-            Ok(Some(q)) => q,
-            Ok(None) => {
-                view.update(cx, |o, cx| {
-                    o.set_results(vec![], cx);
-                    o.set_hint(Some(type_hint(options).into()), cx);
-                });
-                return;
-            }
-            Err(why) => {
-                let hint = format!("Not a valid regular expression: {}", one_line(&why));
-                view.update(cx, |o, cx| {
-                    o.set_results(vec![], cx);
-                    o.set_hint(Some(hint.into()), cx);
-                });
-                return;
-            }
-        };
+        if fulltext::is_blank(&text) {
+            view.update(cx, |o, cx| {
+                o.set_results(vec![], cx);
+                o.set_hint(Some(type_hint(options).into()), cx);
+            });
+            return;
+        }
         view.update(cx, |o, cx| o.set_hint(Some("Searching…".into()), cx));
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, docs) = (cancel.clone(), self.search.docs.clone());
         let untitled = self.search.untitled.clone();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
+            // Building a large regular expression takes a while: after the
+            // pause, and off the UI thread.
+            let built = cx
+                .background_executor()
+                .spawn(async move { Query::with_options(&text, options) })
+                .await;
+            let query = match built {
+                Ok(Some(q)) => q,
+                refused => {
+                    let hint = match refused {
+                        Err(QueryError::Invalid(why)) => {
+                            format!("Not a valid regular expression: {}", one_line(&why))
+                        }
+                        Err(QueryError::TooLarge) => {
+                            "Too large to search for: shorten it, or use smaller repeats."
+                                .to_string()
+                        }
+                        Ok(_) => type_hint(options).to_string(),
+                    };
+                    let _ = this.update(cx, |ws, cx| ws.search_refused(hint, cx));
+                    return;
+                }
+            };
             let (tx, rx) = async_channel::unbounded::<Found>();
             let job = cx.background_executor().spawn(async move {
                 // Fails only once the receiving task is gone.
@@ -285,6 +299,18 @@ impl Workspace {
             } else {
                 o.add_results(entries, cx);
             }
+            o.set_hint(Some(hint.into()), cx);
+        });
+    }
+
+    /// The query cannot be searched for: list nothing, and say why.
+    fn search_refused(&mut self, hint: String, cx: &mut Context<Self>) {
+        self.search.running = None;
+        let Some(view) = self.search_view(cx) else {
+            return;
+        };
+        view.update(cx, |o, cx| {
+            o.set_results(vec![], cx);
             o.set_hint(Some(hint.into()), cx);
         });
     }
@@ -653,6 +679,16 @@ mod tests {
         let h = hint(&ws, &mut cx);
         assert!(h.starts_with("Not a valid regular expression: "), "{h}");
         assert!(!h.contains('\n'), "one line: {h}");
+        // One that would compile too large is refused, and says so.
+        cx.simulate_keystrokes("backspace");
+        search(&mut cx, r"\w{1000}");
+        assert!(rows(&ws, &mut cx).is_empty());
+        let h = hint(&ws, &mut cx);
+        assert!(h.starts_with("Too large to search for"), "{h}");
+        for _ in 0..r"\w{1000}".len() {
+            cx.simulate_keystrokes("backspace");
+        }
+        search(&mut cx, "(");
         // The buttons do as the keys do, and the keyboard stays in the
         // query.
         let regex = cx.debug_bounds("search-regex").expect("the Regex toggle");
