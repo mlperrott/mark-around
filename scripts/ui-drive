@@ -39,14 +39,19 @@ x11.XOpenDisplay.restype = ctypes.c_void_p
 x11.XStringToKeysym.restype = ctypes.c_ulong
 x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
 x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-x11.XFlush.argtypes = [ctypes.c_void_p]
+x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
 xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
 d = x11.XOpenDisplay(None) or sys.exit("rawkey: cannot open the display")
-code = x11.XKeysymToKeycode(d, x11.XStringToKeysym(sys.argv[1].encode()))
+sym = x11.XStringToKeysym(sys.argv[1].encode())
+code = sym and x11.XKeysymToKeycode(d, sym)
 code or sys.exit("rawkey: no key for " + sys.argv[1])
 xtst.XTestFakeKeyEvent(d, code, 1, 0)
 xtst.XTestFakeKeyEvent(d, code, 0, 0)
-x11.XFlush(d)
+# Sent and handled by the server before the next step, then closed.
+x11.XSync(d, 0)
+x11.XCloseDisplay(d)
 '
 
 xvfb="" app=""
