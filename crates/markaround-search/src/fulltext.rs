@@ -278,7 +278,8 @@ impl Sink for Collect<'_> {
 /// `line` (without its terminator) cut to about `PREVIEW_CHARS` chars
 /// around its `first` match (a byte range on char boundaries), and the
 /// matches wholly shown, as byte ranges of the preview. Only the preview's
-/// part of the line is searched and walked, however long the line is.
+/// part of the line is walked, and searched up to the last match that
+/// starts in it, however long the line is.
 fn preview(matcher: &RegexMatcher, line: &str, first: Range<usize>) -> (String, Vec<Range<usize>>) {
     // Leading indentation says nothing, unless the match is in it.
     let indent = line.len() - line.trim_start().len();
@@ -318,12 +319,15 @@ fn preview(matcher: &RegexMatcher, line: &str, first: Range<usize>) -> (String, 
     if cut_after {
         out.push('…');
     }
-    // The matches from the first on, in the shown part only: one cut off
-    // at `to` is not found, as it is not wholly shown.
+    // The matches from the first on, wholly in the shown part. The whole
+    // line is the haystack, not the shown part: a `$` or `\b` must not
+    // match at the cut, nor a match the cut shortens be marked.
     let mut marked = vec![];
-    let shown = line.as_bytes().get(..to).unwrap_or_default();
-    let _ = matcher.find_iter_at(shown, first.start, |r| {
-        if r.start() < r.end() {
+    let _ = matcher.find_iter_at(line.as_bytes(), first.start, |r| {
+        if r.start() >= to {
+            return false;
+        }
+        if r.start() < r.end() && r.end() <= to {
             marked.push(r.start() - from + shift..r.end() - from + shift);
         }
         true
@@ -675,10 +679,25 @@ mod tests {
 
     /// The fast preview (only its window searched and walked) agrees with
     /// the full one, for matches at every distance from the cuts, after
-    /// indentation and multi-byte text, with repeats that straddle a cut.
+    /// indentation and multi-byte text, with repeats that straddle a cut;
+    /// and for regular expressions whose matches depend on what is past the
+    /// cut (`$`, `\b`, `\w+`).
     #[test]
     fn the_preview_agrees_with_the_full_computation() {
-        let query = q("Ab");
+        let mut checked = 0;
+        for query in [
+            q("Ab"),
+            opts(r"\w+", false, true),
+            opts(r"[ab]\b", false, true),
+            opts(r"[ab]$", false, true),
+            opts(r"b\w*", false, true),
+        ] {
+            checked += preview_agreement(&query);
+        }
+        assert!(checked > 5000);
+    }
+
+    fn preview_agreement(query: &Query) -> usize {
         let fills = ["x", "é", "漢", "🎉", "a", " "];
         let mut checked = 0;
         for indent in ["", "  ", "\t "] {
@@ -694,18 +713,28 @@ mod tests {
                             );
                             let mut found = vec![];
                             let _ = query.matcher.find_iter(line.as_bytes(), |r| {
-                                found.push(r.start()..r.end());
+                                if r.start() < r.end() {
+                                    found.push(r.start()..r.end());
+                                }
                                 true
                             });
-                            let fast = preview(&query.matcher, &line, found[0].clone());
-                            assert_eq!(fast, full_preview(&line, &found), "{line:?}");
+                            let Some(first) = found.first() else {
+                                continue;
+                            };
+                            let fast = preview(&query.matcher, &line, first.clone());
+                            assert_eq!(
+                                fast,
+                                full_preview(&line, &found),
+                                "{:?} in {line:?}",
+                                query.text()
+                            );
                             checked += 1;
                         }
                     }
                 }
             }
         }
-        assert!(checked > 1000);
+        checked
     }
 
     #[test]
