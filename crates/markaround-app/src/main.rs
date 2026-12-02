@@ -23,6 +23,7 @@ mod a11y;
 mod attach;
 mod canvas;
 mod cells;
+mod clipboard_html;
 mod geometry;
 mod images;
 mod insert;
@@ -37,7 +38,7 @@ mod views;
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
 // key-down listeners, so Tab must be an action bound in the Editor context.
 // Shift+Tab is one too, for moving back a table cell.
-actions!(markaround, [InsertTab, CellBack]);
+actions!(markaround, [InsertTab, CellBack, Paste, PasteAsPlainText]);
 mod folder;
 mod icon;
 mod ime;
@@ -760,28 +761,6 @@ impl Editor {
                     self.insert("", true);
                 }
             }
-            // Shift: plain paste, the text as it is (`paste.rs`).
-            (true, "v") => {
-                let item = cx.read_from_clipboard();
-                // Image files copied in the file manager: images, unless
-                // pasting plain text (`attach.rs`).
-                let files = item.as_ref().and_then(|i| {
-                    i.entries().iter().find_map(|e| match e {
-                        ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()),
-                        _ => None,
-                    })
-                });
-                if let Some(files) =
-                    files.filter(|f| !shift && f.iter().any(|p| attach::is_image(p)))
-                {
-                    let spot = self.selection_spot();
-                    self.insert_image_files(&files, spot, cx);
-                } else if let Some(t) = item.and_then(|i| i.text()) {
-                    if let structure::Outcome::Confirm(n) = self.paste_text(&t, shift) {
-                        self.ask_drop_overflow(n, window, cx);
-                    }
-                }
-            }
             (true, "home") => self.move_to(0, shift, false),
             (true, "end") => self.move_to(self.buffer.len_bytes(), shift, false),
             (true, _) => return,
@@ -925,6 +904,20 @@ impl Editor {
                 }
                 cx.notify();
             }))
+            // The one paste entry point (`paste.rs`), for the keys and the
+            // palette, in this Pane's View: the one focus is in.
+            .on_action(cx.listener(move |this, _: &Paste, window, cx| {
+                if this.make_resident(view) {
+                    this.paste(false, window, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(move |this, _: &PasteAsPlainText, window, cx| {
+                if this.make_resident(view) {
+                    this.paste(true, window, cx);
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &CellBack, _, cx| {
                 if this.cell_tab(true) {
                     cx.notify();
@@ -1047,9 +1040,18 @@ fn route(args: Vec<PathBuf>) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<PathBuf>) {
 
 /// The Editor's own bindings (the Ribbon's are in `ribbon::bind_keys`).
 fn bind_editor_keys(cx: &mut App) {
+    // Cmd on macOS, Ctrl elsewhere.
+    let k = |m: &'static str, o: &'static str| if cfg!(target_os = "macos") { m } else { o };
     cx.bind_keys([
         KeyBinding::new("tab", InsertTab, Some("Editor")),
         KeyBinding::new("shift-tab", CellBack, Some("Editor")),
+        KeyBinding::new(k("cmd-v", "ctrl-v"), Paste, Some("Editor")),
+        // Plain paste: the text as it is (`paste.rs`).
+        KeyBinding::new(
+            k("cmd-shift-v", "ctrl-shift-v"),
+            PasteAsPlainText,
+            Some("Editor"),
+        ),
     ]);
 }
 
@@ -1186,7 +1188,7 @@ mod key_tests {
         let mac = cfg!(target_os = "macos");
         let m = if mac { "cmd" } else { "ctrl" };
         let editor_own: Vec<String> = [
-            "s", "shift-s", "z", "shift-z", "y", "a", "c", "x", "v", "shift-v", "home", "end",
+            "s", "shift-s", "z", "shift-z", "y", "a", "c", "x", "home", "end",
         ]
         .iter()
         .map(|k| {

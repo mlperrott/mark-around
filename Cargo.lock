@@ -4200,10 +4200,13 @@ dependencies = [
  "async-channel",
  "gpui-kit",
  "image",
+ "markaround-html",
  "markaround-search",
  "markaround-syntax",
  "markaround-table",
  "markaround-text",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "proptest",
  "pulldown-cmark",
  "resvg 0.46.0",
@@ -4211,7 +4214,21 @@ dependencies = [
  "rustls-native-certs",
  "tempfile",
  "ureq",
+ "windows 0.62.2",
  "winresource",
+ "x11rb",
+]
+
+[[package]]
+name = "markaround-html"
+version = "0.0.1"
+dependencies = [
+ "html5ever",
+ "markaround-syntax",
+ "markaround-table",
+ "markup5ever_rcdom",
+ "proptest",
+ "pulldown-cmark",
 ]
 
 [[package]]
