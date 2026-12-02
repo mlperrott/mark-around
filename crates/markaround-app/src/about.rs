@@ -120,24 +120,41 @@ enum Page {
 struct AboutView {
     page: Page,
     scroll: UniformListScrollHandle,
+    /// Focus moves with the page, so it never rests on a control that is
+    /// gone and Escape always reaches the dialog: the licence text, or on
+    /// the way back the button that opened it.
+    text_focus: FocusHandle,
+    license_focus: FocusHandle,
+    third_party_focus: FocusHandle,
+    back_focus: FocusHandle,
 }
 
 /// Open the About dialog in `window`, unless a dialog is already up.
 pub(crate) fn open(window: &mut Window, cx: &mut App) {
+    open_view(window, cx);
+}
+
+fn open_view(window: &mut Window, cx: &mut App) -> Option<Entity<AboutView>> {
     // The dialog layer is gpui-kit's Root, which every app window has.
     if window.root::<gpui_kit::base::Root>().flatten().is_none() || window.has_active_dialog(cx) {
-        return;
+        return None;
     }
-    let view = cx.new(|_| AboutView {
+    let view = cx.new(|cx| AboutView {
         page: Page::Main,
         scroll: UniformListScrollHandle::new(),
+        text_focus: cx.focus_handle(),
+        license_focus: cx.focus_handle(),
+        third_party_focus: cx.focus_handle(),
+        back_focus: cx.focus_handle(),
     });
+    let body = view.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
             .title("About MarkAround")
             .w(px(600.))
-            .child(view.clone())
+            .child(body.clone())
     });
+    Some(view)
 }
 
 /// `text` as display lines: each line of it, with long ones broken
@@ -184,7 +201,13 @@ fn lines(page: Page) -> &'static [SharedString] {
 }
 
 impl AboutView {
-    fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = match (page, self.page) {
+            (Page::Main, Page::ThirdParty) => &self.third_party_focus,
+            (Page::Main, _) => &self.license_focus,
+            _ => &self.text_focus,
+        };
+        focus.focus(window, cx);
         self.page = page;
         self.scroll = UniformListScrollHandle::new();
         cx.notify();
@@ -238,13 +261,15 @@ impl AboutView {
                         Button::new("about-license")
                             .label("Apache License 2.0")
                             .outline()
-                            .on_click(cx.listener(|v, _, _, cx| v.show(Page::License, cx))),
+                            .track_focus(&self.license_focus)
+                            .on_click(cx.listener(|v, _, w, cx| v.show(Page::License, w, cx))),
                     )
                     .child(
                         Button::new("about-third-party")
                             .label("Third-Party Licences")
                             .outline()
-                            .on_click(cx.listener(|v, _, _, cx| v.show(Page::ThirdParty, cx))),
+                            .track_focus(&self.third_party_focus)
+                            .on_click(cx.listener(|v, _, w, cx| v.show(Page::ThirdParty, w, cx))),
                     ),
             )
     }
@@ -284,7 +309,8 @@ impl AboutView {
                         Button::new("about-back")
                             .label("Back")
                             .ghost()
-                            .on_click(cx.listener(|v, _, _, cx| v.show(Page::Main, cx))),
+                            .track_focus(&self.back_focus)
+                            .on_click(cx.listener(|v, _, w, cx| v.show(Page::Main, w, cx))),
                     )
                     .child(div().text_color(rgb(DIM)).child(title)),
             )
@@ -293,6 +319,7 @@ impl AboutView {
                     .id("about-text-frame")
                     .role(Role::Document)
                     .aria_label(label)
+                    .track_focus(&self.text_focus)
                     .h(px(380.))
                     .p_2()
                     .rounded_md()
@@ -319,8 +346,8 @@ impl Render for AboutView {
 mod tests {
     // Not `super::*`: gpui_kit's `test` attribute would shadow the plain one.
     use super::{
-        lines, third_party, wrap, Page, CRITTER_PATH, CRITTER_SVG, LICENSE, NOTICE,
-        THIRD_PARTY_DEFLATED, WRAP,
+        lines, open_view, third_party, wrap, AboutView, Page, CRITTER_PATH, CRITTER_SVG, LICENSE,
+        NOTICE, THIRD_PARTY_DEFLATED, WRAP,
     };
     use gpui_kit::AssetSource as _;
 
@@ -412,6 +439,87 @@ mod tests {
             "the third-party licence list is stale; run scripts/make-licenses.\n\
              not listed: {missing:?}\nno longer in Cargo.lock: {gone:?}"
         );
+    }
+
+    /// A window with the dialog layer, and About open in it.
+    fn about_window(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (gpui_kit::Entity<AboutView>, gpui_kit::VisualTestContext) {
+        use gpui_kit::AppContext as _;
+        struct Blank;
+        impl gpui_kit::Render for Blank {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                gpui_kit::div()
+            }
+        }
+        crate::ribbon::init_for_tests(cx);
+        let w = cx.add_window(|window, cx| {
+            let blank = cx.new(|_| Blank);
+            gpui_kit::base::Root::new(blank, window, cx)
+        });
+        let mut vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        let view = vcx.update(open_view).unwrap();
+        vcx.run_until_parked();
+        (view, vcx)
+    }
+
+    fn dialog_open(vcx: &mut gpui_kit::VisualTestContext) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        vcx.update(|w, cx| w.has_active_dialog(cx))
+    }
+
+    /// A key pressed and released, as a keyboard would: a focused
+    /// button activates on the release.
+    fn press(vcx: &mut gpui_kit::VisualTestContext, key: &'static str) {
+        use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke};
+        let keystroke = Keystroke::parse(key).unwrap();
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        vcx.simulate_event(KeyUpEvent { keystroke });
+        vcx.run_until_parked();
+    }
+
+    fn focus(
+        vcx: &mut gpui_kit::VisualTestContext,
+        view: &gpui_kit::Entity<AboutView>,
+        which: fn(&AboutView) -> &gpui_kit::FocusHandle,
+    ) {
+        vcx.update(|w, cx| which(view.read(cx)).clone().focus(w, cx));
+        vcx.run_until_parked();
+    }
+
+    fn page(vcx: &mut gpui_kit::VisualTestContext, view: &gpui_kit::Entity<AboutView>) -> Page {
+        view.read_with(vcx, |v, _| v.page)
+    }
+
+    /// Changing page takes away the button that changed it. Focus moves
+    /// with the page, so Escape still closes the dialog on either page.
+    #[gpui_kit::test]
+    fn escape_closes_about_on_every_page(cx: &mut gpui_kit::TestAppContext) {
+        let (view, mut vcx) = about_window(cx);
+        focus(&mut vcx, &view, |v| &v.third_party_focus);
+        press(&mut vcx, "space");
+        assert_eq!(page(&mut vcx, &view), Page::ThirdParty);
+        press(&mut vcx, "escape");
+        assert!(!dialog_open(&mut vcx));
+
+        let (view, mut vcx) = about_window(cx);
+        focus(&mut vcx, &view, |v| &v.license_focus);
+        press(&mut vcx, "space");
+        assert_eq!(page(&mut vcx, &view), Page::License);
+        focus(&mut vcx, &view, |v| &v.back_focus);
+        press(&mut vcx, "space");
+        assert_eq!(page(&mut vcx, &view), Page::Main);
+        assert!(dialog_open(&mut vcx));
+        press(&mut vcx, "escape");
+        assert!(!dialog_open(&mut vcx));
     }
 
     #[test]
