@@ -94,15 +94,23 @@ impl Editor {
         self.live.mode.rendered() || self.parked.iter().any(|s| s.mode.rendered())
     }
 
+    /// Drop every view's painted layout: something the whole Document
+    /// draws with changed (remote image consent, the Folder), not its text.
+    pub(crate) fn drop_layouts(&mut self) {
+        self.layout = None;
+        for s in &mut self.parked {
+            s.layout = None;
+        }
+    }
+
     /// Every view to Source Mode, its painted layout dropped: the
     /// Document became read-only, Not UTF-8 text, which is only shown raw.
     pub(crate) fn source_mode_in_every_view(&mut self) {
         self.live.mode = ViewMode::Source;
-        self.layout = None;
         for s in &mut self.parked {
             s.mode = ViewMode::Source;
-            s.layout = None;
         }
+        self.drop_layouts();
     }
 
     /// Exchange the resident view's fields with `s`'s.

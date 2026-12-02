@@ -237,6 +237,33 @@ fn nothing_is_fetched_before_consent(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// Split panes: allowing or blocking remote images changes how every view
+/// of the Document draws, so no view keeps its painted layout for clicks.
+#[gpui_kit::test]
+fn consent_drops_every_views_layout(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let (w, mut vcx) = open(cx, &s, "doc.md", REMOTE, None);
+    let other = w
+        .update(&mut vcx, |e, window, cx| e.add_view(window, cx))
+        .unwrap();
+    for allow in [true, false] {
+        settle(w, &mut vcx);
+        w.update(&mut vcx, |e, _, cx| {
+            // The other view as painted.
+            let painted = e.layout.take();
+            assert!(painted.is_some());
+            e.with_view(other, |e| e.layout = painted);
+            if allow {
+                e.allow_remote(None, cx);
+            } else {
+                e.block_remote(cx);
+            }
+            assert_eq!(e.with_view(other, |e| e.layout.is_none()), Some(true));
+        })
+        .unwrap();
+    }
+}
+
 #[gpui_kit::test]
 fn once_lasts_for_the_document_and_always_is_kept(cx: &mut TestAppContext) {
     let s = setup(cx);

@@ -272,7 +272,7 @@ impl Workspace {
         for t in self.all_tabs() {
             t.editor.update(cx, |e, cx| {
                 e.images.folder = Some(root.clone());
-                e.layout = None;
+                e.drop_layouts();
                 cx.notify();
             });
         }
