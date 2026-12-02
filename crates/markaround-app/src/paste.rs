@@ -33,8 +33,9 @@
 //!
 //! Then the text pastes as it would without HTML. Markdown of one
 //! paragraph goes in at the caret; blocks go on lines of their own, with a
-//! line break and blank line added where text shares the line, and nothing
-//! outside the selection removed. One undo step either way.
+//! line break and blank line added where text shares the line (and a final
+//! line break kept final), nothing outside the selection removed. One undo
+//! step either way.
 
 use crate::live::ViewMode;
 use crate::structure::Outcome;
@@ -190,8 +191,12 @@ impl Editor {
         };
         let trail = if !after.is_empty() {
             2
+        } else if last + 1 < self.buffer.len_lines() {
+            usize::from(!blank(self, last + 1))
         } else {
-            usize::from(last + 1 < self.buffer.len_lines() && !blank(self, last + 1))
+            // On the empty line after a final line break: the Document
+            // still ends with one.
+            usize::from(last > 0)
         };
         let lead = eol.repeat(lead);
         let with = format!("{lead}{block}{}", eol.repeat(trail));
@@ -851,8 +856,9 @@ mod tests {
             ),
             // At the end of a line with a line after it.
             ("a\nb\n", "a", "a\n\n## Title\n\nSome **bold** text\n\nb\n"),
-            // At the end of the Document.
-            ("a\n", "a\n", "a\n\n## Title\n\nSome **bold** text"),
+            // At the end of the Document: a final line break stays final.
+            ("a\n", "a\n", "a\n\n## Title\n\nSome **bold** text\n"),
+            ("a", "a", "a\n\n## Title\n\nSome **bold** text"),
             ("", "", "## Title\n\nSome **bold** text"),
             // CRLF: the Document's line endings, the rest byte for byte.
             (
@@ -1033,7 +1039,7 @@ mod tests {
         };
         cx.simulate_keystrokes(&format!("{m}-v"));
         let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
-        assert_eq!(text, format!("para\n\n{HTML_MD}"));
+        assert_eq!(text, format!("para\n\n{HTML_MD}\n"));
         w.update(cx, |e, _, _| e.undo()).unwrap();
         cx.simulate_keystrokes(&format!("{m}-shift-v"));
         let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
