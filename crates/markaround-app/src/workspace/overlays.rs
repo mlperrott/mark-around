@@ -3,8 +3,9 @@
 //! The Quick Switcher lists the Folder's every file, from an index read on
 //! a background thread (`markaround_search::index`), with its candidates
 //! made there too: kept between uses, and read again each time the
-//! switcher opens, so it follows the disk without a walk per keystroke; a
-//! read that finds nothing changed leaves the list alone. A read is
+//! switcher opens, and on each poll of the Folder while it is up, so it
+//! follows the disk without a walk per keystroke; a read that finds
+//! nothing changed leaves the list alone. A read is
 //! cancelled when the Folder changes or the window goes. Until the first
 //! read is done, it lists what the Folder tree has read. A file chosen
 //! after it was deleted is not opened (as a new, empty Document): a notice
@@ -262,6 +263,20 @@ impl Workspace {
                 let p = Arc::new(Prepared::new(root.to_path_buf(), index));
                 (self.file_source(&p), Some("Reading the Folder…".into()))
             }
+        }
+    }
+
+    /// On each poll of the Folder, while the Quick Switcher is up: read the
+    /// index again, so files made, deleted or renamed meanwhile, anywhere
+    /// in the Folder (the tree polls only the directories it shows), come
+    /// and go from the list. A read still in flight is left to finish, and
+    /// one that finds nothing changed leaves the list alone.
+    pub(super) fn refresh_switcher(&mut self, cx: &mut Context<Self>) {
+        let up = self
+            .overlay_view()
+            .is_some_and(|o| o.read(cx).kind() == Kind::Switcher);
+        if up {
+            self.read_index(cx);
         }
     }
 
@@ -666,6 +681,31 @@ mod tests {
             (vec!["guide.md".into(), "todo.md".into()], 0)
         );
         assert!(editor_focused(&ws, &mut cx));
+    }
+
+    /// Files made, deleted or renamed while the switcher is up, even in a
+    /// directory the tree does not show, come and go from its list.
+    #[gpui_kit::test]
+    fn the_switcher_follows_the_disk_while_up(cx: &mut TestAppContext) {
+        let d = folder(&["readme.md", "docs/guide.md"]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["guide.md", "readme.md"]);
+        fs::write(d.path().join("docs/new.md"), "").unwrap();
+        fs::rename(d.path().join("readme.md"), d.path().join("intro.md")).unwrap();
+        fs::remove_file(d.path().join("docs/guide.md")).unwrap();
+        cx.executor().advance_clock(crate::workspace::FOLDER_POLL);
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["new.md", "intro.md"]);
+        // A query typed meanwhile stays, and filters the fresh list.
+        type_query(&mut cx, "intro");
+        fs::write(d.path().join("docs/intro-2.md"), "").unwrap();
+        cx.executor().advance_clock(crate::workspace::FOLDER_POLL);
+        cx.run_until_parked();
+        let mut found = shown(&ws, &mut cx);
+        found.sort();
+        assert_eq!(found, ["intro-2.md", "intro.md"]);
     }
 
     /// PRD 4.7: a screen reader meets a named dialog holding list-box

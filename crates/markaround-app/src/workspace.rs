@@ -280,6 +280,7 @@ impl Workspace {
                     cx.notify();
                 }
                 ws.load_missing(cx);
+                ws.refresh_switcher(cx);
             });
             if alive.is_err() {
                 break;
