@@ -37,5 +37,7 @@ fn main() -> io::Result<()> {
             "Copyright 2026 Mark Perrott. Licensed under the Apache License 2.0.",
         )
         .set("OriginalFilename", "markaround-app.exe");
-    res.compile()
+    // Into the app binary only: plain compile() passes the resource to every
+    // target's link (tests, examples), which have no use for it.
+    res.compile_for("markaround-app")
 }
