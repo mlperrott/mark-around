@@ -342,6 +342,23 @@ impl Editor {
 
     /// Select what assistive technology asked for (a screen reader moving
     /// the caret). Refused unless it names positions in the current text.
+    /// Assistive technology sets the selection in view `view`: that view
+    /// becomes the focused one, as with a click, which ends a composition
+    /// in the view it replaces cleanly; then `a11y_select`.
+    fn a11y_select_in(
+        &mut self,
+        view: views::ViewId,
+        sel: &accesskit::TextSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.make_resident(view) {
+            return false;
+        }
+        window.focus(&self.focus, cx);
+        self.a11y_select(sel)
+    }
+
     fn a11y_select(&mut self, sel: &accesskit::TextSelection) -> bool {
         let ids = self.a11y_ids.clone();
         let ids = ids.borrow();
@@ -876,15 +893,18 @@ impl Editor {
                     window.focus(&focus, cx);
                 })
                 .a11y_synthetic_children(move |b| snapshot.build(b, &ids))
-                .on_a11y_action(AccessibleAction::SetTextSelection, move |data, _, cx| {
-                    if let Some(accesskit::ActionData::SetTextSelection(sel)) = data {
-                        let _ = me.update(cx, |e, cx| {
-                            if e.with_view(view, |e| e.a11y_select(sel)) == Some(true) {
-                                cx.notify();
-                            }
-                        });
-                    }
-                });
+                .on_a11y_action(
+                    AccessibleAction::SetTextSelection,
+                    move |data, window, cx| {
+                        if let Some(accesskit::ActionData::SetTextSelection(sel)) = data {
+                            let _ = me.update(cx, |e, cx| {
+                                if e.a11y_select_in(view, sel, window, cx) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    },
+                );
         } else if self.a11y_runs.is_some() {
             // Assistive technology went away: don't keep a copy of the text.
             self.a11y_runs = None;
