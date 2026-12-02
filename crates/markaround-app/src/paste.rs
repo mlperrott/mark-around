@@ -201,8 +201,9 @@ impl Editor {
             usize::from(!blank(self, last + 1))
         } else {
             // On the empty line after a final line break: the Document
-            // still ends with one.
-            usize::from(last > 0)
+            // still ends with one. At the end of a last line with text, it
+            // still ends without.
+            usize::from(last > 0 && self.buffer.line_text(last).is_empty())
         };
         let lead = eol.repeat(lead);
         let with = format!("{lead}{block}{}", eol.repeat(trail));
@@ -865,6 +866,11 @@ mod tests {
             // At the end of the Document: a final line break stays final.
             ("a\n", "a\n", "a\n\n## Title\n\nSome **bold** text\n"),
             ("a", "a", "a\n\n## Title\n\nSome **bold** text"),
+            (
+                "a\nb",
+                "a\nb",
+                "a\nb\n\n## Title\n\nSome **bold** text",
+            ),
             ("", "", "## Title\n\nSome **bold** text"),
             // CRLF: the Document's line endings, the rest byte for byte.
             (
