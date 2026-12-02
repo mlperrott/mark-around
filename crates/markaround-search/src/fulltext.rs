@@ -42,6 +42,11 @@ pub const MAX_FILE_BYTES: u64 = 4 << 20;
 pub const PREVIEW_CHARS: usize = 100;
 /// How many chars of a long line a preview keeps before its first match.
 pub const PREVIEW_BEFORE: usize = 24;
+/// The most heap a query's compiled form may take. A larger one (`\w{1000}`
+/// is tens of MiB) is refused at once, not built for seconds.
+pub const MAX_PATTERN_BYTES: usize = 4 << 20;
+/// The most a query's lazy DFA caches while it searches, per thread.
+const DFA_CACHE_BYTES: usize = 8 << 20;
 
 const BOM: &str = "\u{FEFF}";
 
@@ -53,6 +58,24 @@ pub struct QueryOptions {
     pub match_case: bool,
     /// The text is a regular expression, not plain text.
     pub regex: bool,
+}
+
+/// Why a query's text cannot be searched for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    /// Not a valid regular expression, and the parser's reason.
+    Invalid(String),
+    /// It would take more than `MAX_PATTERN_BYTES` compiled.
+    TooLarge,
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryError::Invalid(why) => write!(f, "not a valid regular expression: {why}"),
+            QueryError::TooLarge => f.write_str("too large to search for"),
+        }
+    }
 }
 
 /// What to look for.
@@ -73,11 +96,13 @@ impl Query {
     }
 
     /// `text` matched as `options` say. `Ok(None)` if there is nothing to
-    /// look for (empty or only spaces); `Err` with the reason if it is not
-    /// a valid regular expression. Only the first line is used.
-    pub fn with_options(text: &str, options: QueryOptions) -> Result<Option<Self>, String> {
+    /// look for (empty or only spaces); `Err` if it is not a valid regular
+    /// expression, or too large. Only the first line is used. Building a
+    /// large pattern takes a while, up to `MAX_PATTERN_BYTES`: not on the UI
+    /// thread.
+    pub fn with_options(text: &str, options: QueryOptions) -> Result<Option<Self>, QueryError> {
         let text = text.lines().next().unwrap_or_default();
-        if text.trim().is_empty() {
+        if is_blank(text) {
             return Ok(None);
         }
         let matcher = RegexMatcherBuilder::new()
@@ -89,8 +114,18 @@ impl Query {
             .multi_line(true)
             .crlf(true)
             .line_terminator(Some(b'\n'))
+            .size_limit(MAX_PATTERN_BYTES)
+            .dfa_size_limit(DFA_CACHE_BYTES)
             .build(text)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                // grep-regex reports the limit only in its message.
+                let why = e.to_string();
+                if why.contains("exceeds size limit") {
+                    QueryError::TooLarge
+                } else {
+                    QueryError::Invalid(why)
+                }
+            })?;
         Ok(Some(Self {
             text: text.to_string(),
             options,
@@ -105,6 +140,12 @@ impl Query {
     pub fn options(&self) -> QueryOptions {
         self.options
     }
+}
+
+/// `text` has nothing to look for: its first line is empty or only
+/// spaces. Cheap, unlike building the `Query`.
+pub fn is_blank(text: &str) -> bool {
+    text.lines().next().unwrap_or_default().trim().is_empty()
 }
 
 /// The first non-empty match in `line`, if any.
@@ -499,10 +540,38 @@ mod tests {
             regex: true,
         };
         let err = Query::with_options("(unclosed", o).unwrap_err();
-        assert!(!err.is_empty());
+        assert!(matches!(err, QueryError::Invalid(ref why) if !why.is_empty()));
         assert!(Query::with_options("  ", o).unwrap().is_none());
+        assert!(is_blank("  \nmore") && !is_blank(" a"));
         // As plain text it is fine.
         assert!(Query::new("(unclosed").is_some());
+    }
+
+    /// A pattern that would compile to many MiB is refused, and quickly:
+    /// grep-regex would otherwise allow 100 MiB, and seconds of work.
+    #[test]
+    fn a_huge_pattern_is_refused_quickly() {
+        let o = QueryOptions {
+            match_case: false,
+            regex: true,
+        };
+        for p in [r"\w{1000}", r"\w{100}{100}", r"(\w{50}|\d{50}){200}"] {
+            let t = std::time::Instant::now();
+            assert_eq!(
+                Query::with_options(p, o).unwrap_err(),
+                QueryError::TooLarge,
+                "{p}"
+            );
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{p}");
+        }
+        assert_eq!(QueryError::TooLarge.to_string(), "too large to search for");
+        // Ordinary ones still build, and search.
+        let m = search_text(
+            &opts(r"\w{20}", false, true),
+            "a abcdefghijklmnopqrstuvwxyz\n",
+            10,
+        );
+        assert_eq!(m.len(), 1);
     }
 
     #[test]
