@@ -433,32 +433,59 @@ mod tests {
         out
     }
 
+    /// The crates under each licence's "Used by:" in `list`, as "name
+    /// version": not lines elsewhere that happen to look like them.
+    fn used_by(list: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut in_block = false;
+        for line in list.lines().map(str::trim_end) {
+            match line.strip_prefix("  - ") {
+                Some(krate) if in_block => {
+                    out.insert(krate.to_string());
+                }
+                _ => in_block = line == "Used by:",
+            }
+        }
+        out
+    }
+
     /// The committed list is fresh: every package in Cargo.lock is either
-    /// in it or in not-shipped.txt, and nothing else is. After a change to
-    /// the dependencies, run scripts/make-licenses and commit its output.
+    /// shipped (listed under a licence) or in not-shipped.txt, never both,
+    /// and nothing else is. After a change to the dependencies, run
+    /// scripts/make-licenses and commit its output. (scripts/check-licenses
+    /// checks each shipped target's dependencies are the shipped ones.)
     #[test]
     fn the_third_party_list_matches_cargo_lock() {
         const LOCK: &str = include_str!("../../../Cargo.lock");
         const NOT_SHIPPED: &str = include_str!("../../../packaging/licenses/not-shipped.txt");
         let lock = lock_packages(LOCK);
         assert!(lock.len() > 100, "Cargo.lock was not read");
-        let listed: std::collections::BTreeSet<String> = THIRD_PARTY_TEXT
+        let shipped = used_by(THIRD_PARTY_TEXT);
+        assert!(shipped.len() > 100, "the list was not read");
+        let not_shipped: std::collections::BTreeSet<String> = NOT_SHIPPED
             .lines()
-            .filter_map(|l| l.trim_end().strip_prefix("  - "))
-            .chain(
-                NOT_SHIPPED
-                    .lines()
-                    .map(str::trim_end)
-                    .filter(|l| !l.is_empty() && !l.starts_with('#')),
-            )
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(str::to_string)
             .collect();
+        let both: Vec<_> = shipped.intersection(&not_shipped).collect();
+        assert!(both.is_empty(), "shipped and not shipped: {both:?}");
+        let listed = &shipped | &not_shipped;
         let missing: Vec<_> = lock.difference(&listed).collect();
         let gone: Vec<_> = listed.difference(&lock).collect();
         assert!(
             missing.is_empty() && gone.is_empty(),
             "the third-party licence list is stale; run scripts/make-licenses.\n\
              not listed: {missing:?}\nno longer in Cargo.lock: {gone:?}"
+        );
+    }
+
+    #[test]
+    fn only_used_by_blocks_list_crates() {
+        let list = "Used by:\n  - a 1.0\n  - b 2.0\n\nMIT\n\n  - not 1.0\nUsed by:\n  - c 3.0\n";
+        assert_eq!(
+            used_by(list).into_iter().collect::<Vec<_>>(),
+            ["a 1.0", "b 2.0", "c 3.0"]
         );
     }
 
