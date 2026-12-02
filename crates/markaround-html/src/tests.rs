@@ -168,6 +168,40 @@ fn lists_nested_ordered_and_tasks() {
         md("<ul><li>- x</li><li>2. y</li></ul>"),
         "- \\- x\n- 2\\. y"
     );
+    // A task item that starts with another block than a paragraph: the
+    // marker on a line of its own, the block still in the item.
+    for (html, want, block) in [
+        (
+            "<ul><li><input type=\"checkbox\" checked><pre>make</pre></li></ul>",
+            "- [x]\n\n  ```\n  make\n  ```",
+            "CodeBlock",
+        ),
+        (
+            "<ul><li><input type=\"checkbox\"><h3>Title</h3></li></ul>",
+            "- [ ]\n\n  ### Title",
+            "Heading",
+        ),
+        (
+            "<ul><li><input type=\"checkbox\"><table><tr><th>a</th><th>b</th></tr></table></li></ul>",
+            "- [ ]\n\n  | a   | b   |\n  | --- | --- |",
+            "Table",
+        ),
+    ] {
+        let m = md(html);
+        assert_eq!(m, want, "{html}");
+        let t = tags(&m);
+        assert_eq!(t.iter().filter(|t| t.starts_with("Item")).count(), 1, "{m:?}: {t:?}");
+        assert!(t.iter().any(|t| t.starts_with(block)), "{m:?}: {t:?}");
+    }
+    // Under a rule, the marker would be a setext heading's text.
+    let m = md("<ul><li><input type=\"checkbox\"><hr></li></ul>");
+    assert_eq!(m, "- [ ]\n\n  ---");
+    assert!(!tags(&m).iter().any(|t| t.starts_with("Heading")), "{m:?}");
+    // Such an item makes its list loose.
+    assert_eq!(
+        md("<ul><li>a</li><li><input type=\"checkbox\"><h3>B</h3></li></ul>"),
+        "- a\n\n- [ ]\n\n  ### B"
+    );
     // Code in an item is indented with it.
     assert_eq!(
         md("<ol><li>run<pre>make\nmake install</pre></li></ol>"),
