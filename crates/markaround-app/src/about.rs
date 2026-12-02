@@ -9,6 +9,7 @@
 //! the text beside it says what it means. Nothing here runs at startup;
 //! the licence texts are only split into lines when first shown.
 
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::WindowExt as _;
@@ -333,12 +334,32 @@ impl AboutView {
     }
 }
 
+impl AboutView {
+    /// Enter is the dialog's Confirm, which would close it. On a page
+    /// button it presses the button instead, as Space does.
+    fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        let pressed = [
+            (&self.license_focus, Page::License),
+            (&self.third_party_focus, Page::ThirdParty),
+            (&self.back_focus, Page::Main),
+        ]
+        .into_iter()
+        .find(|(focus, _)| focus.is_focused(window))
+        .map(|(_, page)| page);
+        match pressed {
+            Some(page) => self.show(page, window, cx),
+            None => cx.propagate(),
+        }
+    }
+}
+
 impl Render for AboutView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.page {
+        let page = match self.page {
             Page::Main => self.main_page(cx),
             Page::License | Page::ThirdParty => self.text_page(cx),
-        }
+        };
+        page.on_action(cx.listener(Self::confirm))
     }
 }
 
@@ -519,6 +540,27 @@ mod tests {
         assert_eq!(page(&mut vcx, &view), Page::Main);
         assert!(dialog_open(&mut vcx));
         press(&mut vcx, "escape");
+        assert!(!dialog_open(&mut vcx));
+    }
+
+    /// Enter on a page button presses it rather than closing the dialog;
+    /// elsewhere it still closes it.
+    #[gpui_kit::test]
+    fn enter_presses_the_focused_page_button(cx: &mut gpui_kit::TestAppContext) {
+        let (view, mut vcx) = about_window(cx);
+        focus(&mut vcx, &view, |v| &v.third_party_focus);
+        press(&mut vcx, "enter");
+        assert_eq!(page(&mut vcx, &view), Page::ThirdParty);
+        assert!(dialog_open(&mut vcx));
+        focus(&mut vcx, &view, |v| &v.back_focus);
+        press(&mut vcx, "enter");
+        assert_eq!(page(&mut vcx, &view), Page::Main);
+        assert!(dialog_open(&mut vcx));
+        // Back put focus on the button it came from: Enter presses it once.
+        press(&mut vcx, "enter");
+        assert_eq!(page(&mut vcx, &view), Page::ThirdParty);
+        // On the licence text, Enter is the dialog's.
+        press(&mut vcx, "enter");
         assert!(!dialog_open(&mut vcx));
     }
 
