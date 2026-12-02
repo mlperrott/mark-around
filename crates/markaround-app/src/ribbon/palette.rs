@@ -97,6 +97,24 @@ impl Ribbon {
                 Box::new(ToggleFocusMode),
                 self.has_editor,
             ),
+            cmd(
+                "View",
+                "Split Right",
+                pane_action("split-right"),
+                self.has_editor,
+            ),
+            cmd(
+                "View",
+                "Split Down",
+                pane_action("split-down"),
+                self.has_editor,
+            ),
+            cmd(
+                "View",
+                "Close Split",
+                pane_action("close-split"),
+                self.split,
+            ),
         ];
         let table = TABLE_GROUPS.iter().flat_map(|g| g.2.iter()).map(|b| {
             let enabled = on && self.table.is_some_and(|t| (b.enabled)(&t));

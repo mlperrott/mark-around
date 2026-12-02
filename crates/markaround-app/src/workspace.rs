@@ -14,7 +14,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod overlays;
+mod panes;
 mod search;
+
+pub(crate) use panes::{
+    CloseSplit, FocusOtherPane, MoveTabToOtherPane, SplitAxis, SplitDown, SplitRight,
+};
+use panes::{Pane, PaneView};
 
 actions!(
     markaround,
@@ -54,6 +60,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         )
     };
     crate::overlay::bind_keys(cx);
+    panes::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new(o, crate::overlay::QuickSwitcher, Some("Workspace")),
         KeyBinding::new(p, crate::overlay::CommandPalette, Some("Workspace")),
@@ -72,6 +79,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
 struct Tab {
     editor: Entity<Editor>,
     id: EntityId,
+    /// The Editor's view this tab shows (`views.rs`), and the element that
+    /// draws it.
+    view: crate::views::ViewId,
+    pane: Entity<PaneView>,
     /// What the tab strip shows (name, Dirty), to redraw only on change.
     header: (String, bool),
     /// The Document's path as last seen, and its canonical form, so render
@@ -89,8 +100,14 @@ struct Workspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
 impl Global for Workspaces {}
 
 pub(crate) struct Workspace {
+    /// The focused pane's tabs and active tab (`panes.rs`).
     tabs: Vec<Tab>,
     active: usize,
+    /// The other pane, while the editor area is split.
+    other: Option<Pane>,
+    /// The focused pane is the second one: right, or bottom.
+    second_focused: bool,
+    split_axis: SplitAxis,
     /// The window is closing: Dirty tabs are being asked one at a time.
     closing_window: bool,
     /// The tab whose "Save changes?" (or the Save As it led to) is up.
@@ -136,17 +153,13 @@ pub(crate) fn all(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
 pub(crate) fn reveal(id: EntityId, cx: &mut App) -> bool {
     let Some((handle, ws)) = all(cx)
         .into_iter()
-        .find(|(_, ws)| ws.read(cx).index_of(id).is_some())
+        .find(|(_, ws)| ws.read(cx).has_editor(id))
     else {
         return false;
     };
     handle
         .update(cx, |_, window, cx| {
-            ws.update(cx, |ws, cx| {
-                if let Some(i) = ws.index_of(id) {
-                    ws.activate(i, window, cx);
-                }
-            });
+            ws.update(cx, |ws, cx| ws.show_editor(id, window, cx));
             window.activate_window();
         })
         .is_ok()
@@ -210,6 +223,9 @@ impl Workspace {
         let mut ws = Self {
             tabs: vec![],
             active: 0,
+            other: None,
+            second_focused: false,
+            split_axis: SplitAxis::Right,
             closing_window: false,
             prompting: None,
             opening: false,
@@ -253,7 +269,7 @@ impl Workspace {
         // Open tabs follow the window's new Folder, for remote image
         // consent "always for this Folder"; their blocked images may now
         // load, which changes their heights.
-        for t in &self.tabs {
+        for t in self.all_tabs() {
             t.editor.update(cx, |e, cx| {
                 e.images.folder = Some(root.clone());
                 e.layout = None;
@@ -394,7 +410,7 @@ impl Workspace {
 
     #[cfg(test)]
     pub(crate) fn editors(&self) -> impl Iterator<Item = &Entity<Editor>> {
-        self.tabs.iter().map(|t| &t.editor)
+        self.all_tabs().map(|t| &t.editor)
     }
 
     pub(crate) fn active_editor(&self) -> Option<&Entity<Editor>> {
@@ -407,6 +423,17 @@ impl Workspace {
         let key = canonical_path(&path);
         if let Some(i) = self.tabs.iter().position(|t| t.key.as_ref() == Some(&key)) {
             self.activate(i, window, cx);
+            return;
+        }
+        // Open in the other pane: a view of it opens in this one too.
+        let there = self.other.as_ref().and_then(|p| {
+            p.tabs
+                .iter()
+                .find(|t| t.key.as_ref() == Some(&key))
+                .map(|t| t.editor.clone())
+        });
+        if let Some(editor) = there {
+            self.add_view_tab(editor, window, cx);
             return;
         }
         // Open in another window: show it there. A second Editor would share
@@ -427,7 +454,7 @@ impl Workspace {
     /// into this window replaces it.
     /// Not while an Open dialog is up: its answer is still coming here.
     pub(crate) fn is_pristine(&self, cx: &App) -> bool {
-        !self.opening && self.tabs.len() == 1 && {
+        !self.opening && !self.is_split() && self.tabs.len() == 1 && {
             let e = self.tabs[0].editor.read(cx);
             e.path.is_none()
                 && e.buffer.len_bytes() == 0
@@ -449,7 +476,7 @@ impl Workspace {
         let me = cx.entity_id();
         if !all(cx)
             .iter()
-            .any(|(_, ws)| ws.entity_id() != me && ws.read(cx).index_of(id).is_some())
+            .any(|(_, ws)| ws.entity_id() != me && ws.read(cx).has_editor(id))
         {
             return false;
         }
@@ -469,6 +496,34 @@ impl Workspace {
             e.watch(window, cx);
             e
         });
+        let view = editor.read(cx).view_id();
+        let tab = self.new_tab(editor, view, window, cx);
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// Open another view of `editor`, whose Document the other pane shows,
+    /// as a tab in the focused pane.
+    fn add_view_tab(
+        &mut self,
+        editor: Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = editor.update(cx, |e, cx| e.add_view(window, cx));
+        let tab = self.new_tab(editor, view, window, cx);
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// A tab showing `view` of `editor`.
+    fn new_tab(
+        &mut self,
+        editor: Entity<Editor>,
+        view: crate::views::ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Tab {
         let closed = cx.subscribe_in(&editor, window, |ws, editor, ev, window, cx| {
             ws.on_close_event(editor, *ev, window, cx)
         });
@@ -478,15 +533,19 @@ impl Workspace {
             let e = editor.read(cx);
             let new = header(e);
             let path = e.path.clone();
-            if let Some(t) = ws.tabs.iter_mut().find(|t| t.editor == editor) {
+            let other = ws.other.iter_mut().flat_map(|p| p.tabs.iter_mut());
+            for t in ws.tabs.iter_mut().chain(other) {
+                if t.editor != editor {
+                    continue;
+                }
                 if t.path != path {
                     // Save As: a new file, maybe with the same name.
                     t.key = path.as_deref().map(canonical_path);
-                    t.path = path;
+                    t.path = path.clone();
                     cx.notify();
                 }
                 if t.header != new {
-                    t.header = new;
+                    t.header = new.clone();
                     cx.notify();
                 }
             }
@@ -494,15 +553,17 @@ impl Workspace {
         let e = editor.read(cx);
         let (id, head, path) = (editor.entity_id(), header(e), e.path.clone());
         let key = path.as_deref().map(canonical_path);
-        self.tabs.push(Tab {
+        let pane = cx.new(|cx| PaneView::new(editor.clone(), view, cx));
+        Tab {
             editor,
             id,
+            view,
+            pane,
             header: head,
             path,
             key,
             _subscriptions: [closed, changed],
-        });
-        self.activate(self.tabs.len() - 1, window, cx);
+        }
     }
 
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -511,7 +572,13 @@ impl Workspace {
             return;
         };
         self.active = i;
-        tab.editor.read(cx).focus.clone().focus(window, cx);
+        // The tab's view becomes the one keys and the Ribbon act on.
+        let view = tab.view;
+        let focus = tab.editor.update(cx, |e, _| {
+            e.make_resident(view);
+            e.focus.clone()
+        });
+        focus.focus(window, cx);
         if let Some(key) = tab.key.clone() {
             self.note_recent(key);
         }
@@ -536,13 +603,38 @@ impl Workspace {
         }
     }
 
-    /// Close a tab by its Editor's id, so a click meant for one tab can never
-    /// close another that has moved into its place. Ignored while another
-    /// tab is asking "Save changes?".
+    /// Close a tab of the focused pane by its Editor's id, so a click meant
+    /// for one tab can never close another that has moved into its place.
+    /// If the other pane shows the Document too, only this view of it
+    /// closes, without asking. Ignored while another tab is asking "Save
+    /// changes?".
     fn close_tab_id(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
         if self.prompting.is_some() {
             return;
+        }
+        let Some(i) = self.index_of(id) else {
+            return;
+        };
+        let t = &self.tabs[i];
+        let (editor, view) = (t.editor.clone(), t.view);
+        if editor.update(cx, |e, _| e.view_count() > 1 && e.remove_view(view)) {
+            self.tabs.remove(i);
+            self.after_tab_removed(i, window, cx);
+            return;
+        }
+        self.close_document(id, window, cx);
+    }
+
+    /// Close Editor `id`'s Document, asking first if it is Dirty; every
+    /// tab showing it goes once it closes. Ignored while another tab is
+    /// asking "Save changes?".
+    fn close_document(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompting.is_some() || !self.has_editor(id) {
+            return;
+        }
+        if self.index_of(id).is_none() {
+            self.focus_pane(!self.second_focused, window, cx);
         }
         let Some(i) = self.index_of(id) else {
             return;
@@ -575,42 +667,63 @@ impl Workspace {
                 }
             }
             CloseEvent::Closed => {
+                // Its tab in the other pane goes too.
+                if let Some(p) = self.other.as_mut() {
+                    if let Some(j) = p.tabs.iter().position(|t| t.id == id) {
+                        p.tabs.remove(j);
+                        if p.active > j {
+                            p.active -= 1;
+                        }
+                        p.active = p.active.min(p.tabs.len().saturating_sub(1));
+                    }
+                }
                 let Some(i) = self.index_of(id) else {
+                    self.drop_empty_pane();
+                    cx.notify();
                     return;
                 };
                 self.tabs.remove(i);
-                if self.tabs.is_empty() {
-                    // A Folder window stays open on its tree.
-                    if self.folder.is_some() && !self.closing_window {
-                        self.active = 0;
-                        self.focus.focus(window, cx);
-                        cx.notify();
-                    } else {
-                        window.remove_window();
-                    }
-                    return;
-                }
-                let next = if self.active > i {
-                    self.active - 1
-                } else {
-                    self.active.min(self.tabs.len() - 1)
-                };
-                self.activate(next, window, cx);
-                if self.closing_window && was_asking {
+                self.after_tab_removed(i, window, cx);
+                if self.closing_window && was_asking && !self.tabs.is_empty() {
                     self.close_next_dirty(window, cx);
                 }
             }
         }
     }
 
+    /// Tab `i` of the focused pane was removed: show its neighbour, or close
+    /// the pane if it was the last, or the window if nothing is left.
+    fn after_tab_removed(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() && self.is_split() {
+            // The other pane is all that is left.
+            self.drop_empty_pane();
+            self.activate(self.active, window, cx);
+            return;
+        }
+        self.drop_empty_pane();
+        if self.tabs.is_empty() {
+            // A Folder window stays open on its tree.
+            if self.folder.is_some() && !self.closing_window {
+                self.active = 0;
+                self.focus.focus(window, cx);
+                cx.notify();
+            } else {
+                window.remove_window();
+            }
+            return;
+        }
+        let next = if self.active > i {
+            self.active - 1
+        } else {
+            self.active.min(self.tabs.len() - 1)
+        };
+        self.activate(next, window, cx);
+    }
+
     /// The window wants to close. With Dirty tabs, ask each in turn and close
     /// the window once none are left; until then it stays open.
     pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self
-            .tabs
-            .iter()
-            .any(|t| t.editor.read(cx).buffer.is_dirty())
-        {
+        if !self.all_tabs().any(|t| t.editor.read(cx).buffer.is_dirty()) {
             return true;
         }
         if self.prompting.is_some() {
@@ -625,12 +738,12 @@ impl Workspace {
     }
 
     fn close_next_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self
-            .tabs
-            .iter()
-            .position(|t| t.editor.read(cx).buffer.is_dirty())
-        {
-            Some(i) => self.close_tab(i, window, cx),
+        let dirty = self
+            .all_tabs()
+            .find(|t| t.editor.read(cx).buffer.is_dirty())
+            .map(|t| t.id);
+        match dirty {
+            Some(id) => self.close_document(id, window, cx),
             None => window.remove_window(),
         }
     }
@@ -668,10 +781,21 @@ impl Workspace {
         .detach();
     }
 
-    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = self.tabs.iter().enumerate().map(|(i, t)| {
+    /// The tabs of the first or the `second` pane.
+    fn pane_tabs(&self, second: bool) -> (&[Tab], usize) {
+        match &self.other {
+            Some(p) if second != self.second_focused => (&p.tabs, p.active),
+            _ => (&self.tabs, self.active),
+        }
+    }
+
+    /// The tab strip of the first or the `second` pane. A click on a tab
+    /// of the other pane focuses that pane too.
+    fn tab_strip(&self, second: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tabs, current) = self.pane_tabs(second);
+        let tabs = tabs.iter().enumerate().map(|(i, t)| {
             let (name, dirty) = t.header.clone();
-            let active = i == self.active;
+            let active = i == current;
             let id = t.id;
             let key = id.as_u64() as usize;
             // Assistive technology's Click lands on an element's centre,
@@ -682,6 +806,7 @@ impl Workspace {
                 .id(("tab", key))
                 .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                     let _ = me.update(cx, |ws, cx| {
+                        ws.focus_pane(second, window, cx);
                         if let Some(i) = ws.index_of(id) {
                             ws.activate(i, window, cx)
                         }
@@ -709,6 +834,7 @@ impl Workspace {
                 })
                 .cursor_pointer()
                 .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.focus_pane(second, window, cx);
                     if let Some(i) = ws.index_of(id) {
                         ws.activate(i, window, cx)
                     }
@@ -720,7 +846,10 @@ impl Workspace {
                         .role(Role::Button)
                         .aria_label(format!("Close {name}"))
                         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                            let _ = me2.update(cx, |ws, cx| ws.close_tab_id(id, window, cx));
+                            let _ = me2.update(cx, |ws, cx| {
+                                ws.focus_pane(second, window, cx);
+                                ws.close_tab_id(id, window, cx)
+                            });
                         })
                         .w(px(14.))
                         .text_color(rgb(0x57606a))
@@ -730,12 +859,13 @@ impl Workspace {
                         .child(if dirty { "●" } else { "×" })
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             cx.stop_propagation();
+                            ws.focus_pane(second, window, cx);
                             ws.close_tab_id(id, window, cx)
                         })),
                 )
         });
         div()
-            .id("tabs")
+            .id(if second { "tabs-2" } else { "tabs" })
             .role(Role::TabList)
             .aria_label("Open Documents")
             .flex()
@@ -838,6 +968,109 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// The editor area of the first or the `second` pane: its active tab's
+    /// view, or a hint when it has none.
+    fn pane_body(&self, second: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (tabs, active) = self.pane_tabs(second);
+        let Some(t) = tabs.get(active) else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(0x57606a))
+                .child(if cfg!(target_os = "macos") {
+                    "Choose a Markdown file in the Folder, or press Cmd+O."
+                } else {
+                    "Choose a Markdown file in the Folder, or press Ctrl+O."
+                })
+                .into_any_element();
+        };
+        let ribbon = self.ribbon.clone();
+        let focus = t.editor.read(cx).focus_of(t.view);
+        let me = cx.entity().downgrade();
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            // A click in a pane focuses it. A click that closes the
+            // Collapsed overlay only closes it: it neither moves the caret
+            // nor starts a selection, but the keyboard comes here.
+            .capture_any_mouse_down(move |_, window, cx| {
+                if crate::ribbon::Ribbon::dismiss_overlay(&ribbon, window, cx) {
+                    if let Some(f) = &focus {
+                        window.focus(f, cx);
+                    }
+                }
+                let _ = me.update(cx, |ws, cx| ws.focus_pane(second, window, cx));
+            })
+            .child(t.pane.clone())
+            .into_any_element()
+    }
+
+    /// Both panes, with a divider to drag between them. Each is a region
+    /// named by where it is, for assistive technology.
+    fn split_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+        let names = match self.split_axis {
+            SplitAxis::Right => ["Left pane", "Right pane"],
+            SplitAxis::Down => ["Top pane", "Bottom pane"],
+        };
+        let mut panels = vec![];
+        for (second, name) in [(false, names[0]), (true, names[1])] {
+            let focused = second == self.second_focused;
+            let region = div()
+                .id(if second { "pane-2" } else { "pane-1" })
+                .role(Role::Region)
+                .aria_label(name)
+                .size_full()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                // The focused pane's tabs are underlined.
+                .border_t_2()
+                .border_color(if focused {
+                    rgb(0x0969da)
+                } else {
+                    rgb(0xeaeef2)
+                })
+                .child(self.tab_strip(second, cx))
+                .child(self.pane_body(second, cx));
+            panels.push(resizable_panel().child(region));
+        }
+        let group = match self.split_axis {
+            SplitAxis::Right => h_resizable("split-right"),
+            SplitAxis::Down => v_resizable("split-down"),
+        };
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .child(group.children(panels))
+            .into_any_element()
+    }
+
+    /// Only the focused pane's view names the window.
+    fn title_panes(&self, cx: &mut Context<Self>) {
+        for second in [false, true] {
+            let (tabs, active) = self.pane_tabs(second);
+            let titled = second == self.second_focused || !self.is_split();
+            if let Some(t) = tabs.get(active) {
+                t.pane.update(cx, |p, cx| {
+                    if p.titled != titled {
+                        p.titled = titled;
+                        cx.notify();
+                    }
+                });
+            }
+        }
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.tabs.is_empty() {
@@ -848,105 +1081,102 @@ impl Render for Workspace {
             };
             window.set_window_title(&title);
         }
+        self.follow_focus(window, cx);
+        self.title_panes(cx);
         crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), window, cx);
+        let split = self.is_split();
+        self.ribbon.update(cx, |r, cx| r.set_split(split, cx));
+        let notice = self.notice.clone().map(|n| {
+            div()
+                .id("notice")
+                .role(Role::Alert)
+                .aria_label(n.clone())
+                .px_3()
+                .py_1()
+                .bg(rgb(0xfee2e2))
+                .text_size(px(12.0))
+                .child(n)
+        });
+        // Outside the Editor, so its buttons are in the focus order
+        // and Tab moves between them (in the Editor, Tab is a tab).
+        let remote = self.active_editor().cloned().and_then(|e| {
+            e.update(cx, |e, cx| {
+                e.remote_banner(cx).map(IntoElement::into_any_element)
+            })
+        });
         let main = div()
             .flex_1()
             .min_w(px(0.))
             .flex()
             .flex_col()
-            .child(self.tab_strip(cx))
+            // One pane: its tabs head the window, as they always have.
+            .when(!split, |d| d.child(self.tab_strip(false, cx)))
             .child(crate::ribbon::Ribbon::view(&self.ribbon, window, cx))
-            .children(self.notice.clone().map(|n| {
-                div()
-                    .id("notice")
-                    .role(Role::Alert)
-                    .aria_label(n.clone())
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0xfee2e2))
-                    .text_size(px(12.0))
-                    .child(n)
-            }))
-            // Outside the Editor, so its buttons are in the focus order
-            // and Tab moves between them (in the Editor, Tab is a tab).
-            .children(self.active_editor().cloned().and_then(|e| {
-                e.update(cx, |e, cx| {
-                    e.remote_banner(cx).map(IntoElement::into_any_element)
-                })
-            }))
-            .child(match self.active_editor().cloned() {
-                Some(e) => {
-                    let ribbon = self.ribbon.clone();
-                    let focus = e.read(cx).focus.clone();
-                    div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        // A click that closes the Collapsed overlay only
-                        // closes it: it neither moves the caret nor starts
-                        // a selection, but the keyboard comes here.
-                        .capture_any_mouse_down(move |_, window, cx| {
-                            if crate::ribbon::Ribbon::dismiss_overlay(&ribbon, window, cx) {
-                                window.focus(&focus, cx);
-                            }
-                        })
-                        .child(e)
-                }
-                None => div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(0x57606a))
-                    .child(if cfg!(target_os = "macos") {
-                        "Choose a Markdown file in the Folder, or press Cmd+O."
-                    } else {
-                        "Choose a Markdown file in the Folder, or press Ctrl+O."
-                    }),
-            });
-        let root = div()
-            .key_context("Workspace")
-            .track_focus(&self.focus)
-            .size_full()
-            .relative()
-            .flex()
-            .bg(rgb(0xffffff))
-            // Markdown files dropped outside the Document (the tabs, the
-            // tree) open as tabs; the canvas handles its own drops.
-            .on_drop::<ExternalPaths>(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
-                for p in paths.paths() {
-                    if crate::folder::is_markdown(p) && p.is_file() {
-                        ws.open_path(p.clone(), window, cx);
+            .children(notice)
+            .children(remote);
+        let main = if split {
+            main.child(self.split_view(cx))
+        } else {
+            main.child(self.pane_body(false, cx))
+        };
+        let root =
+            div()
+                .key_context("Workspace")
+                .track_focus(&self.focus)
+                .size_full()
+                .relative()
+                .flex()
+                .bg(rgb(0xffffff))
+                // Markdown files dropped outside the Document (the tabs, the
+                // tree) open as tabs; the canvas handles its own drops.
+                .on_drop::<ExternalPaths>(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
+                    for p in paths.paths() {
+                        if crate::folder::is_markdown(p) && p.is_file() {
+                            ws.open_path(p.clone(), window, cx);
+                        }
                     }
-                }
-            }))
-            .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
-            .on_action(
-                cx.listener(|ws, _: &OpenFolder, window, cx| ws.open_folder_dialog(window, cx)),
-            )
-            .on_action(cx.listener(|ws, _: &NewFile, window, cx| ws.add_tab(None, window, cx)))
-            .on_action(
-                cx.listener(|ws, _: &CloseTab, window, cx| ws.close_tab(ws.active, window, cx)),
-            )
-            .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.cycle(1, window, cx)))
-            .on_action(cx.listener(|ws, _: &PrevTab, window, cx| ws.cycle(-1, window, cx)))
-            .on_action(
-                cx.listener(|ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx)),
-            )
-            .on_action(
-                cx.listener(|ws, _: &crate::overlay::QuickSwitcher, window, cx| {
-                    ws.toggle_overlay(crate::overlay::Kind::Switcher, window, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|ws, _: &crate::overlay::CommandPalette, window, cx| {
-                    ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|ws, _: &crate::overlay::SearchFolder, window, cx| {
-                    ws.toggle_overlay(crate::overlay::Kind::Search, window, cx)
-                }),
-            );
+                }))
+                .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
+                .on_action(
+                    cx.listener(|ws, _: &OpenFolder, window, cx| ws.open_folder_dialog(window, cx)),
+                )
+                .on_action(cx.listener(|ws, _: &NewFile, window, cx| ws.add_tab(None, window, cx)))
+                .on_action(
+                    cx.listener(|ws, _: &CloseTab, window, cx| ws.close_tab(ws.active, window, cx)),
+                )
+                .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.cycle(1, window, cx)))
+                .on_action(cx.listener(|ws, _: &PrevTab, window, cx| ws.cycle(-1, window, cx)))
+                .on_action(cx.listener(|ws, _: &SplitRight, window, cx| {
+                    ws.split(SplitAxis::Right, window, cx)
+                }))
+                .on_action(cx.listener(|ws, _: &SplitDown, window, cx| {
+                    ws.split(SplitAxis::Down, window, cx)
+                }))
+                .on_action(cx.listener(|ws, _: &CloseSplit, window, cx| ws.close_split(window, cx)))
+                .on_action(cx.listener(|ws, _: &FocusOtherPane, window, cx| {
+                    ws.focus_pane(!ws.second_focused, window, cx)
+                }))
+                .on_action(cx.listener(|ws, _: &MoveTabToOtherPane, window, cx| {
+                    ws.move_tab_to_other_pane(window, cx)
+                }))
+                .on_action(
+                    cx.listener(|ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx)),
+                )
+                .on_action(
+                    cx.listener(|ws, _: &crate::overlay::QuickSwitcher, window, cx| {
+                        ws.toggle_overlay(crate::overlay::Kind::Switcher, window, cx)
+                    }),
+                )
+                .on_action(
+                    cx.listener(|ws, _: &crate::overlay::CommandPalette, window, cx| {
+                        ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
+                    }),
+                )
+                .on_action(
+                    cx.listener(|ws, _: &crate::overlay::SearchFolder, window, cx| {
+                        ws.toggle_overlay(crate::overlay::Kind::Search, window, cx)
+                    }),
+                );
         let ws = cx.entity().downgrade();
         let root = crate::ribbon::on_workspace_actions(root, &self.ribbon, move |cx| {
             ws.upgrade().is_some_and(|ws| ws.read(cx).overlay.is_some())

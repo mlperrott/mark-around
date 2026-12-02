@@ -143,6 +143,7 @@ impl Editor {
     /// Start watching the file (a timer, plus a check on window activation)
     /// and claim it in the app-wide list of open files.
     pub(crate) fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_resident_focus(window, cx);
         let sub = cx.observe_window_activation(window, |e, window, cx| {
             if window.is_window_active() {
                 e.spawn_check(cx);
