@@ -186,7 +186,7 @@ fn copy_into(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
                 return Ok(to);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if same_bytes(src, &to)? {
+                if same_bytes(src, &to) {
                     return Ok(to);
                 }
             }
@@ -219,8 +219,16 @@ fn file_parts(src: &Path) -> (String, String) {
     (stem, ext)
 }
 
-/// Whether files `a` and `b` hold the same bytes.
-fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+/// Whether `existing`, found at the name a copy of `ours` would take,
+/// holds the same bytes, so the copy can be reused. Only a regular file is
+/// compared: a symlink, folder, FIFO (which could block the read) or
+/// device is never reused, nor is anything that can't be read.
+fn same_bytes(ours: &Path, existing: &Path) -> bool {
+    let regular = std::fs::symlink_metadata(existing).is_ok_and(|m| m.is_file());
+    regular && compare(ours, existing).unwrap_or(false)
+}
+
+fn compare(a: &Path, b: &Path) -> std::io::Result<bool> {
     if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
         return Ok(false);
     }
@@ -733,6 +741,36 @@ mod tests {
         );
         // The original is untouched.
         assert_eq!(fs::read(&src).unwrap(), b"one");
+    }
+
+    /// What already holds a copy's name is only reused when it is a
+    /// regular file with the same bytes: anything else, even one that
+    /// can't be read or would block a read, means trying the next name.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_held_by_something_other_than_a_file_is_skipped() {
+        let notes = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        // Empty, as a FIFO's length is: only the read could tell them apart.
+        let src = outside.path().join("pic.png");
+        fs::write(&src, b"").unwrap();
+        let assets = notes.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        std::os::unix::fs::symlink(notes.path().join("gone"), assets.join("pic.png")).unwrap();
+        fs::create_dir(assets.join("pic-1.png")).unwrap();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(assets.join("pic-2.png"))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+        // A symlink to a file with the same bytes is not reused either.
+        fs::write(notes.path().join("same.png"), b"").unwrap();
+        std::os::unix::fs::symlink(notes.path().join("same.png"), assets.join("pic-3.png"))
+            .unwrap();
+        let plan = Plan::new(Some(&doc), None, None);
+        assert_eq!(place(&src, &plan).unwrap().dest, "assets/pic-4.png");
+        assert!(assets.join("pic-4.png").is_file());
     }
 
     #[test]
