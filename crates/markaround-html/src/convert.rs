@@ -934,13 +934,22 @@ fn language(pre: &Handle) -> String {
     {
         nodes.push(code.clone());
     }
+    let own = nodes.len();
     let parent = pre.parent.take();
     if let Some(p) = parent.as_ref().and_then(std::rc::Weak::upgrade) {
         nodes.push(p);
     }
     pre.parent.set(parent);
-    for n in &nodes {
-        for a in ["data-lang", "data-language", "lang"] {
+    for (i, n) in nodes.iter().enumerate() {
+        // `lang` names a code's language on the `<pre>` or `<code>`
+        // (some highlighters put it there); around them it names the
+        // page's natural language (`<body lang="en">`).
+        let names: &[&str] = if i < own {
+            &["data-lang", "data-language", "lang"]
+        } else {
+            &["data-lang", "data-language"]
+        };
+        for &a in names {
             if let Some(l) = attr(n, a).and_then(|v| clean_lang(&v)) {
                 return l;
             }
