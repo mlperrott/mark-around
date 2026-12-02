@@ -490,7 +490,7 @@ impl Editor {
             && self.image_lock().is_none()
             && ev.drag(cx).paths().iter().any(|p| is_image(p));
         let hint = if wanted {
-            self.offset_at_point(ev.event.position)
+            self.drop_point(ev.event.position)
         } else {
             None
         };
@@ -498,6 +498,14 @@ impl Editor {
             self.drop_hint = hint;
             cx.notify();
         }
+    }
+
+    /// Where images dropped at window point `p` go: where a caret put
+    /// there settles, so the drop caret shows the cell a drop on a grid
+    /// table's delimiter row or pipe goes into.
+    fn drop_point(&mut self, p: Point<Pixels>) -> Option<usize> {
+        let o = self.offset_at_point(p)?;
+        Some(self.settled(o).unwrap_or(o))
     }
 
     /// Files dropped on the canvas: Markdown files open as tabs, and
@@ -526,7 +534,7 @@ impl Editor {
         // The layout on screen is the one the pointer was over; without
         // one (an edit since), the caret.
         let at = self
-            .offset_at_point(window.mouse_position())
+            .drop_point(window.mouse_position())
             .unwrap_or(self.caret);
         if self.insert_image_files(paths, Spot::At(at), cx) {
             window.focus(&self.focus, cx);
@@ -1301,6 +1309,52 @@ mod tests {
         assert_eq!(texts.len(), 2, "{texts:?}");
         assert!(texts[0].1.starts_with("![pic]("), "{texts:?}");
         assert_eq!(texts[1].0, "other.md");
+    }
+
+    /// Over a grid table's delimiter row, the drop caret shows the cell
+    /// the images go into: the header's first, as for a click there.
+    #[gpui_kit::test]
+    fn a_drop_on_a_delimiter_row_goes_where_its_caret_shows(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        fs::write(&doc, "text\n\n| a | b |\n|---|---|\n| c | d |\n").unwrap();
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        let w = cx.add_window({
+            let doc = doc.clone();
+            move |window, cx| crate::workspace::Workspace::new(None, vec![doc], window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        // Mid-way down the delimiter row (line 3), over its second column.
+        let at = w
+            .update(cx, |ws, _, cx| {
+                ws.active_editor().unwrap().update(cx, |e, _| {
+                    let b = e.layout.as_ref().expect("painted").bounds;
+                    let g = e.geometry_rc();
+                    gpui_kit::point(
+                        b.left() + gpui_kit::px(crate::PAD + 60.),
+                        b.top() + gpui_kit::px(crate::PAD + g.y_of(3) + g.height(3) / 2.),
+                    )
+                })
+            })
+            .unwrap();
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: at,
+            paths: ExternalPaths([img.clone()].into_iter().collect()),
+        });
+        vcx.simulate_event(FileDropEvent::Pending { position: at });
+        let header_a = "text\n\n| a".len();
+        assert_eq!(active_text(cx, w).1, Some(header_a));
+        vcx.simulate_event(FileDropEvent::Submit { position: at });
+        vcx.run_until_parked();
+        let text = active_text(cx, w).0;
+        assert!(
+            text.starts_with("text\n\n| a![pic](pic.png) | b |\n"),
+            "{text:?}"
+        );
     }
 
     /// No drop caret under an overlay over the canvas, where a drop would

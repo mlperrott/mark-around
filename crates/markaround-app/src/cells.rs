@@ -97,18 +97,31 @@ impl Editor {
         if self.caret != self.anchor || self.marked.is_some() {
             return;
         }
-        let to = match self.cell_cursor() {
-            Some(cur) => cur.extent().map(|x| self.caret.clamp(x.start, x.end)),
-            None => match self.grid_table_at(self.caret) {
-                // The delimiter row: into the header's first cell.
-                Some(g) => g.model.table.cell_range(0, 0).map(|r| g.span.start + r.end),
-                None => None,
-            },
-        };
-        if let Some(to) = to.filter(|&to| to != self.caret && self.buffer.is_caret_boundary(to)) {
+        if let Some(to) = self.settled(self.caret) {
             self.caret = to;
             self.anchor = to;
         }
+    }
+
+    /// Where a lone caret put at `o` settles (`settle_in_cell`), if not
+    /// at `o`.
+    pub(crate) fn settled(&mut self, o: usize) -> Option<usize> {
+        let crate::live::GridTable { span, lines, model } = self.grid_table_at(o)?;
+        let to = match self.cell_of(&model, span.start, o) {
+            Some((row, col)) => {
+                let cur = CellCursor {
+                    span,
+                    lines,
+                    model,
+                    row,
+                    col,
+                };
+                cur.extent().map(|x| o.clamp(x.start, x.end))
+            }
+            // The delimiter row: into the header's first cell.
+            None => model.table.cell_range(0, 0).map(|r| span.start + r.end),
+        };
+        to.filter(|&to| to != o && self.buffer.is_caret_boundary(to))
     }
 
     /// Put the caret in a cell (see `CellCursor::place`).
