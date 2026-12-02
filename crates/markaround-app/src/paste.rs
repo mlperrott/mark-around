@@ -162,6 +162,12 @@ impl Editor {
             };
             self.caret = end;
             self.anchor = end;
+            // Blocks ending in a table leave the caret after its last
+            // pipe: after the last cell's text, as `paste_as_table` leaves
+            // it, so typing is a Cell Edit.
+            if let Some(g) = self.grid_table_at(end) {
+                self.place_in_cell(g.span.start, (usize::MAX, usize::MAX));
+            }
         }
         self.buffer.commit_group();
         Outcome::Done
@@ -882,6 +888,21 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn html_ending_in_a_table_leaves_the_caret_in_its_last_cell(cx: &mut TestAppContext) {
+        let html = "<p>p</p><table><tr><th>h</th><th>i</th></tr><tr><td>c</td><td>d</td></tr></table>";
+        let w = editor(cx, "para\n");
+        w.update(cx, |e, _, _| {
+            e.move_to(e.buffer.len_bytes(), false, false);
+            assert_eq!(e.paste_html(html, "x"), Outcome::Done);
+            assert_eq!(cell(e), Some((1, 1)));
+            e.insert("q", false);
+            assert_eq!(grid(e), [["h", "i"], ["c", "dq"]]);
+            assert!(e.buffer.text().contains("| --- | --- |"), "{:?}", e.buffer.text());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
