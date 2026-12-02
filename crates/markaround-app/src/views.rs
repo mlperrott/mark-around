@@ -217,9 +217,12 @@ impl Editor {
         let Some(i) = self.parked.iter().position(|s| s.id == id) else {
             return false;
         };
+        // The view it replaces stops any drag: its mouse-up may never come.
         self.end_composition();
         self.dragging = false;
         self.drag_unit = None;
+        self.grip_drag = None;
+        self.drag_cell = None;
         self.bring_in(i);
         true
     }
