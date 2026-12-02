@@ -1,0 +1,458 @@
+//! Ribbon Display Modes (PRD 4.5): Compact (one row, the default),
+//! Classic (a tab strip over full labelled groups) and Collapsed (the tab
+//! strip only; a tab opens its commands as an overlay over the Document,
+//! which does not move).
+//!
+//! The mode is the user's, not a window's: it lives in the per-user
+//! settings file (`settings.rs`) under `ribbon_display`, and every
+//! window's Ribbon follows it. The switcher at the Ribbon's right edge,
+//! its shortcut and its Command Palette entries all run the same Actions.
+//!
+//! The Collapsed overlay closes when a command runs (`Ribbon::dispatch`,
+//! or an edit made through a menu), on Escape, and on a click anywhere
+//! but the overlay or the tab strip. It closes on mouse up, not down, so
+//! a click in a menu or picker the overlay opened still lands.
+
+use super::*;
+use crate::settings;
+
+/// The settings file's key for the mode.
+pub(crate) const SETTING: &str = "ribbon_display";
+
+/// How much of the Ribbon is shown (GLOSSARY: Ribbon Display Mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DisplayMode {
+    #[default]
+    Compact,
+    Classic,
+    Collapsed,
+}
+
+/// The tab strip's height in Classic and Collapsed modes.
+pub(crate) const STRIP_H: f32 = 32.0;
+/// The labelled groups' height in Classic mode, under the tab strip.
+const CLASSIC_BODY_H: f32 = 74.0;
+/// A Classic button: its least width, and its height (an icon over a
+/// caption of up to two lines).
+const CLASSIC_MIN_W: f32 = 44.0;
+const CLASSIC_BUTTON_H: f32 = 46.0;
+
+impl DisplayMode {
+    pub(crate) const ALL: [DisplayMode; 3] = [
+        DisplayMode::Compact,
+        DisplayMode::Classic,
+        DisplayMode::Collapsed,
+    ];
+
+    /// The name in the settings file.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            DisplayMode::Compact => "compact",
+            DisplayMode::Classic => "classic",
+            DisplayMode::Collapsed => "collapsed",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            DisplayMode::Compact => "Compact",
+            DisplayMode::Classic => "Classic",
+            DisplayMode::Collapsed => "Collapsed",
+        }
+    }
+
+    /// The mode the settings file names; the default for anything else.
+    pub(crate) fn parse(s: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.key().eq_ignore_ascii_case(s.trim()))
+            .unwrap_or_default()
+    }
+
+    /// The next mode, for the shortcut that cycles through them.
+    pub(crate) fn next(self) -> Self {
+        match self {
+            DisplayMode::Compact => DisplayMode::Classic,
+            DisplayMode::Classic => DisplayMode::Collapsed,
+            DisplayMode::Collapsed => DisplayMode::Compact,
+        }
+    }
+
+    /// The Action that chooses this mode.
+    pub(crate) fn action(self) -> Box<dyn Action> {
+        match self {
+            DisplayMode::Compact => Box::new(RibbonCompact),
+            DisplayMode::Classic => Box::new(RibbonClassic),
+            DisplayMode::Collapsed => Box::new(RibbonCollapsed),
+        }
+    }
+
+    /// The Ribbon's height in the window: the Collapsed overlay is drawn
+    /// over the Document and adds nothing.
+    pub(crate) fn height(self) -> f32 {
+        match self {
+            DisplayMode::Compact => RIBBON_H,
+            DisplayMode::Classic => STRIP_H + CLASSIC_BODY_H,
+            DisplayMode::Collapsed => STRIP_H,
+        }
+    }
+
+    /// The user's mode, from their settings.
+    pub(crate) fn current(cx: &App) -> Self {
+        settings::get(cx, SETTING).map_or_else(Self::default, |s| Self::parse(&s))
+    }
+
+    /// Make `self` the user's mode: saved, and shown in every window.
+    pub(crate) fn choose(self, cx: &mut App) {
+        settings::set(cx, SETTING, self.key());
+    }
+}
+
+impl Ribbon {
+    /// Follow the user's Display Mode: called on every Workspace render;
+    /// the first call reads it, and observes the settings for changes.
+    pub(crate) fn follow_display(this: &Entity<Self>, window: &Window, cx: &mut App) {
+        if this.read(cx).settings_sub.is_some() {
+            return;
+        }
+        this.update(cx, |r, cx| {
+            r.settings_sub = Some(cx.observe_global_in::<settings::UserSettings>(
+                window,
+                |r, window, cx| {
+                    let mode = DisplayMode::current(cx);
+                    r.set_display(mode, window, cx);
+                },
+            ));
+            // Nothing is open yet, so there is no keyboard to give back.
+            r.display = DisplayMode::current(cx);
+        });
+    }
+
+    /// Show the Ribbon in `mode` (this Ribbon only; `DisplayMode::choose`
+    /// is the user's choice). KeyTips and the Collapsed overlay end, and
+    /// the keyboard goes back to where it was: their badges and buttons
+    /// may not be shown in the new mode.
+    pub(crate) fn set_display(
+        &mut self,
+        mode: DisplayMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.display != mode {
+            self.keytips_off(true, window, cx);
+            self.close_overlay(true, window, cx);
+            self.display = mode;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn display(&self) -> DisplayMode {
+        self.display
+    }
+
+    /// The Collapsed overlay is open.
+    #[cfg(test)]
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.overlay
+    }
+
+    /// Open `tab`'s commands over the Document (Collapsed mode), with the
+    /// keyboard on the Ribbon so Escape closes them.
+    pub(crate) fn open_overlay(
+        &mut self,
+        tab: RibbonTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_tab(tab, cx);
+        if self.tab != tab || self.display != DisplayMode::Collapsed {
+            return;
+        }
+        if !self.overlay {
+            self.overlay = true;
+            self.focus_ribbon(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Close the Collapsed overlay. `refocus`: give the keyboard back to
+    /// the Document (not when a command does that itself), if the Ribbon
+    /// still has it: a click that closed the overlay may have put it
+    /// somewhere else.
+    pub(crate) fn close_overlay(
+        &mut self,
+        refocus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.overlay {
+            return;
+        }
+        self.overlay = false;
+        self.picker_open = false;
+        self.lang_open = false;
+        if refocus && self.keytips.is_off() {
+            if self.has_keyboard(window, cx) {
+                self.restore_focus(window, cx);
+            } else {
+                self.prev_focus = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// A tab header was clicked: in Collapsed mode it opens (or closes)
+    /// that tab's overlay. A click ends KeyTips (the button keeps the
+    /// keyboard where it was, so the Ribbon's blur does not).
+    pub(crate) fn click_tab(
+        &mut self,
+        tab: RibbonTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_open = self.overlay && self.tab == tab;
+        self.keytips_off(true, window, cx);
+        if self.display != DisplayMode::Collapsed {
+            self.show_tab(tab, cx);
+            return;
+        }
+        if was_open {
+            self.close_overlay(true, window, cx);
+        } else {
+            self.open_overlay(tab, window, cx);
+        }
+    }
+
+    /// The switcher at the Ribbon's right edge: a menu of the three modes,
+    /// the current one checked.
+    pub(crate) fn display_switcher(&self) -> impl IntoElement {
+        let current = self.display;
+        Button::new("ribbon-display")
+            .ghost()
+            .icon(Icon::new(assets::IconName::ChevronDown))
+            .accessibility_label("Ribbon Display Options")
+            .tooltip_with_action(
+                "Ribbon Display Options",
+                &CycleRibbonDisplayMode,
+                Some("Workspace"),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for m in DisplayMode::ALL {
+                    menu = menu.menu_with_check(m.label(), m == current, m.action());
+                }
+                menu
+            })
+    }
+
+    /// The bar of the open tab's commands, laid out for the mode.
+    pub(crate) fn group(&self, g: ToolbarGroup, caption: &'static str) -> AnyElement {
+        if self.display != DisplayMode::Classic {
+            return g.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .h_full()
+            .justify_between()
+            .child(g)
+            .child(
+                div()
+                    .debug_selector(move || format!("caption-{caption}"))
+                    .text_size(px(10.))
+                    .text_color(rgb(0x57606a))
+                    .pb(px(2.))
+                    .child(caption),
+            )
+            .into_any_element()
+    }
+
+    /// A command button's face: its icon (Compact and the overlay), or in
+    /// Classic mode its icon over its caption, in up to two lines broken
+    /// between words.
+    pub(crate) fn face(&self, b: Button, icon: assets::IconName, caption: &'static str) -> Button {
+        let b = b.debug_selector(move || format!("face-{caption}"));
+        if self.display != DisplayMode::Classic {
+            return b.icon(Icon::new(icon));
+        }
+        let (first, second) = caption_lines(caption);
+        b.min_w(px(CLASSIC_MIN_W)).h(px(CLASSIC_BUTTON_H)).child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .child(Icon::new(icon))
+                .child(
+                    div()
+                        .debug_selector(move || format!("classic-{caption}"))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .text_size(px(10.))
+                        .line_height(px(11.))
+                        .child(first)
+                        .children(second),
+                ),
+        )
+    }
+
+    /// The Ribbon's layout for its mode, around the tab strip, the open
+    /// tab's bar and the switcher.
+    pub(crate) fn layout(
+        &mut self,
+        tabs: AnyElement,
+        bar: Toolbar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sep = || div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(0xd0d7de));
+        let switcher = div().flex_shrink_0().child(self.display_switcher());
+        let root = div()
+            .size_full()
+            .bg(rgb(0xf6f8fa))
+            .border_b_1()
+            .border_color(rgb(0xd0d7de));
+        match self.display {
+            DisplayMode::Compact => root
+                .flex()
+                .items_center()
+                .px_2()
+                .child(tabs)
+                .child(sep())
+                .child(bar)
+                .child(div().flex_1())
+                .child(switcher),
+            DisplayMode::Classic => root
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(STRIP_H))
+                        .flex()
+                        .items_center()
+                        .px_2()
+                        .child(tabs)
+                        .child(div().flex_1())
+                        .child(switcher),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_stretch()
+                        .px_2()
+                        .border_t_1()
+                        .border_color(rgb(0xe5e7eb))
+                        .child(bar.h_full().items_stretch()),
+                ),
+            DisplayMode::Collapsed => {
+                let strip = self.strip_bounds.clone();
+                let mut root = root
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .child(tabs)
+                    .child(div().flex_1())
+                    .child(switcher)
+                    // Where the tab strip is, so a click on a tab does not
+                    // count as a click away from the overlay.
+                    .child(
+                        canvas(move |bounds, _, _| strip.set(Some(bounds)), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    );
+                if self.overlay {
+                    root = root.child(self.overlay_panel(bar, window, cx));
+                }
+                root
+            }
+        }
+    }
+
+    /// The Collapsed overlay: the open tab's bar, drawn below the tab
+    /// strip over the Document.
+    fn overlay_panel(&self, bar: Toolbar, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let strip = self.strip_bounds.clone();
+        let panel = div()
+            .id("ribbon-overlay")
+            .occlude()
+            .flex()
+            .items_center()
+            .px_2()
+            // A little taller than the Compact row, for KeyTip badges.
+            .h(px(RIBBON_H + 6.))
+            .bg(rgb(0xf6f8fa))
+            .border_1()
+            .border_color(rgb(0xd0d7de))
+            .rounded_b(px(4.))
+            .shadow_md()
+            .child(bar)
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |r, ev: &MouseUpEvent, window, cx| {
+                    // A tab click is the tab's; the language list and the
+                    // grid picker are the overlay's own.
+                    if strip.get().is_some_and(|b| b.contains(&ev.position))
+                        || r.lang_open
+                        || r.picker_open
+                    {
+                        return;
+                    }
+                    r.close_overlay(true, window, cx);
+                }),
+            );
+        div()
+            .absolute()
+            .left_0()
+            .top(px(STRIP_H))
+            .child(deferred(anchored().snap_to_window().child(panel)).with_priority(1))
+            .into_any_element()
+    }
+}
+
+/// A caption in one line, or two balanced lines broken at a space.
+pub(crate) fn caption_lines(caption: &'static str) -> (&'static str, Option<&'static str>) {
+    let best = caption
+        .match_indices(' ')
+        .map(|(i, _)| i)
+        .min_by_key(|&i| i.max(caption.len() - i - 1));
+    match best.and_then(|i| Some((caption.get(..i)?, caption.get(i + 1..)?))) {
+        Some((a, b)) => (a, Some(b)),
+        None => (caption, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{caption_lines, DisplayMode};
+
+    #[test]
+    fn captions_break_between_words_in_balance() {
+        assert_eq!(caption_lines("Bold"), ("Bold", None));
+        assert_eq!(
+            caption_lines("Clear Formatting"),
+            ("Clear", Some("Formatting"))
+        );
+        assert_eq!(
+            caption_lines("Insert Column Right"),
+            ("Insert", Some("Column Right"))
+        );
+    }
+
+    #[test]
+    fn modes_round_trip_through_their_names() {
+        for m in DisplayMode::ALL {
+            assert_eq!(DisplayMode::parse(m.key()), m);
+            assert_eq!(DisplayMode::parse(&m.label().to_uppercase()), m);
+        }
+        assert_eq!(DisplayMode::parse("ribbon?"), DisplayMode::Compact);
+        let mut m = DisplayMode::Compact;
+        for _ in 0..3 {
+            m = m.next();
+        }
+        assert_eq!(m, DisplayMode::Compact);
+    }
+}

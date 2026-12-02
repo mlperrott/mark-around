@@ -397,7 +397,7 @@ impl Workspace {
         let editor = self.active_editor().cloned();
         // The Ribbon catches up with a tab change only after the next
         // frame; the palette must not list the last tab's on and off.
-        crate::ribbon::Ribbon::follow(&self.ribbon, editor.as_ref(), cx);
+        crate::ribbon::Ribbon::follow(&self.ribbon, editor.as_ref(), window, cx);
         self.ribbon
             .update(cx, |r, cx| r.refresh(editor.as_ref(), cx));
         let convertible = editor
@@ -411,6 +411,7 @@ impl Workspace {
             .read(cx)
             .commands(convertible)
             .into_iter()
+            .chain(self.ribbon.read(cx).options())
             .map(|c| (c.label, c.tab, c.action, c.enabled));
         let own = self
             .window_commands()
