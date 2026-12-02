@@ -52,21 +52,28 @@ trap cleanup EXIT
 iconutil --convert iconset --output "$tmp/check.iconset" packaging/icons/markaround.icns \
   || die "packaging/icons/markaround.icns is not a valid icon: run scripts/make-icons"
 
-# 1. Build the bundle. cargo-bundle resolves its metadata paths from the
-#    working directory: this runs from the repository root.
+# 1. Build the binary, then the bundle around it. cargo bundle's own build
+#    step would build every workspace member, so it gets the binary built
+#    here. It resolves its metadata paths from the working directory: this
+#    runs from the repository root.
 if $native; then
   arch=$(uname -m)
-  cargo bundle --profile dist -p markaround-app --format osx
-  app="$target_dir/dist/bundle/osx/MarkAround.app"
+  cargo build --profile dist -p markaround-app
+  cp "$target_dir/dist/markaround-app" "$tmp/markaround-app"
 else
   arch=universal
   if command -v rustup >/dev/null; then
     rustup target add aarch64-apple-darwin x86_64-apple-darwin
   fi
-  cargo bundle --profile dist -p markaround-app --format osx \
-    --target aarch64-apple-darwin --target x86_64-apple-darwin
-  app="$target_dir/universal/dist/bundle/osx/MarkAround.app"
+  for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+    cargo build --profile dist -p markaround-app --target "$triple"
+  done
+  lipo -create -output "$tmp/markaround-app" \
+    "$target_dir/aarch64-apple-darwin/dist/markaround-app" \
+    "$target_dir/x86_64-apple-darwin/dist/markaround-app"
 fi
+cargo bundle --profile dist -p markaround-app --format osx --binary-path "$tmp/markaround-app"
+app="$target_dir/dist/bundle/osx/MarkAround.app"
 [[ -d "$app" ]] || die "cargo bundle wrote no $app"
 
 # cargo-bundle silently skips a metadata path that matches nothing.
