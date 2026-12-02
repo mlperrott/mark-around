@@ -771,11 +771,7 @@ fn image(el: &Handle, inl: &mut Inlines) {
         .collect::<Vec<_>>()
         .join(" ");
     let src = src.trim();
-    if src.is_empty()
-        || src
-            .get(..5)
-            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
-    {
+    if src.is_empty() || scheme(src).as_deref() == Some("data") {
         if !alt.is_empty() {
             inl.text(&alt, Style::default());
         }
@@ -788,14 +784,30 @@ fn image(el: &Handle, inl: &mut Inlines) {
 /// the page it was copied from.
 fn usable_href(href: &str) -> Option<String> {
     let h = href.trim();
-    let scheme = h.split(':').next().unwrap_or_default().to_ascii_lowercase();
     if h.is_empty()
         || h.starts_with('#')
-        || (h.contains(':') && matches!(scheme.as_str(), "javascript" | "vbscript" | "data"))
+        || matches!(
+            scheme(h).as_deref(),
+            Some("javascript" | "vbscript" | "data")
+        )
     {
         return None;
     }
     Some(h.to_string())
+}
+
+/// An address's scheme, lowercase, as a browser reads it: white space and
+/// control characters in it are dropped (`java\nscript:` is `javascript:`),
+/// as the Markdown destination drops them.
+fn scheme(url: &str) -> Option<String> {
+    let (scheme, _) = url.split_once(':')?;
+    Some(
+        scheme
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_control())
+            .collect::<String>()
+            .to_ascii_lowercase(),
+    )
 }
 
 /// The table's rows (their cells) and captions, through its sections.

@@ -612,3 +612,25 @@ fn emphasis_around_code_glued_to_words_reads_back() {
         assert!(!shown(&md(html)).contains('*'), "{html}");
     }
 }
+
+#[test]
+fn scripts_hidden_by_white_space_or_controls_are_not_links() {
+    for href in [
+        "java\nscript:alert(1)",
+        "java&#9;script:alert(1)",
+        " JaVa\rScRiPt:alert(1)",
+        "\u{1}javascript:alert(1)",
+        "vb\tscript:x",
+        "da\nta:text/html,x",
+    ] {
+        let out = md(&format!("<p><a href=\"{href}\">go</a></p>"));
+        assert_eq!(out, "go", "{href:?}");
+    }
+    let out = md("<p><img src=\"da&#10;ta:image/png;base64,AAAA\" alt=\"pic\"></p>");
+    assert_eq!(out, "pic");
+    // A colon later in the address is not a scheme.
+    assert_eq!(
+        md("<p><a href=\"/a?q=javascript:x\">go</a></p>"),
+        "[go](/a?q=javascript:x)"
+    );
+}
