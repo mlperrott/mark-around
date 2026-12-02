@@ -164,11 +164,15 @@ assets::icon_assets!(
     ]
 );
 
-/// The app's SVG icons: the Ribbon's, then gpui-kit's own component icons.
+/// The app's SVG icons: the Critter (`about.rs`), the Ribbon's, then
+/// gpui-kit's own component icons.
 pub(crate) struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == crate::about::CRITTER_PATH {
+            return Ok(Some(Cow::Borrowed(crate::about::CRITTER_SVG)));
+        }
         if let Some(bytes) = RibbonIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -178,6 +182,9 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = assets::Assets.list(path)?;
         paths.extend(RibbonIcons.list(path)?);
+        if crate::about::CRITTER_PATH.starts_with(path) {
+            paths.push(crate::about::CRITTER_PATH.into());
+        }
         paths.sort();
         paths.dedup();
         Ok(paths)

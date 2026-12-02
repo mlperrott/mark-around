@@ -28,6 +28,9 @@ resvg = { version = "0.46", default-features = false, features = ["text", "syste
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider"] }
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Inflates the third-party licence list (about.rs, build.rs); already in
+# GPUI's tree, at this version, through image's decoders.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 # The clipboard's HTML, which GPUI does not read (clipboard_html.rs). Each
 # is already in GPUI's tree on its platform, at this version, with these
@@ -42,11 +45,14 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Data
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 x11rb = { version = "0.13", default-features = false }
 
-# Windows only, at build time: embeds packaging/icons/markaround.ico as
-# icon resource 1 and the version information (build.rs). Without its toml
-# feature it reads no metadata and adds only version_check.
+# At build time (build.rs): deflates the third-party licence list, and on
+# Windows only embeds packaging/icons/markaround.ico as icon resource 1 and
+# the version information (winresource: without its toml feature it reads
+# no metadata and adds only version_check).
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
+# Deflates the third-party licence list into the binary.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 # cargo-bundle 0.12+ (macOS .app; see packaging/README.md).
 [package.metadata.bundle]

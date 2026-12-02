@@ -20,6 +20,7 @@ pub(crate) const FONT_SIZE: f32 = 14.0;
 pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
 mod a11y;
+mod about;
 mod attach;
 mod canvas;
 mod cells;
@@ -1100,6 +1101,14 @@ fn main() {
         // Before the bindings: the KeyTips shortcut is the user's.
         cx.set_global(settings::UserSettings::load(settings::settings_path()));
         bind_all_keys(cx);
+        // macOS's app menu: About MarkAround, which the Workspace of the
+        // key window runs. The other platforms have no menu bar; there it
+        // is in the Command Palette and beside the Ribbon.
+        if cfg!(target_os = "macos") {
+            cx.set_menus([
+                Menu::new("MarkAround").items([MenuItem::action("About MarkAround", about::About)])
+            ]);
+        }
         // Documents macOS sent with the launch count as named: no
         // untitled window for them to leave behind.
         let mut sent = vec![];

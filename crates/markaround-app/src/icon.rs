@@ -1,4 +1,4 @@
-//! The app icon (PRD 4.8): the monoline `#` glyph, embedded in the binary
+//! The app icon (PRD 4.8): the Bouncy Hash Critter, embedded in the binary
 //! and rasterized once for the window icon.
 //!
 //! GPUI takes a window icon only on X11 (`WindowOptions::icon`). macOS takes
@@ -52,10 +52,10 @@ mod tests {
     fn the_icon_renders_at_window_and_favicon_sizes() {
         let big = window_icon().unwrap();
         assert_eq!(big.dimensions(), (ICON_PX, ICON_PX));
-        // Rounded corners are transparent, the middle of a stroke is white
-        // on the solid background.
+        // Rounded corners are transparent; the middle of the Critter's top
+        // stroke (y 19.5 of 64, turned 8 degrees) is white on the tile.
         assert_eq!(big.get_pixel(0, 0).0[3], 0);
-        let mid = big.get_pixel(ICON_PX / 2, ICON_PX * 25 / 64).0;
+        let mid = big.get_pixel(ICON_PX * 30 / 64, ICON_PX * 20 / 64).0;
         assert_eq!(mid, [255, 255, 255, 255]);
         // Legible at 16 px (PRD 4.8): the strokes still show as light pixels.
         let small = render(ICON_SVG, 16).unwrap();
