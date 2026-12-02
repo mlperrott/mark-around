@@ -7,6 +7,7 @@
 pub mod journal;
 
 use ropey::Rope;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -85,6 +86,23 @@ pub struct Buffer {
     saved_id: u64,
     /// Changes with every change to the text; see `revision`.
     revision: u64,
+    /// The latest text changes, oldest first, so offsets kept elsewhere
+    /// (another view's caret) can follow them: see `map_offsets`.
+    changes: VecDeque<Change>,
+    /// The revision before the oldest change in `changes`.
+    changes_base: u64,
+}
+
+/// How many text changes `map_offsets` can follow back.
+const CHANGE_LOG: usize = 256;
+
+/// One text change, by position and lengths, and the revision it made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Change {
+    revision: u64,
+    start: usize,
+    removed: usize,
+    inserted: usize,
 }
 
 /// One undo step.
@@ -139,6 +157,7 @@ impl Buffer {
     }
 
     fn from_parts(rope: Rope, bom: bool, line_ending: LineEnding) -> Self {
+        let revision = next_revision();
         Self {
             rope,
             bom,
@@ -148,7 +167,9 @@ impl Buffer {
             open_group: vec![],
             next_id: 1,
             saved_id: 0,
-            revision: next_revision(),
+            revision,
+            changes: VecDeque::new(),
+            changes_base: revision,
         }
     }
 
@@ -224,7 +245,57 @@ impl Buffer {
         self.rope.remove(s..e);
         self.rope.insert(s, with);
         self.revision = next_revision();
+        if self.changes.len() == CHANGE_LOG {
+            if let Some(old) = self.changes.pop_front() {
+                self.changes_base = old.revision;
+            }
+        }
+        self.changes.push_back(Change {
+            revision: self.revision,
+            start: range.start,
+            removed: removed.len(),
+            inserted: with.len(),
+        });
         removed
+    }
+
+    /// Carry byte offsets taken at `revision` through every text change
+    /// since, onto caret positions in the current text. Text inserted at an
+    /// offset goes before it; an offset in text that was replaced lands
+    /// where the replacement starts. False when the
+    /// changes since `revision` are no longer known (too many, or another
+    /// Buffer's revision): the offsets are then only clamped into the text,
+    /// and the caller should treat them as approximate.
+    pub fn map_offsets(&self, revision: u64, offsets: &mut [usize]) -> bool {
+        let known = revision == self.revision
+            || (revision >= self.changes_base && revision < self.revision);
+        if known {
+            for c in self.changes.iter().filter(|c| c.revision > revision) {
+                for o in offsets.iter_mut() {
+                    if *o >= c.start + c.removed {
+                        *o = *o - c.removed + c.inserted;
+                    } else if *o > c.start {
+                        *o = c.start;
+                    }
+                }
+            }
+        }
+        for o in offsets.iter_mut() {
+            *o = self.caret_floor(*o);
+        }
+        known
+    }
+
+    /// The caret position at or before byte `offset`, which may be past
+    /// the end, inside a character, or between the CR and LF of a CRLF.
+    pub fn caret_floor(&self, offset: usize) -> usize {
+        let mut o = offset.min(self.rope.len_bytes());
+        // Back onto a char boundary: the char holding `o` starts there.
+        o = self.rope.char_to_byte(self.rope.byte_to_char(o));
+        if !self.is_caret_boundary(o) {
+            o = self.prev_char(o);
+        }
+        o
     }
 
     /// Text in a byte range, without copying the whole document.
@@ -702,6 +773,57 @@ mod tests {
     }
 
     #[test]
+    fn offsets_follow_edits_undo_and_reload() {
+        let mut b = Buffer::open(b"one two three").unwrap();
+        let r0 = b.revision();
+        // Before, inside and after a replaced word.
+        let mut o = [2, 5, 9, 13];
+        b.replace(4..7, "TWENTY").unwrap();
+        assert!(b.map_offsets(r0, &mut o));
+        assert_eq!(o, [2, 4, 12, 16]);
+        let r1 = b.revision();
+        b.commit_group();
+        b.undo().unwrap();
+        let mut o = [7, 12];
+        assert!(b.map_offsets(r1, &mut o));
+        assert_eq!(o, [4, 9], "inside the undone text: its start");
+        let r2 = b.revision();
+        b.reload(b"one two three!").unwrap();
+        let mut o = [12, 13];
+        assert!(b.map_offsets(r2, &mut o));
+        assert_eq!(o, [12, 14], "text inserted at an offset goes before it");
+        // Nothing changed: nothing moves.
+        let mut o = [3];
+        assert!(b.map_offsets(b.revision(), &mut o));
+        assert_eq!(o, [3]);
+    }
+
+    #[test]
+    fn offsets_from_too_long_ago_are_clamped_onto_carets() {
+        let mut b = Buffer::open("a\r\nb".as_bytes()).unwrap();
+        let r0 = b.revision();
+        for _ in 0..CHANGE_LOG + 1 {
+            b.replace(0..0, "x").unwrap();
+            b.replace(0..1, "").unwrap();
+        }
+        let mut o = [2, 99];
+        assert!(!b.map_offsets(r0, &mut o), "the log no longer reaches back");
+        assert_eq!(o, [1, 4], "off the CRLF's middle, and into the text");
+        // Another Buffer's revision is not known either.
+        let mut o = [0];
+        assert!(!b.map_offsets(Buffer::new().revision(), &mut o));
+    }
+
+    #[test]
+    fn caret_floor_steps_back_onto_a_caret() {
+        let b = Buffer::open("\u{e9}\r\n".as_bytes()).unwrap();
+        assert_eq!(b.caret_floor(1), 0, "inside a character");
+        assert_eq!(b.caret_floor(3), 2, "between CR and LF");
+        assert_eq!(b.caret_floor(4), 4);
+        assert_eq!(b.caret_floor(40), 4);
+    }
+
+    #[test]
     fn revision_changes_with_every_text_change_and_never_repeats() {
         let mut b = Buffer::open(b"one\ntwo\n").unwrap();
         let mut seen = vec![b.revision()];
@@ -741,6 +863,43 @@ mod tests {
             bytes.extend_from_slice(s.as_bytes());
             let b = Buffer::open(&bytes).unwrap();
             prop_assert_eq!(b.save_bytes(), bytes);
+        }
+
+        /// An offset kept across edits that never touch the character at
+        /// it, with undo and redo among them, still points at it.
+        #[test]
+        fn mapped_offsets_stay_on_their_character(
+            before in "(é|a|\r\n|\n)*",
+            after in "(é|a|\r\n|\n)*",
+            edits in proptest::collection::vec(
+                (any::<bool>(), any::<prop::sample::Index>(), 0..4usize, "(é|b|\r\n)*", 0..3u8),
+                0..12,
+            ),
+        ) {
+            let mut b = Buffer::open(format!("{before}§{after}").as_bytes()).unwrap();
+            let mut at = before.len();
+            for (front, i, n, text, op) in edits {
+                let rev = b.revision();
+                match op {
+                    0 => { b.commit_group(); b.undo(); }
+                    1 => { b.redo(); }
+                    _ => {
+                        // A char range wholly before or wholly after the marker.
+                        let t = b.text();
+                        let bounds: Vec<usize> = (0..=t.len())
+                            .filter(|&o| t.is_char_boundary(o))
+                            .filter(|&o| if front { o <= at } else { o > at })
+                            .collect();
+                        let s = bounds[i.index(bounds.len())];
+                        let e = bounds.iter().copied().filter(|&o| o >= s).nth(n).unwrap_or(s);
+                        b.replace(s..e, &text).unwrap();
+                    }
+                }
+                let mut o = [at];
+                prop_assert!(b.map_offsets(rev, &mut o));
+                at = o[0];
+                prop_assert!(b.text().get(at..).is_some_and(|r| r.starts_with('§')));
+            }
         }
 
         /// A reload yields the disk bytes exactly, clean; undo gives back the
