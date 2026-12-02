@@ -906,7 +906,8 @@ fn pre_text(node: &Handle) -> String {
             },
         }
     }
-    out
+    // `&#13;` is a carriage return the parser keeps: a line break.
+    out.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// A code block's language, from the classes and attributes highlighters

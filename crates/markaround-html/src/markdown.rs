@@ -83,8 +83,13 @@ fn block_lines(b: &Block) -> Vec<String> {
     }
 }
 
+/// Lines, whichever line break ends them: the Markdown's line endings are
+/// the Document's alone.
 fn split(s: &str) -> Vec<String> {
-    s.split('\n').map(str::to_string).collect()
+    s.replace("\r\n", "\n")
+        .split(['\n', '\r'])
+        .map(str::to_string)
+        .collect()
 }
 
 /// A tight list holds items of one paragraph each (a nested list may
