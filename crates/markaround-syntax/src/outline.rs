@@ -82,13 +82,20 @@ impl Changes {
             } => {
                 // The union of the two edits, in the current text: it ends
                 // at or after `b2`, the end of the earlier edit's bytes, so
-                // everything after it is the original text, shifted.
+                // everything after it is the original text, shifted. Ends
+                // past what a text can hold say anything may have changed.
                 let lo = a.min(start);
                 let hi = b2.max(end);
-                Changes::Edit {
-                    start: lo,
-                    old_end: hi - b2 + b,
-                    new_end: hi - old_len + new_len,
+                match (
+                    (hi - b2).checked_add(b),
+                    (hi - old_len).checked_add(new_len),
+                ) {
+                    (Some(old_end), Some(new_end)) => Changes::Edit {
+                        start: lo,
+                        old_end,
+                        new_end,
+                    },
+                    _ => Changes::All,
                 }
             }
             Changes::All => Changes::All,
@@ -160,8 +167,11 @@ impl Outline {
                 new_end,
             } => {
                 // Offsets come from the caller: anything inconsistent is
-                // read again in full.
-                if start > old_end.min(new_end) || new_end > text_len {
+                // read again in full, as is an edit that would shift a
+                // heading past what a text can hold.
+                let last = self.headings.last().map_or(0, |h| h.range.end);
+                let fits = last.saturating_sub(old_end).checked_add(new_end).is_some();
+                if start > old_end.min(new_end) || new_end > text_len || !fits {
                     self.rebuild(index, &slice);
                     Changed::Headings
                 } else {
@@ -181,6 +191,8 @@ impl Outline {
         old_end: usize,
         new_end: usize,
     ) -> Changed {
+        // Only for offsets at or after `old_end`, and no later than the
+        // last heading's end: `update` checked that it fits.
         let shift = |o: usize| o - old_end + new_end;
         // Each old heading's first byte in the new text, if it survived,
         // and its whole range there if none of its bytes was edited. The
@@ -549,6 +561,15 @@ mod tests {
             }
         );
         c.edit(usize::MAX, 1, 0);
+        assert_eq!(c, Changes::All);
+        // Ends past what a text can hold, from a later edit, are All too.
+        let mut c = Changes::None;
+        c.edit(0, 0, usize::MAX);
+        c.edit(0, 0, 1);
+        assert_eq!(c, Changes::All);
+        let mut c = Changes::None;
+        c.edit(0, usize::MAX, 0);
+        c.edit(5, 0, 0);
         assert_eq!(c, Changes::All);
     }
 
