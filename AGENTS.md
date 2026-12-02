@@ -21,6 +21,8 @@ MarkAround: a native Markdown editor in Rust on GPUI.
 - `scripts/check`: fmt, clippy, tests, cargo-deny; the same as CI. Run it before every push: it is the cheap place to find failures.
 - `scripts/setup-linux-dev.sh`: system libraries GPUI needs on Debian/Ubuntu.
 - `scripts/ui-drive`: run the app under Xvfb, send input, screenshot (see its header).
+- `scripts/make-icons`: regenerate the committed `packaging/icons` after changing `assets/icon.svg`; a test fails while they are stale.
+- `scripts/package-macos`, `scripts/package-windows.ps1`: build the signed installers (see `packaging/README.md`). CI runs them only in the `release` workflow, by hand or on a `v*` tag.
 - `PROPTEST_CASES=3000000 cargo test --release -p markaround-syntax`: soak the reparse property test after changing `BlockIndex::reparse`.
 
 ## Pull requests
