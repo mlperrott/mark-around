@@ -218,7 +218,8 @@ impl Workspace {
                         return None;
                     }
                     let left = MAX_RESULTS - before.lines;
-                    let mut lines = fulltext::search_text(&query, &text.text(), left + 1);
+                    let mut lines =
+                        fulltext::search_text_until(&query, &text.text(), left + 1, &stop)?;
                     if lines.len() > left {
                         lines.truncate(left);
                         before.truncated = true;

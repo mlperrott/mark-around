@@ -209,6 +209,19 @@ pub fn search_text(query: &Query, text: &str, limit: usize) -> Vec<LineMatch> {
     search_cancellable(&mut searcher(), query, text, limit, &AtomicBool::new(false))
 }
 
+/// `search_text`, stopping at the next match once `cancel` is set: `None`
+/// if it was. Blocking, and a long text takes a while: call it off the UI
+/// thread.
+pub fn search_text_until(
+    query: &Query,
+    text: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Option<Vec<LineMatch>> {
+    let lines = search_cancellable(&mut searcher(), query, text, limit, cancel);
+    (!cancel.load(Ordering::Relaxed)).then_some(lines)
+}
+
 fn search_cancellable(
     searcher: &mut Searcher,
     query: &Query,
@@ -845,6 +858,20 @@ mod tests {
         let r = search_folder(d.path(), &q("x"), |_| None, 10, &cancel, |_| called = true);
         assert_eq!(r, None);
         assert!(!called);
+    }
+
+    /// A text's search stops at the next match once cancelled, and gives
+    /// nothing.
+    #[test]
+    fn a_cancelled_text_search_gives_nothing() {
+        let text = "x\n".repeat(1000);
+        let go = AtomicBool::new(false);
+        assert_eq!(
+            search_text_until(&q("x"), &text, 5, &go).map(|m| m.len()),
+            Some(5)
+        );
+        let cancel = AtomicBool::new(true);
+        assert_eq!(search_text_until(&q("x"), &text, 2000, &cancel), None);
     }
 
     /// Cancelling from the callback (as a closed overlay does, between
