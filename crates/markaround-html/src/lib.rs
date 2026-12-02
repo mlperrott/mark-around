@@ -23,6 +23,7 @@ mod convert;
 mod inline;
 mod markdown;
 mod nesting;
+mod parse;
 
 pub use clipboard::{cf_html, decode};
 
@@ -50,14 +51,15 @@ pub struct Converted {
 /// `MAX_HTML`, nests deeper than `MAX_NESTING`, or shows nothing Markdown
 /// can hold.
 pub fn to_markdown(html: &str, eol: &str) -> Option<Converted> {
-    use html5ever::tendril::TendrilSink;
     if html.len() > MAX_HTML || !nesting::nesting_ok(html) {
         return None;
     }
-    let dom = html5ever::parse_document(markup5ever_rcdom::RcDom::default(), Default::default())
-        .one(html);
-    let walker = convert::Walker::new(&dom.document);
-    let blocks = walker.blocks(&dom.document);
+    let dom = parse::parse(html)?;
+    let blocks = {
+        let walker = convert::Walker::new(&dom.document);
+        walker.blocks(&dom.document)
+    };
+    parse::dismantle(dom.document);
     if blocks.is_empty() {
         return None;
     }
