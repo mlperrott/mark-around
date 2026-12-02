@@ -657,3 +657,33 @@ fn a_natural_language_around_code_is_not_its_language() {
         assert_eq!(md(html), want, "{html}");
     }
 }
+
+#[test]
+fn a_huge_table_pastes_as_its_cells_content() {
+    // Rows times the widest row's columns past the cap.
+    let wide = format!(
+        "<table><tr><td colspan=64>head</td></tr>{}</table>",
+        "<tr><td>x</td></tr>".repeat(400)
+    );
+    let t = std::time::Instant::now();
+    let out = md(&wide);
+    assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    assert!(
+        out.starts_with("head\n\nx\n\nx") && !out.contains('|'),
+        "{:?}",
+        out.get(..40)
+    );
+    // Padding every cell to a long one past the cap.
+    let long = format!(
+        "<table><tr><td>{}</td><td>b</td></tr>{}</table>",
+        "y".repeat(3_000),
+        "<tr><td>x</td><td>z</td></tr>".repeat(2_000)
+    );
+    assert!(!md(&long).contains('|'));
+    // Under the caps: a table.
+    let fine = format!(
+        "<table><tr><th>a</th><th>b</th></tr>{}</table>",
+        "<tr><td>x</td><td>z</td></tr>".repeat(2_000)
+    );
+    assert!(md(&fine).starts_with("| a   | b   |"));
+}

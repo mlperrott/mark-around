@@ -27,6 +27,13 @@ const MAX_DEPTH: usize = 96;
 /// `colspan="1000"`.
 const MAX_SPAN: usize = 64;
 
+/// The most cells a table may have (rows by its widest row's columns),
+/// and the most text its padded Markdown may take: a larger table pastes
+/// as its cells' content, as a table for layout does. Padding every cell
+/// of a column to its widest grows with rows times columns.
+const MAX_CELLS: usize = 20_000;
+const MAX_TABLE_TEXT: usize = 4 << 20;
+
 /// Elements whose content is not shown, or not text.
 const SKIPPED: &[&str] = &[
     "head", "script", "style", "noscript", "template", "title", "meta", "link", "base", "iframe",
@@ -721,8 +728,30 @@ impl Walker {
         if grid.iter().flatten().all(|c| c.trim().is_empty()) {
             return;
         }
+        if too_big(&grid) {
+            for c in rows.iter().flatten() {
+                self.flow_children(c, style, f, depth + 1);
+                f.flush();
+            }
+            return;
+        }
         f.push(Block::Table { rows: grid, aligns });
     }
+}
+
+/// Past `MAX_CELLS`, or `MAX_TABLE_TEXT` once padded.
+fn too_big(grid: &[Vec<String>]) -> bool {
+    let cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+    if grid.len().saturating_mul(cols) > MAX_CELLS {
+        return true;
+    }
+    let row: usize = (0..cols)
+        .map(|c| {
+            let widest = grid.iter().filter_map(|r| r.get(c)).map(String::len);
+            widest.max().unwrap_or(0) + 3
+        })
+        .sum();
+    grid.len().saturating_mul(row) > MAX_TABLE_TEXT
 }
 
 /// Empty cells where cells of rows above still span, from `col` on.
