@@ -1,10 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <!-- Monochrome variant: strokes take the surrounding text colour, so it
-       follows light and dark appearance (PRD 4.8). -->
-  <g fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M27 13 L22 51"/>
-    <path d="M43 13 L38 51"/>
-    <path d="M14 25 L51 25"/>
-    <path d="M12 39 L49 39"/>
+  <!-- The Critter in one colour, for empty states and the About dialog
+       (PRD 4.8): everything takes the surrounding text colour, so it
+       follows light and dark appearance. The same drawing as icon.svg
+       without its tile; keep the two in step. -->
+  <g transform="rotate(-8 32 32)" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M23.5 9 L20 48 Q19.6 53 24.5 53"/>
+    <path d="M45.5 9 L42 48 Q41.6 53 46.5 53"/>
+    <path d="M9.5 19.5 L55 19.5"/>
+    <path d="M8.5 40.5 L54 40.5"/>
+    <path d="M27 32.4 Q32.5 37.4 38 32.4" stroke-width="3.2"/>
+    <circle cx="28.2" cy="27.2" r="2.7" fill="currentColor" stroke="none"/>
+    <circle cx="37" cy="27.2" r="2.7" fill="currentColor" stroke="none"/>
   </g>
 </svg>
