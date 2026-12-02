@@ -592,7 +592,7 @@ impl Editor {
                 return f;
             }
         }
-        let f = self.compute_format_flags();
+        let f = self.format_flags_at(self.sel());
         self.format_cache.flags = Some((key, f));
         f
     }
@@ -667,8 +667,9 @@ impl Editor {
         Some((b.range.clone(), Some(b.kind)))
     }
 
-    fn compute_format_flags(&mut self) -> F {
-        let sel = self.sel();
+    /// The formatting at `sel` (Document offsets), as `format_flags` gives
+    /// it for the selection.
+    pub(crate) fn format_flags_at(&mut self, sel: std::ops::Range<usize>) -> F {
         let Some((range, kind)) = self.block_around(sel.start) else {
             return F::NONE;
         };
