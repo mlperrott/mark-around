@@ -19,7 +19,10 @@
 //! here is dimmed and cannot be chosen. Choosing a command dispatches its
 //! Action to the active Editor, as the Ribbon button and the shortcut do.
 //!
-//! Either closes on Escape or a click outside it, and gives the keyboard
+//! Folder search (`search.rs`) lists the lines of the Folder's Markdown
+//! files that hold the query.
+//!
+//! Each closes on Escape or a click outside it, and gives the keyboard
 //! back to the active Editor.
 
 use super::*;
@@ -127,6 +130,11 @@ impl Workspace {
         let (source, hint) = match kind {
             Kind::Switcher => self.switcher_source(cx),
             Kind::Palette => (Source::entries(self.palette_entries(window, cx)), None),
+            Kind::Search => {
+                self.start_search(cx);
+                let hint = super::search::initial_hint(self.folder.is_some());
+                (Source::entries(vec![]), Some(hint))
+            }
         };
         let view = cx.new(|cx| Overlay::new(kind, source, hint, window, cx));
         let events = cx.subscribe_in(&view, window, |ws, _, ev: &OverlayEvent, window, cx| {
@@ -147,6 +155,8 @@ impl Workspace {
     /// active Editor. Every Workspace command that changes tabs calls it
     /// first, so the overlay never stays up over another tab.
     pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Stops a Folder search in flight.
+        self.search = Default::default();
         if self.overlay.take().is_some() {
             match self.active_editor() {
                 Some(e) => e.read(cx).focus.clone().focus(window, cx),
@@ -157,26 +167,15 @@ impl Workspace {
     }
 
     fn on_overlay_event(&mut self, ev: OverlayEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_overlay(window, cx);
-        let OverlayEvent::Choose(target) = ev else {
-            return;
+        let target = match ev {
+            OverlayEvent::Query(q) => return self.search_for(q, cx),
+            OverlayEvent::Dismiss => return self.close_overlay(window, cx),
+            OverlayEvent::Choose(target) => target,
         };
+        self.close_overlay(window, cx);
         match target {
-            Target::Open(path) => {
-                // Deleted since the index was read: opening it would make a
-                // new, empty Document that saving creates again.
-                if path.is_file() && index::is_markdown(&path) {
-                    self.open_path(path, window, cx);
-                } else {
-                    let name = path.file_name().map_or_else(
-                        || path.display().to_string(),
-                        |n| n.to_string_lossy().into_owned(),
-                    );
-                    self.notice = Some(format!("{name} is no longer in the Folder."));
-                    self.index.index = None;
-                    cx.notify();
-                }
-            }
+            Target::Open(path) => self.open_chosen(path, None, window, cx),
+            Target::OpenAt(path, spot) => self.open_chosen(path, Some(spot), window, cx),
             Target::Reveal(id) => match self.index_of(id) {
                 Some(i) => self.activate(i, window, cx),
                 None => {
@@ -194,6 +193,33 @@ impl Workspace {
                     to.dispatch_action(&*action, window, cx)
                 });
             }
+        }
+    }
+
+    /// Open a file chosen in the switcher or search, at a search match if
+    /// given.
+    fn open_chosen(
+        &mut self,
+        path: PathBuf,
+        spot: Option<crate::overlay::Spot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Deleted since the index was read: opening it would make a new,
+        // empty Document that saving creates again.
+        if !path.is_file() || !index::is_markdown(&path) {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            self.notice = Some(format!("{name} is no longer in the Folder."));
+            self.index.index = None;
+            cx.notify();
+            return;
+        }
+        match spot {
+            Some(spot) => self.open_at(path, spot, window, cx),
+            None => self.open_path(path, window, cx),
         }
     }
 
@@ -371,6 +397,8 @@ impl Workspace {
                     subtitle_at: None,
                     shortcut: None,
                     disabled_note: "",
+                    group: None,
+                    marks: vec![],
                     target: Target::Reveal(id),
                 }
             })
@@ -384,6 +412,11 @@ impl Workspace {
         let tabs = self.tabs.len();
         vec![
             ("Go to File", Box::new(crate::overlay::QuickSwitcher), true),
+            (
+                "Search in Folder",
+                Box::new(crate::overlay::SearchFolder),
+                true,
+            ),
             ("Open File…", Box::new(OpenFile), true),
             ("Open Folder…", Box::new(OpenFolder), true),
             ("New File", Box::new(NewFile), true),
@@ -446,6 +479,8 @@ impl Workspace {
                     subtitle_at: None,
                     shortcut,
                     disabled_note: "not available here",
+                    group: None,
+                    marks: vec![],
                     target: Target::Run(action),
                 }
             })
@@ -472,6 +507,8 @@ fn file_entry(f: &IndexedFile, candidate: &Candidate) -> Entry {
         subtitle_at: Some(0),
         shortcut: None,
         disabled_note: "only Markdown files open",
+        group: None,
+        marks: vec![],
         // The path as read, not `rel`, which is lossy for a name that is
         // not UTF-8.
         target: Target::Open(f.path.clone()),
