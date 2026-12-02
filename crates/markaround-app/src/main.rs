@@ -846,6 +846,14 @@ impl Render for Editor {
                     cx.propagate();
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &images::BlockRemoteImages, window, cx| {
+                    this.block_remote(cx);
+                    cx.notify();
+                    // The remote images bar is drawn by the Workspace.
+                    window.refresh();
+                }),
+            )
             .size_full()
             .flex()
             .flex_col()

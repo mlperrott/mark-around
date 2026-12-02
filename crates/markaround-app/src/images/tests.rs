@@ -288,6 +288,53 @@ fn once_lasts_for_the_document_and_always_is_kept(cx: &mut TestAppContext) {
     assert!(kept.allows(None, None));
 }
 
+/// Block Remote Images takes back the answers that cover the Document,
+/// and leaves the others.
+#[gpui_kit::test]
+fn blocking_again_takes_back_the_answers(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let blocked = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+        w.update(vcx, |e, _, _| matches!(look(e, 2), Look::Blocked))
+            .unwrap()
+    };
+    let folder = s.dir.path().join("f");
+    let (w, mut vcx) = open(cx, &s, "f/a.md", REMOTE, Some(&folder));
+    let other = std::fs::canonicalize(s.dir.path()).unwrap().join("b.md");
+    w.update(&mut vcx, |e, _, cx| {
+        let f = e.images.folder.clone().unwrap();
+        e.allow_remote(Some(Scope::Folder(f)), cx);
+        e.allow_remote(Some(Scope::File(other.clone())), cx);
+    })
+    .unwrap();
+    settle(w, &mut vcx);
+    assert!(!blocked(w, &mut vcx));
+    // The action, as the Command Palette dispatches it.
+    w.update(&mut vcx, |e, window, cx| window.focus(&e.focus, cx))
+        .unwrap();
+    vcx.dispatch_action(super::BlockRemoteImages);
+    settle(w, &mut vcx);
+    assert!(blocked(w, &mut vcx));
+    w.update(&mut vcx, |e, _, cx| {
+        assert!(e.remote_banner(cx).is_some());
+        let status = e.status.clone().unwrap();
+        assert!(
+            status.contains("no longer always allowed for the Folder"),
+            "{status}"
+        );
+    })
+    .unwrap();
+    let (kept, _) = ConsentStore::load(s.consent_path());
+    let a = std::fs::canonicalize(s.dir.path().join("f/a.md")).unwrap();
+    assert!(!kept.allows(Some(&a), None));
+    assert!(
+        kept.allows(Some(&other), None),
+        "another file's answer stays"
+    );
+    // A new Editor for the Document asks again.
+    let (w, mut vcx) = open(cx, &s, "f/a.md", REMOTE, Some(&folder));
+    assert!(blocked(w, &mut vcx));
+}
+
 #[gpui_kit::test]
 fn an_image_is_an_image_node_named_by_its_alt_text(cx: &mut TestAppContext) {
     use markaround_syntax::tree::NodeKind;

@@ -24,7 +24,8 @@
 //!   this file, always for this Folder, or always. The "always" answers are
 //!   kept in the state directory (`consent.rs`). Before that, nothing is
 //!   resolved over the network: no DNS lookup, no connection.
-//!   A blocked image's placeholder loads it once when clicked.
+//!   A blocked image's placeholder loads it once when clicked. The
+//!   Command Palette's Block Remote Images takes the answers back.
 //! - A broken or missing image shows an error chip with its alt text.
 //!
 //! Nothing here changes the text (ADR-0002): images are drawn from it.
@@ -36,6 +37,15 @@ mod source;
 mod store;
 
 pub(crate) use consent::Scope;
+
+actions!(
+    markaround,
+    [
+        /// Block remote images in the active Document again
+        /// (`Editor::block_remote`).
+        BlockRemoteImages
+    ]
+);
 pub(crate) use source::ImageSource;
 pub(crate) use store::{ImageStore, Size, Status};
 
@@ -163,6 +173,13 @@ impl Editor {
         ok
     }
 
+    /// Something allows remote images in this Document (an answer "once",
+    /// or a kept one): Block Remote Images has something to take back.
+    pub(crate) fn remote_consented(&mut self, cx: &mut App) -> bool {
+        self.attach_images(cx);
+        self.remote_allowed()
+    }
+
     /// How the image at `src` is drawn, starting its work if needed:
     /// `pixels` asks for it to be decoded (it is on screen).
     pub(crate) fn image_look(&mut self, src: &ImageSource, pixels: bool) -> Look {
@@ -222,6 +239,51 @@ impl Editor {
             }
         }
         self.layout = None;
+    }
+
+    /// Block remote images in this Document again: forget its "once"
+    /// answer and take back every kept answer that covers it
+    /// (`ConsentStore::revoke`), saying what was taken back. Returns
+    /// whether anything had allowed them.
+    pub(crate) fn block_remote(&mut self, cx: &mut App) -> bool {
+        self.attach_images(cx);
+        let once = std::mem::take(&mut self.images.once);
+        self.layout = None;
+        let Some(store) = self.images.store.clone() else {
+            return once;
+        };
+        let doc = self.canonical_path();
+        let folder = self.images.folder.clone();
+        let revoked = store
+            .consent
+            .borrow_mut()
+            .revoke(doc.as_deref(), folder.as_deref());
+        let gone = match revoked {
+            Ok(gone) => gone,
+            Err(e) => {
+                self.status = Some(format!(
+                    "Remote images are blocked until this Document closes; the setting could not be saved: {e}"
+                ));
+                return true;
+            }
+        };
+        let what: Vec<String> = gone
+            .iter()
+            .map(|s| match s {
+                Scope::File(_) => "this file".to_string(),
+                Scope::Folder(f) => format!("the Folder {}", f.display()),
+                Scope::Global => "every Document".to_string(),
+            })
+            .collect();
+        self.status = Some(match (once, what.is_empty()) {
+            (false, true) => "Remote images were not allowed here.".to_string(),
+            (true, true) => "Remote images are blocked again.".to_string(),
+            (_, false) => format!(
+                "Remote images are blocked again; no longer always allowed for {}.",
+                what.join(", ")
+            ),
+        });
+        once || !gone.is_empty()
     }
 
     /// The bar offering to load the Document's remote images, while some

@@ -468,8 +468,20 @@ impl Workspace {
             .window_commands()
             .into_iter()
             .map(|(label, action, on)| (label, "Window", action, on));
+        // Commands on the Document with no Ribbon button: on while there
+        // is something for them to do.
+        let remote = editor
+            .as_ref()
+            .is_some_and(|e| e.update(cx, |e, cx| e.remote_consented(cx)));
+        let document = [(
+            "Block Remote Images",
+            "Document",
+            Box::new(crate::images::BlockRemoteImages) as Box<dyn Action>,
+            remote,
+        )];
         ribbon
             .chain(own)
+            .chain(document)
             .map(|(label, tab, action, enabled)| {
                 // The shortcut as the Editor (or the window) would take it.
                 // None for the current View Mode, whose entry does nothing
@@ -893,7 +905,8 @@ mod tests {
                 .map(|e| e.title.to_string())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(missing, ["Live Preview"], "no shortcut");
+        // Block Remote Images, a rare undo of a setting, has none either.
+        assert_eq!(missing, ["Live Preview", "Block Remote Images"]);
         type_query(&mut cx, "bold");
         let first = ws.read_with(&cx, |ws, cx| {
             let o = ws.overlay_view().unwrap();
@@ -921,6 +934,38 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(tab_names(&ws, &mut cx).0, ["a.md", "Untitled.md"]);
+    }
+
+    /// Block Remote Images is on only while something allows them, and
+    /// blocks them again.
+    #[gpui_kit::test]
+    fn the_palette_blocks_remote_images_again(cx: &mut TestAppContext) {
+        let d = folder(&[]);
+        let p = d.path().join("a.md");
+        fs::write(&p, "![far](https://example.com/far.png)\n").unwrap();
+        let (ws, mut cx) = window(cx, None, vec![p]);
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        let entry = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(&format!("{M}-p"));
+            type_query(cx, "block remote");
+            let shown = shown(&ws, cx);
+            shown[0].clone()
+        };
+        assert_eq!(entry(&mut cx), "-Block Remote Images", "nothing to block");
+        cx.simulate_keystrokes("escape");
+        // Allowed once (an answer kept on disk would reach other tests).
+        e.update(&mut cx, |e, cx| e.allow_remote(None, cx));
+        assert_eq!(entry(&mut cx), "Block Remote Images");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        e.update(&mut cx, |e, cx| {
+            assert!(!e.remote_consented(cx));
+            assert_eq!(
+                e.status.as_deref(),
+                Some("Remote images are blocked again.")
+            );
+        });
+        assert!(editor_focused(&ws, &mut cx));
     }
 
     /// Choosing Link closes the palette, then opens the Link dialog: the
