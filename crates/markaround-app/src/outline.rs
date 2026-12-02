@@ -423,14 +423,20 @@ mod tests {
         .unwrap();
     }
 
-    /// PRD 3: with 5,000 headings, typing in one patches the panel's rows
-    /// within a frame: only that row's title is made again.
+    /// PRD 3: in a 5 MB, 50,000-line Document with 5,000 headings, typing
+    /// in one patches the panel's rows within a frame: only that row's
+    /// title is made again.
     #[gpui_kit::test]
     fn typing_in_a_heading_of_a_large_document_stays_within_budget(cx: &mut TestAppContext) {
         let mut doc = String::new();
         for i in 0..5_000 {
-            doc.push_str(&format!("## Section *{i}*\n\n{}\n\n", "word ".repeat(40)));
+            doc.push_str(&format!("## Section *{i}*\n\n"));
+            for _ in 0..4 {
+                doc.push_str(&"word ".repeat(50));
+                doc.push_str("\n\n");
+            }
         }
+        assert!(doc.len() > 5_000_000 && doc.lines().count() >= 50_000);
         let w = editor(cx, &doc);
         w.update(cx, |e, _, _| {
             assert_eq!(e.outline_view().rows.len(), 5_000);
