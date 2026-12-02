@@ -667,3 +667,20 @@ fn an_empty_keytips_shortcut_is_the_default(cx: &mut TestAppContext) {
     w.keys(shortcut());
     assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
 }
+
+/// KeyTips' Split Right (and the button, through the same dispatch) leaves
+/// the keyboard in the new pane, not in the view it was run from.
+#[gpui_kit::test]
+fn split_right_from_keytips_focuses_the_new_pane(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    let first = w.editor.read_with(&w.vcx, |e, _| e.view_id());
+    w.keys(shortcut());
+    w.keys("w p r");
+    assert!(w.keytips().is_off());
+    let (resident, views) = w
+        .editor
+        .read_with(&w.vcx, |e, _| (e.view_id(), e.view_count()));
+    assert_eq!(views, 2);
+    assert_ne!(resident, first, "the new pane's view is resident");
+    assert!(w.in_document(), "and has the keyboard");
+}
