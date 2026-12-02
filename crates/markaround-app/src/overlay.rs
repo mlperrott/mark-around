@@ -1,6 +1,6 @@
 //! The modal search overlay (PRD 4.2): a query field over a ranked list,
-//! shared by the Quick Switcher and the Command Palette, and meant for
-//! full-text Folder search next.
+//! shared by the Quick Switcher, the Command Palette and full-text Folder
+//! search.
 //!
 //! An `Overlay` knows nothing about files or commands. It is given a
 //! `Source`: `Candidate`s to match, and how to make the `Entry` (the text
@@ -14,6 +14,13 @@
 //! The Workspace that opened it acts on its events: `Choose` with the
 //! chosen entry's Target, or `Dismiss`.
 //!
+//! Folder search (`Kind::Search`) ranks nothing itself: each query goes to
+//! the Workspace as a `Query` event, and the results come back pushed, a
+//! file at a time (`set_results`, then `add_results`), listed in the order
+//! given under a heading per file (an `Entry`'s `group`), with the matched
+//! text marked (`marks`). Enter before the new query's first results come
+//! chooses the first of them, as with a background ranking.
+//!
 //! The list is gpui-kit's Command palette (a ListBox of ListBoxOptions,
 //! arrows, Enter, disabled rows skipped), with ranking turned over to us.
 //! The overlay is a Dialog that traps focus (Tab stays inside), closes on
@@ -22,7 +29,7 @@
 //! ancestor of the row, and focus is in the query field, which is not.
 
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::command::{Command, CommandItem, CommandState};
+use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::{Disableable as _, IndexPath};
 use gpui_kit::*;
 use markaround_search::fuzzy::{self, Candidate, Hit};
@@ -32,7 +39,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-actions!(markaround, [QuickSwitcher, CommandPalette, DismissOverlay]);
+actions!(
+    markaround,
+    [
+        QuickSwitcher,
+        CommandPalette,
+        SearchFolder,
+        DismissOverlay,
+        ConfirmOverlay
+    ]
+);
 
 /// The most rows the list shows; the best matches come first.
 pub(crate) const MAX_ROWS: usize = 100;
@@ -45,11 +61,16 @@ const LIST_H: f32 = 360.0;
 /// Escape closes the overlay at once, with or without a query (gpui-kit's
 /// palette would clear the query first). Bound deeper than the palette's
 /// own Escape, so it runs first; and in the overlay itself, for when focus
-/// is on the focus trap's fallback rather than in the query field.
+/// is on the focus trap's fallback rather than in the query field. Enter
+/// is caught first too, so that it waits for results even when none are
+/// listed yet; otherwise it goes on to the palette.
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", DismissOverlay, Some("Overlay > Command")),
         KeyBinding::new("escape", DismissOverlay, Some("Overlay")),
+        // Ahead of the palette's own Enter, which needs a highlighted row:
+        // while the list is empty for want of results, it would do nothing.
+        KeyBinding::new("enter", ConfirmOverlay, Some("Overlay > Command")),
     ]);
 }
 
@@ -61,6 +82,20 @@ pub(crate) enum Target {
     Reveal(EntityId),
     /// Dispatch this Action to the active Editor (Ribbon parity, PRD 4.5).
     Run(Box<dyn Action>),
+    /// Open a file, or show its tab, with a search match selected.
+    OpenAt(PathBuf, Spot),
+}
+
+/// Where a search match is: checked against the Document's text before the
+/// caret goes there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Spot {
+    /// The line, from 0, if the match is no longer at `range`.
+    pub line: usize,
+    /// The match, as a byte range of the text searched.
+    pub range: Range<usize>,
+    /// The text that was at `range`.
+    pub matched: String,
 }
 
 impl Clone for Target {
@@ -69,6 +104,7 @@ impl Clone for Target {
             Target::Open(p) => Target::Open(p.clone()),
             Target::Reveal(id) => Target::Reveal(*id),
             Target::Run(a) => Target::Run(a.boxed_clone()),
+            Target::OpenAt(p, at) => Target::OpenAt(p.clone(), at.clone()),
         }
     }
 }
@@ -79,6 +115,7 @@ impl std::fmt::Debug for Target {
             Target::Open(p) => write!(f, "Open({})", p.display()),
             Target::Reveal(id) => write!(f, "Reveal({id:?})"),
             Target::Run(a) => write!(f, "Run({})", a.name()),
+            Target::OpenAt(p, at) => write!(f, "OpenAt({}, {:?})", p.display(), at.range),
         }
     }
 }
@@ -101,12 +138,20 @@ pub(crate) struct Entry {
     pub shortcut: Option<SharedString>,
     /// Said after the title when the entry cannot be chosen.
     pub disabled_note: &'static str,
+    /// The file heading a search result is listed under; for a search
+    /// result, `subtitle` is its line number.
+    pub group: Option<SharedString>,
+    /// Chars of `title` marked whatever the query (a search's matches).
+    pub marks: Vec<usize>,
     pub target: Target,
 }
 
 impl Entry {
     /// The row's accessible name: everything it shows.
     fn label(&self) -> SharedString {
+        if let Some(file) = &self.group {
+            return format!("{file}, line {}: {}", self.subtitle, self.title).into();
+        }
         let mut s = self.title.to_string();
         for part in [Some(&self.subtitle), self.shortcut.as_ref()]
             .into_iter()
@@ -152,6 +197,7 @@ impl Source {
 pub(crate) enum Kind {
     Switcher,
     Palette,
+    Search,
 }
 
 impl Kind {
@@ -159,6 +205,7 @@ impl Kind {
         match self {
             Kind::Switcher => "Quick Switcher",
             Kind::Palette => "Command Palette",
+            Kind::Search => "Search in Folder",
         }
     }
 
@@ -166,15 +213,18 @@ impl Kind {
         match self {
             Kind::Switcher => "Go to a file by name",
             Kind::Palette => "Run a command",
+            Kind::Search => "Search the Folder's Markdown files",
         }
     }
 
-    fn noun(self, n: usize) -> &'static str {
+    pub(crate) fn noun(self, n: usize) -> &'static str {
         match (self, n) {
             (Kind::Switcher, 1) => "file",
             (Kind::Switcher, _) => "files",
             (Kind::Palette, 1) => "command",
             (Kind::Palette, _) => "commands",
+            (Kind::Search, 1) => "match",
+            (Kind::Search, _) => "matches",
         }
     }
 }
@@ -183,6 +233,8 @@ impl Kind {
 pub(crate) enum OverlayEvent {
     Choose(Target),
     Dismiss,
+    /// The query changed, in a Folder search: the Workspace searches.
+    Query(String),
 }
 
 pub(crate) struct Overlay {
@@ -205,6 +257,10 @@ pub(crate) struct Overlay {
     ranking: Option<Task<()>>,
     /// Enter came while ranking: choose the best result once it is in.
     confirm_when_ranked: bool,
+    /// A Folder search: the rows shown are not yet the query's.
+    awaiting: bool,
+    /// Where each file heading's rows start in `rows` (grouped rows only).
+    sections: Rc<Vec<usize>>,
     /// The highlighted row (index into `hits`), for the Status node.
     selected: Option<usize>,
     /// `hits` changed: move the list's own highlight to `selected` once the
@@ -240,6 +296,8 @@ impl Overlay {
             shown: 0,
             ranking: None,
             confirm_when_ranked: false,
+            awaiting: false,
+            sections: Rc::default(),
             selected: Some(0),
             sync_selection: false,
             hint,
@@ -278,8 +336,51 @@ impl Overlay {
             self.query = query.to_string();
             // An Enter waiting for results was for the query before.
             self.confirm_when_ranked = false;
-            self.rank(cx);
+            if self.kind == Kind::Search {
+                self.generation += 1;
+                self.awaiting = true;
+                cx.emit(OverlayEvent::Query(self.query.clone()));
+                cx.notify();
+            } else {
+                self.rank(cx);
+            }
         }
+    }
+
+    /// A Folder search's first results for the query (or none, once it is
+    /// done), replacing what is listed.
+    pub(crate) fn set_results(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        self.awaiting = false;
+        self.generation += 1;
+        let hits = entries
+            .iter()
+            .enumerate()
+            .map(|(index, e)| Hit {
+                index,
+                score: 0,
+                positions: e.marks.clone(),
+            })
+            .collect();
+        self.source = Source::entries(entries);
+        self.show(hits, self.generation, cx);
+    }
+
+    /// More of a Folder search's results, listed after those shown.
+    pub(crate) fn add_results(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        let at = self.rows.len();
+        for (i, e) in entries.into_iter().enumerate() {
+            self.hits.push(Hit {
+                index: at + i,
+                score: 0,
+                positions: e.marks.clone(),
+            });
+            self.rows.push(e);
+        }
+        if self.selected.is_none() {
+            self.selected = self.rows.iter().position(|e| e.candidate.enabled);
+            self.sync_selection = true;
+        }
+        cx.notify();
     }
 
     /// Rank the entries for the query: at once when they are few or the
@@ -377,11 +478,23 @@ impl Overlay {
     /// The list confirmed row `row` of the rows drawn for generation
     /// `drawn`.
     fn confirm(&mut self, drawn: u64, row: usize, cx: &mut Context<Self>) {
-        if self.ranking.is_some() {
+        if self.ranking.is_some() || self.awaiting {
             // The rows on screen are for an older query.
             self.confirm_when_ranked = true;
         } else if drawn == self.shown {
             self.choose(row, cx);
+        }
+    }
+
+    /// Enter, before the palette sees it: while results for the query are
+    /// still to come, choose the best of them when they do, even if none
+    /// is listed yet (the palette ignores Enter with no row highlighted).
+    /// Otherwise the palette confirms its highlighted row.
+    fn confirm_early(&mut self, cx: &mut Context<Self>) {
+        if self.ranking.is_some() || self.awaiting {
+            self.confirm_when_ranked = true;
+        } else {
+            cx.propagate();
         }
     }
 
@@ -399,12 +512,60 @@ impl Overlay {
         let n = self.rows.len();
         match self.selected.and_then(|i| Some((i, self.rows.get(i)?))) {
             Some((i, e)) => format!("{}, {} of {n}", e.label(), i + 1),
-            None if n == 0 => "No matches".into(),
+            None if n == 0 => self.empty_text().into(),
             None => format!("{n} {}, none can be chosen", self.kind.noun(n)),
         }
     }
 
+    /// What the list says when it is empty.
+    fn empty_text(&self) -> &'static str {
+        match self.kind {
+            Kind::Search if self.query.trim().is_empty() => "Type to search",
+            Kind::Search if self.awaiting => "Searching…",
+            _ => "No matches",
+        }
+    }
+
+    /// A search result's row: its line number, then its line with the
+    /// matches marked, cut to the row.
+    fn result_row(&self, row: usize, hit: &Hit, e: &Entry) -> CommandItem {
+        let line = marked(&e.title, hit, Some(0));
+        let number = e.subtitle.clone();
+        CommandItem::new().label(e.label()).child(move |_, _| {
+            div()
+                .id(("overlay-row", row))
+                .flex()
+                .flex_1()
+                .min_w(px(0.))
+                .items_center()
+                .gap_2()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w(px(28.))
+                        .text_right()
+                        .text_size(px(11.))
+                        .text_color(rgb(0x57606a))
+                        .child(number.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_color(rgb(0x1f2328))
+                        .child(line.clone().render(rgb(0x0969da))),
+                )
+        })
+    }
+
     fn row(&self, row: usize, hit: &Hit, e: &Entry) -> CommandItem {
+        if e.group.is_some() {
+            return self.result_row(row, hit, e);
+        }
         let enabled = e.candidate.enabled;
         let title = marked(&e.title, hit, Some(e.title_at));
         let subtitle = marked(&e.subtitle, hit, e.subtitle_at);
@@ -486,6 +647,22 @@ pub(crate) fn marked_parts(text: &str, hit: &Hit, at: Option<usize>) -> Vec<Stri
         .collect()
 }
 
+/// The list's (section, row) of `rows` row `flat`, where section `s`
+/// starts at `sections[s]` (no sections: one section, 0). Sections start
+/// at 0 when there are any: the rows are all grouped or none are.
+fn index_path(sections: &[usize], flat: usize) -> IndexPath {
+    let s = sections
+        .partition_point(|&start| start <= flat)
+        .saturating_sub(1);
+    let start = sections.get(s).copied().unwrap_or(0);
+    IndexPath::new(flat.saturating_sub(start)).section(s)
+}
+
+/// The `rows` row of the list's `ix`.
+fn flat_row(sections: &[usize], ix: IndexPath) -> usize {
+    sections.get(ix.section).copied().unwrap_or(0) + ix.row
+}
+
 /// `text`, which starts at char `at` of the hit's candidate, with the hit's
 /// matched chars as byte ranges of `text`.
 fn marked(text: &SharedString, hit: &Hit, at: Option<usize>) -> Marked {
@@ -505,12 +682,43 @@ fn marked(text: &SharedString, hit: &Hit, at: Option<usize>) -> Marked {
 
 impl Render for Overlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Rows with a file heading are listed in one group per file, in
+        // the order given (only a search's rows have one, all of them).
+        let mut sections = vec![];
+        let mut groups: Vec<CommandGroup> = vec![];
+        let mut items: Vec<CommandItem> = vec![];
+        let mut heading: Option<&SharedString> = None;
+        for (i, (h, e)) in self.hits.iter().zip(&self.rows).enumerate() {
+            let item = self.row(i, h, e);
+            match &e.group {
+                Some(g) => {
+                    if heading != Some(g) {
+                        sections.push(i);
+                        groups.push(CommandGroup::new().label(g.clone()));
+                        heading = Some(g);
+                    }
+                    if let Some(last) = groups.pop() {
+                        groups.push(last.item(item));
+                    }
+                }
+                None => items.push(item),
+            }
+        }
+        // Ungrouped items would be listed before every group, out of the
+        // order `sections` counts in.
+        debug_assert!(
+            groups.is_empty() || items.is_empty(),
+            "grouped and ungrouped rows are never listed together"
+        );
+        self.sections = Rc::new(sections);
         if std::mem::take(&mut self.sync_selection) {
             // After this frame, when the list has the new rows.
             let (state, selected) = (self.state.clone(), self.selected);
+            let sections = self.sections.clone();
             window.defer(cx, move |window, cx| {
                 state.update(cx, |s, cx| {
-                    s.set_selected_index(selected.map(IndexPath::new), window, cx)
+                    let ix = selected.map(|i| index_path(&sections, i));
+                    s.set_selected_index(ix, window, cx)
                 })
             });
         }
@@ -518,45 +726,45 @@ impl Render for Overlay {
         let drawn = self.shown;
         let (on_query, on_select, on_confirm, on_cancel) =
             (me.clone(), me.clone(), me.clone(), me.clone());
-        let items: Vec<CommandItem> = self
-            .hits
-            .iter()
-            .zip(&self.rows)
-            .enumerate()
-            .map(|(i, (h, e))| self.row(i, h, e))
-            .collect();
         let total = self.source.candidates.len();
         let footer = self.hint.clone().unwrap_or_else(|| {
             format!("{} of {total} {}", self.hits.len(), self.kind.noun(total)).into()
         });
-        let palette = Command::new(&self.state)
+        let empty = self.empty_text();
+        let (select_in, confirm_in) = (self.sections.clone(), self.sections.clone());
+        let mut palette = Command::new(&self.state)
             .filterable(false)
             .bordered(false)
             .max_h(px(LIST_H))
             .placeholder(self.kind.placeholder())
-            .items(items)
+            .items(items);
+        for g in groups {
+            palette = palette.group(g);
+        }
+        let palette = palette
             .on_query(move |q, _, cx| {
                 let _ = on_query.update(cx, |o, cx| o.set_query(q, cx));
             })
             .on_select(move |ix: IndexPath, _, cx| {
                 let _ = on_select.update(cx, |o, cx| {
-                    o.selected = Some(ix.row);
+                    o.selected = Some(flat_row(&select_in, ix));
                     cx.notify();
                 });
             })
             .on_confirm(move |ix: IndexPath, _, cx| {
-                let _ = on_confirm.update(cx, |o, cx| o.confirm(drawn, ix.row, cx));
+                let row = flat_row(&confirm_in, ix);
+                let _ = on_confirm.update(cx, |o, cx| o.confirm(drawn, row, cx));
             })
             .on_cancel(move |_, cx| {
                 let _ = on_cancel.update(cx, |_, cx| cx.emit(OverlayEvent::Dismiss));
             })
-            .empty(|_, _, _| {
+            .empty(move |_, _, _| {
                 div()
                     .py_4()
                     .w_full()
                     .text_center()
                     .text_color(rgb(0x57606a))
-                    .child("No matches")
+                    .child(empty)
             });
         // A full-window layer: a click outside the panel closes it.
         div()
@@ -583,6 +791,7 @@ impl Render for Overlay {
                     .on_action(
                         cx.listener(|_, _: &DismissOverlay, _, cx| cx.emit(OverlayEvent::Dismiss)),
                     )
+                    .on_action(cx.listener(|o, _: &ConfirmOverlay, _, cx| o.confirm_early(cx)))
                     // Clicks inside stay inside.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(WIDTH))
@@ -619,7 +828,9 @@ impl Render for Overlay {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Kind, Overlay, OverlayEvent, Source, Target, MAX_ROWS};
+    use super::{
+        flat_row, index_path, Entry, Kind, Overlay, OverlayEvent, Source, Target, MAX_ROWS,
+    };
     use gpui_kit::{Entity, TestAppContext, WindowHandle};
     use markaround_search::fuzzy::Candidate;
     use std::cell::RefCell;
@@ -637,6 +848,8 @@ mod tests {
                     subtitle_at: Some(0),
                     shortcut: None,
                     disabled_note: "",
+                    group: None,
+                    marks: vec![],
                     target: Target::Open(rel.into()),
                 }
             })
@@ -753,5 +966,39 @@ mod tests {
             assert_eq!(o.shown()[0].title.as_ref(), "note-123.md");
         })
         .unwrap();
+    }
+
+    /// Rows map to the list's (section, row) and back: ungrouped (no
+    /// sections), one section, several, and a bad start never underflows.
+    #[test]
+    fn index_paths_round_trip() {
+        let pairs = |ix: gpui_kit::component::IndexPath| (ix.section, ix.row);
+        assert_eq!(pairs(index_path(&[], 0)), (0, 0));
+        assert_eq!(pairs(index_path(&[], 7)), (0, 7));
+        assert_eq!(pairs(index_path(&[0], 3)), (0, 3));
+        let sections = [0, 2, 3, 7];
+        let want = [
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+            (2, 3),
+            (3, 0),
+            (3, 1),
+        ];
+        for (flat, want) in want.into_iter().enumerate() {
+            let ix = index_path(&sections, flat);
+            assert_eq!(pairs(ix), want, "row {flat}");
+            assert_eq!(flat_row(&sections, ix), flat);
+        }
+        for sections in [&[][..], &[0][..]] {
+            for flat in 0..5 {
+                assert_eq!(flat_row(sections, index_path(sections, flat)), flat);
+            }
+        }
+        // Rows before the first section (never made): the first row.
+        assert_eq!(pairs(index_path(&[3], 1)), (0, 0));
     }
 }

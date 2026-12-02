@@ -518,6 +518,17 @@ impl Editor {
         }
     }
 
+    /// Select `r` exactly (anchor at its start, caret at its end), with
+    /// `move_to`'s cleanup but without settling into a grid cell: the
+    /// anchor stays put even on a pipe, a delimiter row or an Overflow
+    /// Cell. A selection that leaves one cell shows its table as raw text
+    /// (`raw_tables`), so an edit replaces what is selected and nothing
+    /// else. `r` must be on caret boundaries.
+    pub(crate) fn select_range(&mut self, r: std::ops::Range<usize>) {
+        self.move_to(r.end, true, false);
+        self.anchor = r.start;
+    }
+
     fn vertical(&mut self, dir: isize, extend: bool) {
         let line = self.buffer.line_of(self.caret) as isize + dir;
         if line < 0 || line as usize >= self.buffer.len_lines() {

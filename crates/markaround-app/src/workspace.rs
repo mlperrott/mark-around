@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod overlays;
+mod search;
 
 actions!(
     markaround,
@@ -27,13 +28,15 @@ const TREE_ROW_H: f32 = 22.0;
 pub(crate) fn bind_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere. (GPUI's `secondary-` needs the OS passed
     // in, which `KeyBinding::new` doesn't do.) Cmd/Ctrl+O is the Quick
-    // Switcher and Cmd/Ctrl+P the Command Palette (PRD 4.2), so Open File
-    // takes Shift, and Open Folder Alt+Shift, as the table commands do (a
-    // bare Ctrl+Alt is AltGr on Windows).
-    let (o, p, so, aso, n, w) = if cfg!(target_os = "macos") {
+    // Switcher, Cmd/Ctrl+P the Command Palette and Cmd/Ctrl+Shift+F Folder
+    // search (PRD 4.2), so Open File takes Shift, and Open Folder
+    // Alt+Shift, as the table commands do (a bare Ctrl+Alt is AltGr on
+    // Windows).
+    let (o, p, sf, so, aso, n, w) = if cfg!(target_os = "macos") {
         (
             "cmd-o",
             "cmd-p",
+            "cmd-shift-f",
             "cmd-shift-o",
             "cmd-alt-shift-o",
             "cmd-n",
@@ -43,6 +46,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         (
             "ctrl-o",
             "ctrl-p",
+            "ctrl-shift-f",
             "ctrl-shift-o",
             "ctrl-alt-shift-o",
             "ctrl-n",
@@ -53,6 +57,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(o, crate::overlay::QuickSwitcher, Some("Workspace")),
         KeyBinding::new(p, crate::overlay::CommandPalette, Some("Workspace")),
+        KeyBinding::new(sf, crate::overlay::SearchFolder, Some("Workspace")),
         KeyBinding::new(so, OpenFile, Some("Workspace")),
         KeyBinding::new(aso, OpenFolder, Some("Workspace")),
         KeyBinding::new(n, NewFile, Some("Workspace")),
@@ -106,8 +111,10 @@ pub(crate) struct Workspace {
     /// A background read of never-read Folder directories is in flight.
     loading: bool,
     ribbon: Entity<crate::ribbon::Ribbon>,
-    /// The Quick Switcher or Command Palette, while it is up.
+    /// The Quick Switcher, Command Palette or Folder search, while it is up.
     overlay: Option<overlays::Open>,
+    /// Folder search's state while it is up.
+    search: search::FolderSearch,
     /// The Folder's every file, for the Quick Switcher.
     index: overlays::IndexCache,
     /// Canonical paths of the Documents last shown, most recent first.
@@ -215,6 +222,7 @@ impl Workspace {
             loading: false,
             ribbon: cx.new(|_| crate::ribbon::Ribbon::new()),
             overlay: None,
+            search: Default::default(),
             index: Default::default(),
             recent: vec![],
         };
@@ -906,6 +914,11 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|ws, _: &crate::overlay::CommandPalette, window, cx| {
                     ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|ws, _: &crate::overlay::SearchFolder, window, cx| {
+                    ws.toggle_overlay(crate::overlay::Kind::Search, window, cx)
                 }),
             );
         let ws = cx.entity().downgrade();
