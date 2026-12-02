@@ -60,7 +60,7 @@ impl Workspace {
             self.follow_outline(None, cx);
         }
         let shown = self.outline.shown;
-        self.ribbon.update(cx, |r, cx| r.set_outline(shown, cx));
+        self.update_ribbon(cx, move |r, cx| r.set_outline(shown, cx));
         crate::settings::set(cx, SETTING, if shown { "shown" } else { "hidden" });
         cx.notify();
     }

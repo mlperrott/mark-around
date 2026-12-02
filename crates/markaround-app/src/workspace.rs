@@ -349,7 +349,22 @@ impl Workspace {
     /// Tell the Ribbon whether there is a tree, and whether it is shown.
     fn sync_tree(&self, cx: &mut Context<Self>) {
         let tree = self.folder.as_ref().map(|_| !self.tree_hidden);
-        self.ribbon.update(cx, |r, cx| r.set_tree(tree, cx));
+        self.update_ribbon(cx, move |r, cx| r.set_tree(tree, cx));
+    }
+
+    /// Update the Ribbon once the current update is over: the Workspace's
+    /// Actions may be run by the Ribbon (its buttons, KeyTips), which is
+    /// being updated meanwhile.
+    pub(crate) fn update_ribbon(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut crate::ribbon::Ribbon, &mut Context<crate::ribbon::Ribbon>) + 'static,
+    ) {
+        let ribbon = self.ribbon.downgrade();
+        cx.defer(move |cx| {
+            // Gone if the window closed meanwhile.
+            let _ = ribbon.update(cx, f);
+        });
     }
 
     /// Read, off the UI thread, every shown directory never read yet, until
