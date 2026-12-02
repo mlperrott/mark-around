@@ -94,6 +94,17 @@ impl Editor {
         self.live.mode.rendered() || self.parked.iter().any(|s| s.mode.rendered())
     }
 
+    /// Every view to Source Mode, its painted layout dropped: the
+    /// Document became read-only, Not UTF-8 text, which is only shown raw.
+    pub(crate) fn source_mode_in_every_view(&mut self) {
+        self.live.mode = ViewMode::Source;
+        self.layout = None;
+        for s in &mut self.parked {
+            s.mode = ViewMode::Source;
+            s.layout = None;
+        }
+    }
+
     /// Exchange the resident view's fields with `s`'s.
     fn exchange(&mut self, s: &mut ViewSlot) {
         swap_view_fields!(
