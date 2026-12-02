@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Renders assets/icon.svg into packaging/icons/markaround.ico (Windows) and
+# markaround.icns (macOS) with resvg. The outputs are committed: run this after
+# changing the SVG, and commit both. A test (crates/markaround-icons/tests/
+# fresh.rs) fails while they are stale.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo run --quiet --release -p markaround-icons -- assets/icon.svg packaging/icons

@@ -1,0 +1,17 @@
+# Build tool, not shipped: renders assets/icon.svg into the committed
+# packaging/icons/markaround.ico and .icns (scripts/make-icons).
+[package]
+name = "markaround-icons"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Already a dependency of the app, at this version; the icon has no text,
+# so no font features.
+resvg = { version = "0.46", default-features = false }
+
+[lints]
+workspace = true
