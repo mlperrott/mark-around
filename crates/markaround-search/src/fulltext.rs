@@ -620,7 +620,10 @@ mod tests {
     #[test]
     fn open_documents_are_searched_as_they_are_edited() {
         let d = tree(&[("a.md", "old text\n"), ("b.md", "old text\n")]);
-        let open = HashMap::from([(d.path().join("a.md"), Arc::from("new\nold and new\n"))]);
+        // Keys are canonical, as the app gives them: macOS temp dirs sit
+        // under /var, a link to /private/var.
+        let a = fs::canonicalize(d.path().join("a.md")).unwrap();
+        let open = HashMap::from([(a, Arc::from("new\nold and new\n"))]);
         let mut hits = vec![];
         let s = search_folder(
             d.path(),
