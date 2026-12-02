@@ -39,7 +39,7 @@ pub struct Heading {
     /// survives the edits (typing in its text keeps it), and by a heading
     /// the edits touched when they did not (its level changed, its marker
     /// typed over); after [`Changes::All`] it is matched by level and
-    /// title instead.
+    /// title, and then by its first byte's offset whatever its level.
     pub id: u64,
 }
 
@@ -307,9 +307,11 @@ impl Outline {
     }
 
     /// Read every heading again. Ids pass to the new headings of the same
-    /// level and title, in order, and then to those of the same level at
-    /// the same offset (a heading whose text an undo changed), so a
-    /// collapsed section stays collapsed through an undo or a reload.
+    /// level and title, in order, and then to those that start at the same
+    /// offset, whatever their level and title (a heading whose text or
+    /// level an undo changed, as [`Self::patch`] keeps a heading's id while
+    /// its first byte survives), so a collapsed section stays collapsed
+    /// through an undo or a reload.
     fn rebuild(&mut self, index: &BlockIndex, slice: &impl Fn(Range<usize>) -> Option<String>) {
         let old = std::mem::take(&mut self.headings);
         let mut by_title: HashMap<(u8, String), VecDeque<usize>> = HashMap::new();
@@ -342,15 +344,16 @@ impl Outline {
                 id: k.map_or(0, |k| old[k].id),
             });
         }
-        let by_start: HashMap<(u8, usize), usize> = old
+        // Old headings start at distinct offsets, as new ones do: each is
+        // matched at most once.
+        let by_start: HashMap<usize, usize> = old
             .iter()
             .enumerate()
             .filter(|(k, _)| !used[*k])
-            .map(|(k, h)| ((h.level, h.range.start), k))
+            .map(|(k, h)| (h.range.start, k))
             .collect();
         for i in unmatched {
-            let h = &fresh[i];
-            fresh[i].id = match by_start.get(&(h.level, h.range.start)) {
+            fresh[i].id = match by_start.get(&fresh[i].range.start) {
                 Some(&k) => old[k].id,
                 None => self.new_id(),
             };
@@ -736,6 +739,42 @@ mod tests {
             text3.len(),
         );
         assert_eq!(o.headings()[1].id, old[0]);
+    }
+
+    /// An undo of a level change reads every heading again: the heading
+    /// keeps its id by its offset, as the forward edit kept it.
+    #[test]
+    fn a_rebuild_keeps_the_id_of_a_heading_whose_level_changed() {
+        let before = "# One\n\n## Two\n\n#### Three\n\n# Four\n";
+        let mut text = String::from(before);
+        let mut o = outline(&text);
+        let ids: Vec<u64> = o.headings().iter().map(|h| h.id).collect();
+        // The Ribbon makes `## Two` a level 3 heading: patched, same ids.
+        let two = text.find("## Two").unwrap();
+        assert!(edit(&mut o, &mut text, two, 2, "###"));
+        assert_eq!(o.headings()[1].level, 3);
+        assert_eq!(o.headings().iter().map(|h| h.id).collect::<Vec<_>>(), ids);
+        // Undo: the text as it was, every heading read again.
+        let index = BlockIndex::parse(before);
+        let changed = o.update(
+            &index,
+            |r| before.get(r).map(str::to_owned),
+            &Changes::All,
+            before.len(),
+        );
+        assert_eq!(changed, Changed::Headings);
+        assert_eq!(o.headings()[1].level, 2);
+        assert_eq!(o.headings().iter().map(|h| h.id).collect::<Vec<_>>(), ids);
+        // A level and a title changed at once keep it too.
+        let after = "# One\n\n### Deux\n\n#### Three\n\n# Four\n";
+        let index = BlockIndex::parse(after);
+        o.update(
+            &index,
+            |r| after.get(r).map(str::to_owned),
+            &Changes::All,
+            after.len(),
+        );
+        assert_eq!(o.headings().iter().map(|h| h.id).collect::<Vec<_>>(), ids);
     }
 
     fn piece() -> impl Strategy<Value = &'static str> {
