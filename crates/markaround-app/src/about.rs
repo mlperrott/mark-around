@@ -12,6 +12,7 @@
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use std::sync::OnceLock;
@@ -329,8 +330,37 @@ impl AboutView {
                     .bg(rgb(0xf6f8fa))
                     .text_size(px(12.))
                     .line_height(px(LINE_H))
-                    .child(list),
+                    .relative()
+                    .on_key_down(cx.listener(Self::scroll_key))
+                    .child(list)
+                    .vertical_scrollbar(&self.scroll),
             )
+    }
+
+    /// The licence text scrolls by keyboard as by wheel: a line, a page,
+    /// or to either end.
+    fn scroll_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.modifiers.modified() {
+            return;
+        }
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let page = (handle.bounds().size.height - px(LINE_H)).max(px(LINE_H));
+        let end = handle.max_offset().y;
+        let mut offset = handle.offset();
+        // The offset is negative: how far the text has moved up.
+        offset.y = match e.keystroke.key.as_str() {
+            "up" => offset.y + px(LINE_H),
+            "down" => offset.y - px(LINE_H),
+            "pageup" => offset.y + page,
+            "pagedown" => offset.y - page,
+            "home" => px(0.),
+            "end" => -end,
+            _ => return,
+        }
+        .clamp(-end, px(0.));
+        handle.set_offset(offset);
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 
@@ -368,7 +398,7 @@ mod tests {
     // Not `super::*`: gpui_kit's `test` attribute would shadow the plain one.
     use super::{
         lines, open_view, third_party, wrap, AboutView, Page, CRITTER_PATH, CRITTER_SVG, LICENSE,
-        NOTICE, THIRD_PARTY_DEFLATED, WRAP,
+        LINE_H, NOTICE, THIRD_PARTY_DEFLATED, WRAP,
     };
     use gpui_kit::AssetSource as _;
 
@@ -589,6 +619,37 @@ mod tests {
         // On the licence text, Enter is the dialog's.
         press(&mut vcx, "enter");
         assert!(!dialog_open(&mut vcx));
+    }
+
+    /// The licence text takes focus and scrolls by keyboard.
+    #[gpui_kit::test]
+    fn the_licence_text_scrolls_by_keyboard(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::px;
+        let (view, mut vcx) = about_window(cx);
+        focus(&mut vcx, &view, |v| &v.third_party_focus);
+        press(&mut vcx, "space");
+        assert!(vcx.update(|w, cx| view.read(cx).text_focus.is_focused(w)));
+        let scroll = view.read_with(&vcx, |v, _| v.scroll.0.borrow().base_handle.clone());
+        let y = || scroll.offset().y;
+        let page = scroll.bounds().size.height - px(LINE_H);
+        let end = scroll.max_offset().y;
+        assert!(end > page, "the list is longer than a page");
+        press(&mut vcx, "down");
+        assert_eq!(y(), px(-LINE_H));
+        press(&mut vcx, "up");
+        press(&mut vcx, "up");
+        assert_eq!(y(), px(0.), "not past the top");
+        press(&mut vcx, "pagedown");
+        assert_eq!(y(), -page);
+        press(&mut vcx, "pageup");
+        assert_eq!(y(), px(0.));
+        press(&mut vcx, "end");
+        assert_eq!(y(), -end);
+        press(&mut vcx, "down");
+        assert_eq!(y(), -end, "not past the end");
+        press(&mut vcx, "home");
+        assert_eq!(y(), px(0.));
+        assert!(dialog_open(&mut vcx));
     }
 
     #[test]
