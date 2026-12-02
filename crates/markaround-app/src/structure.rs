@@ -360,14 +360,23 @@ impl Editor {
         }
         // Opened once the event that asked is done: a click on a `+`
         // button would otherwise focus the Editor again, under the dialog.
-        cx.defer_in(window, |e, window, cx| e.open_drop_dialog(window, cx));
+        // The view that asked holds the edit, and may not be the resident
+        // one by then (a drop in a parked view's grip): it is made
+        // resident, as the view the user is working in.
+        let view = self.view_id();
+        cx.defer_in(window, move |e, window, cx| {
+            if e.make_resident(view) {
+                e.open_drop_dialog(window, cx);
+            }
+        });
     }
 
     /// Ask about the held edit, unless the text changed since it was
     /// planned (an edit or reload in between) or a dialog is already open:
     /// a second command before the first dialog opened asks only once, for
-    /// the edit now held.
+    /// the edit now held. The answer acts on the view that asked.
     fn open_drop_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.view_id();
         let Some(n) = self.pending_current().map(|p| p.dropped) else {
             self.pending_table = None;
             return;
@@ -388,21 +397,27 @@ impl Editor {
                 .show_cancel(true)
                 .ok_text("Drop and Change")
                 .on_ok(move |_, window, cx| {
-                    let _ = ok.update(cx, |e, cx| {
-                        e.confirm_structural();
-                        cx.notify();
+                    let focus = ok.update(cx, |e, cx| {
+                        e.make_resident(view).then(|| {
+                            e.confirm_structural();
+                            cx.notify();
+                            e.focus.clone()
+                        })
                     });
-                    if let Some(focus) = ok.upgrade().map(|e| e.read(cx).focus.clone()) {
+                    if let Ok(Some(focus)) = focus {
                         window.focus(&focus, cx);
                     }
                     true
                 })
                 .on_cancel(move |_, window, cx| {
-                    let _ = cancel.update(cx, |e, cx| {
-                        e.cancel_structural();
-                        cx.notify();
+                    let focus = cancel.update(cx, |e, cx| {
+                        e.make_resident(view).then(|| {
+                            e.cancel_structural();
+                            cx.notify();
+                            e.focus.clone()
+                        })
                     });
-                    if let Some(focus) = cancel.upgrade().map(|e| e.read(cx).focus.clone()) {
+                    if let Ok(Some(focus)) = focus {
                         window.focus(&focus, cx);
                     }
                     true
@@ -1080,6 +1095,71 @@ mod tests {
             );
             e.undo();
             assert_eq!(e.buffer.text(), doc);
+        });
+    }
+
+    /// Split panes: a command in a view that is not resident (a grip
+    /// dropped in the other pane) asks about the edit that view holds, and
+    /// the answer makes it there. A view that stops being resident stops
+    /// its grip and cell drags.
+    #[gpui_kit::test]
+    fn a_parked_view_asks_about_its_own_held_edit(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{AppContext as _, VisualTestContext};
+        crate::ribbon::init_for_tests(cx);
+        let doc = "| a | b |\n|---|---|\n| 1 | 2 | 3 |\n";
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let e = cx.new(|cx| {
+                let mut e = Editor::open(None, cx.focus_handle());
+                e.buffer = Buffer::open(doc.as_bytes()).unwrap();
+                e.live.reset();
+                e
+            });
+            *keep.borrow_mut() = Some(e.clone());
+            gpui_kit::base::Root::new(e, window, cx)
+        });
+        let e = slot.borrow().clone().unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let (first, other) = vcx.update(|window, cx| {
+            e.update(cx, |e, cx| {
+                window.focus(&e.focus, cx);
+                let first = e.view_id();
+                let other = e.add_view(window, cx);
+                e.with_view(other, |e| {
+                    after(e, "| a");
+                    e.run_table_command(C::InsertRowBelow, window, cx);
+                });
+                (first, other)
+            })
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        e.update(&mut vcx, |e, _| {
+            assert_eq!(
+                e.buffer.text(),
+                "| a   | b   |\n| --- | --- |\n|     |     |\n| 1   | 2   |\n"
+            );
+            assert_eq!(e.view_id(), other, "the view that asked");
+            // Drags in progress stop when another view becomes resident.
+            e.grip_drag = Some(super::GripDrag {
+                lines_start: 0,
+                axis: super::Axis::Row,
+                from: 0,
+                to: 1,
+            });
+            e.drag_cell = Some(super::DragCell {
+                lines_start: 0,
+                span_start: 0,
+                cell: (0, 0),
+                offset: 0,
+            });
+            assert!(e.make_resident(first));
+            let left = e.with_view(other, |e| (e.grip_drag.is_none(), e.drag_cell.is_none()));
+            assert_eq!(left, Some((true, true)));
         });
     }
 }
