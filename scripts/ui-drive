@@ -18,6 +18,10 @@
 # Xvfb has no window manager, so the window never gets X11 focus and GPUI
 # sees no modifier changes (a lone Alt): give it focus first with
 #   x search --name <file name> windowfocus
+# xdotool (3.20160805) holds Alt_L around F1-F12, so `key F10` arrives as
+# Alt+F10 and the KeyTips shortcut does not fire. `rawkey F10` presses and
+# releases the key's keycode through XTEST with no modifiers (needs libXtst):
+#   rawkey F10
 set -euo pipefail
 file="${1:?usage: ui-drive <file.md> <out-dir>}"
 out="${2:?usage: ui-drive <file.md> <out-dir>}"
@@ -26,6 +30,24 @@ num="${DISPLAY_NUM:-99}"
 [[ -x "$APP" ]] || { echo "ui-drive: $APP is not built (cargo build -p markaround-app)" >&2; exit 1; }
 mkdir -p "$out"
 export DISPLAY=":$num" VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
+
+# `rawkey`: one keysym's keycode, down then up, through XTEST, no modifiers.
+rawkey_py='
+import ctypes, sys
+x11, xtst = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXtst.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XStringToKeysym.restype = ctypes.c_ulong
+x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XFlush.argtypes = [ctypes.c_void_p]
+xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+d = x11.XOpenDisplay(None) or sys.exit("rawkey: cannot open the display")
+code = x11.XKeysymToKeycode(d, x11.XStringToKeysym(sys.argv[1].encode()))
+code or sys.exit("rawkey: no key for " + sys.argv[1])
+xtst.XTestFakeKeyEvent(d, code, 1, 0)
+xtst.XTestFakeKeyEvent(d, code, 0, 0)
+x11.XFlush(d)
+'
 
 xvfb="" app=""
 # Registered before anything is spawned. Kills by PID (never `pkill -f`, which
@@ -66,6 +88,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     # goes, so it is not waited for.
     clip) xclip -selection clipboard -i "$rest" </dev/null >/dev/null 2>&1 ;;
     wait) sleep "$rest" ;;
+    rawkey) python3 -I -c "$rawkey_py" "$rest" ;;
     x) xdotool "${args[@]}" ;;
     *) echo "ui-drive: unknown step '$cmd'" >&2; exit 1 ;;
   esac
