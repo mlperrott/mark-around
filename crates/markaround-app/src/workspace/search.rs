@@ -341,26 +341,31 @@ impl Workspace {
     ) {
         self.open_path(path.clone(), window, cx);
         let key = canonical_path(&path);
-        let me = cx.entity_id();
-        let editor = self
-            .all_tabs()
-            .find(|t| t.key.as_ref() == Some(&key))
-            .map(|t| t.editor.clone())
-            .or_else(|| {
-                all(cx)
-                    .into_iter()
-                    .filter(|(_, ws)| ws.entity_id() != me)
-                    .find_map(|(_, ws)| {
-                        let ws = ws.read(cx);
-                        let t = ws.all_tabs().find(|t| t.key.as_ref() == Some(&key))?;
-                        Some(t.editor.clone())
-                    })
-            });
-        if let Some(editor) = editor {
+        let go = move |editor: &Entity<Editor>, cx: &mut App| {
             editor.update(cx, |e, cx| {
                 e.go_to_match(&spot);
                 cx.notify();
             });
+        };
+        // Here: its view in the focused pane is resident now.
+        if let Some(t) = self.all_tabs().find(|t| t.key.as_ref() == Some(&key)) {
+            let editor = t.editor.clone();
+            go(&editor, cx);
+            return;
+        }
+        // In another window, which shows it once this update is done (and
+        // may make another of its views resident): select the match after.
+        let me = cx.entity_id();
+        let editor = all(cx)
+            .into_iter()
+            .filter(|(_, ws)| ws.entity_id() != me)
+            .find_map(|(_, ws)| {
+                let ws = ws.read(cx);
+                let t = ws.all_tabs().find(|t| t.key.as_ref() == Some(&key))?;
+                Some(t.editor.clone())
+            });
+        if let Some(editor) = editor {
+            cx.defer(move |cx| go(&editor, cx));
         }
     }
 }
