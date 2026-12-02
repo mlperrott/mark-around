@@ -728,6 +728,25 @@ mod tests {
         assert_eq!(hint(&ws, &mut cx), footer);
     }
 
+    /// Enter typed with the first query, before any result is listed,
+    /// chooses the first result once it comes.
+    #[gpui_kit::test]
+    fn enter_before_the_first_results_waits_for_them(cx: &mut TestAppContext) {
+        let d = folder(&[("a.md", "x\nfound here\n")]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-shift-f"));
+        cx.simulate_input("found");
+        cx.run_until_parked();
+        assert!(rows(&ws, &mut cx).is_empty(), "nothing listed yet");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), Some(Kind::Search), "waiting");
+        settle(&mut cx);
+        assert_eq!(open_kind(&ws, &mut cx), None);
+        assert_eq!(active(&ws, &mut cx).0, "a.md");
+        assert_eq!(selected(&ws, &mut cx), "found");
+    }
+
     #[gpui_kit::test]
     fn results_stop_at_the_cap_and_say_there_are_more(cx: &mut TestAppContext) {
         let many = "x\n".repeat(super::MAX_RESULTS + 5);

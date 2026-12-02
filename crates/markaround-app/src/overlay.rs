@@ -41,7 +41,13 @@ use std::sync::Arc;
 
 actions!(
     markaround,
-    [QuickSwitcher, CommandPalette, SearchFolder, DismissOverlay]
+    [
+        QuickSwitcher,
+        CommandPalette,
+        SearchFolder,
+        DismissOverlay,
+        ConfirmOverlay
+    ]
 );
 
 /// The most rows the list shows; the best matches come first.
@@ -55,11 +61,16 @@ const LIST_H: f32 = 360.0;
 /// Escape closes the overlay at once, with or without a query (gpui-kit's
 /// palette would clear the query first). Bound deeper than the palette's
 /// own Escape, so it runs first; and in the overlay itself, for when focus
-/// is on the focus trap's fallback rather than in the query field.
+/// is on the focus trap's fallback rather than in the query field. Enter
+/// is caught first too, so that it waits for results even when none are
+/// listed yet; otherwise it goes on to the palette.
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", DismissOverlay, Some("Overlay > Command")),
         KeyBinding::new("escape", DismissOverlay, Some("Overlay")),
+        // Ahead of the palette's own Enter, which needs a highlighted row:
+        // while the list is empty for want of results, it would do nothing.
+        KeyBinding::new("enter", ConfirmOverlay, Some("Overlay > Command")),
     ]);
 }
 
@@ -475,6 +486,18 @@ impl Overlay {
         }
     }
 
+    /// Enter, before the palette sees it: while results for the query are
+    /// still to come, choose the best of them when they do, even if none
+    /// is listed yet (the palette ignores Enter with no row highlighted).
+    /// Otherwise the palette confirms its highlighted row.
+    fn confirm_early(&mut self, cx: &mut Context<Self>) {
+        if self.ranking.is_some() || self.awaiting {
+            self.confirm_when_ranked = true;
+        } else {
+            cx.propagate();
+        }
+    }
+
     fn choose(&mut self, row: usize, cx: &mut Context<Self>) {
         let Some(e) = self.rows.get(row) else {
             return;
@@ -625,13 +648,14 @@ pub(crate) fn marked_parts(text: &str, hit: &Hit, at: Option<usize>) -> Vec<Stri
 }
 
 /// The list's (section, row) of `rows` row `flat`, where section `s`
-/// starts at `sections[s]` (no sections: one section, 0).
+/// starts at `sections[s]` (no sections: one section, 0). Sections start
+/// at 0 when there are any: the rows are all grouped or none are.
 fn index_path(sections: &[usize], flat: usize) -> IndexPath {
     let s = sections
         .partition_point(|&start| start <= flat)
         .saturating_sub(1);
     let start = sections.get(s).copied().unwrap_or(0);
-    IndexPath::new(flat - start).section(s)
+    IndexPath::new(flat.saturating_sub(start)).section(s)
 }
 
 /// The `rows` row of the list's `ix`.
@@ -680,6 +704,12 @@ impl Render for Overlay {
                 None => items.push(item),
             }
         }
+        // Ungrouped items would be listed before every group, out of the
+        // order `sections` counts in.
+        debug_assert!(
+            groups.is_empty() || items.is_empty(),
+            "grouped and ungrouped rows are never listed together"
+        );
         self.sections = Rc::new(sections);
         if std::mem::take(&mut self.sync_selection) {
             // After this frame, when the list has the new rows.
@@ -761,6 +791,7 @@ impl Render for Overlay {
                     .on_action(
                         cx.listener(|_, _: &DismissOverlay, _, cx| cx.emit(OverlayEvent::Dismiss)),
                     )
+                    .on_action(cx.listener(|o, _: &ConfirmOverlay, _, cx| o.confirm_early(cx)))
                     // Clicks inside stay inside.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(WIDTH))
@@ -797,7 +828,9 @@ impl Render for Overlay {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Kind, Overlay, OverlayEvent, Source, Target, MAX_ROWS};
+    use super::{
+        flat_row, index_path, Entry, Kind, Overlay, OverlayEvent, Source, Target, MAX_ROWS,
+    };
     use gpui_kit::{Entity, TestAppContext, WindowHandle};
     use markaround_search::fuzzy::Candidate;
     use std::cell::RefCell;
@@ -933,5 +966,39 @@ mod tests {
             assert_eq!(o.shown()[0].title.as_ref(), "note-123.md");
         })
         .unwrap();
+    }
+
+    /// Rows map to the list's (section, row) and back: ungrouped (no
+    /// sections), one section, several, and a bad start never underflows.
+    #[test]
+    fn index_paths_round_trip() {
+        let pairs = |ix: gpui_kit::component::IndexPath| (ix.section, ix.row);
+        assert_eq!(pairs(index_path(&[], 0)), (0, 0));
+        assert_eq!(pairs(index_path(&[], 7)), (0, 7));
+        assert_eq!(pairs(index_path(&[0], 3)), (0, 3));
+        let sections = [0, 2, 3, 7];
+        let want = [
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+            (2, 3),
+            (3, 0),
+            (3, 1),
+        ];
+        for (flat, want) in want.into_iter().enumerate() {
+            let ix = index_path(&sections, flat);
+            assert_eq!(pairs(ix), want, "row {flat}");
+            assert_eq!(flat_row(&sections, ix), flat);
+        }
+        for sections in [&[][..], &[0][..]] {
+            for flat in 0..5 {
+                assert_eq!(flat_row(sections, index_path(sections, flat)), flat);
+            }
+        }
+        // Rows before the first section (never made): the first row.
+        assert_eq!(pairs(index_path(&[3], 1)), (0, 0));
     }
 }
