@@ -1,0 +1,664 @@
+//! The Outline: a Document's headings, read from the block index
+//! (ADR-0003), never by parsing the whole Document again.
+//!
+//! The Outline lists the top-level ATX and setext heading blocks of a
+//! [`BlockIndex`]. A heading inside a blockquote, list or alert is not a
+//! top-level block, so it is not listed. Each heading's title is its text
+//! as rendered: inline markup stripped, links and images as their text,
+//! escapes and entities resolved.
+//!
+//! [`Outline::update`] keeps an Outline current after edits without
+//! reading every heading's text again. [`Changes`] records the edits made
+//! since the last update as one replaced byte range. A heading whose bytes
+//! lie wholly outside that range, and that the block index still has at
+//! the same (shifted) range, has the same text, so it keeps its title; only
+//! the headings the edits touched are read. Anything else (an undo, a
+//! reload) is [`Changes::All`], and every heading is read again.
+
+use crate::{dialect_options, BlockIndex, BlockKind};
+use pulldown_cmark::{BrokenLink, CowStr, Event, Parser, Tag, TagEnd};
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::ops::Range;
+
+/// One heading of the Outline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heading {
+    /// 1 to 6.
+    pub level: u8,
+    /// The heading block's byte range, as the block index has it.
+    pub range: Range<usize>,
+    /// The heading's text as rendered (see [`heading_title`]).
+    pub title: String,
+    /// Depth in the Outline's tree: 0 at the top, one more than the
+    /// nearest heading before it of a lower level. A Document that starts
+    /// at `##`, or skips from `#` to `###`, does not leave empty levels.
+    pub depth: usize,
+    /// Identity across updates, for state kept per heading (a collapsed
+    /// section, the keyboard's row). Kept while the heading's first byte
+    /// survives the edits (typing in its text keeps it); after
+    /// [`Changes::All`] it is matched by level and title instead.
+    pub id: u64,
+}
+
+/// The edits made since an Outline was last brought up to date.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Changes {
+    /// The text is as it was.
+    #[default]
+    None,
+    /// The old bytes `start..old_end` are now `start..new_end`; the bytes
+    /// before are unchanged, and those after are unchanged but shifted.
+    Edit {
+        start: usize,
+        old_end: usize,
+        new_end: usize,
+    },
+    /// Anything may have changed.
+    All,
+}
+
+impl Changes {
+    /// Record that `old_len` bytes at `start` (in the current text) were
+    /// replaced by `new_len` bytes.
+    pub fn edit(&mut self, start: usize, old_len: usize, new_len: usize) {
+        let (Some(end), Some(new_end)) = (start.checked_add(old_len), start.checked_add(new_len))
+        else {
+            *self = Changes::All;
+            return;
+        };
+        *self = match *self {
+            Changes::None => Changes::Edit {
+                start,
+                old_end: end,
+                new_end,
+            },
+            Changes::Edit {
+                start: a,
+                old_end: b,
+                new_end: b2,
+            } => {
+                // The union of the two edits, in the current text: it ends
+                // at or after `b2`, the end of the earlier edit's bytes, so
+                // everything after it is the original text, shifted.
+                let lo = a.min(start);
+                let hi = b2.max(end);
+                Changes::Edit {
+                    start: lo,
+                    old_end: hi - b2 + b,
+                    new_end: hi - old_len + new_len,
+                }
+            }
+            Changes::All => Changes::All,
+        };
+    }
+}
+
+/// The headings of a Document, in order.
+#[derive(Debug, Clone, Default)]
+pub struct Outline {
+    headings: Vec<Heading>,
+    next_id: u64,
+}
+
+impl Outline {
+    /// Read every heading of `index`. `slice` reads the indexed text by
+    /// byte range (`None` if the range is not valid).
+    pub fn build(index: &BlockIndex, slice: impl Fn(Range<usize>) -> Option<String>) -> Self {
+        let mut o = Self::default();
+        o.rebuild(index, &slice);
+        o
+    }
+
+    pub fn headings(&self) -> &[Heading] {
+        &self.headings
+    }
+
+    /// Bring the Outline up to date with `index` after `changes`; `text_len`
+    /// is the indexed text's length. Only headings the changes touched are
+    /// read through `slice`.
+    ///
+    /// True unless the headings' ids, levels and titles (and so their
+    /// depths) are as they were: only their ranges may have moved. A
+    /// caller drawing the Outline need not redraw it after typing in a
+    /// paragraph.
+    pub fn update(
+        &mut self,
+        index: &BlockIndex,
+        slice: impl Fn(Range<usize>) -> Option<String>,
+        changes: &Changes,
+        text_len: usize,
+    ) -> bool {
+        match *changes {
+            Changes::None => false,
+            Changes::All => {
+                self.rebuild(index, &slice);
+                true
+            }
+            Changes::Edit {
+                start,
+                old_end,
+                new_end,
+            } => {
+                // Offsets come from the caller: anything inconsistent is
+                // read again in full.
+                if start > old_end.min(new_end) || new_end > text_len {
+                    self.rebuild(index, &slice);
+                    true
+                } else {
+                    self.patch(index, &slice, start, old_end, new_end)
+                }
+            }
+        }
+    }
+
+    /// The fast path: old headings outside `start..old_end` keep their
+    /// titles where the index still has them, shifted; the rest are read.
+    /// True if any heading's id, level or title changed.
+    fn patch(
+        &mut self,
+        index: &BlockIndex,
+        slice: &impl Fn(Range<usize>) -> Option<String>,
+        start: usize,
+        old_end: usize,
+        new_end: usize,
+    ) -> bool {
+        let shift = |o: usize| o - old_end + new_end;
+        // Each old heading's first byte in the new text, if it survived,
+        // and its whole range there if none of its bytes was edited. The
+        // surviving starts increase: those before the edit stay below
+        // `start`, those after it move to `new_end` or later.
+        let mut old = std::mem::take(&mut self.headings);
+        let mapped: Vec<(Option<usize>, Option<Range<usize>>)> = old
+            .iter()
+            .map(|h| {
+                let (s, e) = (h.range.start, h.range.end);
+                if e <= start {
+                    (Some(s), Some(s..e))
+                } else if s >= old_end {
+                    (Some(shift(s)), Some(shift(s)..shift(e)))
+                } else if s < start {
+                    (Some(s), None)
+                } else {
+                    (None, None)
+                }
+            })
+            .collect();
+        let mut j = 0;
+        let mut fresh = Vec::with_capacity(old.len());
+        // Every new heading kept an old one's id, level and title. The
+        // matches are in order and one to one (the new starts increase), so
+        // with as many headings as before, nothing a reader sees changed.
+        let mut same = true;
+        for b in index.blocks() {
+            let BlockKind::Heading(level) = b.kind else {
+                continue;
+            };
+            while j < old.len() && mapped[j].0.is_none_or(|s| s < b.range.start) {
+                j += 1;
+            }
+            let Some(h) = old
+                .get_mut(j)
+                .filter(|_| mapped[j].0 == Some(b.range.start))
+            else {
+                same = false;
+                let id = self.new_id();
+                fresh.push(Heading {
+                    level,
+                    range: b.range.clone(),
+                    title: read_title(slice, b.range.clone()),
+                    depth: 0,
+                    id,
+                });
+                continue;
+            };
+            let title = if mapped[j].1.as_ref() == Some(&b.range) {
+                // Its bytes are as they were: so is its title. Each old
+                // heading is matched once, so it can be moved.
+                std::mem::take(&mut h.title)
+            } else {
+                let t = read_title(slice, b.range.clone());
+                same &= t == h.title;
+                t
+            };
+            same &= level == h.level;
+            fresh.push(Heading {
+                level,
+                range: b.range.clone(),
+                title,
+                depth: 0,
+                id: h.id,
+            });
+        }
+        let changed = !same || fresh.len() != old.len();
+        self.headings = fresh;
+        self.set_depths();
+        changed
+    }
+
+    /// Read every heading again. Ids pass to the new headings of the same
+    /// level and title, in order, and then to those of the same level at
+    /// the same offset (a heading whose text an undo changed), so a
+    /// collapsed section stays collapsed through an undo or a reload.
+    fn rebuild(&mut self, index: &BlockIndex, slice: &impl Fn(Range<usize>) -> Option<String>) {
+        let old = std::mem::take(&mut self.headings);
+        let mut by_title: HashMap<(u8, String), VecDeque<usize>> = HashMap::new();
+        for (k, h) in old.iter().enumerate() {
+            by_title
+                .entry((h.level, h.title.clone()))
+                .or_default()
+                .push_back(k);
+        }
+        let mut used = vec![false; old.len()];
+        let mut fresh = Vec::new();
+        let mut unmatched = Vec::new();
+        for b in index.blocks() {
+            let BlockKind::Heading(level) = b.kind else {
+                continue;
+            };
+            let title = read_title(slice, b.range.clone());
+            let key = (level, title);
+            let k = by_title.get_mut(&key).and_then(VecDeque::pop_front);
+            let title = key.1;
+            match k {
+                Some(k) => used[k] = true,
+                None => unmatched.push(fresh.len()),
+            }
+            fresh.push(Heading {
+                level,
+                range: b.range.clone(),
+                title,
+                depth: 0,
+                id: k.map_or(0, |k| old[k].id),
+            });
+        }
+        let by_start: HashMap<(u8, usize), usize> = old
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| !used[*k])
+            .map(|(k, h)| ((h.level, h.range.start), k))
+            .collect();
+        for i in unmatched {
+            let h = &fresh[i];
+            fresh[i].id = match by_start.get(&(h.level, h.range.start)) {
+                Some(&k) => old[k].id,
+                None => self.new_id(),
+            };
+        }
+        self.headings = fresh;
+        self.set_depths();
+    }
+
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn set_depths(&mut self) {
+        let mut stack: Vec<u8> = Vec::new();
+        for h in &mut self.headings {
+            while stack.last().is_some_and(|&l| l >= h.level) {
+                stack.pop();
+            }
+            h.depth = stack.len();
+            stack.push(h.level);
+        }
+    }
+
+    /// The heading whose section holds byte `offset`: the last one that
+    /// starts at or before it.
+    pub fn at(&self, offset: usize) -> Option<usize> {
+        self.headings
+            .partition_point(|h| h.range.start <= offset)
+            .checked_sub(1)
+    }
+
+    /// The end of heading `i`'s subtree: the index of the next heading at
+    /// its depth or above (or the number of headings).
+    pub fn subtree_end(&self, i: usize) -> usize {
+        let Some(d) = self.headings.get(i).map(|h| h.depth) else {
+            return self.headings.len();
+        };
+        self.headings[i + 1..]
+            .iter()
+            .position(|h| h.depth <= d)
+            .map_or(self.headings.len(), |p| i + 1 + p)
+    }
+}
+
+fn read_title(slice: &impl Fn(Range<usize>) -> Option<String>, r: Range<usize>) -> String {
+    slice(r).map(|s| heading_title(&s)).unwrap_or_default()
+}
+
+/// A heading's text as rendered, from its Markdown source (one heading
+/// block, ATX or setext): emphasis, code and HTML tags are dropped and
+/// their text kept, links and images become their text, escapes and
+/// entities are resolved, and runs of whitespace (a setext heading's line
+/// breaks) become one space.
+///
+/// The heading is parsed on its own, so a reference link's definition is
+/// not in sight: every reference link is taken to be defined, and shows
+/// its text, as GitHub shows a defined one.
+pub fn heading_title(source: &str) -> String {
+    let mut defined = |_: BrokenLink<'_>| Some((CowStr::Borrowed(""), CowStr::Borrowed("")));
+    let parser =
+        Parser::new_with_broken_link_callback(source, dialect_options(), Some(&mut defined));
+    let mut out = String::new();
+    let mut inside = false;
+    for ev in parser {
+        match ev {
+            Event::Start(Tag::Heading { .. }) => inside = true,
+            Event::End(TagEnd::Heading(_)) => break,
+            Event::Text(t) | Event::Code(t) | Event::InlineMath(t) if inside => out.push_str(&t),
+            Event::SoftBreak | Event::HardBreak if inside => out.push(' '),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+#[allow(clippy::string_slice)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn outline(text: &str) -> Outline {
+        Outline::build(&BlockIndex::parse(text), |r| text.get(r).map(str::to_owned))
+    }
+
+    fn summary(o: &Outline) -> Vec<(u8, usize, String)> {
+        o.headings()
+            .iter()
+            .map(|h| (h.level, h.depth, h.title.clone()))
+            .collect()
+    }
+
+    /// What a reader of the Outline sees: ids, levels and titles.
+    fn shown(o: &Outline) -> Vec<(u64, u8, String)> {
+        o.headings()
+            .iter()
+            .map(|h| (h.id, h.level, h.title.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn titles_are_rendered_text() {
+        let cases = [
+            ("# Plain\n", "Plain"),
+            ("## **Bold** and *it*\n", "Bold and it"),
+            ("# A [link](http://x) here\n", "A link here"),
+            ("# `code` ~~gone~~\n", "code gone"),
+            (
+                "# Escaped \\*star\\* and \\# hash\n",
+                "Escaped *star* and # hash",
+            ),
+            ("# AT&amp;T &copy;\n", "AT&T ©"),
+            ("# ![alt text](i.png) img\n", "alt text img"),
+            ("# <em>html</em> tag\n", "html tag"),
+            ("# Closing hashes ##\n", "Closing hashes"),
+            ("Setext\none\n===\n", "Setext one"),
+            ("Two\n---\n", "Two"),
+            ("# Ref [link][r]\n", "Ref link"),
+            ("# Math $x^2$\n", "Math x^2"),
+            ("#\n", ""),
+        ];
+        for (src, want) in cases {
+            assert_eq!(heading_title(src), want, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn lists_top_level_headings_with_depths() {
+        let text = "## Start\n\ntext\n\n# Top\n\n### Skip\n\n## Mid\n\n> # quoted\n\n- # listed\n\nSet\n===\n";
+        let o = outline(text);
+        assert_eq!(
+            summary(&o),
+            [
+                (2, 0, "Start".into()),
+                (1, 0, "Top".into()),
+                (3, 1, "Skip".into()),
+                (2, 1, "Mid".into()),
+                (1, 0, "Set".into()),
+            ]
+        );
+        assert_eq!(o.subtree_end(1), 4);
+        assert_eq!(o.subtree_end(2), 3);
+        assert_eq!(o.subtree_end(4), 5);
+    }
+
+    #[test]
+    fn at_finds_the_section_holding_an_offset() {
+        let text = "intro\n\n# A\n\nbody\n\n## B\n";
+        let o = outline(text);
+        assert_eq!(o.at(0), None);
+        assert_eq!(o.at(text.find("# A").unwrap()), Some(0));
+        assert_eq!(o.at(text.find("body").unwrap()), Some(0));
+        assert_eq!(o.at(text.len()), Some(1));
+    }
+
+    #[test]
+    fn changes_compose_into_one_range() {
+        // "abcdef": replace "cd" by "X" -> "abXef", then insert "YY" at 0.
+        let mut c = Changes::None;
+        c.edit(2, 2, 1);
+        assert_eq!(
+            c,
+            Changes::Edit {
+                start: 2,
+                old_end: 4,
+                new_end: 3
+            }
+        );
+        c.edit(0, 0, 2);
+        // "YYabXef": old 0..4 ("abcd") is now 0..5 ("YYabX").
+        assert_eq!(
+            c,
+            Changes::Edit {
+                start: 0,
+                old_end: 4,
+                new_end: 5
+            }
+        );
+        // An edit past the end of the first: "YYabXef" -> "YYabXe!"
+        c.edit(6, 1, 1);
+        assert_eq!(
+            c,
+            Changes::Edit {
+                start: 0,
+                old_end: 6,
+                new_end: 7
+            }
+        );
+        c.edit(usize::MAX, 1, 0);
+        assert_eq!(c, Changes::All);
+    }
+
+    #[test]
+    fn typing_in_a_heading_keeps_its_id_and_the_others_titles() {
+        let mut text = String::from("# One\n\n# Two\n\n# Three\n");
+        let mut index = BlockIndex::parse(&text);
+        let mut o = Outline::build(&index, |r| text.get(r).map(str::to_owned));
+        let ids: Vec<u64> = o.headings().iter().map(|h| h.id).collect();
+        let at = text.find("Two").unwrap() + 3;
+        text.insert_str(at, "!!");
+        index.reparse(&text, at, "", 2);
+        let mut c = Changes::None;
+        c.edit(at, 0, 2);
+        // Only the edited heading may be read.
+        let reads = std::cell::RefCell::new(vec![]);
+        let changed = o.update(
+            &index,
+            |r| {
+                reads.borrow_mut().push(r.clone());
+                text.get(r).map(str::to_owned)
+            },
+            &c,
+            text.len(),
+        );
+        assert!(changed);
+        assert_eq!(reads.borrow().len(), 1);
+        assert_eq!(o.headings()[1].title, "Two!!");
+        assert_eq!(o.headings().iter().map(|h| h.id).collect::<Vec<_>>(), ids);
+        // Typing in a paragraph reads no heading and changes nothing shown.
+        text.push_str("\nbody\n");
+        let at = text.len() - 1;
+        index = BlockIndex::parse(&text);
+        o.update(
+            &index,
+            |r| text.get(r).map(str::to_owned),
+            &Changes::All,
+            text.len(),
+        );
+        text.insert(at, 'x');
+        index.reparse(&text, at, "", 1);
+        let mut c = Changes::None;
+        c.edit(at, 0, 1);
+        reads.borrow_mut().clear();
+        let changed = o.update(
+            &index,
+            |r| {
+                reads.borrow_mut().push(r.clone());
+                text.get(r).map(str::to_owned)
+            },
+            &c,
+            text.len(),
+        );
+        assert!(!changed);
+        assert!(reads.borrow().is_empty());
+    }
+
+    /// PRD 3: a 5 MB, 50,000-line Document with 5,000 headings. Typing in
+    /// a heading or a paragraph patches the Outline well within a frame.
+    #[test]
+    fn a_patch_on_a_large_document_stays_within_budget() {
+        let mut text = String::new();
+        for i in 0..5_000 {
+            text.push_str(&format!("## Section *{i}*\n\n"));
+            for _ in 0..4 {
+                text.push_str(&"word ".repeat(50));
+                text.push_str("\n\n");
+            }
+        }
+        assert!(text.len() > 5_000_000 && text.lines().count() >= 50_000);
+        let mut index = BlockIndex::parse(&text);
+        let mut o = Outline::build(&index, |r| text.get(r).map(str::to_owned));
+        assert_eq!(o.headings().len(), 5_000);
+        let budget = std::time::Duration::from_millis(if cfg!(debug_assertions) { 30 } else { 2 });
+        for (k, needle) in ["Section *2500*", "word word"].into_iter().enumerate() {
+            // The best of a few runs, so a busy CI machine is not a failure.
+            let mut best = std::time::Duration::MAX;
+            let first = text.find(needle).unwrap() + 3;
+            for n in 0..5 {
+                let at = first + n;
+                text.insert(at, 'x');
+                index.reparse(&text, at, "", 1);
+                let mut c = Changes::None;
+                c.edit(at, 0, 1);
+                let t = std::time::Instant::now();
+                let changed = o.update(&index, |r| text.get(r).map(str::to_owned), &c, text.len());
+                best = best.min(t.elapsed());
+                assert_eq!(changed, k == 0);
+            }
+            assert!(best < budget, "{needle:?}: {best:?} (budget {budget:?})");
+        }
+        assert_eq!(summary(&o), summary(&outline(&text)));
+    }
+
+    #[test]
+    fn a_rebuild_keeps_ids_by_level_and_title() {
+        let text = "# A\n\n## B\n\n## B\n";
+        let o0 = outline(text);
+        let mut o = o0.clone();
+        let text2 = "# New\n\n# A\n\n## B\n\n## B\n";
+        let index = BlockIndex::parse(text2);
+        o.update(
+            &index,
+            |r| text2.get(r).map(str::to_owned),
+            &Changes::All,
+            text2.len(),
+        );
+        let ids: Vec<u64> = o.headings().iter().map(|h| h.id).collect();
+        let old: Vec<u64> = o0.headings().iter().map(|h| h.id).collect();
+        assert_eq!(&ids[1..], &old[..]);
+        assert!(!old.contains(&ids[0]));
+        // A title changed in place (an undo) keeps its id by its offset.
+        let text3 = "# New\n\n# Ay\n\n## B\n\n## B\n";
+        let index = BlockIndex::parse(text3);
+        o.update(
+            &index,
+            |r| text3.get(r).map(str::to_owned),
+            &Changes::All,
+            text3.len(),
+        );
+        assert_eq!(o.headings()[1].id, old[0]);
+    }
+
+    fn piece() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec![
+            "# ",
+            "## ",
+            "### ",
+            "text",
+            " *em*",
+            " [l](u)",
+            "\\#",
+            "\n",
+            "\n\n",
+            "===\n",
+            "---\n",
+            "- ",
+            "> ",
+            "```\n",
+            "| a | b |\n|---|---|\n",
+            "    ",
+            "<div>\n",
+            "`",
+        ])
+    }
+
+    fn doc() -> impl Strategy<Value = String> {
+        prop::collection::vec(piece(), 0..30).prop_map(|v| v.concat())
+    }
+
+    proptest! {
+        /// After any series of edits, the patched Outline has exactly the
+        /// headings, levels, depths and titles of one built from scratch.
+        #[test]
+        fn update_matches_a_full_build(
+            text in doc(),
+            edits in prop::collection::vec((any::<prop::sample::Index>(), 0usize..12, piece()), 1..6),
+            batch in 1usize..4,
+        ) {
+            let mut text = text;
+            let mut index = BlockIndex::parse(&text);
+            let mut o = outline(&text);
+            let mut changes = Changes::None;
+            for (n, (at, len, ins)) in edits.into_iter().enumerate() {
+                let mut s = at.index(text.len() + 1);
+                while !text.is_char_boundary(s) { s -= 1; }
+                let mut e = (s + len).min(text.len());
+                while !text.is_char_boundary(e) { e -= 1; }
+                let removed = text[s..e].to_string();
+                text.replace_range(s..e, ins);
+                index.reparse(&text, s, &removed, ins.len());
+                changes.edit(s, removed.len(), ins.len());
+                // Several edits may be recorded before an update.
+                if (n + 1) % batch == 0 {
+                    let before = shown(&o);
+                    let changed = o.update(&index, |r| text.get(r).map(str::to_owned), &changes, text.len());
+                    changes = Changes::None;
+                    prop_assert_eq!(summary(&o), summary(&outline(&text)), "{:?}", text);
+                    prop_assert_eq!(changed, shown(&o) != before, "{:?}", text);
+                }
+            }
+            let before = shown(&o);
+            let changed = o.update(&index, |r| text.get(r).map(str::to_owned), &changes, text.len());
+            prop_assert_eq!(summary(&o), summary(&outline(&text)), "{:?}", text);
+            prop_assert_eq!(changed, shown(&o) != before, "{:?}", text);
+            let ranges: Vec<_> = o.headings().iter().map(|h| h.range.clone()).collect();
+            let want: Vec<_> = outline(&text).headings().iter().map(|h| h.range.clone()).collect();
+            prop_assert_eq!(ranges, want);
+        }
+    }
+}
