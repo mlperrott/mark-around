@@ -213,6 +213,13 @@ pub(crate) struct LiveState {
     /// technology is connected and reads block roles from it.
     keep_index: bool,
     fresh: bool,
+    /// The last refresh built what rendered views draw from (sized lines,
+    /// tables, block images): some view of the Document is rendered. A
+    /// Source Mode view beside a Live Preview one keeps it all current
+    /// rather than dropping it, so the index is parsed once for both.
+    drawing: bool,
+    /// The geometry Source Mode draws with: every line the same height.
+    uniform: Rc<Geometry>,
 }
 
 impl LiveState {
@@ -236,6 +243,8 @@ impl LiveState {
             cell_hint: None,
             keep_index: false,
             fresh: false,
+            drawing: false,
+            uniform: Rc::new(Geometry::uniform(LINE_H)),
         }
     }
 
@@ -295,6 +304,10 @@ impl Editor {
     /// it was painted with.
     pub(crate) fn geometry_rc(&mut self) -> Rc<Geometry> {
         self.refresh_live();
+        if !self.live.mode.rendered() {
+            // Another view may keep the rendered line sizes current.
+            return self.live.uniform.clone();
+        }
         let raw = self.raw_tables();
         let images = self.image_line_heights();
         if self.live.geometry_raw.as_ref() != Some(&raw) || self.live.geometry_images != images {
@@ -317,12 +330,18 @@ impl Editor {
     /// Mode.
     pub(crate) fn block_images(&mut self) -> &[BlockImage] {
         self.refresh_live();
+        if !self.live.mode.rendered() {
+            return &[];
+        }
         &self.live.images
     }
 
     /// The block image on `line`, if any, current with the buffer.
     pub(crate) fn block_image_at(&mut self, line: usize) -> Option<BlockImage> {
         self.refresh_live();
+        if !self.live.mode.rendered() {
+            return None;
+        }
         self.live.block_image(line).cloned()
     }
 
@@ -445,11 +464,17 @@ impl Editor {
                 self.live.images[i].src = src;
             }
         }
-        if self.live.fresh {
+        let drawing = self.any_view_rendered();
+        if self.live.fresh && self.live.drawing == drawing {
             return;
         }
+        if drawing && !self.live.drawing {
+            // Line sizes, tables and images were dropped or never built.
+            self.live.pending = Pending::Full;
+        }
+        self.live.drawing = drawing;
         self.live.fresh = true;
-        if self.live.mode == ViewMode::Source {
+        if !drawing {
             // Nothing to draw from; parse from scratch on switching back.
             self.live.sized.clear();
             self.live.tables.clear();
@@ -874,7 +899,7 @@ impl Editor {
     pub(crate) fn a11y_tree(&mut self) -> crate::a11y::DocumentTree {
         if !self.live.keep_index {
             self.live.keep_index = true;
-            if self.live.mode == ViewMode::Source {
+            if !self.any_view_rendered() {
                 // The Source Mode index was dropped: build it again.
                 self.live.pending = Pending::Full;
                 self.live.fresh = false;
@@ -954,11 +979,12 @@ impl Editor {
         // lock.
         self.end_composition();
         self.buffer.commit_group();
-        let both_rendered = self.live.mode.rendered() && mode.rendered();
+        let drawn_before = self.any_view_rendered();
         self.live.mode = mode;
-        if both_rendered {
+        if drawn_before && self.any_view_rendered() {
             // Live Preview and Reading Mode draw from the same block index,
-            // decorations, tables and line sizes: nothing to parse again.
+            // decorations, tables and line sizes, which another view in a
+            // rendered mode keeps current too: nothing to parse again.
             // Which tables show raw depends on the mode; the geometry
             // checks that on every use.
             self.live.cell_hint = None;

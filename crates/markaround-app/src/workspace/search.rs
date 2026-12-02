@@ -100,14 +100,13 @@ impl Workspace {
             return;
         }
         let me = cx.entity_id();
-        let tabs = self.tabs.iter().map(|t| (t.key.clone(), t.editor.clone()));
+        let tabs = self.all_tabs().map(|t| (t.key.clone(), t.editor.clone()));
         let others: Vec<_> = all(cx)
             .into_iter()
             .filter(|(_, ws)| ws.entity_id() != me)
             .flat_map(|(_, ws)| {
                 ws.read(cx)
-                    .tabs
-                    .iter()
+                    .all_tabs()
                     .map(|t| (t.key.clone(), t.editor.clone()))
                     .collect::<Vec<_>>()
             })
@@ -126,9 +125,11 @@ impl Workspace {
             .collect();
         self.search.docs = Arc::new(docs);
         // Untitled Documents have no path: listed by their tab's place.
+        // A Document open in both panes is searched once.
+        let mut seen = std::collections::HashSet::new();
         let untitled = self
-            .tabs
-            .iter()
+            .all_tabs()
+            .filter(|t| seen.insert(t.id))
             .enumerate()
             .filter(|(_, t)| t.path.is_none())
             .map(|(i, t)| {
@@ -342,8 +343,7 @@ impl Workspace {
         let key = canonical_path(&path);
         let me = cx.entity_id();
         let editor = self
-            .tabs
-            .iter()
+            .all_tabs()
             .find(|t| t.key.as_ref() == Some(&key))
             .map(|t| t.editor.clone())
             .or_else(|| {
@@ -352,7 +352,7 @@ impl Workspace {
                     .filter(|(_, ws)| ws.entity_id() != me)
                     .find_map(|(_, ws)| {
                         let ws = ws.read(cx);
-                        let t = ws.tabs.iter().find(|t| t.key.as_ref() == Some(&key))?;
+                        let t = ws.all_tabs().find(|t| t.key.as_ref() == Some(&key))?;
                         Some(t.editor.clone())
                     })
             });

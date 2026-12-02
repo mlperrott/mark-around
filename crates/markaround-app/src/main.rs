@@ -32,6 +32,7 @@ mod preview;
 mod settings;
 mod structure;
 mod tables;
+mod views;
 
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
 // key-down listeners, so Tab must be an action bound in the Editor context.
@@ -133,6 +134,14 @@ struct Editor {
     /// Drops and pastes of image files still being copied (`attach.rs`):
     /// while any are, the tab is not a pristine one to replace.
     images_pending: usize,
+    /// The resident view (`views.rs`): the one these per-view fields
+    /// belong to now, and the focused one when any view of this Document
+    /// has focus.
+    view: views::ViewId,
+    /// The other views of this Document, each in a pane of its own.
+    parked: Vec<views::ViewSlot>,
+    /// Makes the resident view resident again when it gets focus.
+    view_focus_sub: Option<Subscription>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -269,6 +278,9 @@ impl Editor {
             a11y_notice: None,
             drop_hint: None,
             images_pending: 0,
+            view: views::next_view_id(),
+            parked: vec![],
+            view_focus_sub: None,
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();
@@ -801,6 +813,19 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_view(true, window, cx)
+    }
+}
+
+impl Editor {
+    /// The resident view: its status line, banners and canvas. `titled`:
+    /// it names the window (it is the focused pane's).
+    fn render_view(
+        &mut self,
+        titled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name = self
             .path
             .as_ref()
@@ -811,12 +836,15 @@ impl Render for Editor {
             name,
             if self.buffer.is_dirty() { " •" } else { "" }
         );
-        window.set_window_title(&title);
+        if titled {
+            window.set_window_title(&title);
+        }
+        let view = self.view;
         let (line, col) = (
             self.buffer.line_of(self.caret) + 1,
             self.buffer.column_of(self.caret) + 1,
         );
-        let canvas = canvas::EditorCanvas::new(cx.entity());
+        let canvas = canvas::EditorCanvas::new(cx.entity(), view);
         // The document node for assistive technology (`a11y.rs`). Focus
         // stays on the Editor element; this node claims it.
         let mut document = div()
@@ -851,7 +879,7 @@ impl Render for Editor {
                 .on_a11y_action(AccessibleAction::SetTextSelection, move |data, _, cx| {
                     if let Some(accesskit::ActionData::SetTextSelection(sel)) = data {
                         let _ = me.update(cx, |e, cx| {
-                            if e.a11y_select(sel) {
+                            if e.with_view(view, |e| e.a11y_select(sel)) == Some(true) {
                                 cx.notify();
                             }
                         });
@@ -934,6 +962,7 @@ impl Render for Editor {
             )
             .children(self.banner(cx))
             .child(document)
+            .into_any_element()
     }
 }
 
