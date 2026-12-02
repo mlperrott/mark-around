@@ -18,8 +18,9 @@
 //! - **Is linked relative to the Document's folder**, with `/` separators,
 //!   when the two share a folder below the root; else by its absolute
 //!   path. Characters that would end the destination or change what it
-//!   names (space, `%`, `?`, `#`, `(`, `)`, `<`, `>`, `\`, `:`) are written
-//!   as `%XX`, which GitHub and the canvas decode.
+//!   names (space, `%`, `?`, `#`, `(`, `)`, `<`, `>`, `\`, `:`, and `&`,
+//!   which would start an entity such as `&copy;`) are written as `%XX`,
+//!   which GitHub and the canvas decode.
 //! - **Has the file's name, without its extension, as alt text.**
 //!
 //! An Untitled Document has no folder to copy into or be relative to: its
@@ -264,7 +265,8 @@ pub(crate) fn alt_text(p: &Path) -> String {
             out.push(' ');
             continue;
         }
-        if matches!(c, '\\' | '[' | ']' | '*' | '`' | '<') {
+        // `&` too: `&copy;` in alt text reads as an entity.
+        if matches!(c, '\\' | '[' | ']' | '*' | '`' | '<' | '&') {
             out.push('\\');
         }
         out.push(c);
@@ -284,7 +286,7 @@ fn encode(part: &std::ffi::OsStr) -> Result<String, String> {
         if c == '\\' {
             return Err("its name has a \\ in it, which a link can't name".into());
         }
-        if c.is_whitespace() || c.is_control() || " %?#()<>:".contains(c) {
+        if c.is_whitespace() || c.is_control() || " %?#()<>:&".contains(c) {
             let mut buf = [0u8; 4];
             for b in c.encode_utf8(&mut buf).bytes() {
                 out.push_str(&format!("%{b:02X}"));
@@ -594,6 +596,7 @@ mod tests {
             "a\\[1\\]\\*b\\`c\\<d>\\\\e!"
         );
         assert_eq!(alt_text(Path::new("two\nlines.png")), "two lines");
+        assert_eq!(alt_text(Path::new("a&copy;b.png")), "a\\&copy;b");
         assert_eq!(alt_text(Path::new("x.tar.gz")), "x.tar");
     }
 
@@ -613,6 +616,7 @@ mod tests {
             "my%20pic%20%281%29%23%3F%25%3A%3C%3E.png"
         );
         assert_eq!(l("/home/u/notes/café.png"), "café.png");
+        assert_eq!(l("/home/u/notes/a&copy;b.png"), "a%26copy;b.png");
         // Not a drive-relative path once decoded.
         assert_eq!(l("/home/u/notes/a:b.png"), "./a%3Ab.png");
         assert_eq!(l("/home/u/notes/ab:c.png"), "ab%3Ac.png");
@@ -652,6 +656,11 @@ mod tests {
             "/n/sub/a:b.png",
             "/elsewhere/ü ö.svg",
             "/n/sub/<x>y.png",
+            // Entity and character references are decoded in a link
+            // destination: these would name `a©b.png` and `a#b.png`.
+            "/n/sub/a&copy;b.png",
+            "/n/sub/a&#35;b.png",
+            "/n/sub/a&amp;b&.png",
         ] {
             let dest = link_dest(Path::new(t), Path::new("/n/sub")).unwrap();
             let md = Placed {
