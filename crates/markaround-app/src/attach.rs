@@ -1,0 +1,1602 @@
+//! Image drag-and-drop and pasted image files (PRD 4.6).
+//!
+//! Image files dropped from the OS file manager onto the canvas become
+//! Markdown images at the drop point; image files on the clipboard (as
+//! macOS Finder and Windows Explorer put copied files there) paste the
+//! same way at the selection. Each image:
+//!
+//! - **Is one the canvas draws**: PNG, JPEG, GIF, WebP or SVG, by its
+//!   extension. Other files are not inserted, and the status line says so,
+//!   except that Markdown files dropped (not pasted) open as tabs.
+//! - **Is copied to the attachments folder** (the PRD), unless it is
+//!   already inside the Document's folder or the open Folder, where it is
+//!   linked in place: a second copy beside the first helps no one. The
+//!   folder is the `attachments_folder` setting, default `assets`, relative
+//!   to the Document's folder unless absolute; an empty value links every
+//!   image in place. A file of the same name there with the same bytes is
+//!   reused; one with other bytes is never overwritten: the copy is named
+//!   `name-1.png`, `name-2.png`, ...
+//! - **Is linked relative to the Document's folder**, with `/` separators,
+//!   when the two share a folder below the root; else by its absolute
+//!   path. Characters that would end the destination or change what it
+//!   names (space, `%`, `?`, `#`, `(`, `)`, `<`, `>`, `\`, `:`, and `&`,
+//!   which would start an entity such as `&copy;`) are written as `%XX`,
+//!   which GitHub and the canvas decode.
+//! - **Has the file's name, without its extension, as alt text.**
+//!
+//! An Untitled Document has no folder to copy into or be relative to: its
+//! images are linked in place by absolute path. Copying them on its first
+//! save is out of scope.
+//!
+//! On an empty line each image is its own paragraph, so it is drawn as a
+//! block image; elsewhere the images go inline at the drop point, a space
+//! between each. All of them are one undo step that only inserts text, in
+//! the Document's line ending (ADR-0002). A read-only Document and Reading
+//! Mode refuse, with a status message.
+//!
+//! Files are read and copied off the UI thread. If the Document is edited
+//! before that ends, the images go at the caret instead of the drop point,
+//! which may no longer name the same place, or of the pasted-over selection
+//! (also if the selection changed meanwhile); if it is saved elsewhere
+//! meanwhile, they are not inserted (their links would be wrong).
+//!
+//! Raw image data on the clipboard (a screenshot) is not pasted: it would
+//! need a file written for it, named and in a format MarkAround chose.
+
+use crate::Editor;
+use gpui_kit::*;
+use std::io::{Read as _, Write as _};
+use std::path::{Component, Path, PathBuf, Prefix};
+
+/// The extensions of the images the canvas draws.
+pub(crate) const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg"];
+
+/// The setting naming the attachments folder.
+pub(crate) const FOLDER_KEY: &str = "attachments_folder";
+
+/// The attachments folder when the setting is absent.
+pub(crate) const DEFAULT_FOLDER: &str = "assets";
+
+/// The most copies of one name tried before giving up (`name-9999.png`).
+const MAX_NAMES: u32 = 10_000;
+
+/// `p` names an image the canvas draws, by its extension.
+pub(crate) fn is_image(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+/// Where images dropped on a Document go, as known when they are dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// The Document's folder; `None` for an Untitled Document.
+    pub doc_dir: Option<PathBuf>,
+    /// The Folder open in the Document's window (canonical).
+    pub folder: Option<PathBuf>,
+    /// Where images from elsewhere are copied; `None` links them in place.
+    pub attachments: Option<PathBuf>,
+}
+
+impl Plan {
+    /// The plan for the Document at `doc`, in a window with Folder
+    /// `folder` open, with `setting` the attachments folder setting.
+    pub(crate) fn new(doc: Option<&Path>, folder: Option<&Path>, setting: Option<&str>) -> Self {
+        let doc_dir = doc.and_then(Path::parent).map(|d| {
+            if d.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                d.to_path_buf()
+            }
+        });
+        let name = setting.unwrap_or(DEFAULT_FOLDER).trim();
+        // Joining an absolute path gives that path.
+        let attachments = doc_dir
+            .as_ref()
+            .filter(|_| !name.is_empty())
+            .map(|d| d.join(name));
+        Self {
+            doc_dir,
+            folder: folder.map(Path::to_path_buf),
+            attachments,
+        }
+    }
+}
+
+/// An image placed for linking: its alt text and destination, as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Placed {
+    pub alt: String,
+    pub dest: String,
+}
+
+impl Placed {
+    pub(crate) fn markdown(&self) -> String {
+        format!("![{}]({})", self.alt, self.dest)
+    }
+}
+
+/// Place each image of `paths` by `plan`: copy it if it must be, and work
+/// out its link. Reads and writes files: run it off the UI thread. An
+/// error says which file and why.
+pub(crate) fn place_all(paths: &[PathBuf], plan: &Plan) -> Vec<Result<Placed, String>> {
+    paths.iter().map(|p| place(p, plan)).collect()
+}
+
+fn shown(p: &Path) -> String {
+    p.file_name()
+        .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into())
+}
+
+fn place(src: &Path, plan: &Plan) -> Result<Placed, String> {
+    let name = shown(src);
+    let why = |e: std::io::Error| format!("{name}: {e}");
+    if !std::fs::metadata(src).map_err(why)?.is_file() {
+        return Err(format!("{name}: not a file"));
+    }
+    // By the name it was dropped as, not a symlink's target.
+    let (alt, dropped) = (alt_text(src), src);
+    let src = std::fs::canonicalize(src).map_err(why)?;
+    let Some(doc_dir) = &plan.doc_dir else {
+        return Ok(Placed {
+            alt,
+            dest: absolute_dest(&src).map_err(|e| format!("{name}: {e}"))?,
+        });
+    };
+    let doc_dir = std::fs::canonicalize(doc_dir).map_err(why)?;
+    let inside =
+        src.starts_with(&doc_dir) || plan.folder.as_ref().is_some_and(|f| src.starts_with(f));
+    let target = match &plan.attachments {
+        Some(dir) if !inside => copy_into(&src, dropped, dir).map_err(why)?,
+        _ => src,
+    };
+    let dest = link_dest(&target, &doc_dir).map_err(|e| format!("{name}: {e}"))?;
+    Ok(Placed { alt, dest })
+}
+
+/// Copy `src` (canonical) into folder `dir` (made if missing) under the
+/// name of `dropped`, the path it was dropped as (a symlink's own name and
+/// extension, not its target's), and return the copy: a file there of the
+/// same name with the same bytes is reused, and one with other bytes is
+/// never overwritten (`name-1.png`, ...). A file already in `dir` is its
+/// own copy.
+///
+/// The bytes go to a hidden file in `dir` first, synced and closed, and
+/// only then take the name: a crash or a failed read never leaves part of
+/// an image under it, and a drop racing this one never reads one.
+fn copy_into(src: &Path, dropped: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let dir = std::fs::canonicalize(dir)?;
+    if src.parent() == Some(dir.as_path()) {
+        return Ok(src.to_path_buf());
+    }
+    let tmp = Temp::copy_of(src, &dir)?;
+    let (stem, ext) = file_parts(dropped);
+    let mut links = true;
+    for n in 0..MAX_NAMES {
+        let name = if n == 0 {
+            format!("{stem}{ext}")
+        } else {
+            format!("{stem}-{n}{ext}")
+        };
+        let to = dir.join(name);
+        match publish(&tmp.0, &to, &mut links) {
+            Ok(()) => return Ok(to),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if same_bytes(&tmp.0, &to) {
+                    return Ok(to);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many files of that name"))
+}
+
+/// A copy under a hidden name, removed when dropped (if it still is there).
+struct Temp(PathBuf);
+
+impl Temp {
+    /// Copy `src`, a regular file of at most `MAX_FILE` bytes, to a new
+    /// hidden file in `dir`, synced and closed.
+    fn copy_of(src: &Path, dir: &Path) -> std::io::Result<Self> {
+        let too_large = || {
+            std::io::Error::other(format!(
+                "larger than {} MiB, which is not copied",
+                crate::images::MAX_FILE >> 20
+            ))
+        };
+        // Its metadata first: opening a FIFO could block.
+        let m = std::fs::metadata(src)?;
+        if !m.is_file() {
+            return Err(std::io::Error::other("not a file"));
+        }
+        if m.len() > crate::images::MAX_FILE {
+            return Err(too_large());
+        }
+        let from = std::fs::File::open(src)?;
+        let (path, mut out) = (0..MAX_NAMES)
+            .find_map(|k| {
+                let p = dir.join(format!(".markaround-{}-{k}.part", std::process::id()));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&p)
+                {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    r => Some(r.map(|f| (p, f))),
+                }
+            })
+            .unwrap_or_else(|| Err(std::io::Error::other("no name free for a copy")))?;
+        let tmp = Self(path);
+        // It may have grown since its metadata was read.
+        let n = std::io::copy(&mut from.take(crate::images::MAX_FILE + 1), &mut out)?;
+        if n > crate::images::MAX_FILE {
+            return Err(too_large());
+        }
+        out.flush()?;
+        out.sync_all()?;
+        // Closed before it is linked, renamed or removed (Windows).
+        drop(out);
+        Ok(tmp)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        // Best effort: after a rename it is gone, and a leftover hidden
+        // file is no one's data.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Give finished copy `tmp` the name `to`, never replacing what is there
+/// (`AlreadyExists`). A hard link does it in one step; where the file
+/// system has none (`links` is then cleared), `to` is claimed as a new
+/// empty file and the copy renamed over it.
+fn publish(tmp: &Path, to: &Path, links: &mut bool) -> std::io::Result<()> {
+    if *links {
+        match std::fs::hard_link(tmp, to) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => *links = false,
+            r => return r,
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::fs::rename(tmp, to).inspect_err(|_| {
+        // The empty file claimed above; the rename's error is the one to
+        // report.
+        let _ = std::fs::remove_file(to);
+    })
+}
+
+/// The name of `src` for its copy, as (stem, `.ext`), with characters no
+/// link can name (`\`, which the canvas reads as `/`, and controls) made
+/// `_`.
+fn file_parts(src: &Path) -> (String, String) {
+    let clean = |s: &std::ffi::OsStr| -> String {
+        s.to_string_lossy()
+            .chars()
+            .map(|c| if c == '\\' || c.is_control() { '_' } else { c })
+            .collect()
+    };
+    let stem = src.file_stem().map(clean).unwrap_or_default();
+    let stem = if stem.is_empty() {
+        "image".into()
+    } else {
+        stem
+    };
+    let ext = src
+        .extension()
+        .map(|e| format!(".{}", clean(e)))
+        .unwrap_or_default();
+    (stem, ext)
+}
+
+/// Whether `existing`, found at the name a copy of `ours` would take,
+/// holds the same bytes, so the copy can be reused. Only a regular file is
+/// compared: a symlink, folder, FIFO (which could block the read) or
+/// device is never reused, nor is anything that can't be read.
+fn same_bytes(ours: &Path, existing: &Path) -> bool {
+    let regular = std::fs::symlink_metadata(existing).is_ok_and(|m| m.is_file());
+    regular && compare(ours, existing).unwrap_or(false)
+}
+
+fn compare(a: &Path, b: &Path) -> std::io::Result<bool> {
+    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let (mut ba, mut bb) = (vec![0u8; 64 << 10], vec![0u8; 64 << 10]);
+    loop {
+        let n = read_full(&mut fa, &mut ba)?;
+        let m = read_full(&mut fb, &mut bb)?;
+        if ba.get(..n) != bb.get(..m) {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Read until `buf` is full or the file ends; how much was read.
+fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(buf.get_mut(n..).unwrap_or_default()) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// The alt text for image file `p`: its name without the extension, with
+/// what Markdown would read as syntax escaped and line breaks as spaces.
+pub(crate) fn alt_text(p: &Path) -> String {
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut out = String::with_capacity(stem.len());
+    for c in stem.chars() {
+        if c.is_control() {
+            out.push(' ');
+            continue;
+        }
+        // `&` too: `&copy;` in alt text reads as an entity.
+        if matches!(c, '\\' | '[' | ']' | '*' | '`' | '<' | '&') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
+/// One path component as written in a link: UTF-8, with the characters
+/// listed in the module docs `%XX`-escaped. A `\\` is refused.
+fn encode(part: &std::ffi::OsStr) -> Result<String, String> {
+    let s = part
+        .to_str()
+        .ok_or_else(|| "its path is not UTF-8 text, which a link can't name".to_string())?;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        // The canvas reads `\` as `/`, as Markdown written on Windows means.
+        if c == '\\' {
+            return Err("its name has a \\ in it, which a link can't name".into());
+        }
+        if c.is_whitespace() || c.is_control() || " %?#()<>:&".contains(c) {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// The link to `target` from a Document in folder `doc_dir` (both
+/// canonical): relative when they share a folder below the root, else
+/// absolute.
+pub(crate) fn link_dest(target: &Path, doc_dir: &Path) -> Result<String, String> {
+    let t: Vec<Component> = target.components().collect();
+    let d: Vec<Component> = doc_dir.components().collect();
+    let common = t.iter().zip(&d).take_while(|(a, b)| a == b).count();
+    let shared = t
+        .iter()
+        .take(common)
+        .any(|c| matches!(c, Component::Normal(_)));
+    if !shared {
+        return absolute_dest(target);
+    }
+    let mut parts: Vec<String> = vec!["..".into(); d.len() - common];
+    for c in t.iter().skip(common) {
+        match c {
+            Component::Normal(s) => parts.push(encode(s)?),
+            // Canonical paths have no `.`, `..` or second root.
+            _ => return absolute_dest(target),
+        }
+    }
+    // `a:b.png` reads back as a Windows drive-relative path, which the
+    // canvas refuses: `./a:b.png` does not.
+    let drive_like = parts.first().is_some_and(|p| {
+        p.len() > 1 && p.as_bytes()[0].is_ascii_alphabetic() && p.get(1..4) == Some("%3A")
+    });
+    if drive_like {
+        parts.insert(0, ".".into());
+    }
+    Ok(parts.join("/"))
+}
+
+/// `target` (canonical) as an absolute link: `/` separators, and a
+/// Windows drive as `C:`. A path on another machine can't be linked: the
+/// canvas never loads one.
+pub(crate) fn absolute_dest(target: &Path) -> Result<String, String> {
+    let mut out = String::new();
+    for c in target.components() {
+        match c {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                    out.push(char::from(d));
+                    out.push(':');
+                }
+                _ => return Err("it is on another computer, which a link can't name".into()),
+            },
+            Component::RootDir => out.push('/'),
+            Component::Normal(s) => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(&encode(s)?);
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Where images go in the Document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spot {
+    /// At this offset (a drop), the selection left alone.
+    At(usize),
+    /// In place of the selection (a paste), which was this when pasted.
+    Selection { anchor: usize, caret: usize },
+}
+
+impl Editor {
+    /// The selection as it is now, for a paste.
+    pub(crate) fn selection_spot(&self) -> Spot {
+        Spot::Selection {
+            anchor: self.anchor,
+            caret: self.caret,
+        }
+    }
+
+    /// Why images can't be inserted now, if they can't.
+    fn image_lock(&self) -> Option<&'static str> {
+        if self.read_only.is_some() {
+            Some("the Document is read-only")
+        } else if self.live.mode == crate::live::ViewMode::Reading {
+            Some("Reading Mode is locked for editing")
+        } else {
+            None
+        }
+    }
+
+    /// Files dragged over the canvas: show the drop caret where images
+    /// would go, if any would. GPUI sends this wherever the pointer is,
+    /// even over an overlay, dialog or popover drawn above the canvas,
+    /// where a drop would not reach it: only a canvas the pointer is over
+    /// (its hitbox hovered) shows one.
+    pub(crate) fn drag_files_over(
+        &mut self,
+        ev: &DragMoveEvent<ExternalPaths>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let over = self
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.hitbox.is_hovered(window));
+        let wanted = over
+            && ev.bounds.contains(&ev.event.position)
+            && self.image_lock().is_none()
+            && ev.drag(cx).paths().iter().any(|p| is_image(p));
+        let hint = if wanted {
+            self.drop_point(ev.event.position)
+        } else {
+            None
+        };
+        if hint != self.drop_hint {
+            self.drop_hint = hint;
+            cx.notify();
+        }
+    }
+
+    /// Where images dropped at window point `p` go: where a caret put
+    /// there settles, so the drop caret shows the cell a drop on a grid
+    /// table's delimiter row or pipe goes into.
+    fn drop_point(&mut self, p: Point<Pixels>) -> Option<usize> {
+        let o = self.offset_at_point(p)?;
+        Some(self.settled(o).unwrap_or(o))
+    }
+
+    /// Files dropped on the canvas: Markdown files open as tabs, and
+    /// images go where the pointer is.
+    pub(crate) fn drop_files(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_hint = None;
+        let (docs, rest): (Vec<PathBuf>, Vec<PathBuf>) = paths
+            .iter()
+            .cloned()
+            .partition(|p| crate::folder::is_markdown(p) && p.is_file());
+        if !docs.is_empty() {
+            let handle = window.window_handle();
+            // The Workspace can't be updated from inside this Editor's update.
+            cx.defer(move |cx| {
+                for p in docs {
+                    crate::workspace::open_in_window(handle, p, cx);
+                }
+            });
+        }
+        // The layout on screen is the one the pointer was over; without
+        // one (an edit since), the caret.
+        let at = self
+            .drop_point(window.mouse_position())
+            .unwrap_or(self.caret);
+        if self.insert_image_files(&rest, Spot::At(at), cx) {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Insert the image files among `paths` at `spot`, copying them to the
+    /// attachments folder first if they must be (see the module docs).
+    /// The other files, Markdown included (a drop opens those before it
+    /// gets here), are named in the status line. True if images are on
+    /// their way.
+    pub(crate) fn insert_image_files(
+        &mut self,
+        paths: &[PathBuf],
+        spot: Spot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let images: Vec<PathBuf> = paths.iter().filter(|p| is_image(p)).cloned().collect();
+        let others: Vec<String> = paths
+            .iter()
+            .filter(|p| !is_image(p))
+            .map(|p| shown(p))
+            .collect();
+        if !others.is_empty() {
+            self.status = Some(format!(
+                "Not inserted: {} (only PNG, JPEG, GIF, WebP and SVG images are).",
+                others.join(", ")
+            ));
+        }
+        if images.is_empty() {
+            return false;
+        }
+        if let Some(why) = self.image_lock() {
+            self.status = Some(format!("Images not inserted: {why}."));
+            return false;
+        }
+        let setting = crate::settings::get(cx, FOLDER_KEY);
+        let plan = Plan::new(
+            self.path.as_deref(),
+            self.images.folder.as_deref(),
+            setting.as_deref(),
+        );
+        let (revision, path) = (self.buffer.revision(), self.path.clone());
+        let work = cx
+            .background_executor()
+            .spawn(async move { place_all(&images, &plan) });
+        // A Markdown file dropped with them must not replace this tab
+        // before they land in it.
+        self.images_pending += 1;
+        cx.spawn(async move |this, cx| {
+            let placed = work.await;
+            let _ = this.update(cx, |e, cx| {
+                e.images_pending -= 1;
+                e.finish_image_files(placed, spot, revision, path);
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Insert the images placed for a drop or paste made at `revision` of
+    /// the Document, at `path`.
+    pub(crate) fn finish_image_files(
+        &mut self,
+        placed: Vec<Result<Placed, String>>,
+        spot: Spot,
+        revision: u64,
+        path: Option<PathBuf>,
+    ) {
+        let mut images = vec![];
+        let mut failed = vec![];
+        for p in placed {
+            match p {
+                Ok(p) => images.push(p.markdown()),
+                Err(e) => failed.push(e),
+            }
+        }
+        let refused = if self.path != path {
+            Some("the Document was saved elsewhere meanwhile")
+        } else {
+            self.image_lock()
+        };
+        if let Some(why) = refused.filter(|_| !images.is_empty()) {
+            self.status = Some(format!("Images not inserted: {why}."));
+            return;
+        }
+        // An edit since may have moved what the drop point named, and a
+        // selection made since is not the one pasted over: the caret then.
+        let unchanged = self.buffer.revision() == revision;
+        let spot = match spot {
+            Spot::At(o) if unchanged && self.buffer.is_caret_boundary(o) => spot,
+            Spot::Selection { anchor, caret }
+                if unchanged && (anchor, caret) == (self.anchor, self.caret) =>
+            {
+                spot
+            }
+            _ => Spot::At(self.caret),
+        };
+        if !images.is_empty() && !self.insert_images(&images, spot) {
+            failed.push("images can't go there".into());
+        }
+        if !failed.is_empty() {
+            self.status = Some(format!("Not inserted: {}.", failed.join("; ")));
+        }
+    }
+
+    /// Insert Markdown images `images` at `spot`, as the module docs say:
+    /// on an empty line each on its own block, else inline with spaces
+    /// between. One undo step; the caret ends after them.
+    pub(crate) fn insert_images(&mut self, images: &[String], spot: Spot) -> bool {
+        if self.locked() || images.is_empty() {
+            return false;
+        }
+        self.end_composition();
+        if let Spot::At(o) = spot {
+            if !self.buffer.is_caret_boundary(o) {
+                return false;
+            }
+            self.move_to(o, false, false);
+        }
+        let line = self.buffer.line_of(self.caret);
+        let empty_line = self.sel().is_empty()
+            && self.cell_cursor().is_none()
+            && self.buffer.line_text(line).is_empty();
+        if empty_line {
+            let eol = self.buffer.line_ending().as_str();
+            let block = images.join(&eol.repeat(2));
+            let mut start = None;
+            let done = self.edit_together(|e| {
+                start = e.insert_block(&block, true);
+                start.is_some()
+            });
+            if let Some(s) = start.filter(|_| done) {
+                let end = s + block.len();
+                if self.buffer.is_caret_boundary(end) {
+                    self.move_to(end, false, false);
+                }
+            }
+            done
+        } else {
+            let text = images.join(" ");
+            self.edit_together(|e| e.splice(e.sel(), &text, true).is_some())
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::string_slice)]
+mod tests {
+    use super::{absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot};
+    use crate::Editor;
+    use gpui_kit::{TestAppContext, WindowHandle};
+    use markaround_text::Buffer;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn images_are_the_formats_the_canvas_draws() {
+        for p in ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.Svg"] {
+            assert!(is_image(Path::new(p)), "{p}");
+        }
+        for p in ["a.bmp", "b.md", "c", "png", "d.png.txt"] {
+            assert!(!is_image(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn alt_text_is_the_name_escaped() {
+        assert_eq!(alt_text(Path::new("/x/My photo.png")), "My photo");
+        assert_eq!(
+            alt_text(Path::new("a[1]*b`c<d>e!.png")),
+            "a\\[1\\]\\*b\\`c\\<d>e!"
+        );
+        // `\` is a path separator on Windows, so only Unix has it in a name.
+        #[cfg(unix)]
+        assert_eq!(alt_text(Path::new("a\\e.png")), "a\\\\e");
+        assert_eq!(alt_text(Path::new("two\nlines.png")), "two lines");
+        assert_eq!(alt_text(Path::new("a&copy;b.png")), "a\\&copy;b");
+        assert_eq!(alt_text(Path::new("x.tar.gz")), "x.tar");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_relative_when_they_share_a_folder() {
+        let doc = Path::new("/home/u/notes");
+        let l = |t: &str| link_dest(Path::new(t), doc).unwrap();
+        assert_eq!(l("/home/u/notes/assets/a.png"), "assets/a.png");
+        assert_eq!(l("/home/u/notes/a.png"), "a.png");
+        assert_eq!(l("/home/u/pics/a.png"), "../pics/a.png");
+        assert_eq!(l("/home/v/a.png"), "../../v/a.png");
+        // Only the root in common: absolute.
+        assert_eq!(l("/tmp/a.png"), "/tmp/a.png");
+        assert_eq!(
+            l("/home/u/notes/my pic (1)#?%:<>.png"),
+            "my%20pic%20%281%29%23%3F%25%3A%3C%3E.png"
+        );
+        assert_eq!(l("/home/u/notes/café.png"), "café.png");
+        assert_eq!(l("/home/u/notes/a&copy;b.png"), "a%26copy;b.png");
+        // Not a drive-relative path once decoded.
+        assert_eq!(l("/home/u/notes/a:b.png"), "./a%3Ab.png");
+        assert_eq!(l("/home/u/notes/ab:c.png"), "ab%3Ac.png");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_name_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"\xff.png");
+        let t = Path::new("/home/u").join(name);
+        assert!(link_dest(&t, Path::new("/home/u")).is_err());
+        assert!(absolute_dest(&t).is_err());
+        assert!(absolute_dest(Path::new("/a\\b.png")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drives_and_shares() {
+        let l = |t: &str, d: &str| link_dest(Path::new(t), Path::new(d));
+        assert_eq!(l(r"\\?\C:\a\b.png", r"\\?\C:\a\doc").unwrap(), "../b.png");
+        assert_eq!(l(r"\\?\D:\b.png", r"\\?\C:\a").unwrap(), "D:/b.png");
+        assert_eq!(l(r"C:\x y\b.png", r"D:\a").unwrap(), "C:/x%20y/b.png");
+        assert!(absolute_dest(Path::new(r"\\server\share\b.png")).is_err());
+    }
+
+    /// Every link written reads back, through the canvas's own resolver,
+    /// as the file it was made for.
+    #[cfg(unix)]
+    #[test]
+    fn links_resolve_back_to_their_file() {
+        let doc = Path::new("/n/sub/doc.md");
+        for t in [
+            "/n/sub/a.png",
+            "/n/sub/x/my pic (1).png",
+            "/n/b%20c#d?.png",
+            "/n/sub/a:b.png",
+            "/elsewhere/ü ö.svg",
+            "/n/sub/<x>y.png",
+            // Entity and character references are decoded in a link
+            // destination: these would name `a©b.png` and `a#b.png`.
+            "/n/sub/a&copy;b.png",
+            "/n/sub/a&#35;b.png",
+            "/n/sub/a&amp;b&.png",
+        ] {
+            let dest = link_dest(Path::new(t), Path::new("/n/sub")).unwrap();
+            let md = Placed {
+                alt: "a".into(),
+                dest: dest.clone(),
+            }
+            .markdown();
+            // The destination pulldown-cmark reads back from the link.
+            let parsed = pulldown_cmark::Parser::new(&md)
+                .find_map(|ev| match ev {
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image {
+                        dest_url, ..
+                    }) => Some(dest_url.to_string()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{md} is no image"));
+            assert_eq!(
+                crate::images::resolve(&parsed, Some(doc)),
+                crate::images::ImageSource::Local(PathBuf::from(t)),
+                "{md}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_plan_follows_the_setting() {
+        let doc = Path::new("/n/doc.md");
+        let p = Plan::new(Some(doc), None, None);
+        assert_eq!(p.attachments, Some(PathBuf::from("/n/assets")));
+        let p = Plan::new(Some(doc), None, Some(" img/drops "));
+        assert_eq!(p.attachments, Some(PathBuf::from("/n/img/drops")));
+        assert_eq!(Plan::new(Some(doc), None, Some("")).attachments, None);
+        #[cfg(unix)]
+        assert_eq!(
+            Plan::new(Some(doc), None, Some("/abs")).attachments,
+            Some(PathBuf::from("/abs"))
+        );
+        let untitled = Plan::new(None, None, None);
+        assert_eq!((untitled.doc_dir, untitled.attachments), (None, None));
+    }
+
+    fn canon(p: &Path) -> PathBuf {
+        fs::canonicalize(p).unwrap()
+    }
+
+    #[test]
+    fn images_from_elsewhere_are_copied_and_never_overwrite() {
+        let notes = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let src = outside.path().join("my pic.png");
+        fs::write(&src, b"one").unwrap();
+        let plan = Plan::new(Some(&doc), None, None);
+        let placed = place(&src, &plan).unwrap();
+        assert_eq!(placed.dest, "assets/my%20pic.png");
+        assert_eq!(placed.alt, "my pic");
+        let copy = notes.path().join("assets/my pic.png");
+        assert_eq!(fs::read(&copy).unwrap(), b"one");
+        // The same bytes again: the copy is reused.
+        assert_eq!(place(&src, &plan).unwrap().dest, "assets/my%20pic.png");
+        // Other bytes of the same name: a new name, the first kept.
+        let other = tempfile::tempdir().unwrap();
+        let src2 = other.path().join("my pic.png");
+        fs::write(&src2, b"two").unwrap();
+        assert_eq!(place(&src2, &plan).unwrap().dest, "assets/my%20pic-1.png");
+        assert_eq!(fs::read(&copy).unwrap(), b"one");
+        assert_eq!(
+            fs::read(notes.path().join("assets/my pic-1.png")).unwrap(),
+            b"two"
+        );
+        // The original is untouched.
+        assert_eq!(fs::read(&src).unwrap(), b"one");
+    }
+
+    /// What already holds a copy's name is only reused when it is a
+    /// regular file with the same bytes: anything else, even one that
+    /// can't be read or would block a read, means trying the next name.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_held_by_something_other_than_a_file_is_skipped() {
+        let notes = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        // Empty, as a FIFO's length is: only the read could tell them apart.
+        let src = outside.path().join("pic.png");
+        fs::write(&src, b"").unwrap();
+        let assets = notes.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        std::os::unix::fs::symlink(notes.path().join("gone"), assets.join("pic.png")).unwrap();
+        fs::create_dir(assets.join("pic-1.png")).unwrap();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(assets.join("pic-2.png"))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+        // A symlink to a file with the same bytes is not reused either.
+        fs::write(notes.path().join("same.png"), b"").unwrap();
+        std::os::unix::fs::symlink(notes.path().join("same.png"), assets.join("pic-3.png"))
+            .unwrap();
+        let plan = Plan::new(Some(&doc), None, None);
+        assert_eq!(place(&src, &plan).unwrap().dest, "assets/pic-4.png");
+        assert!(assets.join("pic-4.png").is_file());
+    }
+
+    /// The files in `dir`, sorted, hidden ones included.
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A copy leaves no hidden file behind, refuses an image larger than
+    /// the canvas reads, and an image already in the attachments folder is
+    /// its own copy.
+    #[test]
+    fn copies_are_capped_and_leave_nothing_behind() {
+        let notes = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let assets = notes.path().join("assets");
+        let plan = Plan::new(Some(&doc), None, None);
+        let src = outside.path().join("a.png");
+        fs::write(&src, b"a").unwrap();
+        assert_eq!(place(&src, &plan).unwrap().dest, "assets/a.png");
+        assert_eq!(listing(&assets), ["a.png"]);
+
+        let big = outside.path().join("big.png");
+        fs::File::create(&big)
+            .unwrap()
+            .set_len(crate::images::MAX_FILE + 1)
+            .unwrap();
+        let e = place(&big, &plan).unwrap_err();
+        assert!(e.starts_with("big.png: larger than 64 MiB"), "{e}");
+        assert_eq!(listing(&assets), ["a.png"]);
+
+        // The attachments folder outside the Document's: an image in it
+        // is linked where it is, not copied beside itself.
+        let shared = tempfile::tempdir().unwrap();
+        let pic = shared.path().join("b.png");
+        fs::write(&pic, b"b").unwrap();
+        let setting = canon(shared.path()).to_string_lossy().into_owned();
+        let plan = Plan::new(Some(&doc), None, Some(&setting));
+        assert_eq!(
+            place(&pic, &plan).unwrap().dest,
+            link_dest(&canon(&pic), &canon(notes.path())).unwrap()
+        );
+        assert_eq!(listing(shared.path()), ["b.png"]);
+    }
+
+    /// Without hard links, a copy still never replaces a file.
+    #[test]
+    fn publishing_without_hard_links_never_overwrites() {
+        let d = tempfile::tempdir().unwrap();
+        let (tmp, to) = (d.path().join(".t"), d.path().join("a.png"));
+        fs::write(&tmp, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+        let mut links = false;
+        let e = publish(&tmp, &to, &mut links).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        let free = d.path().join("a-1.png");
+        publish(&tmp, &free, &mut links).unwrap();
+        assert_eq!(fs::read(&free).unwrap(), b"new");
+        assert!(!tmp.exists());
+        // With them, the copy keeps both names until its guard goes.
+        fs::write(&tmp, b"x").unwrap();
+        let mut links = true;
+        publish(&tmp, &d.path().join("b.png"), &mut links).unwrap();
+        assert!(links);
+        assert_eq!(fs::read(d.path().join("b.png")).unwrap(), b"x");
+    }
+
+    /// A symlink is copied under its own name, not its target's.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_copied_under_its_own_name() {
+        let notes = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let target = outside.path().join("blob.dat");
+        fs::write(&target, b"png").unwrap();
+        let link = outside.path().join("pic.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let placed = place(&link, &Plan::new(Some(&doc), None, None)).unwrap();
+        assert_eq!(
+            (placed.alt.as_str(), placed.dest.as_str()),
+            ("pic", "assets/pic.png")
+        );
+        assert_eq!(
+            fs::read(notes.path().join("assets/pic.png")).unwrap(),
+            b"png"
+        );
+    }
+
+    #[test]
+    fn images_inside_the_documents_folder_or_the_folder_stay_put() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("docs");
+        let pics = root.path().join("pics");
+        fs::create_dir_all(sub.join("img")).unwrap();
+        fs::create_dir_all(&pics).unwrap();
+        fs::write(sub.join("img/a.png"), b"a").unwrap();
+        fs::write(pics.join("b.png"), b"b").unwrap();
+        let doc = sub.join("doc.md");
+        let folder = canon(root.path());
+        let plan = Plan::new(Some(&doc), Some(&folder), None);
+        assert_eq!(
+            place(&sub.join("img/a.png"), &plan).unwrap().dest,
+            "img/a.png"
+        );
+        assert_eq!(
+            place(&pics.join("b.png"), &plan).unwrap().dest,
+            "../pics/b.png"
+        );
+        assert!(!sub.join("assets").exists(), "nothing was copied");
+        // Without the Folder, the one outside the Document's folder is copied.
+        let plan = Plan::new(Some(&doc), None, None);
+        assert_eq!(
+            place(&pics.join("b.png"), &plan).unwrap().dest,
+            "assets/b.png"
+        );
+        // An empty setting links it in place.
+        let plan = Plan::new(Some(&doc), None, Some(""));
+        assert_eq!(
+            place(&pics.join("b.png"), &plan).unwrap().dest,
+            "../pics/b.png"
+        );
+    }
+
+    #[test]
+    fn an_untitled_document_links_in_place_by_absolute_path() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("a b.png");
+        fs::write(&src, b"a").unwrap();
+        let placed = place(&src, &Plan::new(None, None, None)).unwrap();
+        assert_eq!(placed.dest, absolute_dest(&canon(&src)).unwrap());
+        assert!(placed.dest.ends_with("/a%20b.png"), "{}", placed.dest);
+    }
+
+    #[test]
+    fn missing_files_and_folders_are_refused_by_name() {
+        let d = tempfile::tempdir().unwrap();
+        let plan = Plan::new(Some(&d.path().join("doc.md")), None, None);
+        let e = place(&d.path().join("gone.png"), &plan).unwrap_err();
+        assert!(e.starts_with("gone.png: "), "{e}");
+        fs::create_dir(d.path().join("dir.png")).unwrap();
+        assert_eq!(
+            place(&d.path().join("dir.png"), &plan).unwrap_err(),
+            "dir.png: not a file"
+        );
+    }
+
+    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
+        let text = text.to_string();
+        cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(text.as_bytes()).unwrap();
+            e.live.reset();
+            e
+        })
+    }
+
+    const A: &str = "![a](a.png)";
+    const B: &str = "![b](b.png)";
+
+    #[gpui_kit::test]
+    fn on_an_empty_line_each_image_is_its_own_block(cx: &mut TestAppContext) {
+        let doc = "one\r\n\r\n\r\ntwo\r\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            let at = doc.find("\r\n\r\n\r\n").unwrap() + 4;
+            assert!(e.insert_images(&[A.into(), B.into()], Spot::At(at)));
+            assert_eq!(
+                e.buffer.text(),
+                format!("one\r\n\r\n{A}\r\n\r\n{B}\r\n\r\ntwo\r\n")
+            );
+            assert_eq!(e.caret, e.buffer.text().find(B).unwrap() + B.len());
+            // One undo step, back to the bytes as they were.
+            e.undo();
+            assert_eq!(e.buffer.text(), doc);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn in_text_images_go_inline_at_the_drop_point(cx: &mut TestAppContext) {
+        let doc = "hello world\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            // A selection elsewhere is not replaced by a drop.
+            e.select_range(0..5);
+            assert!(e.insert_images(&[A.into(), B.into()], Spot::At(6)));
+            assert_eq!(e.buffer.text(), format!("hello {A} {B}world\n"));
+            assert_eq!(
+                (e.anchor, e.caret),
+                (6 + A.len() + 1 + B.len(), 6 + A.len() + 1 + B.len())
+            );
+            e.undo();
+            assert_eq!(e.buffer.text(), doc);
+            // A paste replaces the selection.
+            e.select_range(0..5);
+            assert!(e.insert_images(&[A.into()], e.selection_spot()));
+            assert_eq!(e.buffer.text(), format!("{A} world\n"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn locked_documents_and_bad_offsets_refuse(cx: &mut TestAppContext) {
+        let doc = "héllo\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            assert!(!e.insert_images(&[A.into()], Spot::At(2)), "inside a char");
+            assert!(!e.insert_images(&[A.into()], Spot::At(99)));
+            e.set_view_mode(crate::live::ViewMode::Reading);
+            assert!(!e.insert_images(&[A.into()], Spot::At(0)));
+            e.finish_image_files(
+                vec![Ok(Placed {
+                    alt: "a".into(),
+                    dest: "a.png".into(),
+                })],
+                Spot::At(0),
+                e.buffer.revision(),
+                None,
+            );
+            assert!(e.status.as_deref().unwrap().contains("Reading Mode"));
+            e.set_view_mode(crate::live::ViewMode::Live);
+            e.read_only = Some("x".into());
+            assert!(!e.insert_images(&[A.into()], Spot::At(0)));
+            assert_eq!(e.buffer.text(), doc);
+            assert!(!e.buffer.is_dirty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_before_the_copy_ends_moves_the_images_to_the_caret(cx: &mut TestAppContext) {
+        let w = editor(cx, "abc\n");
+        w.update(cx, |e, _, _| {
+            let rev = e.buffer.revision();
+            e.move_to(3, false, false);
+            e.insert("d", true);
+            let placed = vec![
+                Ok(Placed {
+                    alt: "a".into(),
+                    dest: "a.png".into(),
+                }),
+                Err("gone.png: not found".into()),
+            ];
+            e.finish_image_files(placed, Spot::At(0), rev, None);
+            assert_eq!(e.buffer.text(), format!("abcd{A}\n"));
+            assert_eq!(
+                e.status.as_deref(),
+                Some("Not inserted: gone.png: not found.")
+            );
+        })
+        .unwrap();
+    }
+
+    /// A paste replaces the selection it was made over; if the selection
+    /// changed before the copy ended, the images go at the caret instead.
+    #[gpui_kit::test]
+    fn a_selection_changed_before_the_copy_ends_is_not_replaced(cx: &mut TestAppContext) {
+        let a = || {
+            vec![Ok(Placed {
+                alt: "a".into(),
+                dest: "a.png".into(),
+            })]
+        };
+        let w = editor(cx, "say hi\n");
+        w.update(cx, |e, _, _| {
+            let rev = e.buffer.revision();
+            e.select_range(4..6);
+            let spot = e.selection_spot();
+            e.finish_image_files(a(), spot, rev, None);
+            assert_eq!(e.buffer.text(), format!("say {A}\n"));
+            e.undo();
+            e.select_range(4..6);
+            let (rev, spot) = (e.buffer.revision(), e.selection_spot());
+            e.select_range(0..3);
+            e.finish_image_files(a(), spot, rev, None);
+            assert_eq!(e.buffer.text(), format!("say{A} hi\n"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dropped_files_are_copied_then_inserted(cx: &mut TestAppContext) {
+        let notes = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        fs::write(&doc, "text\n").unwrap();
+        let src = outside.path().join("shot.png");
+        fs::write(&src, crate::images::tests_png(2, 2)).unwrap();
+        let pdf = outside.path().join("paper.pdf");
+        fs::write(&pdf, b"%PDF").unwrap();
+        let w = cx.add_window(|_, cx| Editor::open(Some(doc.clone()), cx.focus_handle()));
+        w.update(cx, |e, _, cx| {
+            assert!(e.insert_image_files(&[src.clone(), pdf.clone()], Spot::At(5), cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.buffer.text(), "text\n\n![shot](assets/shot.png)\n");
+            assert!(e.status.as_deref().unwrap().contains("paper.pdf"));
+        })
+        .unwrap();
+        assert!(notes.path().join("assets/shot.png").is_file());
+    }
+    /// The window point mid-way down `line` of the active Document, `dx`
+    /// into its text.
+    fn point_at(
+        cx: &mut TestAppContext,
+        w: WindowHandle<crate::workspace::Workspace>,
+        line: usize,
+        dx: f32,
+    ) -> gpui_kit::Point<gpui_kit::Pixels> {
+        w.update(cx, |ws, _, cx| {
+            let e = ws.active_editor().unwrap().read(cx);
+            let b = e.layout.as_ref().expect("painted").bounds;
+            gpui_kit::point(
+                b.left() + gpui_kit::px(crate::PAD + dx),
+                b.top() + gpui_kit::px(crate::PAD + crate::LINE_H * (line as f32 + 0.5)),
+            )
+        })
+        .unwrap()
+    }
+
+    fn active_text(
+        cx: &mut TestAppContext,
+        w: WindowHandle<crate::workspace::Workspace>,
+    ) -> (String, Option<usize>, String) {
+        w.update(cx, |ws, _, cx| {
+            let e = ws.active_editor().unwrap().read(cx);
+            (e.buffer.text(), e.drop_hint, e.file_name())
+        })
+        .unwrap()
+    }
+
+    /// Files dragged from the OS, as GPUI delivers them: a drop caret
+    /// while over the canvas, then images at the drop point and Markdown
+    /// files opened.
+    #[gpui_kit::test]
+    fn os_file_drops_insert_images_and_open_markdown(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        fs::write(&doc, "hello\n\nworld\n").unwrap();
+        let other = d.path().join("other.md");
+        fs::write(&other, "# other\n").unwrap();
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        let w = cx.add_window({
+            let doc = doc.clone();
+            move |window, cx| crate::workspace::Workspace::new(None, vec![doc], window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let paths = |p: &[&PathBuf]| ExternalPaths(p.iter().map(|p| (*p).clone()).collect());
+
+        // A drag over the empty line shows where the images would go.
+        let at = point_at(cx, w, 1, 4.0);
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: at,
+            paths: paths(&[&img, &other]),
+        });
+        vcx.simulate_event(FileDropEvent::Pending { position: at });
+        assert_eq!(active_text(cx, w).1, Some(6));
+        // It leaves the window: the drop caret goes.
+        vcx.simulate_event(FileDropEvent::Exited);
+        vcx.run_until_parked();
+        assert_eq!(active_text(cx, w).1, None);
+
+        // Dropped there: the image as its own block, the Markdown file
+        // opened in a tab.
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: at,
+            paths: paths(&[&img, &other]),
+        });
+        vcx.simulate_event(FileDropEvent::Submit { position: at });
+        vcx.run_until_parked();
+        let doc_text = w
+            .update(cx, |ws, _, cx| {
+                let names: Vec<_> = ws.editors().map(|e| e.read(cx).file_name()).collect();
+                assert_eq!(names, ["doc.md", "other.md"]);
+                ws.editors().next().unwrap().read(cx).buffer.text()
+            })
+            .unwrap();
+        assert_eq!(doc_text, "hello\n\n![pic](pic.png)\n\nworld\n");
+        // Opened, so not named as not inserted.
+        let status = w
+            .update(cx, |ws, _, cx| {
+                ws.editors().next().unwrap().read(cx).status.clone()
+            })
+            .unwrap();
+        assert!(status.is_none(), "{status:?}");
+        assert!(
+            !d.path().join("assets").exists(),
+            "beside the Document: linked in place"
+        );
+        assert_eq!(active_text(cx, w).2, "other.md");
+    }
+
+    /// Images and a Markdown file dropped together on an Untitled tab
+    /// nobody typed in: the Markdown file opens in a new tab, as the
+    /// images are still on their way to this one.
+    #[gpui_kit::test]
+    fn a_mixed_drop_keeps_a_pristine_tab_for_its_images(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let d = tempfile::tempdir().unwrap();
+        let other = d.path().join("other.md");
+        fs::write(&other, "# other\n").unwrap();
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        let w =
+            cx.add_window(|window, cx| crate::workspace::Workspace::new(None, vec![], window, cx));
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        assert!(w.update(cx, |ws, _, cx| ws.is_pristine(cx)).unwrap());
+        let at = point_at(cx, w, 0, 4.0);
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: at,
+            paths: ExternalPaths([img.clone(), other.clone()].into_iter().collect()),
+        });
+        vcx.simulate_event(FileDropEvent::Submit { position: at });
+        vcx.run_until_parked();
+        let texts = w
+            .update(cx, |ws, _, cx| {
+                ws.editors()
+                    .map(|e| (e.read(cx).file_name(), e.read(cx).buffer.text()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].1.starts_with("![pic]("), "{texts:?}");
+        assert_eq!(texts[1].0, "other.md");
+    }
+
+    /// Over a grid table's delimiter row, the drop caret shows the cell
+    /// the images go into: the header's first, as for a click there.
+    #[gpui_kit::test]
+    fn a_drop_on_a_delimiter_row_goes_where_its_caret_shows(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        fs::write(&doc, "text\n\n| a | b |\n|---|---|\n| c | d |\n").unwrap();
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        let w = cx.add_window({
+            let doc = doc.clone();
+            move |window, cx| crate::workspace::Workspace::new(None, vec![doc], window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        // Mid-way down the delimiter row (line 3), over its second column.
+        let at = w
+            .update(cx, |ws, _, cx| {
+                ws.active_editor().unwrap().update(cx, |e, _| {
+                    let b = e.layout.as_ref().expect("painted").bounds;
+                    let g = e.geometry_rc();
+                    gpui_kit::point(
+                        b.left() + gpui_kit::px(crate::PAD + 60.),
+                        b.top() + gpui_kit::px(crate::PAD + g.y_of(3) + g.height(3) / 2.),
+                    )
+                })
+            })
+            .unwrap();
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: at,
+            paths: ExternalPaths([img.clone()].into_iter().collect()),
+        });
+        vcx.simulate_event(FileDropEvent::Pending { position: at });
+        let header_a = "text\n\n| a".len();
+        assert_eq!(active_text(cx, w).1, Some(header_a));
+        vcx.simulate_event(FileDropEvent::Submit { position: at });
+        vcx.run_until_parked();
+        let text = active_text(cx, w).0;
+        assert!(
+            text.starts_with("text\n\n| a![pic](pic.png) | b |\n"),
+            "{text:?}"
+        );
+    }
+
+    /// No drop caret under an overlay over the canvas, where a drop would
+    /// not reach it.
+    #[gpui_kit::test]
+    fn no_drop_caret_under_an_overlay(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        fs::write(&doc, "hello\n\nworld\n").unwrap();
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        let w = cx.add_window({
+            let doc = doc.clone();
+            move |window, cx| crate::workspace::Workspace::new(None, vec![doc], window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let at = point_at(cx, w, 1, 4.0);
+        let drag = |vcx: &mut VisualTestContext| {
+            vcx.simulate_event(FileDropEvent::Entered {
+                position: at,
+                paths: ExternalPaths([img.clone()].into_iter().collect()),
+            });
+            vcx.simulate_event(FileDropEvent::Pending { position: at });
+        };
+        drag(&mut vcx);
+        assert_eq!(active_text(cx, w).1, Some(6), "uncovered: a drop caret");
+        vcx.simulate_event(FileDropEvent::Exited);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.activate_window();
+            window.dispatch_action(Box::new(crate::overlay::CommandPalette), cx)
+        });
+        vcx.run_until_parked();
+        drag(&mut vcx);
+        assert_eq!(active_text(cx, w).1, None);
+    }
+
+    /// A Markdown file dropped outside the canvas (here, the tab strip)
+    /// opens too; an image there inserts nothing.
+    #[gpui_kit::test]
+    fn markdown_dropped_on_the_tabs_opens(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        fs::write(&doc, "hello\n").unwrap();
+        let other = d.path().join("other.md");
+        fs::write(&other, "x\n").unwrap();
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        let w = cx.add_window({
+            let doc = doc.clone();
+            move |window, cx| crate::workspace::Workspace::new(None, vec![doc], window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let top = gpui_kit::point(gpui_kit::px(40.), gpui_kit::px(4.));
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: top,
+            paths: ExternalPaths([img.clone(), other.clone()].into_iter().collect()),
+        });
+        vcx.simulate_event(FileDropEvent::Submit { position: top });
+        vcx.run_until_parked();
+        let (names, first) = w
+            .update(cx, |ws, _, cx| {
+                let names: Vec<_> = ws.editors().map(|e| e.read(cx).file_name()).collect();
+                (names, ws.editors().next().unwrap().read(cx).buffer.text())
+            })
+            .unwrap();
+        assert_eq!(names, ["doc.md", "other.md"]);
+        assert_eq!(first, "hello\n");
+    }
+    /// Image files copied in the file manager paste as images in place of
+    /// the selection; a plain paste (Shift) pastes their text.
+    #[gpui_kit::test]
+    fn copied_image_files_paste_as_images(cx: &mut TestAppContext) {
+        use gpui_kit::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths};
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        fs::write(&doc, "say hi\n").unwrap();
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        // A paste inserts: a Markdown file with the images is named as not
+        // inserted, not opened.
+        let notes = d.path().join("notes.md");
+        fs::write(&notes, "# notes\n").unwrap();
+        let w = cx.add_window({
+            let doc = doc.clone();
+            move |_, cx| {
+                let mut e = Editor::open(Some(doc), cx.focus_handle());
+                e.select_range(4..6);
+                e
+            }
+        });
+        let mut vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        w.update(&mut vcx, |e, window, cx| window.focus(&e.focus, cx))
+            .unwrap();
+        let item = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(ExternalPaths(
+                    [img.clone(), notes.clone()].into_iter().collect(),
+                )),
+                ClipboardEntry::String(ClipboardString::new("pic.png".into())),
+            ],
+        };
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        vcx.write_to_clipboard(item.clone());
+        vcx.simulate_keystrokes(&format!("{m}-v"));
+        vcx.run_until_parked();
+        let (text, status) = w
+            .update(&mut vcx, |e, _, _| (e.buffer.text(), e.status.clone()))
+            .unwrap();
+        assert_eq!(text, "say ![pic](pic.png)\n");
+        assert!(
+            status
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Not inserted: notes.md"),
+            "{status:?}"
+        );
+        vcx.write_to_clipboard(item);
+        vcx.simulate_keystrokes(&format!("{m}-shift-v"));
+        vcx.run_until_parked();
+        let text = w.update(&mut vcx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, "say ![pic](pic.png)pic.png\n");
+    }
+}
+
+/// Kept apart from `tests`: a property over the Editor, which needs a
+/// GPUI test context, so its runner is driven by hand.
+#[cfg(test)]
+#[allow(clippy::string_slice)]
+mod round_trip {
+    use super::Spot;
+    use crate::Editor;
+    use gpui_kit::TestAppContext;
+    use markaround_text::Buffer;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+    use std::cell::RefCell;
+
+    /// Inserting images only inserts: the old text is a prefix and a
+    /// suffix of the new, around one run holding the images, whose line
+    /// breaks are the Document's. Undo gives back the bytes (ADR-0002).
+    #[gpui_kit::test]
+    fn image_inserts_only_insert(cx: &mut TestAppContext) {
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(500);
+        let mut runner = TestRunner::new(Config::with_cases(cases));
+        let w = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        let cx = RefCell::new(cx);
+        let strategy = (
+            prop::collection::vec(
+                prop::sample::select(vec![
+                    "word", " ", "é", "\n", "\r\n", "- ", "> ", "## ", "```", "`", "    ", "<div>",
+                ]),
+                0..16,
+            ),
+            any::<bool>(),
+            0usize..100,
+            1usize..4,
+            any::<bool>(),
+        );
+        runner
+            .run(&strategy, |(parts, bom, at, n, paste)| {
+                let mut bytes = if bom {
+                    b"\xEF\xBB\xBF".to_vec()
+                } else {
+                    vec![]
+                };
+                bytes.extend_from_slice(parts.concat().as_bytes());
+                let images: Vec<String> = ["![a](a.png)", "![b c](b%20c.png)", "![d](../d.svg)"]
+                    .iter()
+                    .take(n)
+                    .map(|s| s.to_string())
+                    .collect();
+                let mut cx = cx.borrow_mut();
+                w.update(&mut **cx, |e, _, _| {
+                    e.buffer = Buffer::open(&bytes).unwrap();
+                    e.live.reset();
+                    e.move_to(0, false, false);
+                    let mut o = at.min(e.buffer.len_bytes());
+                    while !e.buffer.is_caret_boundary(o) {
+                        o -= 1;
+                    }
+                    let spot = if paste {
+                        e.move_to(o, false, false);
+                        e.selection_spot()
+                    } else {
+                        Spot::At(o)
+                    };
+                    let old = e.buffer.text();
+                    prop_assert!(e.insert_images(&images, spot));
+                    let new = e.buffer.text();
+                    let pre = old
+                        .bytes()
+                        .zip(new.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let suf = old
+                        .bytes()
+                        .rev()
+                        .zip(new.bytes().rev())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    prop_assert!(pre + suf >= old.len(), "{old:?} -> {new:?}");
+                    // The inserted run, however the match is split.
+                    let k = pre.min(old.len());
+                    let added = &new[k..new.len() - (old.len() - k)];
+                    for i in &images {
+                        prop_assert!(added.contains(i.as_str()), "{added:?}");
+                    }
+                    let crlf = e.buffer.line_ending() == markaround_text::LineEnding::CrLf;
+                    let breaks = added.matches('\n').count();
+                    prop_assert_eq!(added.matches("\r\n").count(), if crlf { breaks } else { 0 });
+                    e.undo();
+                    prop_assert_eq!(e.buffer.save_bytes(), bytes.clone());
+                    prop_assert!(!e.buffer.is_dirty());
+                    Ok(())
+                })
+                .unwrap()
+            })
+            .unwrap();
+    }
+}
