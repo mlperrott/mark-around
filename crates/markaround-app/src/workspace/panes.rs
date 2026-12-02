@@ -156,6 +156,52 @@ impl Workspace {
         }
     }
 
+    /// Bring the panes and the resident view in line with keyboard focus
+    /// now. GPUI reports a focus change (Tab, assistive technology) only
+    /// when it next draws, so an Action or click before that frame would
+    /// otherwise act on the pane focus has left.
+    pub(super) fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was = self.second_focused;
+        self.follow_focus(window, cx);
+        let mut changed = was != self.second_focused;
+        if let Some(t) = self.tabs.get(self.active) {
+            let view = t.view;
+            changed |= t.editor.update(cx, |e, cx| {
+                let focused = e
+                    .focus_of(view)
+                    .is_some_and(|f| f.contains_focused(window, cx));
+                let moved = focused && e.view_id() != view && e.make_resident(view);
+                if moved {
+                    cx.notify();
+                }
+                moved
+            });
+        }
+        if changed {
+            // The Ribbon follows the focused pane's Document, after this
+            // event: a command it runs may be what got here.
+            let ribbon = self.ribbon.clone();
+            cx.defer_in(window, move |ws, window, cx| {
+                crate::ribbon::Ribbon::follow(&ribbon, ws.active_editor(), window, cx);
+            });
+        }
+    }
+
+    /// The handler of a Workspace Action, run on the pane keyboard focus
+    /// is in (`sync_focus`).
+    pub(super) fn act<A: Action>(
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &A, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+        let me = cx.entity().downgrade();
+        move |a: &A, window: &mut Window, cx: &mut App| {
+            let _ = me.update(cx, |ws, cx| {
+                ws.sync_focus(window, cx);
+                f(ws, a, window, cx)
+            });
+        }
+    }
+
     /// Split the editor area (`axis`), opening the active Document in the
     /// new pane, which gets focus. Already split: the panes turn to `axis`.
     pub(crate) fn split(&mut self, axis: SplitAxis, window: &mut Window, cx: &mut Context<Self>) {
