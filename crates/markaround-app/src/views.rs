@@ -125,13 +125,21 @@ impl Editor {
         std::mem::swap(&mut self.live.cell_hint, &mut s.cell_hint);
     }
 
-    /// Make `s` resident and park the resident view in it, bringing the
-    /// incoming view up to date with the text.
-    fn bring_in(&mut self, s: &mut ViewSlot) {
-        let since = s.revision;
-        self.exchange(s);
-        s.revision = self.buffer.revision();
-        self.rebase(since);
+    /// Make parked view `i` resident and park the resident view in its
+    /// place, bringing the incoming view up to date with the text. The
+    /// outgoing view stays among the parked ones meanwhile, where
+    /// `any_view_rendered` sees it.
+    fn bring_in(&mut self, i: usize) {
+        let mut parked = std::mem::take(&mut self.parked);
+        if let Some(s) = parked.get_mut(i) {
+            let since = s.revision;
+            self.exchange(s);
+            s.revision = self.buffer.revision();
+            self.parked = parked;
+            self.rebase(since);
+        } else {
+            self.parked = parked;
+        }
     }
 
     /// The text changed since `since`, while this view was parked: carry
@@ -169,11 +177,12 @@ impl Editor {
         let Some(i) = self.parked.iter().position(|s| s.id == id) else {
             return f(self);
         };
-        let mut slot = self.parked.swap_remove(i);
-        self.bring_in(&mut slot);
+        let resident = self.view;
+        self.bring_in(i);
         let r = f(self);
-        self.bring_in(&mut slot);
-        self.parked.push(slot);
+        if let Some(j) = self.parked.iter().position(|s| s.id == resident) {
+            self.bring_in(j);
+        }
         r
     }
 
@@ -190,9 +199,7 @@ impl Editor {
         self.end_composition();
         self.dragging = false;
         self.drag_unit = None;
-        let mut slot = self.parked.swap_remove(i);
-        self.bring_in(&mut slot);
-        self.parked.push(slot);
+        self.bring_in(i);
         true
     }
 

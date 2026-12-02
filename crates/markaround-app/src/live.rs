@@ -297,6 +297,9 @@ impl Editor {
     #[cfg(test)]
     pub(crate) fn geometry(&mut self) -> &Geometry {
         self.geometry_rc();
+        if !self.live.mode.rendered() {
+            return &self.live.uniform;
+        }
         &self.live.geometry
     }
 
@@ -1691,6 +1694,68 @@ mod tests {
             e.focus_cache = Some((e.focus_cache.clone().unwrap().0, Some(3..4)));
             e.toggle_reading_mode();
             assert_eq!(e.focus_lines(), Some(0..1));
+        })
+        .unwrap();
+    }
+
+    /// Split panes: a Source Mode view beside a Live Preview one of the
+    /// same Document parses nothing of its own, and draws with uniform
+    /// lines from the index the other keeps current.
+    #[gpui_kit::test]
+    fn a_source_view_beside_a_live_one_shares_the_index(cx: &mut TestAppContext) {
+        let doc = "# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, window, cx| {
+            assert_consistent(e);
+            let live = e.view_id();
+            let source = e.add_view(window, cx);
+            e.with_view(source, |e| e.set_view_mode(ViewMode::Source));
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            assert!(e.live.fresh, "nothing to parse again");
+            // The Source Mode view is focused, and edits.
+            assert!(e.make_resident(source));
+            e.move_to(e.buffer.len_bytes(), false, false);
+            e.insert("x", true);
+            assert_eq!(e.geometry().height(0), LINE_H, "uniform in Source Mode");
+            assert!(e.block_images().is_empty());
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            assert_eq!(e.live.tables.len(), 1, "kept for the Live Preview view");
+            e.with_view(live, |e| {
+                assert!(e.geometry().height(0) > LINE_H);
+                assert!(matches!(e.live.pending, super::Pending::Clean));
+                assert_consistent(e);
+            });
+            // The Live Preview view closes: Source Mode keeps nothing.
+            assert!(e.remove_view(live));
+            e.geometry();
+            assert!(e.live.tables.is_empty());
+            assert!(e.live.blocks.blocks().is_empty());
+        })
+        .unwrap();
+    }
+
+    /// A view that is not focused follows the edits made in the other: its
+    /// caret and selection move with the text, through undo too.
+    #[gpui_kit::test]
+    fn a_parked_view_follows_edits_and_undo(cx: &mut TestAppContext) {
+        let w = editor(cx, "one two\nthree\n");
+        w.update(cx, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            e.with_view(other, |e| {
+                e.move_to(4, false, false);
+                e.move_to(7, true, false);
+            });
+            e.move_to(0, false, false);
+            e.insert("zero ", true);
+            let sel = e.with_view(other, |e| (e.anchor, e.caret, e.selected_text()));
+            assert_eq!(sel, Some((9, 12, "two".to_string())));
+            assert_eq!(e.caret, 5, "the resident view's own caret");
+            e.undo();
+            let sel = e.with_view(other, |e| (e.anchor, e.caret));
+            assert_eq!(sel, Some((4, 7)));
+            // One Document: one undo history, one Dirty state.
+            assert!(!e.buffer.is_dirty());
+            assert_eq!(e.view_count(), 2);
         })
         .unwrap();
     }

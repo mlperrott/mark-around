@@ -301,6 +301,6 @@ mod tests {
             );
         }
         // Home, headings, Insert, View, Table Tools.
-        assert_eq!(all.len(), 11 + 7 + 9 + 5 + 12);
+        assert_eq!(all.len(), 11 + 7 + 9 + 8 + 12);
     }
 }
