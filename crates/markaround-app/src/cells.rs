@@ -269,19 +269,28 @@ impl Editor {
         text.start + unit.start..text.start + unit.end
     }
 
-    /// A word move (`Editor::move_word`) with a lone caret in a grid cell:
+    /// A word move (`Editor::move_word`) with the caret in a grid cell:
     /// by a word within the cell's text, and from the text's edge on to
-    /// the next cell, as the plain arrow goes. False when the caret is not
-    /// in a cell.
+    /// the next cell, as the plain arrow goes. A selection within the
+    /// cell's text first collapses to its caret, as a word move steps from
+    /// the caret outside tables too. False when the caret is not in a cell,
+    /// or the selection is not within it.
     pub(crate) fn cell_word(&mut self, right: bool) -> bool {
-        if !self.sel().is_empty() {
-            return false;
-        }
         let Some(cur) = self.cell_cursor() else {
             return false;
         };
         let key = if right { "right" } else { "left" };
-        let Some(t) = cur.text(cur.row, cur.col) else {
+        let sel = self.sel();
+        let t = cur.text(cur.row, cur.col);
+        if !sel.is_empty() {
+            match &t {
+                Some(t) if t.start <= sel.start && sel.end <= t.end => {
+                    self.anchor = self.caret;
+                }
+                _ => return false,
+            }
+        }
+        let Some(t) = t else {
             return self.cell_key(key, false);
         };
         let to = if right && self.caret < t.end {
@@ -634,6 +643,23 @@ mod tests {
             // With Shift, the selection grows as text.
             e.move_word(true, true);
             assert_eq!(e.selected_text(), "two");
+            // Without it, a selection in the cell steps on from its caret:
+            // here at the text's end, so on to the next cell.
+            e.move_word(true, false);
+            assert_eq!(cell(e), Some((0, 1)));
+            assert_eq!(e.caret, doc.find("b |").unwrap());
+            assert!(e.sel().is_empty());
+            // And within the text, by a word, from a selection made either
+            // way.
+            let one = doc.find("one").unwrap();
+            e.select_range(one..one + 3);
+            e.move_word(true, false);
+            assert_eq!(e.caret, doc.find(" | b").unwrap());
+            assert!(e.sel().is_empty());
+            e.select_range(one + 4..one + 7);
+            std::mem::swap(&mut e.anchor, &mut e.caret);
+            e.move_word(false, false);
+            assert_eq!((e.anchor, e.caret), (one, one));
         })
         .unwrap();
     }
