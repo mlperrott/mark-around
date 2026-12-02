@@ -15,9 +15,14 @@ nucleo-matcher = { version = "0.3", default-features = false, features = [
     "unicode-casefold",
     "unicode-normalization",
 ] }
-# Already in GPUI's tree; the Folder walk honours .gitignore like the
-# full-text search will (PRD 5: `ignore` + `grep-searcher`).
+# Already in GPUI's tree; the Folder walk honours .gitignore, for the
+# index and full-text search alike (PRD 5: `ignore` + `grep-searcher`).
 ignore = "0.4"
+# Full-text search (PRD 5), Unlicense OR MIT. Their regex, memchr and bstr
+# are already in GPUI's tree.
+grep-searcher = "0.1.18"
+grep-regex = "0.1.15"
+grep-matcher = "0.1.10"
 
 [dev-dependencies]
 tempfile = "3"
