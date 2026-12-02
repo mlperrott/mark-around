@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Checks the third-party licence list covers what ships: every crates.io
+# package in markaround-app's normal dependencies, on each target in
+# packaging/licenses/about.toml, is listed under a licence's "Used by:".
+# (The test in crates/markaround-app/src/about.rs checks the list against
+# Cargo.lock; this catches a not-shipped package that became shipped.)
+# Run by scripts/check. Offline once the dependencies are fetched.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export LC_ALL=C
+dir=packaging/licenses
+targets=$(sed -n '/^targets = \[/,/\]/p' "$dir/about.toml" | grep -o '"[^"]*"' | tr -d '"')
+if [[ -z "$targets" ]]; then
+  echo "check-licenses: no targets in $dir/about.toml" >&2
+  exit 1
+fi
+# "name version" of each registry package; path packages are MarkAround's own.
+shipped_deps() {
+  for t in $targets; do
+    cargo tree --locked -q -p markaround-app -e normal --target "$t" --prefix none --format '{p}'
+  done | grep -v ' (/' | sed 's/ (\*)$//; s/ (proc-macro)$//; s/ v\([^ ]*\)$/ \1/' | sort -u
+}
+listed() {
+  awk '/^Used by:$/ { u = 1; next } u && /^  - / { print substr($0, 5); next } { u = 0 }' \
+    "$dir/third-party-licenses.txt" | sort -u
+}
+missing=$(comm -23 <(shipped_deps) <(listed))
+if [[ -n "$missing" ]]; then
+  echo "check-licenses: shipped crates missing from $dir/third-party-licenses.txt;" >&2
+  echo "run scripts/make-licenses and commit its output:" >&2
+  echo "$missing" >&2
+  exit 1
+fi
