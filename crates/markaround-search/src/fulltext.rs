@@ -254,6 +254,10 @@ pub fn search_folder(
     mut found: impl FnMut(FileHits),
 ) -> Option<Summary> {
     let mut summary = Summary::default();
+    // `open` is keyed by canonical path. Links are not followed into
+    // directories, so below a canonical root only a linked file itself
+    // needs resolving.
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let walk = index::walker(root).sort_by_file_name(Ord::cmp).build();
     for entry in walk.filter_map(Result::ok) {
         if cancel.load(Ordering::Relaxed) {
@@ -266,7 +270,10 @@ pub fn search_folder(
         let key = if entry.path_is_symlink() {
             std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
         } else {
-            path.to_path_buf()
+            match path.strip_prefix(root) {
+                Ok(rel) => canonical_root.join(rel),
+                Err(_) => path.to_path_buf(),
+            }
         };
         let left = limit - summary.lines;
         // One more than fits, to know whether there were more.
@@ -569,6 +576,30 @@ mod tests {
         });
         assert_eq!(r, None);
         assert_eq!(seen, 1);
+    }
+
+    /// A Folder reached through a link (as `/var` is on macOS) still finds
+    /// its open Documents, which are keyed by canonical path.
+    #[cfg(unix)]
+    #[test]
+    fn open_documents_are_found_under_a_linked_root() {
+        let d = tree(&[("real/a.md", "disk\n")]);
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("alias")).unwrap();
+        let a = fs::canonicalize(d.path().join("real/a.md")).unwrap();
+        let open = HashMap::from([(a, Arc::from("buffer\n"))]);
+        let mut hits = vec![];
+        search_folder(
+            &d.path().join("alias"),
+            &q("buffer"),
+            &open,
+            10,
+            &AtomicBool::new(false),
+            |h| hits.push(h),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rel, "a.md");
+        assert_eq!(hits[0].path, d.path().join("alias/a.md"));
     }
 
     #[cfg(unix)]
