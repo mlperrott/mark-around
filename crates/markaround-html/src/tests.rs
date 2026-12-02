@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::nesting::nesting_ok;
 use proptest::prelude::*;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
@@ -305,31 +306,60 @@ fn nothing_to_show_and_too_much() {
 
 #[test]
 fn deep_nesting_does_not_overflow() {
-    let depth = 20_000;
-    let html = format!(
-        "{}deep{}",
-        "<div><span>".repeat(depth),
-        "</span></div>".repeat(depth)
-    );
-    let out = std::thread::Builder::new()
-        .stack_size(1 << 20)
-        .spawn(move || md(&html))
-        .unwrap()
-        .join()
-        .unwrap();
-    assert_eq!(out, "deep");
-    let lists = format!(
+    // Under MAX_NESTING, deeper than the walk goes: converted, on a small
+    // stack.
+    for (open, close) in [
+        ("<div><span>", "</span></div>"),
+        ("<ul><li>", "</li></ul>"),
+        ("<ul>", "</ul>"),
+        ("<blockquote>", "</blockquote>"),
+        ("<b><table><tr><td>", "</td></tr></table></b>"),
+    ] {
+        let n = MAX_NESTING / 2 / open.matches('<').count();
+        let html = format!("<p>a</p>{}x{}", open.repeat(n), close.repeat(n));
+        let out = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || md(&html))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(out.contains('x'), "{open}");
+    }
+}
+
+#[test]
+fn too_deep_html_is_not_converted() {
+    // Parsing is quadratic in depth: 20 000 levels take seconds.
+    let deep = format!(
         "{}x{}",
-        "<ul><li>".repeat(5_000),
-        "</li></ul>".repeat(5_000)
+        "<div><span>".repeat(10_000),
+        "</span></div>".repeat(10_000)
     );
-    let out = std::thread::Builder::new()
-        .stack_size(1 << 20)
-        .spawn(move || md(&lists))
-        .unwrap()
-        .join()
-        .unwrap();
-    assert!(out.contains('x'));
+    let t = std::time::Instant::now();
+    assert_eq!(to_markdown(&deep, "\n"), None);
+    assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    // Elements a browser closes for itself do not count, nor do void
+    // elements, comments, or tags in scripts.
+    let flat = format!(
+        "<ul>{}</ul><p>{}<!--{}--><script>{}</script>",
+        "<li>i".repeat(2_000),
+        "<br><img src=x.png><p>p".repeat(2_000),
+        "<div>".repeat(2_000),
+        "<div>".repeat(2_000),
+    );
+    assert!(to_markdown(&flat, "\n").is_some());
+    assert!(nesting_ok(&flat));
+    assert!(!nesting_ok(&"<div>".repeat(MAX_NESTING + 1)));
+    assert!(nesting_ok(&"<div></div>".repeat(MAX_NESTING + 1)));
+    // End tags that close nothing do not make it shallower.
+    assert!(!nesting_ok(&"<div></span></x>".repeat(MAX_NESTING + 1)));
+    // Formatting closed out of order stays open; the rest closes.
+    assert!(!nesting_ok(&"<div><b></div>".repeat(MAX_NESTING + 1)));
+    assert!(nesting_ok(&"<div><span></div>".repeat(MAX_NESTING + 1)));
+    // A Word-like clipboard's tags all close.
+    assert!(nesting_ok(
+        &"<p class=MsoNormal><b><span lang=EN>x</span></b><o:p></o:p></p>".repeat(5_000)
+    ));
 }
 
 #[test]
