@@ -1048,15 +1048,20 @@ impl Ribbon {
         self.flags
     }
 
-    /// Run `action` on the active Editor and give it the keyboard back. A
-    /// command run closes KeyTips and the Collapsed overlay.
+    /// Run `action` on the active Editor and give it the keyboard back,
+    /// unless the action put focus somewhere itself (Split Right focuses
+    /// the new pane). A command run closes KeyTips and the Collapsed
+    /// overlay.
     fn dispatch(&mut self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
         self.keytips = keytips::KeyTips::Off;
         self.close_overlay(false, window, cx);
         let prev = self.prev_focus.take();
         if let Some(t) = self.target.clone() {
+            let before = window.focused(cx);
             t.dispatch_action(action, window, cx);
-            window.focus(&t, cx);
+            if window.focused(cx) == before {
+                window.focus(&t, cx);
+            }
         } else {
             // No Document: the Workspace's own Actions (the file tree).
             window.dispatch_action(action.boxed_clone(), cx);
