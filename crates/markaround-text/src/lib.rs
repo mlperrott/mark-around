@@ -267,23 +267,34 @@ impl Buffer {
     /// Buffer's revision): the offsets are then only clamped into the text,
     /// and the caller should treat them as approximate.
     pub fn map_offsets(&self, revision: u64, offsets: &mut [usize]) -> bool {
-        let known = revision == self.revision
-            || (revision >= self.changes_base && revision < self.revision);
-        if known {
-            for c in self.changes.iter().filter(|c| c.revision > revision) {
-                for o in offsets.iter_mut() {
-                    if *o >= c.start + c.removed {
-                        *o = *o - c.removed + c.inserted;
-                    } else if *o > c.start {
-                        *o = c.start;
-                    }
+        // Revisions come from one counter shared by every Buffer, so only a
+        // revision this Buffer made is known: the base, or one in the log.
+        let since = if revision == self.changes_base {
+            Some(0)
+        } else {
+            self.changes
+                .iter()
+                .position(|c| c.revision == revision)
+                .map(|i| i + 1)
+        };
+        for c in self
+            .changes
+            .iter()
+            .skip(since.unwrap_or(self.changes.len()))
+        {
+            let end = c.start.saturating_add(c.removed);
+            for o in offsets.iter_mut() {
+                if *o >= end {
+                    *o = (*o - c.removed).saturating_add(c.inserted);
+                } else if *o > c.start {
+                    *o = c.start;
                 }
             }
         }
         for o in offsets.iter_mut() {
             *o = self.caret_floor(*o);
         }
-        known
+        since.is_some()
     }
 
     /// The caret position at or before byte `offset`, which may be past
@@ -815,6 +826,38 @@ mod tests {
     }
 
     #[test]
+    fn another_buffers_revision_between_ours_is_not_known() {
+        let mut b = Buffer::open(b"abc").unwrap();
+        let r0 = b.revision();
+        // Another Buffer takes a revision from the shared counter between
+        // two of this Buffer's own.
+        let mut other = Buffer::open(b"xyz").unwrap();
+        other.replace(0..1, "q").unwrap();
+        let foreign = other.revision();
+        b.replace(0..0, "12345").unwrap();
+        assert!(r0 < foreign && foreign < b.revision());
+        let mut o = [1];
+        assert!(
+            !b.map_offsets(foreign, &mut o),
+            "not this Buffer's revision"
+        );
+        assert_eq!(o, [1], "only clamped, not moved by changes");
+        let mut o = [1];
+        assert!(b.map_offsets(r0, &mut o));
+        assert_eq!(o, [6]);
+    }
+
+    #[test]
+    fn huge_offsets_do_not_overflow() {
+        let mut b = Buffer::open(b"abc").unwrap();
+        let r0 = b.revision();
+        b.replace(0..0, "xy").unwrap();
+        let mut o = [usize::MAX];
+        assert!(b.map_offsets(r0, &mut o));
+        assert_eq!(o, [5]);
+    }
+
+    #[test]
     fn caret_floor_steps_back_onto_a_caret() {
         let b = Buffer::open("\u{e9}\r\n".as_bytes()).unwrap();
         assert_eq!(b.caret_floor(1), 0, "inside a character");
@@ -880,6 +923,8 @@ mod tests {
             let mut at = before.len();
             for (front, i, n, text, op) in edits {
                 let rev = b.revision();
+                // Another Buffer's revision, taken between two of this one's.
+                let foreign = Buffer::new().revision();
                 match op {
                     0 => { b.commit_group(); b.undo(); }
                     1 => { b.redo(); }
@@ -895,6 +940,7 @@ mod tests {
                         b.replace(s..e, &text).unwrap();
                     }
                 }
+                prop_assert!(!b.map_offsets(foreign, &mut [0]));
                 let mut o = [at];
                 prop_assert!(b.map_offsets(rev, &mut o));
                 at = o[0];
