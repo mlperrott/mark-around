@@ -1072,11 +1072,11 @@ mod tests {
         })
     }
 
-    /// Results that come in later (the Folder read again) highlight their
-    /// best row in the list as in the Status node, and Enter takes that
-    /// row: the list must not keep the row it had by its number.
+    /// Results that come in later (the Folder read again) keep the
+    /// highlighted file, in the list as in the Status node, and Enter takes
+    /// it: the list must not keep the row it had by its number.
     #[gpui_kit::test]
-    fn later_results_highlight_their_first_row_everywhere(cx: &mut TestAppContext) {
+    fn later_results_keep_the_highlighted_file_everywhere(cx: &mut TestAppContext) {
         let d = folder(&["a.md", "b.md", "c.md"]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
         cx.simulate_keystrokes(&format!("{M}-o"));
@@ -1084,7 +1084,8 @@ mod tests {
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
         assert_eq!(list_state(&mut cx).1, "b.md, 2 of 3");
-        fs::write(d.path().join("d.md"), "d").unwrap();
+        // Listed before it: its row number changes.
+        fs::write(d.path().join("a2.md"), "a2").unwrap();
         ws.update(&mut cx, |ws, cx| ws.read_index(cx));
         cx.run_until_parked();
         let (options, status) = list_state(&mut cx);
@@ -1093,11 +1094,11 @@ mod tests {
             .filter(|o| o.1)
             .map(|o| o.0.as_str())
             .collect();
-        assert_eq!(lit, ["a.md"], "{options:?}");
-        assert_eq!(status, "a.md, 1 of 4");
+        assert_eq!(lit, ["b.md"], "{options:?}");
+        assert_eq!(status, "b.md, 3 of 4");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert_eq!(tab_names(&ws, &mut cx).0, ["a.md"]);
+        assert_eq!(tab_names(&ws, &mut cx).0, ["b.md"]);
     }
 
     /// PRD 4.2: tab and file commands dismiss the overlay before acting, so
