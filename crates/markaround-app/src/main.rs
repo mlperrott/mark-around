@@ -815,23 +815,24 @@ impl Render for Editor {
         let canvas = canvas::EditorCanvas::new(cx.entity());
         // The document node for assistive technology (`a11y.rs`). Focus
         // stays on the Editor element; this node claims it.
-        let mut document =
-            div()
-                .id("document")
-                .role(Role::MultilineTextInput)
-                .aria_label(format!("Document {name}"))
-                .aria_active_descendant()
-                .flex_1()
-                .min_h(px(0.))
-                .child(canvas)
-                // Files dragged from the OS: a drop caret where images would
-                // go, and on drop, images there and Markdown files opened.
-                .on_drag_move::<ExternalPaths>(cx.listener(
-                    |e, ev: &DragMoveEvent<ExternalPaths>, _, cx| e.drag_files_over(ev, cx),
-                ))
-                .on_drop::<ExternalPaths>(cx.listener(|e, paths: &ExternalPaths, window, cx| {
-                    e.drop_files(paths.paths(), window, cx);
-                }));
+        let mut document = div()
+            .id("document")
+            .role(Role::MultilineTextInput)
+            .aria_label(format!("Document {name}"))
+            .aria_active_descendant()
+            .flex_1()
+            .min_h(px(0.))
+            .child(canvas)
+            // Files dragged from the OS: a drop caret where images would
+            // go, and on drop, images there and Markdown files opened.
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |e, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    e.drag_files_over(ev, window, cx)
+                },
+            ))
+            .on_drop::<ExternalPaths>(cx.listener(|e, paths: &ExternalPaths, window, cx| {
+                e.drop_files(paths.paths(), window, cx);
+            }));
         if window.is_a11y_active() {
             let snapshot = self.a11y_snapshot();
             let ids = self.a11y_ids.clone();
