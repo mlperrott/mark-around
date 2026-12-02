@@ -153,7 +153,7 @@ Most files these users open belong to other tools and people, often under Git. U
 ### 4.6 OS integration
 
 - Native text shaping (Core Text, DirectWrite) and IME, including CJK input, macOS press-and-hold accents and the Windows emoji picker.
-- Rich HTML paste converts to Markdown as minimal text inserts. `Cmd/Ctrl+Shift+V` pastes plain text.
+- Rich HTML paste converts to Markdown as minimal text inserts. `Cmd/Ctrl+Shift+V` pastes plain text. Code, tables and Source Mode always take plain text. On Linux it needs X11: under Wayland, GPUI keeps the clipboard and pastes are plain text.
 - Dropping an image copies it to a configurable attachments folder and inserts a link.
 - The app follows the system's light and dark appearance, and supports themes.
 - MarkAround registers as a handler for `.md` files.
