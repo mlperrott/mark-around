@@ -94,13 +94,15 @@ fn split(s: &str) -> Vec<String> {
 
 /// A tight list holds items of one paragraph each (a nested list may
 /// follow it); any other item makes the list loose, its items and their
-/// blocks apart by blank lines.
+/// blocks apart by blank lines. So does a task item starting with another
+/// block, whose marker is apart from it.
 fn list_lines(list: &List) -> Vec<String> {
     let tight = list.items.iter().all(|it| match it.blocks.as_slice() {
         [] => true,
         [first, rest @ ..] => {
             (rest.is_empty() || matches!(first, Block::Para(_) | Block::List(_)))
                 && rest.iter().all(|b| matches!(b, Block::List(_)))
+                && !marker_apart(it)
         }
     });
     let mut out = vec![];
@@ -125,9 +127,14 @@ fn list_lines(list: &List) -> Vec<String> {
         };
         let indent = " ".repeat(marker.len() + 1);
         let mut rest = inner.into_iter();
-        match rest.next() {
+        let apart = marker_apart(it);
+        let first = if apart { None } else { rest.next() };
+        match first {
             Some(first) => out.push(format!("{marker}{task} {first}")),
             None => out.push(format!("{marker}{task}")),
+        }
+        if apart {
+            out.push(String::new());
         }
         out.extend(rest.map(|l| {
             if l.is_empty() {
@@ -138,4 +145,11 @@ fn list_lines(list: &List) -> Vec<String> {
         }));
     }
     out
+}
+
+/// A task item whose first block is not a paragraph: its marker, read
+/// only before a paragraph's text, goes on a line of its own and a blank
+/// line after it (a rule or table under it would read it as their text).
+fn marker_apart(it: &Item) -> bool {
+    it.task.is_some() && !matches!(it.blocks.first(), None | Some(Block::Para(_)))
 }
