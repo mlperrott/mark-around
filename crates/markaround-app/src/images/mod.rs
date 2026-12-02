@@ -24,7 +24,8 @@
 //!   this file, always for this Folder, or always. The "always" answers are
 //!   kept in the state directory (`consent.rs`). Before that, nothing is
 //!   resolved over the network: no DNS lookup, no connection.
-//!   A blocked image's placeholder loads it once when clicked.
+//!   A blocked image's placeholder loads it once when clicked. The
+//!   Command Palette's Block Remote Images takes the answers back.
 //! - A broken or missing image shows an error chip with its alt text.
 //!
 //! Nothing here changes the text (ADR-0002): images are drawn from it.
@@ -36,6 +37,15 @@ mod source;
 mod store;
 
 pub(crate) use consent::Scope;
+
+actions!(
+    markaround,
+    [
+        /// Block remote images in the active Document again
+        /// (`Editor::block_remote`).
+        BlockRemoteImages
+    ]
+);
 pub(crate) use source::ImageSource;
 pub(crate) use store::{ImageStore, Size, Status};
 
@@ -99,6 +109,10 @@ pub(crate) struct EditorImages {
     store: Option<Rc<ImageStore>>,
     /// Remote images allowed for this Document until it closes.
     pub once: bool,
+    /// Remote images blocked in this Document until it closes, whatever
+    /// the kept answers say: Block Remote Images could not save their
+    /// taking back. Checked before them; an answer from the banner clears it.
+    pub blocked: bool,
     /// The Folder open in this Document's window (canonical).
     pub folder: Option<PathBuf>,
     /// The text column's width and the display's scale, from the last
@@ -114,6 +128,7 @@ impl Default for EditorImages {
         Self {
             store: None,
             once: false,
+            blocked: false,
             folder: None,
             metrics: (600.0, 1.0),
             canon: None,
@@ -149,6 +164,9 @@ impl Editor {
 
     /// The user allowed remote images in this Document.
     pub(crate) fn remote_allowed(&mut self) -> bool {
+        if self.images.blocked {
+            return false;
+        }
         if self.images.once {
             return true;
         }
@@ -161,6 +179,13 @@ impl Editor {
             .borrow()
             .allows(doc.as_deref(), self.images.folder.as_deref());
         ok
+    }
+
+    /// Something allows remote images in this Document (an answer "once",
+    /// or a kept one): Block Remote Images has something to take back.
+    pub(crate) fn remote_consented(&mut self, cx: &mut App) -> bool {
+        self.attach_images(cx);
+        self.remote_allowed()
     }
 
     /// How the image at `src` is drawn, starting its work if needed:
@@ -208,20 +233,78 @@ impl Editor {
 
     /// Allow remote images: once, for this Document until it closes
     /// (`None`), or always for `scope`. An answer that cannot be saved
-    /// still holds until the Document closes, and says so.
+    /// still holds until the Document closes, and says so. A kept answer
+    /// is not also a "once" one: Block Remote Images, from any Document it
+    /// covers, takes it back here too.
     pub(crate) fn allow_remote(&mut self, scope: Option<Scope>, cx: &mut App) {
-        self.images.once = true;
-        if let Some(scope) = scope {
+        self.images.blocked = false;
+        let kept = scope.is_some_and(|scope| {
             self.attach_images(cx);
-            if let Some(store) = self.images.store.clone() {
-                if let Err(e) = store.consent.borrow_mut().allow(scope) {
+            let Some(store) = self.images.store.clone() else {
+                return false;
+            };
+            let saved = store.consent.borrow_mut().allow(scope);
+            match saved {
+                Ok(()) => true,
+                Err(e) => {
                     self.status = Some(format!(
                         "Remote images are allowed until this Document closes; the setting could not be saved: {e}"
                     ));
+                    false
                 }
             }
-        }
+        });
+        self.images.once = !kept;
         self.layout = None;
+    }
+
+    /// Block remote images in this Document again: forget its "once"
+    /// answer and take back every kept answer that covers it
+    /// (`ConsentStore::revoke`), saying what was taken back. If that cannot
+    /// be saved, they are blocked in this Document until it closes. Returns
+    /// whether anything had allowed them.
+    pub(crate) fn block_remote(&mut self, cx: &mut App) -> bool {
+        self.attach_images(cx);
+        let once = std::mem::take(&mut self.images.once);
+        self.layout = None;
+        let Some(store) = self.images.store.clone() else {
+            return once;
+        };
+        let doc = self.canonical_path();
+        let folder = self.images.folder.clone();
+        let revoked = store
+            .consent
+            .borrow_mut()
+            .revoke(doc.as_deref(), folder.as_deref());
+        let gone = match revoked {
+            Ok(gone) => gone,
+            Err(e) => {
+                // The kept answers still stand: block them here, as the
+                // message promises.
+                self.images.blocked = true;
+                self.status = Some(format!(
+                    "Remote images are blocked until this Document closes; the setting could not be saved: {e}"
+                ));
+                return true;
+            }
+        };
+        let what: Vec<String> = gone
+            .iter()
+            .map(|s| match s {
+                Scope::File(_) => "this file".to_string(),
+                Scope::Folder(f) => format!("the Folder {}", f.display()),
+                Scope::Global => "every Document".to_string(),
+            })
+            .collect();
+        self.status = Some(match (once, what.is_empty()) {
+            (false, true) => "Remote images were not allowed here.".to_string(),
+            (true, true) => "Remote images are blocked again.".to_string(),
+            (_, false) => format!(
+                "Remote images are blocked again; no longer always allowed for {}.",
+                what.join(", ")
+            ),
+        });
+        once || !gone.is_empty()
     }
 
     /// The bar offering to load the Document's remote images, while some
@@ -246,11 +329,12 @@ impl Editor {
                 .label(label)
                 .small()
                 .outline()
-                .on_click(cx.listener(move |e, _, window, cx| {
+                .on_click(cx.listener(move |e, _, _, cx| {
                     e.allow_remote(scope.clone(), cx);
                     cx.notify();
-                    // The bar is drawn by the Workspace: draw it again too.
-                    window.refresh();
+                    // The bar is drawn by the Workspace, and a kept answer
+                    // covers Documents in other windows: draw them all.
+                    cx.refresh_windows();
                 }))
         };
         Some(

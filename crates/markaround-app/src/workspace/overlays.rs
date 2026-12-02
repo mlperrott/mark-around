@@ -3,9 +3,13 @@
 //! The Quick Switcher lists the Folder's every file, from an index read on
 //! a background thread (`markaround_search::index`), with its candidates
 //! made there too: kept between uses, and read again each time the
-//! switcher opens, so it follows the disk without a walk per keystroke; a
-//! read that finds nothing changed leaves the list alone. A read is
-//! cancelled when the Folder changes or the window goes. Until the first
+//! switcher opens, and on each poll of the Folder while it is up, so it
+//! follows the disk without a walk per keystroke; a read that finds
+//! nothing changed leaves the list alone. A poll starts no read while one
+//! is in flight, nor until `WALK_BACKOFF` times the last read's duration
+//! has passed, so a large Folder is not walked back to back. A read is
+//! cancelled when the Folder changes, the switcher closes or the window
+//! goes. Until the first
 //! read is done, it lists what the Folder tree has read. A file chosen
 //! after it was deleted is not opened (as a new, empty Document): a notice
 //! says so, and the index is dropped. Every file is listed, as in the tree;
@@ -37,6 +41,9 @@ use std::sync::Arc;
 
 /// How many recently shown Documents get a boost.
 const RECENT: usize = 8;
+/// After a read of the Folder, a poll waits this many times as long as it
+/// took before reading again: walking takes at most a fifth of the time.
+const WALK_BACKOFF: u32 = 4;
 
 /// The overlay that is up, and its events.
 pub(super) struct Open {
@@ -52,6 +59,8 @@ pub(super) struct IndexCache {
     index: Option<Arc<Prepared>>,
     /// The read in flight.
     reading: Option<Reading>,
+    /// When a poll may read again (`WALK_BACKOFF`), on the executor's clock.
+    next_poll: Option<std::time::Instant>,
 }
 
 /// A Folder's index with its switcher candidates, made off the UI thread.
@@ -128,8 +137,10 @@ impl Workspace {
             return;
         }
         // Replacing Folder search stops it: its late results would land in
-        // the new overlay, and its copy of the open Documents goes.
+        // the new overlay, and its copy of the open Documents goes. A read
+        // of the Folder is only for the switcher.
         self.search = Default::default();
+        self.index.reading = None;
         let (source, hint) = match kind {
             Kind::Switcher => self.switcher_source(cx),
             Kind::Palette => (Source::entries(self.palette_entries(window, cx)), None),
@@ -158,8 +169,9 @@ impl Workspace {
     /// active Editor. Every Workspace command that changes tabs calls it
     /// first, so the overlay never stays up over another tab.
     pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Stops a Folder search in flight.
+        // Stops a Folder search, and a read of the Folder, in flight.
         self.search = Default::default();
+        self.index.reading = None;
         if self.overlay.take().is_some() {
             match self.active_editor() {
                 Some(e) => e.read(cx).focus.clone().focus(window, cx),
@@ -171,7 +183,7 @@ impl Workspace {
 
     fn on_overlay_event(&mut self, ev: OverlayEvent, window: &mut Window, cx: &mut Context<Self>) {
         let target = match ev {
-            OverlayEvent::Query(q) => return self.search_for(q, cx),
+            OverlayEvent::Query(q, options) => return self.search_for(q, options, cx),
             OverlayEvent::Dismiss => return self.close_overlay(window, cx),
             OverlayEvent::Choose(target) => target,
         };
@@ -179,6 +191,15 @@ impl Workspace {
         match target {
             Target::Open(path) => self.open_chosen(path, None, window, cx),
             Target::OpenAt(path, spot) => self.open_chosen(path, Some(spot), window, cx),
+            Target::RevealAt(id, spot) => {
+                if let Some(i) = self.index_of(id) {
+                    self.activate(i, window, cx);
+                    self.tabs[i].editor.update(cx, |e, cx| {
+                        e.go_to_match(&spot);
+                        cx.notify();
+                    });
+                }
+            }
             Target::Reveal(id) => match self.index_of(id) {
                 Some(i) => self.activate(i, window, cx),
                 None => {
@@ -265,6 +286,22 @@ impl Workspace {
         }
     }
 
+    /// On each poll of the Folder, while the Quick Switcher is up: read the
+    /// index again, so files made, deleted or renamed meanwhile, anywhere
+    /// in the Folder (the tree polls only the directories it shows), come
+    /// and go from the list. A read still in flight is left to finish, one
+    /// that finds nothing changed leaves the list alone, and none starts
+    /// until the last one's back-off (`WALK_BACKOFF`) is over.
+    pub(super) fn refresh_switcher(&mut self, cx: &mut Context<Self>) {
+        let up = self
+            .overlay_view()
+            .is_some_and(|o| o.read(cx).kind() == Kind::Switcher);
+        let now = cx.background_executor().now();
+        if up && self.index.next_poll.is_none_or(|t| now >= t) {
+            self.read_index(cx);
+        }
+    }
+
     /// Read the Folder's files on a background thread, then show them in
     /// the switcher if it is still up and they changed.
     fn read_index(&mut self, cx: &mut Context<Self>) {
@@ -279,17 +316,23 @@ impl Workspace {
         let (dir, stop) = (root.clone(), cancel.clone());
         // None: cancelled. Some(None): nothing changed.
         let read = cx.background_executor().spawn(async move {
+            let started = std::time::Instant::now();
             let index = index::walk(&dir, index::MAX_FILES, &stop)?;
             if last.is_some_and(|p| p.index == index) {
-                return Some(None);
+                return Some((None, started.elapsed()));
             }
-            Some(Some(Arc::new(Prepared::new(dir, index))))
+            let fresh = Arc::new(Prepared::new(dir, index));
+            Some((Some(fresh), started.elapsed()))
         });
         let task = cx.spawn(async move |this, cx| {
-            let Some(fresh) = read.await else {
+            let Some((fresh, took)) = read.await else {
                 return;
             };
-            let _ = this.update(cx, |ws, cx| ws.index_read(fresh, cx));
+            let _ = this.update(cx, |ws, cx| {
+                let now = cx.background_executor().now();
+                ws.index.next_poll = Some(now + took * WALK_BACKOFF);
+                ws.index_read(fresh, cx)
+            });
         });
         self.index.reading = Some(Reading {
             root,
@@ -453,8 +496,20 @@ impl Workspace {
             .window_commands()
             .into_iter()
             .map(|(label, action, on)| (label, "Window", action, on));
+        // Commands on the Document with no Ribbon button: on while there
+        // is something for them to do.
+        let remote = editor
+            .as_ref()
+            .is_some_and(|e| e.update(cx, |e, cx| e.remote_consented(cx)));
+        let document = [(
+            "Block Remote Images",
+            "Document",
+            Box::new(crate::images::BlockRemoteImages) as Box<dyn Action>,
+            remote,
+        )];
         ribbon
             .chain(own)
+            .chain(document)
             .map(|(label, tab, action, enabled)| {
                 // The shortcut as the Editor (or the window) would take it.
                 // None for the current View Mode, whose entry does nothing
@@ -668,6 +723,64 @@ mod tests {
         assert!(editor_focused(&ws, &mut cx));
     }
 
+    /// Files made, deleted or renamed while the switcher is up, even in a
+    /// directory the tree does not show, come and go from its list.
+    #[gpui_kit::test]
+    fn the_switcher_follows_the_disk_while_up(cx: &mut TestAppContext) {
+        let d = folder(&["readme.md", "docs/guide.md"]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["guide.md", "readme.md"]);
+        fs::write(d.path().join("docs/new.md"), "").unwrap();
+        fs::rename(d.path().join("readme.md"), d.path().join("intro.md")).unwrap();
+        fs::remove_file(d.path().join("docs/guide.md")).unwrap();
+        cx.executor().advance_clock(crate::workspace::FOLDER_POLL);
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["new.md", "intro.md"]);
+        // A query typed meanwhile stays, and filters the fresh list.
+        type_query(&mut cx, "intro");
+        fs::write(d.path().join("docs/intro-2.md"), "").unwrap();
+        cx.executor().advance_clock(crate::workspace::FOLDER_POLL);
+        cx.run_until_parked();
+        let mut found = shown(&ws, &mut cx);
+        found.sort();
+        assert_eq!(found, ["intro-2.md", "intro.md"]);
+    }
+
+    /// A slow read of the Folder backs the polls off; closing the switcher
+    /// stops a read in flight.
+    #[gpui_kit::test]
+    fn the_switcher_reads_a_slow_folder_less_often(cx: &mut TestAppContext) {
+        let d = folder(&["readme.md"]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        // As if the last read had taken a minute.
+        let poll = crate::workspace::FOLDER_POLL;
+        ws.update(&mut cx, |ws, cx| {
+            let now = cx.background_executor().now();
+            ws.index.next_poll = Some(now + poll * 30 * super::WALK_BACKOFF);
+        });
+        fs::write(d.path().join("new.md"), "").unwrap();
+        cx.executor().advance_clock(poll);
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["readme.md"], "not read again yet");
+        cx.executor().advance_clock(poll * 30 * super::WALK_BACKOFF);
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["new.md", "readme.md"]);
+        // A read in flight stops when the switcher closes.
+        ws.update(&mut cx, |ws, cx| {
+            ws.index.next_poll = None;
+            ws.refresh_switcher(cx);
+            assert!(ws.index.reading.is_some());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), None);
+        ws.read_with(&cx, |ws, _| assert!(ws.index.reading.is_none()));
+    }
+
     /// PRD 4.7: a screen reader meets a named dialog holding list-box
     /// options (gpui-kit's list box itself is not observable in tests),
     /// sees which option is active, and hears it through the Status node as
@@ -853,7 +966,8 @@ mod tests {
                 .map(|e| e.title.to_string())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(missing, ["Live Preview"], "no shortcut");
+        // Block Remote Images, a rare undo of a setting, has none either.
+        assert_eq!(missing, ["Live Preview", "Block Remote Images"]);
         type_query(&mut cx, "bold");
         let first = ws.read_with(&cx, |ws, cx| {
             let o = ws.overlay_view().unwrap();
@@ -881,6 +995,38 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(tab_names(&ws, &mut cx).0, ["a.md", "Untitled.md"]);
+    }
+
+    /// Block Remote Images is on only while something allows them, and
+    /// blocks them again.
+    #[gpui_kit::test]
+    fn the_palette_blocks_remote_images_again(cx: &mut TestAppContext) {
+        let d = folder(&[]);
+        let p = d.path().join("a.md");
+        fs::write(&p, "![far](https://example.com/far.png)\n").unwrap();
+        let (ws, mut cx) = window(cx, None, vec![p]);
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        let entry = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(&format!("{M}-p"));
+            type_query(cx, "block remote");
+            let shown = shown(&ws, cx);
+            shown[0].clone()
+        };
+        assert_eq!(entry(&mut cx), "-Block Remote Images", "nothing to block");
+        cx.simulate_keystrokes("escape");
+        // Allowed once (an answer kept on disk would reach other tests).
+        e.update(&mut cx, |e, cx| e.allow_remote(None, cx));
+        assert_eq!(entry(&mut cx), "Block Remote Images");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        e.update(&mut cx, |e, cx| {
+            assert!(!e.remote_consented(cx));
+            assert_eq!(
+                e.status.as_deref(),
+                Some("Remote images are blocked again.")
+            );
+        });
+        assert!(editor_focused(&ws, &mut cx));
     }
 
     /// Choosing Link closes the palette, then opens the Link dialog: the
@@ -978,11 +1124,11 @@ mod tests {
         })
     }
 
-    /// Results that come in later (the Folder read again) highlight their
-    /// best row in the list as in the Status node, and Enter takes that
-    /// row: the list must not keep the row it had by its number.
+    /// Results that come in later (the Folder read again) keep the
+    /// highlighted file, in the list as in the Status node, and Enter takes
+    /// it: the list must not keep the row it had by its number.
     #[gpui_kit::test]
-    fn later_results_highlight_their_first_row_everywhere(cx: &mut TestAppContext) {
+    fn later_results_keep_the_highlighted_file_everywhere(cx: &mut TestAppContext) {
         let d = folder(&["a.md", "b.md", "c.md"]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
         cx.simulate_keystrokes(&format!("{M}-o"));
@@ -990,7 +1136,8 @@ mod tests {
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
         assert_eq!(list_state(&mut cx).1, "b.md, 2 of 3");
-        fs::write(d.path().join("d.md"), "d").unwrap();
+        // Listed before it: its row number changes.
+        fs::write(d.path().join("a2.md"), "a2").unwrap();
         ws.update(&mut cx, |ws, cx| ws.read_index(cx));
         cx.run_until_parked();
         let (options, status) = list_state(&mut cx);
@@ -999,11 +1146,11 @@ mod tests {
             .filter(|o| o.1)
             .map(|o| o.0.as_str())
             .collect();
-        assert_eq!(lit, ["a.md"], "{options:?}");
-        assert_eq!(status, "a.md, 1 of 4");
+        assert_eq!(lit, ["b.md"], "{options:?}");
+        assert_eq!(status, "b.md, 3 of 4");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert_eq!(tab_names(&ws, &mut cx).0, ["a.md"]);
+        assert_eq!(tab_names(&ws, &mut cx).0, ["b.md"]);
     }
 
     /// PRD 4.2: tab and file commands dismiss the overlay before acting, so

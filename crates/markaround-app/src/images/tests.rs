@@ -288,6 +288,135 @@ fn once_lasts_for_the_document_and_always_is_kept(cx: &mut TestAppContext) {
     assert!(kept.allows(None, None));
 }
 
+/// Block Remote Images takes back the answers that cover the Document,
+/// and leaves the others.
+#[gpui_kit::test]
+fn blocking_again_takes_back_the_answers(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let blocked = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+        w.update(vcx, |e, _, _| matches!(look(e, 2), Look::Blocked))
+            .unwrap()
+    };
+    let folder = s.dir.path().join("f");
+    let (w, mut vcx) = open(cx, &s, "f/a.md", REMOTE, Some(&folder));
+    let other = std::fs::canonicalize(s.dir.path()).unwrap().join("b.md");
+    w.update(&mut vcx, |e, _, cx| {
+        let f = e.images.folder.clone().unwrap();
+        e.allow_remote(Some(Scope::Folder(f)), cx);
+        e.allow_remote(Some(Scope::File(other.clone())), cx);
+    })
+    .unwrap();
+    settle(w, &mut vcx);
+    assert!(!blocked(w, &mut vcx));
+    // The action, as the Command Palette dispatches it.
+    w.update(&mut vcx, |e, window, cx| window.focus(&e.focus, cx))
+        .unwrap();
+    vcx.dispatch_action(super::BlockRemoteImages);
+    settle(w, &mut vcx);
+    assert!(blocked(w, &mut vcx));
+    w.update(&mut vcx, |e, _, cx| {
+        assert!(e.remote_banner(cx).is_some());
+        let status = e.status.clone().unwrap();
+        assert!(
+            status.contains("no longer always allowed for the Folder"),
+            "{status}"
+        );
+    })
+    .unwrap();
+    let (kept, _) = ConsentStore::load(s.consent_path());
+    let a = std::fs::canonicalize(s.dir.path().join("f/a.md")).unwrap();
+    assert!(!kept.allows(Some(&a), None));
+    assert!(
+        kept.allows(Some(&other), None),
+        "another file's answer stays"
+    );
+    // A new Editor for the Document asks again.
+    let (w, mut vcx) = open(cx, &s, "f/a.md", REMOTE, Some(&folder));
+    assert!(blocked(w, &mut vcx));
+}
+
+/// An "always" answer given in one Document is taken back there by Block
+/// Remote Images from another it covers: it was not also a "once" answer.
+#[gpui_kit::test]
+fn a_kept_answer_taken_back_elsewhere_blocks_here_too(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let blocked = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+        w.update(vcx, |e, _, _| matches!(look(e, 2), Look::Blocked))
+            .unwrap()
+    };
+    let folder = s.dir.path().join("f");
+    let (a, mut acx) = open(cx, &s, "f/a.md", REMOTE, Some(&folder));
+    a.update(&mut acx, |e, _, cx| {
+        let f = e.images.folder.clone().unwrap();
+        e.allow_remote(Some(Scope::Folder(f)), cx);
+        assert!(!e.images.once);
+    })
+    .unwrap();
+    for scope in [None, Some(Scope::Global)] {
+        let (b, mut bcx) = open(cx, &s, "f/b.md", REMOTE, Some(&folder));
+        assert!(!blocked(b, &mut bcx));
+        b.update(&mut bcx, |e, _, cx| assert!(e.block_remote(cx)))
+            .unwrap();
+        settle(a, &mut acx);
+        assert!(blocked(a, &mut acx), "taken back in a.md too");
+        // Allowed again, for the next round.
+        a.update(&mut acx, |e, _, cx| {
+            let f = e.images.folder.clone().unwrap();
+            e.allow_remote(scope.clone().or(Some(Scope::Folder(f))), cx);
+        })
+        .unwrap();
+    }
+    // A "once" answer stays with its Document.
+    a.update(&mut acx, |e, _, cx| {
+        e.allow_remote(None, cx);
+        assert!(e.images.once);
+    })
+    .unwrap();
+}
+
+/// When taking the answers back cannot be saved, the status bar says
+/// remote images are blocked until the Document closes: so they are, in
+/// that Document, though the kept answer stands.
+#[gpui_kit::test]
+fn a_block_that_cannot_be_saved_still_blocks_the_document(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let blocked = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+        w.update(vcx, |e, _, _| matches!(look(e, 2), Look::Blocked))
+            .unwrap()
+    };
+    let (w, mut vcx) = open(cx, &s, "a.md", REMOTE, None);
+    w.update(&mut vcx, |e, _, cx| e.allow_remote(Some(Scope::Global), cx))
+        .unwrap();
+    settle(w, &mut vcx);
+    assert!(!blocked(w, &mut vcx));
+    // The file's place is taken by a directory that is not empty.
+    let path = s.consent_path();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("x"), "").unwrap();
+    w.update(&mut vcx, |e, _, cx| {
+        assert!(e.block_remote(cx));
+        let status = e.status.clone().unwrap();
+        assert!(
+            status.contains("blocked until this Document closes"),
+            "{status}"
+        );
+        assert!(!e.remote_consented(cx));
+        assert!(e.remote_banner(cx).is_some());
+    })
+    .unwrap();
+    settle(w, &mut vcx);
+    assert!(blocked(w, &mut vcx), "blocked, as the status bar says");
+    // Another Document still follows the kept answer.
+    let (w2, mut vcx2) = open(cx, &s, "b.md", REMOTE, None);
+    assert!(!blocked(w2, &mut vcx2));
+    // An answer from the banner lifts the block.
+    w.update(&mut vcx, |e, _, cx| e.allow_remote(None, cx))
+        .unwrap();
+    settle(w, &mut vcx);
+    assert!(!blocked(w, &mut vcx));
+}
+
 #[gpui_kit::test]
 fn an_image_is_an_image_node_named_by_its_alt_text(cx: &mut TestAppContext) {
     use markaround_syntax::tree::NodeKind;

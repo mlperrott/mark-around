@@ -269,6 +269,41 @@ impl Editor {
         text.start + unit.start..text.start + unit.end
     }
 
+    /// A word move (`Editor::move_word`) with the caret in a grid cell:
+    /// by a word within the cell's text, and from the text's edge on to
+    /// the next cell, as the plain arrow goes. A selection within the
+    /// cell's text first collapses to its caret, as a word move steps from
+    /// the caret outside tables too. False when the caret is not in a cell,
+    /// or the selection is not within it.
+    pub(crate) fn cell_word(&mut self, right: bool) -> bool {
+        let Some(cur) = self.cell_cursor() else {
+            return false;
+        };
+        let key = if right { "right" } else { "left" };
+        let sel = self.sel();
+        let t = cur.text(cur.row, cur.col);
+        if !sel.is_empty() {
+            match &t {
+                Some(t) if t.start <= sel.start && sel.end <= t.end => {
+                    self.anchor = self.caret;
+                }
+                _ => return false,
+            }
+        }
+        let Some(t) = t else {
+            return self.cell_key(key, false);
+        };
+        let to = if right && self.caret < t.end {
+            self.buffer.next_word_end(self.caret).min(t.end)
+        } else if !right && self.caret > t.start {
+            self.buffer.prev_word_start(self.caret).max(t.start)
+        } else {
+            return self.cell_key(key, false);
+        };
+        self.move_to(to, false, false);
+        true
+    }
+
     /// A navigation key with the caret in a grid cell: the arrows, Home and
     /// End, Enter (down a row) and Shift+Enter (`<br>`). Returns false when
     /// the key is not for the table.
@@ -585,6 +620,88 @@ mod tests {
             assert!(!e.cell_key("left", true));
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn word_moves_stay_in_a_cell_then_cross_to_the_next(cx: &mut TestAppContext) {
+        let doc = "| one two | b |\n|---|---|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            after(e, "| ");
+            e.move_word(true, false);
+            assert_eq!(e.caret, doc.find(" two").unwrap());
+            e.move_word(true, false);
+            assert_eq!(e.caret, doc.find(" | b").unwrap(), "the end of the text");
+            // From the text's end, on to the next cell, not over the pipe.
+            e.move_word(true, false);
+            assert_eq!(cell(e), Some((0, 1)));
+            assert_eq!(e.caret, doc.find("b |").unwrap());
+            e.move_word(false, false);
+            assert_eq!(cell(e), Some((0, 0)));
+            e.move_word(false, false);
+            assert_eq!(e.caret, doc.find("two").unwrap());
+            // With Shift, the selection grows as text.
+            e.move_word(true, true);
+            assert_eq!(e.selected_text(), "two");
+            // Without it, a selection in the cell steps on from its caret:
+            // here at the text's end, so on to the next cell.
+            e.move_word(true, false);
+            assert_eq!(cell(e), Some((0, 1)));
+            assert_eq!(e.caret, doc.find("b |").unwrap());
+            assert!(e.sel().is_empty());
+            // And within the text, by a word, from a selection made either
+            // way.
+            let one = doc.find("one").unwrap();
+            e.select_range(one..one + 3);
+            e.move_word(true, false);
+            assert_eq!(e.caret, doc.find(" | b").unwrap());
+            assert!(e.sel().is_empty());
+            e.select_range(one + 4..one + 7);
+            std::mem::swap(&mut e.anchor, &mut e.caret);
+            e.move_word(false, false);
+            assert_eq!((e.anchor, e.caret), (one, one));
+        })
+        .unwrap();
+    }
+
+    /// Ctrl+Shift+Right (Alt+Shift+Right on macOS) selects by word, and
+    /// Ctrl+Shift+Left shrinks the selection back, over punctuation, a
+    /// CRLF and multibyte text.
+    #[gpui_kit::test]
+    fn word_keys_move_and_select(cx: &mut TestAppContext) {
+        let doc = "héllo, wörld\r\n日本 x\r\n";
+        let w = editor(cx, doc);
+        let cx = &mut VisualTestContext::from_window(w.into(), cx);
+        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+            .unwrap();
+        let m = if cfg!(target_os = "macos") {
+            "alt"
+        } else {
+            "ctrl"
+        };
+        let state = |cx: &mut VisualTestContext| {
+            w.update(cx, |e, _, _| (e.anchor, e.caret, e.selected_text()))
+                .unwrap()
+        };
+        cx.simulate_keystrokes(&format!("{m}-shift-right"));
+        assert_eq!(state(cx), (0, 6, "héllo".into()));
+        cx.simulate_keystrokes(&format!("{m}-shift-right {m}-shift-right"));
+        assert_eq!(state(cx), (0, 14, "héllo, wörld".into()));
+        // The line break is one stop: CR and LF together.
+        cx.simulate_keystrokes(&format!("{m}-shift-right"));
+        assert_eq!(state(cx), (0, 16, "héllo, wörld\r\n".into()));
+        cx.simulate_keystrokes(&format!("{m}-shift-right"));
+        assert_eq!(state(cx).1, 22);
+        cx.simulate_keystrokes(&format!("{m}-shift-left {m}-shift-left"));
+        assert_eq!(state(cx), (0, 14, "héllo, wörld".into()));
+        cx.simulate_keystrokes(&format!("{m}-shift-left"));
+        assert_eq!(state(cx), (0, 8, "héllo, ".into()));
+        // Without Shift, the caret moves and the selection goes.
+        cx.simulate_keystrokes(&format!("{m}-left"));
+        assert_eq!(state(cx), (6, 6, String::new()));
+        cx.simulate_keystrokes(&format!("{m}-right {m}-right"));
+        assert_eq!(state(cx), (14, 14, String::new()));
+        w.update(cx, |e, _, _| assert_eq!(text(e), doc)).unwrap();
     }
 
     #[gpui_kit::test]
