@@ -32,6 +32,7 @@ mod preview;
 mod settings;
 mod structure;
 mod tables;
+mod views;
 
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
 // key-down listeners, so Tab must be an action bound in the Editor context.
@@ -127,12 +128,20 @@ struct Editor {
     /// ("KeyTips on"), and the caret it was said at: moving the caret
     /// hands the region back to the table cell.
     a11y_notice: Option<(usize, String)>,
-    /// Where image files dragged over the canvas would be inserted
+    /// Where image files dragged over this view's canvas would be inserted
     /// (`attach.rs`), for the drop caret; dropped on any edit.
     drop_hint: Option<usize>,
     /// Drops and pastes of image files still being copied (`attach.rs`):
     /// while any are, the tab is not a pristine one to replace.
     images_pending: usize,
+    /// The resident view (`views.rs`): the one these per-view fields
+    /// belong to now, and the focused one when any view of this Document
+    /// has focus.
+    view: views::ViewId,
+    /// The other views of this Document, each in a pane of its own.
+    parked: Vec<views::ViewSlot>,
+    /// Makes the resident view resident again when it gets focus.
+    view_focus_sub: Option<Subscription>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -269,6 +278,9 @@ impl Editor {
             a11y_notice: None,
             drop_hint: None,
             images_pending: 0,
+            view: views::next_view_id(),
+            parked: vec![],
+            view_focus_sub: None,
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();
@@ -326,6 +338,23 @@ impl Editor {
                 Some(said)
             }
         }
+    }
+
+    /// Assistive technology sets the selection in view `view`: that view
+    /// becomes the focused one, as with a click, which ends a composition
+    /// in the view it replaces cleanly; then `a11y_select`.
+    fn a11y_select_in(
+        &mut self,
+        view: views::ViewId,
+        sel: &accesskit::TextSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.make_resident(view) {
+            return false;
+        }
+        window.focus(&self.focus, cx);
+        self.a11y_select(sel)
     }
 
     /// Select what assistive technology asked for (a screen reader moving
@@ -801,6 +830,19 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_view(true, window, cx)
+    }
+}
+
+impl Editor {
+    /// The resident view: its status line, banners and canvas. `titled`:
+    /// it names the window (it is the focused pane's).
+    fn render_view(
+        &mut self,
+        titled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name = self
             .path
             .as_ref()
@@ -811,12 +853,15 @@ impl Render for Editor {
             name,
             if self.buffer.is_dirty() { " •" } else { "" }
         );
-        window.set_window_title(&title);
+        if titled {
+            window.set_window_title(&title);
+        }
+        let view = self.view;
         let (line, col) = (
             self.buffer.line_of(self.caret) + 1,
             self.buffer.column_of(self.caret) + 1,
         );
-        let canvas = canvas::EditorCanvas::new(cx.entity());
+        let canvas = canvas::EditorCanvas::new(cx.entity(), view);
         // The document node for assistive technology (`a11y.rs`). Focus
         // stays on the Editor element; this node claims it.
         let mut document = div()
@@ -828,14 +873,15 @@ impl Render for Editor {
             .min_h(px(0.))
             .child(canvas)
             // Files dragged from the OS: a drop caret where images would
-            // go, and on drop, images there and Markdown files opened.
+            // go, and on drop, images there and Markdown files opened, in
+            // this view: the pane the pointer is over.
             .on_drag_move::<ExternalPaths>(cx.listener(
-                |e, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
-                    e.drag_files_over(ev, window, cx)
+                move |e, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    e.with_view(view, |e| e.drag_files_over(ev, window, cx));
                 },
             ))
-            .on_drop::<ExternalPaths>(cx.listener(|e, paths: &ExternalPaths, window, cx| {
-                e.drop_files(paths.paths(), window, cx);
+            .on_drop::<ExternalPaths>(cx.listener(move |e, paths: &ExternalPaths, window, cx| {
+                e.with_view(view, |e| e.drop_files(paths.paths(), window, cx));
             }));
         if window.is_a11y_active() {
             let snapshot = self.a11y_snapshot();
@@ -848,15 +894,18 @@ impl Render for Editor {
                     window.focus(&focus, cx);
                 })
                 .a11y_synthetic_children(move |b| snapshot.build(b, &ids))
-                .on_a11y_action(AccessibleAction::SetTextSelection, move |data, _, cx| {
-                    if let Some(accesskit::ActionData::SetTextSelection(sel)) = data {
-                        let _ = me.update(cx, |e, cx| {
-                            if e.a11y_select(sel) {
-                                cx.notify();
-                            }
-                        });
-                    }
-                });
+                .on_a11y_action(
+                    AccessibleAction::SetTextSelection,
+                    move |data, window, cx| {
+                        if let Some(accesskit::ActionData::SetTextSelection(sel)) = data {
+                            let _ = me.update(cx, |e, cx| {
+                                if e.a11y_select_in(view, sel, window, cx) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    },
+                );
         } else if self.a11y_runs.is_some() {
             // Assistive technology went away: don't keep a copy of the text.
             self.a11y_runs = None;
@@ -934,6 +983,7 @@ impl Render for Editor {
             )
             .children(self.banner(cx))
             .child(document)
+            .into_any_element()
     }
 }
 

@@ -187,10 +187,17 @@ pub(crate) struct LiveState {
     tables: Vec<TableSpan>,
     /// The tables (indices into `tables`) shown as raw text when the
     /// geometry was built; None when it must be rebuilt.
-    geometry_raw: Option<Range<usize>>,
+    pub(crate) geometry_raw: Option<Range<usize>>,
     /// The block image line heights the geometry was built with.
-    geometry_images: Vec<(usize, f32)>,
-    geometry: Rc<Geometry>,
+    pub(crate) geometry_images: Vec<(usize, f32)>,
+    pub(crate) geometry: Rc<Geometry>,
+    /// The `generation` the geometry was built from. The geometry and its
+    /// keys are the resident view's own (`views.rs`): panes of different
+    /// widths or selections each keep theirs.
+    pub(crate) geometry_gen: u64,
+    /// Counts rebuilds of the line sizes and tables, so a view's geometry
+    /// knows it is stale even if it was parked when they changed.
+    generation: u64,
     /// Block images (`images.rs`), by line.
     images: Vec<BlockImage>,
     /// The Document path their sources were resolved against.
@@ -213,6 +220,13 @@ pub(crate) struct LiveState {
     /// technology is connected and reads block roles from it.
     keep_index: bool,
     fresh: bool,
+    /// The last refresh built what rendered views draw from (sized lines,
+    /// tables, block images): some view of the Document is rendered. A
+    /// Source Mode view beside a Live Preview one keeps it all current
+    /// rather than dropping it, so the index is parsed once for both.
+    drawing: bool,
+    /// The geometry Source Mode draws with: every line the same height.
+    uniform: Rc<Geometry>,
 }
 
 impl LiveState {
@@ -227,6 +241,8 @@ impl LiveState {
             geometry_raw: None,
             geometry_images: vec![],
             geometry: Rc::new(Geometry::uniform(LINE_H)),
+            geometry_gen: 0,
+            generation: 0,
             images: vec![],
             images_doc: None,
             col_widths: HashMap::new(),
@@ -236,6 +252,8 @@ impl LiveState {
             cell_hint: None,
             keep_index: false,
             fresh: false,
+            drawing: false,
+            uniform: Rc::new(Geometry::uniform(LINE_H)),
         }
     }
 
@@ -288,6 +306,9 @@ impl Editor {
     #[cfg(test)]
     pub(crate) fn geometry(&mut self) -> &Geometry {
         self.geometry_rc();
+        if !self.live.mode.rendered() {
+            return &self.live.uniform;
+        }
         &self.live.geometry
     }
 
@@ -295,9 +316,16 @@ impl Editor {
     /// it was painted with.
     pub(crate) fn geometry_rc(&mut self) -> Rc<Geometry> {
         self.refresh_live();
+        if !self.live.mode.rendered() {
+            // Another view may keep the rendered line sizes current.
+            return self.live.uniform.clone();
+        }
         let raw = self.raw_tables();
         let images = self.image_line_heights();
-        if self.live.geometry_raw.as_ref() != Some(&raw) || self.live.geometry_images != images {
+        if self.live.geometry_raw.as_ref() != Some(&raw)
+            || self.live.geometry_images != images
+            || self.live.geometry_gen != self.live.generation
+        {
             let mut sized = self.live.sized.clone();
             sized.extend(images.iter().copied());
             self.live.geometry_images = images;
@@ -309,6 +337,7 @@ impl Editor {
             }
             self.live.geometry = Rc::new(Geometry::new(LINE_H, sized));
             self.live.geometry_raw = Some(raw);
+            self.live.geometry_gen = self.live.generation;
         }
         self.live.geometry.clone()
     }
@@ -317,12 +346,18 @@ impl Editor {
     /// Mode.
     pub(crate) fn block_images(&mut self) -> &[BlockImage] {
         self.refresh_live();
+        if !self.live.mode.rendered() {
+            return &[];
+        }
         &self.live.images
     }
 
     /// The block image on `line`, if any, current with the buffer.
     pub(crate) fn block_image_at(&mut self, line: usize) -> Option<BlockImage> {
         self.refresh_live();
+        if !self.live.mode.rendered() {
+            return None;
+        }
         self.live.block_image(line).cloned()
     }
 
@@ -445,16 +480,23 @@ impl Editor {
                 self.live.images[i].src = src;
             }
         }
-        if self.live.fresh {
+        let drawing = self.any_view_rendered();
+        if self.live.fresh && self.live.drawing == drawing {
             return;
         }
+        if drawing && !self.live.drawing {
+            // Line sizes, tables and images were dropped or never built.
+            self.live.pending = Pending::Full;
+        }
+        self.live.drawing = drawing;
         self.live.fresh = true;
-        if self.live.mode == ViewMode::Source {
+        if !drawing {
             // Nothing to draw from; parse from scratch on switching back.
             self.live.sized.clear();
             self.live.tables.clear();
             self.live.images.clear();
             self.live.geometry_raw = None;
+            self.live.generation += 1;
             if !self.live.keep_index {
                 self.live.pending = Pending::Full;
                 self.live.blocks = BlockIndex::default();
@@ -669,6 +711,7 @@ impl Editor {
             })
             .collect();
         self.live.geometry_raw = None;
+        self.live.generation += 1;
     }
 
     /// The table row `line` is drawn as, if it is in a table shown as a
@@ -874,7 +917,7 @@ impl Editor {
     pub(crate) fn a11y_tree(&mut self) -> crate::a11y::DocumentTree {
         if !self.live.keep_index {
             self.live.keep_index = true;
-            if self.live.mode == ViewMode::Source {
+            if !self.any_view_rendered() {
                 // The Source Mode index was dropped: build it again.
                 self.live.pending = Pending::Full;
                 self.live.fresh = false;
@@ -954,11 +997,12 @@ impl Editor {
         // lock.
         self.end_composition();
         self.buffer.commit_group();
-        let both_rendered = self.live.mode.rendered() && mode.rendered();
+        let drawn_before = self.any_view_rendered();
         self.live.mode = mode;
-        if both_rendered {
+        if drawn_before && self.any_view_rendered() {
             // Live Preview and Reading Mode draw from the same block index,
-            // decorations, tables and line sizes: nothing to parse again.
+            // decorations, tables and line sizes, which another view in a
+            // rendered mode keeps current too: nothing to parse again.
             // Which tables show raw depends on the mode; the geometry
             // checks that on every use.
             self.live.cell_hint = None;
@@ -1665,6 +1709,158 @@ mod tests {
             e.focus_cache = Some((e.focus_cache.clone().unwrap().0, Some(3..4)));
             e.toggle_reading_mode();
             assert_eq!(e.focus_lines(), Some(0..1));
+        })
+        .unwrap();
+    }
+
+    /// Split panes: a Source Mode view beside a Live Preview one of the
+    /// same Document parses nothing of its own, and draws with uniform
+    /// lines from the index the other keeps current.
+    #[gpui_kit::test]
+    fn a_source_view_beside_a_live_one_shares_the_index(cx: &mut TestAppContext) {
+        let doc = "# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, window, cx| {
+            assert_consistent(e);
+            let live = e.view_id();
+            let source = e.add_view(window, cx);
+            e.with_view(source, |e| e.set_view_mode(ViewMode::Source));
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            assert!(e.live.fresh, "nothing to parse again");
+            // The Source Mode view is focused, and edits.
+            assert!(e.make_resident(source));
+            e.move_to(e.buffer.len_bytes(), false, false);
+            e.insert("x", true);
+            assert_eq!(e.geometry().height(0), LINE_H, "uniform in Source Mode");
+            assert!(e.block_images().is_empty());
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            assert_eq!(e.live.tables.len(), 1, "kept for the Live Preview view");
+            e.with_view(live, |e| {
+                assert!(e.geometry().height(0) > LINE_H);
+                assert!(matches!(e.live.pending, super::Pending::Clean));
+                assert_consistent(e);
+            });
+            // The Live Preview view closes: Source Mode keeps nothing.
+            assert!(e.remove_view(live));
+            e.geometry();
+            assert!(e.live.tables.is_empty());
+            assert!(e.live.blocks.blocks().is_empty());
+        })
+        .unwrap();
+    }
+
+    /// Two views that draw a table differently (one selects across it, so
+    /// it shows raw) each keep their own geometry rather than rebuilding
+    /// the other's on every frame; an edit in either renews both.
+    #[gpui_kit::test]
+    fn each_view_keeps_its_own_geometry(cx: &mut TestAppContext) {
+        let doc = "# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\ntext\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            e.move_to(0, false, false);
+            e.move_to(e.buffer.len_bytes(), true, false);
+            let geometry = |e: &mut Editor| {
+                let mine = e.geometry_rc();
+                let theirs = e.with_view(other, |e| e.geometry_rc()).unwrap();
+                (mine, theirs)
+            };
+            let (a1, b1) = geometry(e);
+            let (a2, b2) = geometry(e);
+            assert!(std::rc::Rc::ptr_eq(&a1, &a2) && std::rc::Rc::ptr_eq(&b1, &b2));
+            assert!(!std::rc::Rc::ptr_eq(&a1, &b1));
+            assert_eq!(
+                b1.height(3),
+                super::TABLE_RULE_H,
+                "a grid in the other view"
+            );
+            assert_eq!(a1.height(3), LINE_H, "raw text in this one");
+            e.move_to(e.buffer.len_bytes(), false, false);
+            e.insert("# H\n", true);
+            let (a3, b3) = geometry(e);
+            assert!(
+                !std::rc::Rc::ptr_eq(&b2, &b3),
+                "the parked view's is renewed"
+            );
+            assert!(b3.height(e.buffer.len_lines() - 2) > LINE_H);
+            assert!(a3.height(e.buffer.len_lines() - 2) > LINE_H);
+        })
+        .unwrap();
+    }
+
+    /// A view that is not focused follows the edits made in the other: its
+    /// caret and selection move with the text, through undo too.
+    #[gpui_kit::test]
+    fn a_parked_view_follows_edits_and_undo(cx: &mut TestAppContext) {
+        let w = editor(cx, "one two\nthree\n");
+        w.update(cx, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            e.with_view(other, |e| {
+                e.move_to(4, false, false);
+                e.move_to(7, true, false);
+            });
+            e.move_to(0, false, false);
+            e.insert("zero ", true);
+            let sel = e.with_view(other, |e| (e.anchor, e.caret, e.selected_text()));
+            assert_eq!(sel, Some((9, 12, "two".to_string())));
+            assert_eq!(e.caret, 5, "the resident view's own caret");
+            e.undo();
+            let sel = e.with_view(other, |e| (e.anchor, e.caret));
+            assert_eq!(sel, Some((4, 7)));
+            // One Document: one undo history, one Dirty state.
+            assert!(!e.buffer.is_dirty());
+            assert_eq!(e.view_count(), 2);
+        })
+        .unwrap();
+    }
+
+    /// A parked view whose changes since are no longer known (more than
+    /// the Buffer's change log holds) keeps only a caret near where it was,
+    /// not a selection of text the user never chose.
+    #[gpui_kit::test]
+    fn a_parked_view_too_far_behind_loses_its_selection(cx: &mut TestAppContext) {
+        let w = editor(cx, "one two\nthree\n");
+        w.update(cx, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            e.with_view(other, |e| {
+                e.move_to(4, false, false);
+                e.move_to(7, true, false);
+            });
+            e.move_to(0, false, false);
+            for _ in 0..1000 {
+                e.insert("x", true);
+            }
+            let sel = e.with_view(other, |e| (e.anchor, e.caret));
+            assert_eq!(sel, Some((7, 7)));
+        })
+        .unwrap();
+    }
+
+    /// A parked view's caret that the other view's edit leaves on a grid
+    /// table's delimiter row settles into a cell when the view comes back,
+    /// so typing there edits a cell rather than breaking the table.
+    #[gpui_kit::test]
+    fn a_parked_caret_moved_onto_a_delimiter_row_settles_in_a_cell(cx: &mut TestAppContext) {
+        let doc = "| a | b |\n|---|---|\n| 1 | 2 |\n\npara\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            let in_body = doc.find("| 1").unwrap() + 2;
+            e.with_view(other, |e| e.move_to(in_body, false, false));
+            // The other view, in Source Mode, rewrites the delimiter and
+            // body rows as just a delimiter row: the parked caret maps to
+            // the rewrite's start.
+            e.set_view_mode(ViewMode::Source);
+            let delim = doc.find("|---").unwrap();
+            let end = doc.find("\n\npara").unwrap() + 1;
+            e.move_to(delim, false, false);
+            e.move_to(end, true, false);
+            e.insert("|---|---|\n", true);
+            assert_eq!(e.buffer.text(), "| a | b |\n|---|---|\n\npara\n");
+            let caret = e.with_view(other, |e| {
+                (e.caret, e.cell_cursor().map(|c| (c.row, c.col)))
+            });
+            assert_eq!(caret, Some((3, Some((0, 0)))), "in the header's first cell");
         })
         .unwrap();
     }

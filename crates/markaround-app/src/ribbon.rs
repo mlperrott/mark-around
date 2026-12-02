@@ -1,11 +1,11 @@
 //! The Ribbon (PRD 4.5), and the GPUI Actions
 //! behind it: the Home tab, the Insert tab (`insert.rs`), the View tab
-//! (View Modes, the file tree, Focus mode), and the Table Tools Contextual
-//! Tab, shown only while the caret is in a table, in a slot kept for it so
-//! the other tabs never shift. Each button dispatches the same Action as
-//! its shortcut, to the active Editor (the file tree's goes on up to the
-//! Workspace); the Editor runs the command as one undo step of minimal
-//! text edits (`markaround_syntax::commands`, ADR-0002), or for Table
+//! (View Modes, the file tree, Focus mode, split panes), and the Table
+//! Tools Contextual Tab, shown only while the caret is in a table, in a
+//! slot kept for it so the other tabs never shift. Each button dispatches
+//! the same Action as its shortcut, to the active Editor (the file tree's
+//! and the panes' go on up to the Workspace); the Editor runs the command
+//! as one undo step of minimal text edits (`markaround_syntax::commands`, ADR-0002), or for Table
 //! Tools as one Structural Table Edit (`structure.rs`). In Reading Mode
 //! every editing button is off; the View tab stays on.
 //!
@@ -157,6 +157,7 @@ assets::icon_assets!(
         CodeXml,
         BookOpen,
         PanelLeft,
+        PanelRightClose,
         Focus
     ]
 );
@@ -725,6 +726,8 @@ pub(crate) struct Ribbon {
     /// The Folder tree: `None` without a Folder (a Loose Document's
     /// window), else whether it is shown. Set by the Workspace.
     tree: Option<bool>,
+    /// The editor area is split into two panes. Set by the Workspace.
+    split: bool,
     /// The code block button's language list is open.
     pub(crate) lang_open: bool,
     /// Its free-text language field, made on first render (it needs the
@@ -783,6 +786,7 @@ impl Ribbon {
             mode: ViewMode::Live,
             focus_mode: false,
             tree: None,
+            split: false,
             lang_open: false,
             lang_input: None,
             table: None,
@@ -920,6 +924,14 @@ impl Ribbon {
     }
 
     /// Show the window's Folder tree state (see `tree`).
+    /// Tell the Ribbon whether the editor area is split.
+    pub(crate) fn set_split(&mut self, split: bool, cx: &mut Context<Self>) {
+        if self.split != split {
+            self.split = split;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_tree(&mut self, tree: Option<bool>, cx: &mut Context<Self>) {
         if self.tree != tree {
             self.tree = tree;
@@ -1036,15 +1048,20 @@ impl Ribbon {
         self.flags
     }
 
-    /// Run `action` on the active Editor and give it the keyboard back. A
-    /// command run closes KeyTips and the Collapsed overlay.
+    /// Run `action` on the active Editor and give it the keyboard back,
+    /// unless the action put focus somewhere itself (Split Right focuses
+    /// the new pane). A command run closes KeyTips and the Collapsed
+    /// overlay.
     fn dispatch(&mut self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
         self.keytips = keytips::KeyTips::Off;
         self.close_overlay(false, window, cx);
         let prev = self.prev_focus.take();
         if let Some(t) = self.target.clone() {
+            let before = window.focused(cx);
             t.dispatch_action(action, window, cx);
-            window.focus(&t, cx);
+            if window.focused(cx) == before {
+                window.focus(&t, cx);
+            }
         } else {
             // No Document: the Workspace's own Actions (the file tree).
             window.dispatch_action(action.boxed_clone(), cx);
@@ -1287,6 +1304,41 @@ impl Ribbon {
         self.put(g, focus, "focus-mode")
     }
 
+    /// The View tab's split pane buttons.
+    fn view_panes(&self, cx: &mut Context<Self>) -> ToolbarGroup {
+        let mut g = ToolbarGroup::new("view-panes").label("Panes");
+        for (id, label, icon, enabled) in [
+            (
+                "split-right",
+                "Split Right",
+                assets::IconName::Columns2,
+                self.has_editor,
+            ),
+            (
+                "split-down",
+                "Split Down",
+                assets::IconName::Rows2,
+                self.has_editor,
+            ),
+            (
+                "close-split",
+                "Close Split",
+                assets::IconName::PanelRightClose,
+                self.split,
+            ),
+        ] {
+            let action = pane_action(id);
+            let b = self
+                .face(Button::new(id).ghost(), icon, label)
+                .accessibility_label(label)
+                .tooltip_with_action(label, &*action, Some("Workspace"))
+                .disabled(!enabled)
+                .on_click(cx.listener(move |r, _, window, cx| r.dispatch(&*action, window, cx)));
+            g = self.put(g, b, id);
+        }
+        g
+    }
+
     /// The Insert tab's table grid picker: hover to choose a size, click
     /// to insert that table at the caret.
     fn grid_picker(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1527,6 +1579,16 @@ const VIEW_MODES: &[(&str, &str, assets::IconName, ViewMode)] = &[
         ViewMode::Reading,
     ),
 ];
+
+/// The Action of a split pane button, by its id (`view_panes`).
+pub(crate) fn pane_action(id: &str) -> Box<dyn Action> {
+    match id {
+        "split-right" => Box::new(crate::workspace::SplitRight),
+        "split-down" => Box::new(crate::workspace::SplitDown),
+        "close-split" => Box::new(crate::workspace::CloseSplit),
+        _ => Box::new(NoAction),
+    }
+}
 
 /// The shortcut Action that goes from View Mode `from` to `to`: Source
 /// Mode's toggle or Reading Mode's, which both lead back to Live Preview.
@@ -1849,10 +1911,13 @@ impl Ribbon {
             (RibbonTab::View, _) => {
                 let modes = self.view_modes(cx);
                 let toggles = self.view_toggles(cx);
+                let panes = self.view_panes(cx);
                 bar = bar
                     .content(self.group(modes, "View Modes"))
                     .content(sep())
-                    .content(self.group(toggles, "Show"));
+                    .content(self.group(toggles, "Show"))
+                    .content(sep())
+                    .content(self.group(panes, "Panes"));
             }
             _ => {
                 let f = self.flags;

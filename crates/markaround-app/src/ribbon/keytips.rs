@@ -83,6 +83,9 @@ const VIEW_TIPS: &[(&str, &str)] = &[
     ("mode-reading", "R"),
     ("file-tree", "T"),
     ("focus-mode", "F"),
+    ("split-right", "PR"),
+    ("split-down", "PD"),
+    ("close-split", "PC"),
 ];
 
 const TABLE_TIPS: &[(&str, &str)] = &[
@@ -196,6 +199,8 @@ impl Ribbon {
             _ if id == CSV_TO_TABLE.id => target((CSV_TO_TABLE.action)(), on && self.convertible),
             "file-tree" => target(Box::new(ToggleFileTree), self.tree.is_some()),
             "focus-mode" => target(Box::new(ToggleFocusMode), self.has_editor),
+            "split-right" | "split-down" => target(pane_action(id), self.has_editor),
+            "close-split" => target(pane_action(id), self.split),
             _ => return None,
         })
     }
