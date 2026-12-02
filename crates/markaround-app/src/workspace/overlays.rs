@@ -5,8 +5,11 @@
 //! made there too: kept between uses, and read again each time the
 //! switcher opens, and on each poll of the Folder while it is up, so it
 //! follows the disk without a walk per keystroke; a read that finds
-//! nothing changed leaves the list alone. A read is
-//! cancelled when the Folder changes or the window goes. Until the first
+//! nothing changed leaves the list alone. A poll starts no read while one
+//! is in flight, nor until `WALK_BACKOFF` times the last read's duration
+//! has passed, so a large Folder is not walked back to back. A read is
+//! cancelled when the Folder changes, the switcher closes or the window
+//! goes. Until the first
 //! read is done, it lists what the Folder tree has read. A file chosen
 //! after it was deleted is not opened (as a new, empty Document): a notice
 //! says so, and the index is dropped. Every file is listed, as in the tree;
@@ -38,6 +41,9 @@ use std::sync::Arc;
 
 /// How many recently shown Documents get a boost.
 const RECENT: usize = 8;
+/// After a read of the Folder, a poll waits this many times as long as it
+/// took before reading again: walking takes at most a fifth of the time.
+const WALK_BACKOFF: u32 = 4;
 
 /// The overlay that is up, and its events.
 pub(super) struct Open {
@@ -53,6 +59,8 @@ pub(super) struct IndexCache {
     index: Option<Arc<Prepared>>,
     /// The read in flight.
     reading: Option<Reading>,
+    /// When a poll may read again (`WALK_BACKOFF`), on the executor's clock.
+    next_poll: Option<std::time::Instant>,
 }
 
 /// A Folder's index with its switcher candidates, made off the UI thread.
@@ -129,8 +137,10 @@ impl Workspace {
             return;
         }
         // Replacing Folder search stops it: its late results would land in
-        // the new overlay, and its copy of the open Documents goes.
+        // the new overlay, and its copy of the open Documents goes. A read
+        // of the Folder is only for the switcher.
         self.search = Default::default();
+        self.index.reading = None;
         let (source, hint) = match kind {
             Kind::Switcher => self.switcher_source(cx),
             Kind::Palette => (Source::entries(self.palette_entries(window, cx)), None),
@@ -159,8 +169,9 @@ impl Workspace {
     /// active Editor. Every Workspace command that changes tabs calls it
     /// first, so the overlay never stays up over another tab.
     pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Stops a Folder search in flight.
+        // Stops a Folder search, and a read of the Folder, in flight.
         self.search = Default::default();
+        self.index.reading = None;
         if self.overlay.take().is_some() {
             match self.active_editor() {
                 Some(e) => e.read(cx).focus.clone().focus(window, cx),
@@ -278,13 +289,15 @@ impl Workspace {
     /// On each poll of the Folder, while the Quick Switcher is up: read the
     /// index again, so files made, deleted or renamed meanwhile, anywhere
     /// in the Folder (the tree polls only the directories it shows), come
-    /// and go from the list. A read still in flight is left to finish, and
-    /// one that finds nothing changed leaves the list alone.
+    /// and go from the list. A read still in flight is left to finish, one
+    /// that finds nothing changed leaves the list alone, and none starts
+    /// until the last one's back-off (`WALK_BACKOFF`) is over.
     pub(super) fn refresh_switcher(&mut self, cx: &mut Context<Self>) {
         let up = self
             .overlay_view()
             .is_some_and(|o| o.read(cx).kind() == Kind::Switcher);
-        if up {
+        let now = cx.background_executor().now();
+        if up && self.index.next_poll.is_none_or(|t| now >= t) {
             self.read_index(cx);
         }
     }
@@ -303,17 +316,23 @@ impl Workspace {
         let (dir, stop) = (root.clone(), cancel.clone());
         // None: cancelled. Some(None): nothing changed.
         let read = cx.background_executor().spawn(async move {
+            let started = std::time::Instant::now();
             let index = index::walk(&dir, index::MAX_FILES, &stop)?;
             if last.is_some_and(|p| p.index == index) {
-                return Some(None);
+                return Some((None, started.elapsed()));
             }
-            Some(Some(Arc::new(Prepared::new(dir, index))))
+            let fresh = Arc::new(Prepared::new(dir, index));
+            Some((Some(fresh), started.elapsed()))
         });
         let task = cx.spawn(async move |this, cx| {
-            let Some(fresh) = read.await else {
+            let Some((fresh, took)) = read.await else {
                 return;
             };
-            let _ = this.update(cx, |ws, cx| ws.index_read(fresh, cx));
+            let _ = this.update(cx, |ws, cx| {
+                let now = cx.background_executor().now();
+                ws.index.next_poll = Some(now + took * WALK_BACKOFF);
+                ws.index_read(fresh, cx)
+            });
         });
         self.index.reading = Some(Reading {
             root,
@@ -727,6 +746,39 @@ mod tests {
         let mut found = shown(&ws, &mut cx);
         found.sort();
         assert_eq!(found, ["intro-2.md", "intro.md"]);
+    }
+
+    /// A slow read of the Folder backs the polls off; closing the switcher
+    /// stops a read in flight.
+    #[gpui_kit::test]
+    fn the_switcher_reads_a_slow_folder_less_often(cx: &mut TestAppContext) {
+        let d = folder(&["readme.md"]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.run_until_parked();
+        // As if the last read had taken a minute.
+        let poll = crate::workspace::FOLDER_POLL;
+        ws.update(&mut cx, |ws, cx| {
+            let now = cx.background_executor().now();
+            ws.index.next_poll = Some(now + poll * 30 * super::WALK_BACKOFF);
+        });
+        fs::write(d.path().join("new.md"), "").unwrap();
+        cx.executor().advance_clock(poll);
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["readme.md"], "not read again yet");
+        cx.executor().advance_clock(poll * 30 * super::WALK_BACKOFF);
+        cx.run_until_parked();
+        assert_eq!(shown(&ws, &mut cx), ["new.md", "readme.md"]);
+        // A read in flight stops when the switcher closes.
+        ws.update(&mut cx, |ws, cx| {
+            ws.index.next_poll = None;
+            ws.refresh_switcher(cx);
+            assert!(ws.index.reading.is_some());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), None);
+        ws.read_with(&cx, |ws, _| assert!(ws.index.reading.is_none()));
     }
 
     /// PRD 4.7: a screen reader meets a named dialog holding list-box
