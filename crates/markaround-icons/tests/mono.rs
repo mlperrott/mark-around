@@ -15,11 +15,17 @@ fn drawing(svg: &str) -> String {
 #[test]
 fn the_monochrome_critter_is_the_icon_in_current_color() {
     let icon = drawing(ICON);
-    assert!(icon.contains("#ffffff"), "the icon draws in white on its tile");
+    assert!(
+        icon.contains("#ffffff"),
+        "the icon draws in white on its tile"
+    );
     assert_eq!(
         drawing(MONO),
         icon.replace("#ffffff", "currentColor"),
         "assets/icon-mono.svg differs from assets/icon.svg"
     );
-    assert!(!MONO.contains("<rect"), "the monochrome variant has no tile");
+    assert!(
+        !MONO.contains("<rect"),
+        "the monochrome variant has no tile"
+    );
 }
