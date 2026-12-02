@@ -218,6 +218,7 @@ mod tests {
     use crate::live::ViewMode;
     use crate::Editor;
     use gpui_kit::{TestAppContext, WindowHandle};
+    use markaround_syntax::commands::Command;
     use markaround_text::Buffer;
 
     const DOC: &str = "intro\n\n# **One**\n\ntext\n\n## [Two](u)\n\n### Three\n\n# Four\n";
@@ -343,6 +344,34 @@ mod tests {
                 titles(e),
                 [(0, "One".into()), (0, "Two".into()), (0, "Four".into())]
             );
+            assert_eq!(row_id(e, "Two"), two);
+        })
+        .unwrap();
+    }
+
+    /// The Ribbon changes a collapsed heading's level; an undo and a redo,
+    /// which read every heading again, keep its section collapsed.
+    #[gpui_kit::test]
+    fn a_level_change_and_its_undo_keep_a_section_collapsed(cx: &mut TestAppContext) {
+        let w = editor(cx, "# One\n\n## Two\n\n#### Three\n\n# Four\n");
+        w.update(cx, |e, _, _| {
+            let two = row_id(e, "Two");
+            assert!(e.set_outline_expanded(two, Some(false)));
+            let collapsed = [(0, "One".into()), (1, "Two".into()), (0, "Four".into())];
+            assert_eq!(titles(e), collapsed);
+            e.caret = e.buffer.text().find("Two").unwrap();
+            e.anchor = e.caret;
+            e.run_command(Command::Heading(3));
+            assert!(e.buffer.text().contains("\n### Two\n"));
+            assert_eq!(titles(e), collapsed);
+            assert_eq!(row_id(e, "Two"), two);
+            e.undo();
+            assert!(e.buffer.text().contains("\n## Two\n"));
+            assert_eq!(titles(e), collapsed);
+            assert_eq!(row_id(e, "Two"), two);
+            e.redo();
+            assert!(e.buffer.text().contains("\n### Two\n"));
+            assert_eq!(titles(e), collapsed);
             assert_eq!(row_id(e, "Two"), two);
         })
         .unwrap();
