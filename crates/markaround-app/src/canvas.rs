@@ -585,7 +585,10 @@ impl Element for EditorCanvas {
                 if e.follow_caret && bounds.size.height > px(0.) {
                     // Keep a margin, but never more than fits around one line.
                     let margin = pad.min(((bounds.size.height - caret_h) / 2.).max(px(0.)));
-                    if caret_top - margin < e.scroll_y {
+                    if std::mem::take(&mut e.reveal_top) {
+                        // A jump to a heading (the Outline): its line at the top.
+                        e.scroll_y = caret_top - margin;
+                    } else if caret_top - margin < e.scroll_y {
                         e.scroll_y = caret_top - margin;
                     } else if caret_top + caret_h + margin > e.scroll_y + bounds.size.height {
                         e.scroll_y = caret_top + caret_h + margin - bounds.size.height;
