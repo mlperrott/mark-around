@@ -434,6 +434,7 @@ impl Workspace {
                 && !e.buffer.is_dirty()
                 && !e.saving_as
                 && !e.closing
+                && e.images_pending == 0
         }
     }
 
@@ -909,6 +910,15 @@ impl Render for Workspace {
             .relative()
             .flex()
             .bg(rgb(0xffffff))
+            // Markdown files dropped outside the Document (the tabs, the
+            // tree) open as tabs; the canvas handles its own drops.
+            .on_drop::<ExternalPaths>(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
+                for p in paths.paths() {
+                    if crate::folder::is_markdown(p) && p.is_file() {
+                        ws.open_path(p.clone(), window, cx);
+                    }
+                }
+            }))
             .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
             .on_action(
                 cx.listener(|ws, _: &OpenFolder, window, cx| ws.open_folder_dialog(window, cx)),

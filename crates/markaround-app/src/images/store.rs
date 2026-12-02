@@ -41,8 +41,8 @@ const MAX_ENTRIES: usize = 4096;
 /// display, and the tallest an image is drawn (`super::MAX_H`) at 2x.
 pub(crate) const MAX_W: u32 = 2048;
 pub(crate) const MAX_H: u32 = 1600;
-/// Local files larger than this are not read.
-const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// Local files larger than this are not read (nor copied, `attach.rs`).
+pub(crate) const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// The most memory one decode may take: a raster image whose RGBA pixels
 /// would need more fails from its header, before any is allocated.
 const MAX_ALLOC: u64 = 256 * 1024 * 1024;

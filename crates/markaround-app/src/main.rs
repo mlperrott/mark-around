@@ -20,6 +20,7 @@ pub(crate) const FONT_SIZE: f32 = 14.0;
 pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
 mod a11y;
+mod attach;
 mod canvas;
 mod cells;
 mod geometry;
@@ -126,6 +127,12 @@ struct Editor {
     /// ("KeyTips on"), and the caret it was said at: moving the caret
     /// hands the region back to the table cell.
     a11y_notice: Option<(usize, String)>,
+    /// Where image files dragged over the canvas would be inserted
+    /// (`attach.rs`), for the drop caret; dropped on any edit.
+    drop_hint: Option<usize>,
+    /// Drops and pastes of image files still being copied (`attach.rs`):
+    /// while any are, the tab is not a pristine one to replace.
+    images_pending: usize,
 }
 
 fn journal_dir() -> PathBuf {
@@ -260,6 +267,8 @@ impl Editor {
             a11y_ids: Default::default(),
             a11y_cell: None,
             a11y_notice: None,
+            drop_hint: None,
+            images_pending: 0,
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();
@@ -371,6 +380,7 @@ impl Editor {
         self.format_cache = Default::default();
         self.dragging = false;
         self.drag_unit = None;
+        self.drop_hint = None;
         self.drop_table_ui();
         self.last_edit = Instant::now();
         // Uncommitted IME preedit is not the user's text yet: don't journal
@@ -723,7 +733,21 @@ impl Editor {
             }
             // Shift: plain paste, the text as it is (`paste.rs`).
             (true, "v") => {
-                if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                let item = cx.read_from_clipboard();
+                // Image files copied in the file manager: images, unless
+                // pasting plain text (`attach.rs`).
+                let files = item.as_ref().and_then(|i| {
+                    i.entries().iter().find_map(|e| match e {
+                        ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()),
+                        _ => None,
+                    })
+                });
+                if let Some(files) =
+                    files.filter(|f| !shift && f.iter().any(|p| attach::is_image(p)))
+                {
+                    let spot = self.selection_spot();
+                    self.insert_image_files(&files, spot, cx);
+                } else if let Some(t) = item.and_then(|i| i.text()) {
                     if let structure::Outcome::Confirm(n) = self.paste_text(&t, shift) {
                         self.ask_drop_overflow(n, window, cx);
                     }
@@ -802,7 +826,17 @@ impl Render for Editor {
             .aria_active_descendant()
             .flex_1()
             .min_h(px(0.))
-            .child(canvas);
+            .child(canvas)
+            // Files dragged from the OS: a drop caret where images would
+            // go, and on drop, images there and Markdown files opened.
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |e, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    e.drag_files_over(ev, window, cx)
+                },
+            ))
+            .on_drop::<ExternalPaths>(cx.listener(|e, paths: &ExternalPaths, window, cx| {
+                e.drop_files(paths.paths(), window, cx);
+            }));
         if window.is_a11y_active() {
             let snapshot = self.a11y_snapshot();
             let ids = self.a11y_ids.clone();

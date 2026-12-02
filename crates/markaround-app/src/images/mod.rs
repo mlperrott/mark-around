@@ -46,8 +46,11 @@ actions!(
         BlockRemoteImages
     ]
 );
+
+#[cfg(all(test, unix))]
+pub(crate) use source::resolve;
 pub(crate) use source::ImageSource;
-pub(crate) use store::{ImageStore, Size, Status};
+pub(crate) use store::{ImageStore, Size, Status, MAX_FILE};
 
 use crate::Editor;
 use gpui_kit::component::button::Button;
