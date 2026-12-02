@@ -1481,6 +1481,7 @@ mod tests {
     #[gpui_kit::test]
     fn copied_image_files_paste_as_images(cx: &mut TestAppContext) {
         use gpui_kit::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths};
+        cx.update(crate::bind_editor_keys);
         let d = tempfile::tempdir().unwrap();
         let doc = d.path().join("doc.md");
         fs::write(&doc, "say hi\n").unwrap();
