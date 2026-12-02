@@ -13,6 +13,7 @@ use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod outline;
 mod overlays;
 mod panes;
 mod search;
@@ -136,6 +137,8 @@ pub(crate) struct Workspace {
     index: overlays::IndexCache,
     /// Canonical paths of the Documents last shown, most recent first.
     recent: Vec<PathBuf>,
+    /// The Outline panel (`outline.rs`).
+    outline: outline::OutlinePanel,
 }
 
 /// Every live window's Workspace.
@@ -266,7 +269,10 @@ impl Workspace {
             search: Default::default(),
             index: Default::default(),
             recent: vec![],
+            outline: outline::OutlinePanel::new(cx),
         };
+        let shown = ws.outline.shown;
+        ws.ribbon.update(cx, |r, cx| r.set_outline(shown, cx));
         let me = (window.window_handle(), cx.entity().downgrade());
         let all = &mut cx.default_global::<Workspaces>().0;
         all.retain(|(_, w)| w.upgrade().is_some());
@@ -1157,6 +1163,7 @@ impl Render for Workspace {
                 e.remote_banner(cx).map(IntoElement::into_any_element)
             })
         });
+        let outline = self.outline_panel(window, cx);
         let main = div()
             .flex_1()
             .min_w(px(0.))
@@ -1226,6 +1233,10 @@ impl Render for Workspace {
             ))
             .on_action(Self::act(
                 cx,
+                |ws, _: &crate::ribbon::ToggleOutline, window, cx| ws.toggle_outline(window, cx),
+            ))
+            .on_action(Self::act(
+                cx,
                 |ws, _: &crate::overlay::QuickSwitcher, window, cx| {
                     ws.toggle_overlay(crate::overlay::Kind::Switcher, window, cx)
                 },
@@ -1249,6 +1260,7 @@ impl Render for Workspace {
         crate::ribbon::watch_alt(root, &self.ribbon)
             .children(self.sidebar(cx))
             .child(main)
+            .children(outline)
             .children(self.overlay_view())
     }
 }
