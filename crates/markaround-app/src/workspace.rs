@@ -694,12 +694,9 @@ impl Workspace {
     /// Tab `i` of the focused pane was removed: show its neighbour, or close
     /// the pane if it was the last, or the window if nothing is left.
     fn after_tab_removed(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() && self.is_split() {
-            // The other pane is all that is left.
-            self.drop_empty_pane();
-            self.activate(self.active, window, cx);
-            return;
-        }
+        // An emptied pane closes; if it was the focused one, the other
+        // takes its place.
+        let emptied = self.tabs.is_empty();
         self.drop_empty_pane();
         if self.tabs.is_empty() {
             // A Folder window stays open on its tree.
@@ -712,7 +709,9 @@ impl Workspace {
             }
             return;
         }
-        let next = if self.active > i {
+        let next = if emptied {
+            self.active
+        } else if self.active > i {
             self.active - 1
         } else {
             self.active.min(self.tabs.len() - 1)
@@ -1824,5 +1823,151 @@ mod tests {
         assert_eq!(open(&mut vcx), (false, false, false));
         click(&mut vcx, "insert-table");
         assert_eq!(open(&mut vcx), (false, true, false));
+    }
+
+    // MARK: Split panes
+
+    fn pane_names(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> [Vec<String>; 2] {
+        w.update(cx, |ws, _, cx| {
+            let names = |second: bool| -> Vec<String> {
+                ws.pane_tabs(second)
+                    .0
+                    .iter()
+                    .map(|t| t.editor.read(cx).file_name())
+                    .collect()
+            };
+            if ws.is_split() {
+                [names(false), names(true)]
+            } else {
+                [names(false), vec![]]
+            }
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_split_shows_one_document_in_two_panes(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Right, window, cx)
+        })
+        .unwrap();
+        w.update(cx, |ws, window, cx| {
+            assert!(ws.is_split() && ws.second_focused);
+            let (a, b) = (&ws.tabs[0], &ws.other.as_ref().unwrap().tabs[0]);
+            assert_eq!(a.editor, b.editor, "one Editor, one Buffer");
+            assert_ne!(a.view, b.view);
+            let e = a.editor.read(cx);
+            assert_eq!(e.view_id(), a.view, "the focused pane's view is resident");
+            assert!(e.focus.is_focused(window));
+        })
+        .unwrap();
+        type_in(cx, w, 0, "x");
+        cx.run_until_parked();
+        w.update(cx, |ws, _, _| {
+            assert!(ws.all_tabs().all(|t| t.header == ("a.md".into(), true)));
+        })
+        .unwrap();
+        // Closing it in one pane while the other shows it asks nothing.
+        w.update(cx, |ws, window, cx| ws.close_tab(ws.active, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        w.update(cx, |ws, _, cx| {
+            assert!(!ws.is_split(), "the empty pane closed");
+            let e = ws.tabs[0].editor.read(cx);
+            assert_eq!((e.view_count(), e.buffer.is_dirty()), (1, true));
+            assert_eq!(e.view_id(), ws.tabs[0].view);
+        })
+        .unwrap();
+        // Closing its last view asks, as ever.
+        w.update(cx, |ws, window, cx| ws.close_tab(0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().unwrap().0.contains("a.md"));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(pane_names(cx, w), [vec!["a.md".to_string()], vec![]]);
+    }
+
+    #[gpui_kit::test]
+    fn open_and_move_act_on_the_focused_pane(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b"), ("c.md", "c")]);
+        let w = workspace(cx, p[..2].to_vec());
+        w.update(cx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Down, window, cx);
+            // In the other pane: a second view of it opens here.
+            ws.open_path(p[0].clone(), window, cx);
+            ws.open_path(p[2].clone(), window, cx);
+        })
+        .unwrap();
+        let s = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            pane_names(cx, w),
+            [s(&["a.md", "b.md"]), s(&["b.md", "a.md", "c.md"])]
+        );
+        w.update(cx, |ws, window, cx| {
+            let a = ws.tabs[1].editor.clone();
+            assert_eq!(a.read(cx).view_count(), 2);
+            // Move a.md to the first pane, which has it: its view there stays.
+            ws.activate(1, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+            assert!(!ws.second_focused, "focus went with the tab");
+            assert_eq!(ws.tabs[ws.active].editor, a);
+            assert_eq!(a.read(cx).view_count(), 1);
+            // And c.md over to the second pane, back through Focus Other Pane.
+            ws.focus_pane(true, window, cx);
+            let c = ws.tabs.iter().position(|t| t.path.as_ref() == Some(&p[2]));
+            ws.activate(c.unwrap(), window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+        })
+        .unwrap();
+        assert_eq!(
+            pane_names(cx, w),
+            [s(&["a.md", "b.md", "c.md"]), s(&["b.md"])]
+        );
+        // Back to one pane: b.md's two views become one.
+        w.update(cx, |ws, window, cx| {
+            ws.close_split(window, cx);
+            assert!(ws.all_tabs().all(|t| t.editor.read(cx).view_count() == 1));
+        })
+        .unwrap();
+        assert_eq!(pane_names(cx, w), [s(&["a.md", "b.md", "c.md"]), vec![]]);
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_asks_once_for_a_document_in_both_panes(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Right, window, cx)
+        })
+        .unwrap();
+        type_in(cx, w, 0, "x");
+        w.update(cx, |ws, window, cx| assert!(!ws.should_close(window, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().unwrap().0.contains("a.md"));
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "asked once");
+        assert!(w.update(cx, |_, _, _| ()).is_err(), "the window closed");
+    }
+
+    #[gpui_kit::test]
+    fn a_reveal_finds_a_document_in_the_other_pane(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.activate(0, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+            // a.md is alone in the second, focused pane; b.md in the first.
+            let b = ws.other.as_ref().unwrap().tabs[0].id;
+            assert!(ws.show_editor(b, window, cx));
+            assert!(!ws.second_focused);
+            assert_eq!(ws.tabs[ws.active].id, b);
+        })
+        .unwrap();
     }
 }
