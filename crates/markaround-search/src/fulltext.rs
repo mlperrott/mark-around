@@ -2,7 +2,11 @@
 //! `ignore` and `grep-searcher` (PRD 5).
 //!
 //! A `Query` is plain text, matched case-insensitively (Unicode simple case
-//! folding), never as a regular expression; only its first line counts.
+//! folding), unless its `QueryOptions` ask for case to match or for a
+//! regular expression (Rust `regex` syntax, matched within a line, `$`
+//! before a CRLF too); only its first line counts. A regular expression's
+//! empty matches are not matches: a line is listed for its first non-empty
+//! one.
 //! `search_folder` walks the Folder as the Quick Switcher's index does
 //! (`index::walker`: `.gitignore` and `.ignore` honoured, `.git` left out,
 //! hidden files kept), in file-name order, and searches each `.md` file,
@@ -41,10 +45,21 @@ pub const PREVIEW_BEFORE: usize = 24;
 
 const BOM: &str = "\u{FEFF}";
 
+/// How a query's text is matched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueryOptions {
+    /// Case must match; otherwise it is ignored (Unicode simple case
+    /// folding).
+    pub match_case: bool,
+    /// The text is a regular expression, not plain text.
+    pub regex: bool,
+}
+
 /// What to look for.
 #[derive(Debug, Clone)]
 pub struct Query {
     text: String,
+    options: QueryOptions,
     matcher: RegexMatcher,
 }
 
@@ -52,25 +67,57 @@ impl Query {
     /// Plain text, ignoring case. `None` if there is nothing to look for
     /// (empty or only spaces); only the first line is used.
     pub fn new(text: &str) -> Option<Self> {
+        Self::with_options(text, QueryOptions::default())
+            .ok()
+            .flatten()
+    }
+
+    /// `text` matched as `options` say. `Ok(None)` if there is nothing to
+    /// look for (empty or only spaces); `Err` with the reason if it is not
+    /// a valid regular expression. Only the first line is used.
+    pub fn with_options(text: &str, options: QueryOptions) -> Result<Option<Self>, String> {
         let text = text.lines().next().unwrap_or_default();
         if text.trim().is_empty() {
-            return None;
+            return Ok(None);
         }
         let matcher = RegexMatcherBuilder::new()
-            .fixed_strings(true)
-            .case_insensitive(true)
+            .fixed_strings(!options.regex)
+            .case_insensitive(!options.match_case)
+            // `^` and `$` at line ends, a CRLF's too; then lines end at
+            // `\n`, so no match spans one (in this order: `crlf` sets the
+            // line terminator, which must be the searcher's).
+            .multi_line(true)
+            .crlf(true)
             .line_terminator(Some(b'\n'))
             .build(text)
-            .ok()?;
-        Some(Self {
+            .map_err(|e| e.to_string())?;
+        Ok(Some(Self {
             text: text.to_string(),
+            options,
             matcher,
-        })
+        }))
     }
 
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    pub fn options(&self) -> QueryOptions {
+        self.options
+    }
+}
+
+/// The first non-empty match in `line`, if any.
+fn first_match(matcher: &RegexMatcher, line: &[u8]) -> Option<Range<usize>> {
+    let mut found = None;
+    let _ = matcher.find_iter(line, |m| {
+        if m.start() < m.end() {
+            found = Some(m.start()..m.end());
+            return false;
+        }
+        true
+    });
+    found
 }
 
 /// One line with a match.
@@ -168,10 +215,9 @@ impl Sink for Collect<'_> {
             return Ok(true);
         };
         let line = line.trim_end_matches(['\n', '\r']);
-        let Ok(Some(first)) = self.query.matcher.find(line.as_bytes()) else {
+        let Some(first) = first_match(&self.query.matcher, line.as_bytes()) else {
             return Ok(true);
         };
-        let first = first.start()..first.end();
         let Some(matched) = line.get(first.clone()) else {
             return Ok(true);
         };
@@ -403,6 +449,60 @@ mod tests {
         // Unicode case folding.
         let m = search_text(&q("ÉTÉ"), "un été chaud\n", 10);
         assert_eq!(m[0].matched, "été");
+    }
+
+    fn opts(s: &str, match_case: bool, regex: bool) -> Query {
+        Query::with_options(s, QueryOptions { match_case, regex })
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn matches_case_when_asked() {
+        let text = "Todo\nTODO\ntodo\n";
+        let m = search_text(&opts("TODO", true, false), text, 10);
+        assert_eq!(m.iter().map(|m| m.line).collect::<Vec<_>>(), [1]);
+        let m = search_text(&opts("été", true, false), "ÉTÉ\nété\n", 10);
+        assert_eq!(m.iter().map(|m| m.line).collect::<Vec<_>>(), [1]);
+        // Still plain text: no regular expression.
+        assert!(search_text(&opts("a.b", true, false), "axb\n", 10).is_empty());
+    }
+
+    #[test]
+    fn matches_a_regular_expression_when_asked() {
+        let text = "# Title\nTODO: one\nfix 12 and 345\n- todo later\n";
+        let m = search_text(&opts(r"\d+", false, true), text, 10);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].matched, "12");
+        assert_eq!(marks(&m[0]), ["12", "345"]);
+        // Case ignored unless asked.
+        let m = search_text(&opts("^(- )?todo", false, true), text, 10);
+        assert_eq!(m.iter().map(|m| m.line).collect::<Vec<_>>(), [1, 3]);
+        let m = search_text(&opts("^(- )?todo", true, true), text, 10);
+        assert_eq!(m.iter().map(|m| m.line).collect::<Vec<_>>(), [3]);
+        // `$` before a CRLF, and a match never spans lines.
+        let crlf = "one end\r\ntwo\r\n";
+        let m = search_text(&opts("end$", false, true), crlf, 10);
+        assert_eq!(m[0].range, 4..7);
+        assert!(search_text(&opts(r"end\s+two", false, true), crlf, 10).is_empty());
+        // Empty matches are not listed; a later non-empty one is the target.
+        let m = search_text(&opts("x*", false, true), "abc\nabxx\n", 10);
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].line, m[0].matched.as_str()), (1, "xx"));
+        assert!(search_text(&opts("^", false, true), "a\nb\n", 10).is_empty());
+    }
+
+    #[test]
+    fn a_bad_regular_expression_says_why() {
+        let o = QueryOptions {
+            match_case: false,
+            regex: true,
+        };
+        let err = Query::with_options("(unclosed", o).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(Query::with_options("  ", o).unwrap().is_none());
+        // As plain text it is fine.
+        assert!(Query::new("(unclosed").is_some());
     }
 
     #[test]
