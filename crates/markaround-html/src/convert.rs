@@ -722,6 +722,11 @@ impl Walker {
                 }
             }
             skip_carried(&mut carry, &mut out, &mut col);
+            // A short row ends before columns still spanned from above:
+            // this row counts for them too.
+            for n in carry.iter_mut().skip(col) {
+                *n = n.saturating_sub(1);
+            }
             out.truncate(MAX_SPAN);
             grid.push(out);
         }
