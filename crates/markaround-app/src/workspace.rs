@@ -574,8 +574,12 @@ impl Workspace {
         self.active = i;
         // The tab's view becomes the one keys and the Ribbon act on.
         let view = tab.view;
-        let focus = tab.editor.update(cx, |e, _| {
-            e.make_resident(view);
+        let focus = tab.editor.update(cx, |e, cx| {
+            if e.view_id() != view {
+                e.make_resident(view);
+                // The Ribbon follows the view's caret and focus.
+                cx.notify();
+            }
             e.focus.clone()
         });
         focus.focus(window, cx);

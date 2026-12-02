@@ -28,6 +28,14 @@ _Avoid_: Standalone file, single-file mode
 Every part of a Document the user has not edited since it was opened. Saving must reproduce Untouched Text byte for byte.
 _Avoid_: Unchanged region, original text
 
+**Pane**:
+One of the two areas a window's editor area is split into, side by side or one above the other. Each Pane has its own tabs and active tab; one Pane at a time is focused, and Open, the Quick Switcher and the Ribbon act on it.
+_Avoid_: Group, split (for the area)
+
+**View**:
+One Pane's presentation of a Document: its caret, selection, scroll position, View Mode and Focus mode. A Document open in both Panes has two Views but one text, one undo history and one Dirty state.
+_Avoid_: Editor (for one Pane's state), cursor set
+
 ## View Modes
 
 **View Mode**:

@@ -1,10 +1,11 @@
 //! The Ribbon (PRD 4.5), and the GPUI Actions
 //! behind it: the Home tab, the Insert tab (`insert.rs`), the View tab
-//! (View Modes, the file tree, Focus mode), and the Table Tools Contextual
+//! (View Modes, the file tree, Focus mode, split panes), and the Table
+//! Tools Contextual
 //! Tab, shown only while the caret is in a table, in a slot kept for it so
 //! the other tabs never shift. Each button dispatches the same Action as
-//! its shortcut, to the active Editor (the file tree's goes on up to the
-//! Workspace); the Editor runs the command as one undo step of minimal
+//! its shortcut, to the active Editor (the file tree's and the panes' go on
+//! up to the Workspace); the Editor runs the command as one undo step of minimal
 //! text edits (`markaround_syntax::commands`, ADR-0002), or for Table
 //! Tools as one Structural Table Edit (`structure.rs`). In Reading Mode
 //! every editing button is off; the View tab stays on.
