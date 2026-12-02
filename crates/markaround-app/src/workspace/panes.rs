@@ -333,6 +333,48 @@ impl Workspace {
         }
     }
 
+    /// Focus the pane showing view `on.1` of Editor `on.0`, if the other
+    /// pane does.
+    pub(crate) fn focus_pane_of(
+        &mut self,
+        on: (EntityId, ViewId),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let there = self
+            .other
+            .as_ref()
+            .is_some_and(|p| p.tabs.iter().any(|t| (t.id, t.view) == on));
+        if there {
+            self.focus_pane(!self.second_focused, window, cx);
+        }
+    }
+
+    /// Open the Markdown files among `paths`, dropped from the OS, as tabs:
+    /// in the first or the `second` pane if dropped on one, else in the
+    /// focused pane. Other files dropped outside a Document are ignored.
+    pub(crate) fn open_dropped(
+        &mut self,
+        second: Option<bool>,
+        paths: &[std::path::PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let docs: Vec<_> = paths
+            .iter()
+            .filter(|p| crate::folder::is_markdown(p) && p.is_file())
+            .collect();
+        if docs.is_empty() {
+            return;
+        }
+        if let Some(second) = second {
+            self.focus_pane(second, window, cx);
+        }
+        for p in docs {
+            self.open_path(p.clone(), window, cx);
+        }
+    }
+
     /// Editor `id` has a tab in either pane.
     pub(crate) fn has_editor(&self, id: EntityId) -> bool {
         self.all_tabs().any(|t| t.id == id)

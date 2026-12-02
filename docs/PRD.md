@@ -96,6 +96,7 @@ Most files these users open belong to other tools and people, often under Git. U
   - Each Pane has its own tabs and active tab. Splitting opens the active Document in the new Pane, which gets focus.
   - A Document can be open in both Panes: one text, undo history and Dirty state, with edits shown live in both, and a View of its own in each (caret, selection, scroll position, View Mode, Focus mode). It is parsed once, whatever the Views (section 3).
   - Clicking in a Pane focuses it. *Focus Other Pane* (`Cmd/Ctrl+Alt+Shift+P`) moves the keyboard there; *Move Tab to Other Pane* (`Cmd/Ctrl+Alt+Shift+V`) moves the active tab, splitting first if needed. Open, the Quick Switcher, the Ribbon and Close Tab act on the focused Pane; opening a Document the other Pane shows adds a View of it here.
+  - Files dragged from the OS act on the Pane under the pointer: only it shows the drop caret, dropped images go into its View, and dropped Markdown files open as tabs in it, which gets focus. Pasted image files go into the View that pasted, though focus moved to the other Pane while they were copied.
   - Closing a tab whose Document the other Pane also shows closes only that View, without asking. Closing a Document's last View asks "Save changes?" if it is Dirty. A Pane left without tabs closes.
   - For assistive technology, each Pane is a region named by its place (Left, Right, Top or Bottom pane).
 

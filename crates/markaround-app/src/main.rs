@@ -128,7 +128,7 @@ struct Editor {
     /// ("KeyTips on"), and the caret it was said at: moving the caret
     /// hands the region back to the table cell.
     a11y_notice: Option<(usize, String)>,
-    /// Where image files dragged over the canvas would be inserted
+    /// Where image files dragged over this view's canvas would be inserted
     /// (`attach.rs`), for the drop caret; dropped on any edit.
     drop_hint: Option<usize>,
     /// Drops and pastes of image files still being copied (`attach.rs`):
@@ -340,8 +340,6 @@ impl Editor {
         }
     }
 
-    /// Select what assistive technology asked for (a screen reader moving
-    /// the caret). Refused unless it names positions in the current text.
     /// Assistive technology sets the selection in view `view`: that view
     /// becomes the focused one, as with a click, which ends a composition
     /// in the view it replaces cleanly; then `a11y_select`.
@@ -359,6 +357,8 @@ impl Editor {
         self.a11y_select(sel)
     }
 
+    /// Select what assistive technology asked for (a screen reader moving
+    /// the caret). Refused unless it names positions in the current text.
     fn a11y_select(&mut self, sel: &accesskit::TextSelection) -> bool {
         let ids = self.a11y_ids.clone();
         let ids = ids.borrow();
@@ -873,14 +873,15 @@ impl Editor {
             .min_h(px(0.))
             .child(canvas)
             // Files dragged from the OS: a drop caret where images would
-            // go, and on drop, images there and Markdown files opened.
+            // go, and on drop, images there and Markdown files opened, in
+            // this view: the pane the pointer is over.
             .on_drag_move::<ExternalPaths>(cx.listener(
-                |e, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
-                    e.drag_files_over(ev, window, cx)
+                move |e, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    e.with_view(view, |e| e.drag_files_over(ev, window, cx));
                 },
             ))
-            .on_drop::<ExternalPaths>(cx.listener(|e, paths: &ExternalPaths, window, cx| {
-                e.drop_files(paths.paths(), window, cx);
+            .on_drop::<ExternalPaths>(cx.listener(move |e, paths: &ExternalPaths, window, cx| {
+                e.with_view(view, |e| e.drop_files(paths.paths(), window, cx));
             }));
         if window.is_a11y_active() {
             let snapshot = self.a11y_snapshot();

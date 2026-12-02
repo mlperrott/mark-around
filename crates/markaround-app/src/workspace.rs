@@ -194,6 +194,31 @@ pub(crate) fn open_window(
 /// Open `path` as a tab in the Workspace of window `handle` (a followed
 /// link). Call it outside any update of that window.
 pub(crate) fn open_in_window(handle: AnyWindowHandle, path: PathBuf, cx: &mut App) {
+    update_in_window(handle, cx, |ws, window, cx| ws.open_path(path, window, cx));
+}
+
+/// Open Markdown files `paths`, dropped on view `on.1` of Editor `on.0`,
+/// as tabs in the pane showing that view (`attach.rs`). Call it outside
+/// any update of window `handle`.
+pub(crate) fn open_dropped_in_window(
+    handle: AnyWindowHandle,
+    on: (EntityId, crate::views::ViewId),
+    paths: Vec<PathBuf>,
+    cx: &mut App,
+) {
+    update_in_window(handle, cx, |ws, window, cx| {
+        ws.focus_pane_of(on, window, cx);
+        for p in paths {
+            ws.open_path(p, window, cx);
+        }
+    });
+}
+
+fn update_in_window(
+    handle: AnyWindowHandle,
+    cx: &mut App,
+    f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>),
+) {
     let ws = cx.try_global::<Workspaces>().and_then(|all| {
         all.0
             .iter()
@@ -202,7 +227,7 @@ pub(crate) fn open_in_window(handle: AnyWindowHandle, path: PathBuf, cx: &mut Ap
     });
     if let Some(ws) = ws {
         let _ = handle.update(cx, |_, window, cx| {
-            ws.update(cx, |ws, cx| ws.open_path(path, window, cx));
+            ws.update(cx, |ws, cx| f(ws, window, cx));
         });
     }
 }
@@ -1060,6 +1085,12 @@ impl Workspace {
                 } else {
                     rgb(0xeaeef2)
                 })
+                // Markdown files dropped on this pane's tabs open here.
+                .on_drop::<ExternalPaths>(cx.listener(
+                    move |ws, paths: &ExternalPaths, window, cx| {
+                        ws.open_dropped(Some(second), paths.paths(), window, cx);
+                    },
+                ))
                 .child(self.tab_strip(second, cx))
                 .child(self.pane_body(second, cx));
             panels.push(resizable_panel().child(region));
@@ -1151,14 +1182,10 @@ impl Render for Workspace {
             // A click anywhere acts on the pane keyboard focus is in,
             // even before the frame that reports a focus change.
             .capture_any_mouse_down(cx.listener(|ws, _, window, cx| ws.sync_focus(window, cx)))
-            // Markdown files dropped outside the Document (the tabs, the
-            // tree) open as tabs; the canvas handles its own drops.
+            // Markdown files dropped outside the Document (the tree) open
+            // as tabs; a pane (its tabs) and the canvas handle their own.
             .on_drop::<ExternalPaths>(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
-                for p in paths.paths() {
-                    if crate::folder::is_markdown(p) && p.is_file() {
-                        ws.open_path(p.clone(), window, cx);
-                    }
-                }
+                ws.open_dropped(None, paths.paths(), window, cx);
             }))
             .on_action(Self::act(cx, |ws, _: &OpenFile, window, cx| {
                 ws.open_dialog(window, cx)
@@ -2117,5 +2144,179 @@ mod tests {
             assert_eq!(ws.tabs[ws.active].id, b);
         })
         .unwrap();
+    }
+
+    /// The window point mid-way down `line` of view `view` of `editor`, as
+    /// last painted, a little into its text.
+    fn point_in_view(
+        cx: &mut gpui_kit::VisualTestContext,
+        editor: &gpui_kit::Entity<crate::Editor>,
+        view: crate::views::ViewId,
+        line: usize,
+    ) -> gpui_kit::Point<gpui_kit::Pixels> {
+        editor
+            .update(cx, |e, _| {
+                e.with_view(view, |e| {
+                    let b = e.layout.as_ref().expect("painted").bounds;
+                    gpui_kit::point(
+                        b.left() + gpui_kit::px(crate::PAD + 4.0),
+                        b.top() + gpui_kit::px(crate::PAD + crate::LINE_H * (line as f32 + 0.5)),
+                    )
+                })
+            })
+            .expect("a view of it")
+    }
+
+    /// Files dragged from the OS over the pane without focus, which shows
+    /// the same Document as the focused one: only that pane shows the drop
+    /// caret; dropped, the image goes at its drop point, the Markdown file
+    /// opens in it, it gets focus, and the other view's caret follows the
+    /// inserted text.
+    #[gpui_kit::test]
+    fn a_file_drop_goes_into_the_pane_under_the_pointer(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let (d, p) = files(&[("doc.md", "hello\n\nworld\n"), ("other.md", "# other\n")]);
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        let w = workspace(cx, vec![p[0].clone()]);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        // doc.md on both sides; the right pane has focus, its caret on "world".
+        let (editor, left, right) = w
+            .update(&mut vcx, |ws, window, cx| {
+                ws.split(super::SplitAxis::Right, window, cx);
+                let (l, r) = (&ws.other.as_ref().unwrap().tabs[0], &ws.tabs[0]);
+                r.editor.update(cx, |e, _| {
+                    assert_eq!(e.view_id(), r.view);
+                    e.move_to(7, false, false);
+                });
+                (l.editor.clone(), l.view, r.view)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        let hints =
+            |vcx: &mut VisualTestContext| editor.update(vcx, |e, _| hints_of(e, [left, right]));
+        let drag = || ExternalPaths([img.clone(), p[1].clone()].into_iter().collect());
+
+        let at = point_in_view(&mut vcx, &editor, left, 1);
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: at,
+            paths: drag(),
+        });
+        vcx.simulate_event(FileDropEvent::Pending { position: at });
+        assert_eq!(
+            hints(&mut vcx),
+            [Some(6), None],
+            "the pane under the pointer"
+        );
+        // Over the focused pane instead: the hint moves there.
+        let there = point_in_view(&mut vcx, &editor, right, 1);
+        vcx.simulate_event(FileDropEvent::Pending { position: there });
+        assert_eq!(hints(&mut vcx), [None, Some(6)]);
+
+        vcx.simulate_event(FileDropEvent::Pending { position: at });
+        vcx.simulate_event(FileDropEvent::Submit { position: at });
+        vcx.run_until_parked();
+        let doc = |s: &[&str]| s.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            pane_names(&mut vcx, w),
+            [doc(&["doc.md", "other.md"]), doc(&["doc.md"])],
+            "opened in the pane dropped on"
+        );
+        w.update(&mut vcx, |ws, _, _| {
+            assert!(!ws.second_focused, "the pane dropped on has focus")
+        })
+        .unwrap();
+        let text = "hello\n\n![pic](pic.png)\n\nworld\n";
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!(e.buffer.text(), text);
+            assert_eq!(e.images_pending, 0);
+            let caret = |e: &mut crate::Editor, v| e.with_view(v, |e| (e.anchor, e.caret));
+            let end = text.find(".png)").unwrap() + 5;
+            assert_eq!(caret(e, left), Some((end, end)), "after the image");
+            let world = text.find("world").unwrap();
+            assert_eq!(caret(e, right), Some((world, world)), "still on \"world\"");
+            assert_eq!(hints_of(e, [left, right]), [None, None]);
+        });
+    }
+
+    fn hints_of(e: &mut crate::Editor, views: [crate::views::ViewId; 2]) -> [Option<usize>; 2] {
+        views.map(|v| e.with_view(v, |e| e.drop_hint).unwrap())
+    }
+
+    /// Image files pasted in one pane, which loses focus to the other before
+    /// they are copied: they replace the selection pasted over, in the
+    /// pane that pasted. One pasted in a view closed meanwhile goes at the
+    /// caret of the view left.
+    #[gpui_kit::test]
+    fn a_paste_lands_in_the_pane_that_pasted(cx: &mut TestAppContext) {
+        use gpui_kit::{
+            ClipboardEntry, ClipboardItem, ExternalPaths, Keystroke, VisualTestContext,
+        };
+        let (d, p) = files(&[("doc.md", "say hi\n")]);
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        let w = workspace(cx, p);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let (editor, left, right) = w
+            .update(&mut vcx, |ws, window, cx| {
+                ws.split(super::SplitAxis::Right, window, cx);
+                let (l, r) = (&ws.other.as_ref().unwrap().tabs[0], &ws.tabs[0]);
+                r.editor.update(cx, |e, _| e.select_range(4..6));
+                (l.editor.clone(), l.view, r.view)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        let ctrl_v = Keystroke::parse(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        })
+        .unwrap();
+        let paste = |vcx: &mut VisualTestContext| {
+            vcx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                    [img.clone()].into_iter().collect(),
+                ))],
+            });
+            // Not run until parked: the copy is still on its way after.
+            vcx.dispatch_keystroke(w.into(), ctrl_v.clone());
+        };
+
+        // Pasted over "hi" on the right; then the left pane gets focus and
+        // its own selection before the copy ends.
+        paste(&mut vcx);
+        w.update(&mut vcx, |ws, window, cx| {
+            ws.focus_pane(false, window, cx);
+            let e = ws.tabs[ws.active].editor.clone();
+            e.update(cx, |e, _| {
+                assert_eq!(e.images_pending, 1, "still copying");
+                assert_eq!(e.view_id(), left);
+                e.select_range(0..3);
+            });
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!(e.buffer.text(), "say ![pic](pic.png)\n");
+            assert_eq!(e.view_id(), left, "focus stays where the user put it");
+            assert_eq!((e.anchor, e.caret), (0, 3), "the left selection is kept");
+            let r = e.with_view(right, |e| (e.anchor, e.caret));
+            assert_eq!(r, Some((19, 19)), "after the image, on the right");
+        });
+
+        // Pasted over "say" on the left, whose view then closes: at the
+        // caret of the right view, the one left.
+        paste(&mut vcx);
+        w.update(&mut vcx, |ws, window, cx| {
+            ws.close_tab(ws.active, window, cx)
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!((e.view_count(), e.view_id()), (1, right));
+            assert_eq!(e.buffer.text(), "say ![pic](pic.png)![pic](pic.png)\n");
+        });
     }
 }
