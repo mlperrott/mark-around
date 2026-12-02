@@ -1898,7 +1898,7 @@ mod tests {
             gpui_kit::base::Root::new(ws, window, cx)
         });
         let ws = slot.borrow().clone().unwrap();
-        let mut vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        let vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
         vcx.run_until_parked();
         (ws, vcx)
     }
