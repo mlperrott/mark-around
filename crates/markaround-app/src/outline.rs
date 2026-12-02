@@ -375,6 +375,11 @@ mod tests {
             assert_eq!(e.caret, e.buffer.text().find("# Four").unwrap());
             assert_eq!(e.anchor, e.caret);
             assert!(e.reveal_top && e.follow_caret);
+            // Another caret move before the view is drawn only brings the
+            // caret into view.
+            e.move_to(0, false, false);
+            assert!(!e.reveal_top);
+            assert!(e.go_to_heading(four));
             // A heading that is gone goes nowhere.
             let at = e.buffer.text().find("# Four").unwrap();
             e.replace_range(at..at + 2, "", true);

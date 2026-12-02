@@ -581,6 +581,11 @@ impl Element for EditorCanvas {
                 );
                 let max_scroll = (total - bounds.size.height).max(px(0.));
                 e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
+                // A request to scroll to the top dropped before it was met
+                // (`follow_caret` cleared) must not apply to a later one.
+                if !e.follow_caret {
+                    e.reveal_top = false;
+                }
                 // Wait for a real viewport before consuming the request.
                 if e.follow_caret && bounds.size.height > px(0.) {
                     // Keep a margin, but never more than fits around one line.
