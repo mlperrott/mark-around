@@ -130,6 +130,9 @@ struct Editor {
     /// Where image files dragged over the canvas would be inserted
     /// (`attach.rs`), for the drop caret; dropped on any edit.
     drop_hint: Option<usize>,
+    /// Drops and pastes of image files still being copied (`attach.rs`):
+    /// while any are, the tab is not a pristine one to replace.
+    images_pending: usize,
 }
 
 fn journal_dir() -> PathBuf {
@@ -265,6 +268,7 @@ impl Editor {
             a11y_cell: None,
             a11y_notice: None,
             drop_hint: None,
+            images_pending: 0,
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();

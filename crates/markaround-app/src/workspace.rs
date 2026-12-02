@@ -434,6 +434,7 @@ impl Workspace {
                 && !e.buffer.is_dirty()
                 && !e.saving_as
                 && !e.closing
+                && e.images_pending == 0
         }
     }
 
