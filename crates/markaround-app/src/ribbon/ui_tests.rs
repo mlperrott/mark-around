@@ -589,11 +589,15 @@ fn no_keytips_while_a_modal_or_picker_has_the_keyboard(cx: &mut TestAppContext) 
     }
 }
 
-/// A click in the Document closes the Collapsed overlay and leaves the
-/// keyboard where the click put it, not where it was before the overlay.
+/// A click in the Document closes the Collapsed overlay and gives the
+/// Document the keyboard, not where it was before the overlay; but the
+/// click is spent on closing it: the caret does not move and nothing is
+/// selected. The next click is the Document's.
 #[gpui_kit::test]
-fn a_click_that_closes_the_overlay_keeps_its_focus(cx: &mut TestAppContext) {
-    let (_d, mut w) = window(cx, "word\n");
+fn a_click_that_closes_the_overlay_only_closes_it(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n\nmore words here\n");
+    w.editor
+        .update(&mut w.vcx, |e, _| e.move_to(2, false, false));
     w.set_display(DisplayMode::Collapsed);
     w.click("ribbon-tab-Home");
     assert!(w.overlay_open());
@@ -602,12 +606,37 @@ fn a_click_that_closes_the_overlay_keeps_its_focus(cx: &mut TestAppContext) {
         let elsewhere = cx.focus_handle();
         w.ribbon.update(cx, |r, _| r.prev_focus = Some(elsewhere));
     });
+    let caret = |w: &mut Win| w.editor.read_with(&w.vcx, |e, _| (e.anchor, e.caret));
     let tab = w.vcx.debug_bounds("ribbon-tab-Home").unwrap();
     let doc = gpui_kit::point(tab.center().x, tab.center().y + gpui_kit::px(300.));
     w.vcx.simulate_click(doc, Modifiers::none());
     w.vcx.run_until_parked();
     assert!(!w.overlay_open());
     assert!(w.in_document());
+    assert_eq!(
+        caret(&mut w),
+        (2, 2),
+        "the click did not reach the Document"
+    );
+    // A drag that starts with the closing click selects nothing either.
+    w.click("ribbon-tab-Home");
+    let from = gpui_kit::point(
+        tab.center().x + gpui_kit::px(40.),
+        tab.center().y + gpui_kit::px(300.),
+    );
+    w.vcx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    w.vcx
+        .simulate_mouse_move(doc, MouseButton::Left, Modifiers::none());
+    w.vcx
+        .simulate_mouse_up(doc, MouseButton::Left, Modifiers::none());
+    w.vcx.run_until_parked();
+    assert!(!w.overlay_open());
+    assert_eq!(caret(&mut w), (2, 2));
+    // With the overlay closed, a click places the caret.
+    w.vcx.simulate_click(doc, Modifiers::none());
+    w.vcx.run_until_parked();
+    assert_ne!(caret(&mut w), (2, 2));
 }
 
 /// A click in the grid picker that misses its cells does not close the

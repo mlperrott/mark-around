@@ -874,7 +874,22 @@ impl Render for Workspace {
                 })
             }))
             .child(match self.active_editor().cloned() {
-                Some(e) => div().flex_1().min_h(px(0.)).child(e),
+                Some(e) => {
+                    let ribbon = self.ribbon.clone();
+                    let focus = e.read(cx).focus.clone();
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        // A click that closes the Collapsed overlay only
+                        // closes it: it neither moves the caret nor starts
+                        // a selection, but the keyboard comes here.
+                        .capture_any_mouse_down(move |_, window, cx| {
+                            if crate::ribbon::Ribbon::dismiss_overlay(&ribbon, window, cx) {
+                                window.focus(&focus, cx);
+                            }
+                        })
+                        .child(e)
+                }
                 None => div()
                     .flex_1()
                     .flex()

@@ -11,7 +11,9 @@
 //! The Collapsed overlay closes when a command runs (`Ribbon::dispatch`,
 //! or an edit made through a menu), on Escape, and on a click anywhere
 //! but the overlay or the tab strip. It closes on mouse up, not down, so
-//! a click in a menu or picker the overlay opened still lands.
+//! a click in a menu or picker the overlay opened still lands. A click in
+//! the Document that closes it does nothing else (`dismiss_overlay`): the
+//! caret stays where it was.
 
 use super::*;
 use crate::settings;
@@ -155,6 +157,22 @@ impl Ribbon {
     #[cfg(test)]
     pub(crate) fn overlay_open(&self) -> bool {
         self.overlay
+    }
+
+    /// A mouse down away from the Collapsed overlay, in the Document, while
+    /// it is open: close it and consume the click (in the capture phase),
+    /// so the click does nothing else. Not while the overlay's language list
+    /// or grid picker is open: clicks there are theirs. Returns whether it
+    /// closed the overlay; the caller then gives the keyboard to the
+    /// Document.
+    pub(crate) fn dismiss_overlay(this: &Entity<Self>, window: &mut Window, cx: &mut App) -> bool {
+        let r = this.read(cx);
+        if !r.overlay || r.lang_open || r.picker_open {
+            return false;
+        }
+        cx.stop_propagation();
+        this.update(cx, |r, cx| r.close_overlay(false, window, cx));
+        true
     }
 
     /// Open `tab`'s commands over the Document (Collapsed mode), with the
