@@ -905,7 +905,7 @@ impl Editor {
                 cx.notify();
             }))
             // The one paste entry point (`paste.rs`), for the keys and the
-            // palette, in this pane's view: the one focus is in.
+            // palette, in this Pane's View: the one focus is in.
             .on_action(cx.listener(move |this, _: &Paste, window, cx| {
                 if this.make_resident(view) {
                     this.paste(false, window, cx);
