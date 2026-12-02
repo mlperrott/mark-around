@@ -846,14 +846,14 @@ impl Render for Editor {
                     cx.propagate();
                 }
             }))
-            .on_action(
-                cx.listener(|this, _: &images::BlockRemoteImages, window, cx| {
-                    this.block_remote(cx);
-                    cx.notify();
-                    // The remote images bar is drawn by the Workspace.
-                    window.refresh();
-                }),
-            )
+            .on_action(cx.listener(|this, _: &images::BlockRemoteImages, _, cx| {
+                this.block_remote(cx);
+                cx.notify();
+                // The remote images bar is drawn by the Workspace, and
+                // a kept answer taken back covered Documents in other
+                // windows: draw them all.
+                cx.refresh_windows();
+            }))
             .size_full()
             .flex()
             .flex_col()

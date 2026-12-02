@@ -233,20 +233,28 @@ impl Editor {
 
     /// Allow remote images: once, for this Document until it closes
     /// (`None`), or always for `scope`. An answer that cannot be saved
-    /// still holds until the Document closes, and says so.
+    /// still holds until the Document closes, and says so. A kept answer
+    /// is not also a "once" one: Block Remote Images, from any Document it
+    /// covers, takes it back here too.
     pub(crate) fn allow_remote(&mut self, scope: Option<Scope>, cx: &mut App) {
         self.images.blocked = false;
-        self.images.once = true;
-        if let Some(scope) = scope {
+        let kept = scope.is_some_and(|scope| {
             self.attach_images(cx);
-            if let Some(store) = self.images.store.clone() {
-                if let Err(e) = store.consent.borrow_mut().allow(scope) {
+            let Some(store) = self.images.store.clone() else {
+                return false;
+            };
+            let saved = store.consent.borrow_mut().allow(scope);
+            match saved {
+                Ok(()) => true,
+                Err(e) => {
                     self.status = Some(format!(
                         "Remote images are allowed until this Document closes; the setting could not be saved: {e}"
                     ));
+                    false
                 }
             }
-        }
+        });
+        self.images.once = !kept;
         self.layout = None;
     }
 
@@ -321,11 +329,12 @@ impl Editor {
                 .label(label)
                 .small()
                 .outline()
-                .on_click(cx.listener(move |e, _, window, cx| {
+                .on_click(cx.listener(move |e, _, _, cx| {
                     e.allow_remote(scope.clone(), cx);
                     cx.notify();
-                    // The bar is drawn by the Workspace: draw it again too.
-                    window.refresh();
+                    // The bar is drawn by the Workspace, and a kept answer
+                    // covers Documents in other windows: draw them all.
+                    cx.refresh_windows();
                 }))
         };
         Some(
