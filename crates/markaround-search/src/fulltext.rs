@@ -25,7 +25,6 @@ use crate::index::{self, is_markdown};
 use grep_matcher::Matcher as _;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch};
-use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,10 +118,11 @@ pub struct Summary {
 
 /// The lines of `text` that match, at most `limit` of them.
 pub fn search_text(query: &Query, text: &str, limit: usize) -> Vec<LineMatch> {
-    search_cancellable(query, text, limit, &AtomicBool::new(false))
+    search_cancellable(&mut searcher(), query, text, limit, &AtomicBool::new(false))
 }
 
 fn search_cancellable(
+    searcher: &mut Searcher,
     query: &Query,
     text: &str,
     limit: usize,
@@ -137,11 +137,12 @@ fn search_cancellable(
     };
     if limit > 0 {
         // Searching a `&str` fails only if the sink does, and it never does.
-        let _ = searcher().search_slice(&query.matcher, text.as_bytes(), &mut sink);
+        let _ = searcher.search_slice(&query.matcher, text.as_bytes(), &mut sink);
     }
     sink.out
 }
 
+/// One per Folder search: each holds a buffer, not to be made per file.
 fn searcher() -> Searcher {
     // No binary detection: a file with a NUL is skipped before this.
     SearcherBuilder::new().line_number(true).build()
@@ -167,18 +168,14 @@ impl Sink for Collect<'_> {
             return Ok(true);
         };
         let line = line.trim_end_matches(['\n', '\r']);
-        let mut found = vec![];
-        let _ = self.query.matcher.find_iter(line.as_bytes(), |r| {
-            found.push(r.start()..r.end());
-            true
-        });
-        let Some(first) = found.first().cloned() else {
+        let Ok(Some(first)) = self.query.matcher.find(line.as_bytes()) else {
             return Ok(true);
         };
+        let first = first.start()..first.end();
         let Some(matched) = line.get(first.clone()) else {
             return Ok(true);
         };
-        let (preview, marked) = preview(line, &found);
+        let (preview, marked) = preview(&self.query.matcher, line, first.clone());
         let number = m.line_number().map_or(0, |n| n.saturating_sub(1));
         self.out.push(LineMatch {
             line: usize::try_from(number).unwrap_or(usize::MAX),
@@ -192,24 +189,25 @@ impl Sink for Collect<'_> {
 }
 
 /// `line` (without its terminator) cut to about `PREVIEW_CHARS` chars
-/// around the first of `found` (byte ranges of `line`, on char
-/// boundaries), and `found` as byte ranges of the preview, those wholly
-/// shown.
-fn preview(line: &str, found: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
-    let first = found.first().map_or(0, |r| r.start);
+/// around its `first` match (a byte range on char boundaries), and the
+/// matches wholly shown, as byte ranges of the preview. Only the preview's
+/// part of the line is searched and walked, however long the line is.
+fn preview(matcher: &RegexMatcher, line: &str, first: Range<usize>) -> (String, Vec<Range<usize>>) {
     // Leading indentation says nothing, unless the match is in it.
     let indent = line.len() - line.trim_start().len();
-    let mut from = indent.min(first);
-    // Keep `PREVIEW_BEFORE` chars before the match, on a char boundary.
-    let before: Vec<usize> = line
-        .get(from..first)
+    let mut from = indent.min(first.start);
+    // Keep `PREVIEW_BEFORE` chars before the match, stepping back from it.
+    let mut back = line
+        .get(from..first.start)
         .unwrap_or_default()
         .char_indices()
-        .map(|(i, _)| from + i)
-        .collect();
-    let cut_before = before.len() > PREVIEW_BEFORE;
-    if cut_before {
-        from = before[before.len() - PREVIEW_BEFORE];
+        .rev();
+    let mut cut_before = false;
+    if let Some((i, _)) = back.nth(PREVIEW_BEFORE.saturating_sub(1)) {
+        if back.next().is_some() {
+            from += i;
+            cut_before = true;
+        }
     }
     let rest = line.get(from..).unwrap_or_default();
     let to = rest
@@ -233,22 +231,27 @@ fn preview(line: &str, found: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     if cut_after {
         out.push('…');
     }
-    let marked = found
-        .iter()
-        .filter(|r| r.start >= from && r.end <= to && r.start < r.end)
-        .map(|r| r.start - from + shift..r.end - from + shift)
-        .collect();
+    // The matches from the first on, in the shown part only: one cut off
+    // at `to` is not found, as it is not wholly shown.
+    let mut marked = vec![];
+    let shown = line.as_bytes().get(..to).unwrap_or_default();
+    let _ = matcher.find_iter_at(shown, first.start, |r| {
+        if r.start() < r.end() {
+            marked.push(r.start() - from + shift..r.end() - from + shift);
+        }
+        true
+    });
     (out, marked)
 }
 
 /// Search every Markdown file in the Folder at `root`, in file-name order,
-/// calling `found` for each file with a match. `open` holds the text of
-/// Documents already open, by canonical path, searched instead of the
-/// disk. Blocking: call it off the UI thread. `None` if `cancel` was set.
+/// calling `found` for each file with a match. `open` gives the text of a
+/// Document already open, by canonical path, searched instead of the disk.
+/// Blocking: call it off the UI thread. `None` if `cancel` was set.
 pub fn search_folder(
     root: &Path,
     query: &Query,
-    open: &HashMap<PathBuf, Arc<str>>,
+    open: impl Fn(&Path) -> Option<Arc<str>>,
     limit: usize,
     cancel: &AtomicBool,
     mut found: impl FnMut(FileHits),
@@ -258,6 +261,7 @@ pub fn search_folder(
     // directories, so below a canonical root only a linked file itself
     // needs resolving.
     let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut searcher = searcher();
     let walk = index::walker(root).sort_by_file_name(Ord::cmp).build();
     for entry in walk.filter_map(Result::ok) {
         if cancel.load(Ordering::Relaxed) {
@@ -277,10 +281,10 @@ pub fn search_folder(
         };
         let left = limit - summary.lines;
         // One more than fits, to know whether there were more.
-        let lines = match open.get(&key) {
-            Some(text) => search_cancellable(query, text, left + 1, cancel),
+        let lines = match open(&key) {
+            Some(text) => search_cancellable(&mut searcher, query, &text, left + 1, cancel),
             None => match read(path) {
-                Some(text) => search_cancellable(query, &text, left + 1, cancel),
+                Some(text) => search_cancellable(&mut searcher, query, &text, left + 1, cancel),
                 None => {
                     summary.skipped += 1;
                     continue;
@@ -338,6 +342,7 @@ fn read(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::fs;
 
     fn q(s: &str) -> Query {
@@ -359,7 +364,7 @@ mod tests {
         let s = search_folder(
             root,
             &q(query),
-            &HashMap::new(),
+            |_| None,
             limit,
             &AtomicBool::new(false),
             |h| hits.push(h),
@@ -454,6 +459,86 @@ mod tests {
         assert_eq!(marks(&m[0]), ["é"]);
     }
 
+    /// The preview as first written: every match on the line found, every
+    /// char before the match walked. `preview` must agree with it.
+    fn full_preview(line: &str, found: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+        let first = found.first().map_or(0, |r| r.start);
+        let indent = line.len() - line.trim_start().len();
+        let mut from = indent.min(first);
+        let before: Vec<usize> = line
+            .get(from..first)
+            .unwrap()
+            .char_indices()
+            .map(|(i, _)| from + i)
+            .collect();
+        let cut_before = before.len() > PREVIEW_BEFORE;
+        if cut_before {
+            from = before[before.len() - PREVIEW_BEFORE];
+        }
+        let to = line
+            .get(from..)
+            .unwrap()
+            .char_indices()
+            .nth(PREVIEW_CHARS)
+            .map_or(line.len(), |(i, _)| from + i);
+        let mut out = String::new();
+        if cut_before {
+            out.push('…');
+        }
+        let shift = out.len();
+        out.extend(line.get(from..to).unwrap().chars().map(|c| {
+            if c.is_ascii_control() {
+                ' '
+            } else {
+                c
+            }
+        }));
+        if to < line.len() {
+            out.push('…');
+        }
+        let marked = found
+            .iter()
+            .filter(|r| r.start >= from && r.end <= to && r.start < r.end)
+            .map(|r| r.start - from + shift..r.end - from + shift)
+            .collect();
+        (out, marked)
+    }
+
+    /// The fast preview (only its window searched and walked) agrees with
+    /// the full one, for matches at every distance from the cuts, after
+    /// indentation and multi-byte text, with repeats that straddle a cut.
+    #[test]
+    fn the_preview_agrees_with_the_full_computation() {
+        let query = q("Ab");
+        let fills = ["x", "é", "漢", "🎉", "a", " "];
+        let mut checked = 0;
+        for indent in ["", "  ", "\t "] {
+            for fill in fills {
+                for before in [0, 1, 23, 24, 25, 26, 40, 130] {
+                    for after in [0, 1, 70, 74, 75, 76, 77, 98, 99, 100, 300] {
+                        for gap in [0, 3, 50] {
+                            let line = format!(
+                                "{indent}{}ab{}aB{}",
+                                fill.repeat(before),
+                                fill.repeat(gap),
+                                fill.repeat(after)
+                            );
+                            let mut found = vec![];
+                            let _ = query.matcher.find_iter(line.as_bytes(), |r| {
+                                found.push(r.start()..r.end());
+                                true
+                            });
+                            let fast = preview(&query.matcher, &line, found[0].clone());
+                            assert_eq!(fast, full_preview(&line, &found), "{line:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000);
+    }
+
     #[test]
     fn a_match_cut_off_by_the_preview_is_not_marked() {
         let line = format!("{}needle", "a".repeat(30));
@@ -540,7 +625,7 @@ mod tests {
         let s = search_folder(
             d.path(),
             &q("new"),
-            &open,
+            |k| open.get(k).cloned(),
             MAX_RESULTS,
             &AtomicBool::new(false),
             |h| hits.push(h),
@@ -556,9 +641,7 @@ mod tests {
         let d = tree(&[("a.md", "x\n")]);
         let cancel = AtomicBool::new(true);
         let mut called = false;
-        let r = search_folder(d.path(), &q("x"), &HashMap::new(), 10, &cancel, |_| {
-            called = true
-        });
+        let r = search_folder(d.path(), &q("x"), |_| None, 10, &cancel, |_| called = true);
         assert_eq!(r, None);
         assert!(!called);
     }
@@ -570,10 +653,17 @@ mod tests {
         let d = tree(&[("a.md", "x\n"), ("b.md", "x\n"), ("c.md", "x\n")]);
         let cancel = AtomicBool::new(false);
         let mut seen = 0;
-        let r = search_folder(d.path(), &q("x"), &HashMap::new(), 10, &cancel, |_| {
-            seen += 1;
-            cancel.store(true, Ordering::Relaxed);
-        });
+        let r = search_folder(
+            d.path(),
+            &q("x"),
+            |_| None,
+            10,
+            &cancel,
+            |_| {
+                seen += 1;
+                cancel.store(true, Ordering::Relaxed);
+            },
+        );
         assert_eq!(r, None);
         assert_eq!(seen, 1);
     }
@@ -591,7 +681,7 @@ mod tests {
         search_folder(
             &d.path().join("alias"),
             &q("buffer"),
-            &open,
+            |k| open.get(k).cloned(),
             10,
             &AtomicBool::new(false),
             |h| hits.push(h),
@@ -613,7 +703,7 @@ mod tests {
         search_folder(
             &fs::canonicalize(d.path()).unwrap(),
             &q("buffer"),
-            &open,
+            |k| open.get(k).cloned(),
             10,
             &AtomicBool::new(false),
             |h| hits.push(h),
