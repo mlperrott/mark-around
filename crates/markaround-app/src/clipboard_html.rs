@@ -77,16 +77,12 @@ pub(crate) fn set_for_test(html: Option<&str>) {
 #[cfg(target_os = "macos")]
 #[cfg_attr(test, allow(dead_code))]
 mod mac {
-    use objc2::rc::Retained;
-    use objc2::{class, msg_send};
     use objc2_app_kit::NSPasteboard;
     use objc2_foundation::NSString;
 
     pub(super) fn read(limit: usize) -> Option<Vec<u8>> {
-        // As GPUI's own pasteboard reader gets it.
-        let pasteboard: Option<Retained<NSPasteboard>> =
-            unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
-        let data = pasteboard?.dataForType(&NSString::from_str("public.html"))?;
+        let data =
+            NSPasteboard::generalPasteboard().dataForType(&NSString::from_str("public.html"))?;
         if data.length() > limit {
             return None;
         }
@@ -225,8 +221,7 @@ mod x11 {
                 b"INCR",
             ]
             .map(|name| conn.intern_atom(false, name).ok());
-            let [clipboard, html, prop, incr] =
-                cookies.map(|c| Some(c?.reply().ok()?.atom));
+            let [clipboard, html, prop, incr] = cookies.map(|c| Some(c?.reply().ok()?.atom));
             Some(Session {
                 win,
                 clipboard: clipboard?,

@@ -383,7 +383,16 @@ fn write_items(
                     st = st.common(style_of(next));
                 }
                 transition(out, stack, base, st);
-                write_code(c, out);
+                if ctx == Context::Cell && c.contains("\\|") {
+                    // A cell's `\|` is an escaped pipe (the table keeps
+                    // an escape it finds), so in a code span the backslash
+                    // would be lost: inline HTML, as text, keeps it.
+                    out.push_str("<code>");
+                    out.push_str(&escape_text(c));
+                    out.push_str("</code>");
+                } else {
+                    write_code(c, out);
+                }
             }
             Inline::Link {
                 href,
@@ -555,7 +564,9 @@ fn write_link(
             && (href.starts_with("http://")
                 || href.starts_with("https://")
                 || href.starts_with("mailto:"))
-            && !href.contains(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '|')
+            && !href.contains(|c: char| {
+                c.is_whitespace() || c.is_control() || c == '<' || c == '>' || c == '|'
+            })
     });
     if autolink {
         out.push('<');
@@ -794,6 +805,16 @@ mod tests {
         assert_eq!(
             write(&i.finish(), Context::Paragraph),
             "See **[the docs](https://x.org/a%20b%281%29 \"T \\\"q\\\"\")** and <https://x.org>"
+        );
+        // An autolink holds no control characters: the address is a link's.
+        let mut c = Inlines::default();
+        c.text("https://x.org/\u{1}", Style::default());
+        let mut i = Inlines::default();
+        i.link("https://x.org/\u{1}".into(), String::new(), c);
+        let m = write(&i.finish(), Context::Paragraph);
+        assert!(
+            m.starts_with('[') && m.ends_with("](https://x.org/)"),
+            "{m:?}"
         );
     }
 
