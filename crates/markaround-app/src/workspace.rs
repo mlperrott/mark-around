@@ -16,12 +16,14 @@ use std::time::Duration;
 mod outline;
 mod overlays;
 mod panes;
+mod quit;
 mod search;
 
 pub(crate) use panes::{
     CloseSplit, FocusOtherPane, MoveTabToOtherPane, SplitAxis, SplitDown, SplitRight,
 };
 use panes::{Pane, PaneView};
+pub(crate) use quit::{init as init_quit, quit, Quit};
 
 actions!(
     markaround,
@@ -94,7 +96,7 @@ struct Tab {
 }
 
 /// Every window's Workspace, so a file open in one window is shown there
-/// rather than opened twice.
+/// rather than opened twice, and Quit can close each.
 #[derive(Default)]
 struct Workspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
 
@@ -192,6 +194,29 @@ pub(crate) fn open_window(
         ws
     })?;
     Ok(())
+}
+
+/// About MarkAround when no Workspace took it (the app menu with no window
+/// open, or none active): in the active window, else any window, else a
+/// new untitled one.
+pub(crate) fn about_anywhere(cx: &mut App) {
+    let open = |handle: AnyWindowHandle, cx: &mut App| {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            crate::about::open(window, cx);
+        });
+    };
+    if let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        open(handle, cx);
+        return;
+    }
+    if let Err(e) = open_window(None, vec![], cx) {
+        eprintln!("markaround: could not open a window: {e}");
+        return;
+    }
+    if let Some(handle) = cx.windows().last().copied() {
+        open(handle, cx);
+    }
 }
 
 /// Open `path` as a tab in the Workspace of window `handle` (a followed
@@ -730,6 +755,9 @@ impl Workspace {
         match ev {
             CloseEvent::Kept => {
                 if was_asking {
+                    if self.closing_window {
+                        quit::cancel(cx);
+                    }
                     self.closing_window = false;
                 }
             }
@@ -794,7 +822,7 @@ impl Workspace {
     /// The window wants to close. With Dirty tabs, ask each in turn and close
     /// the window once none are left; until then it stays open.
     pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.all_tabs().any(|t| t.editor.read(cx).buffer.is_dirty()) {
+        if !self.is_dirty(cx) {
             return true;
         }
         if self.prompting.is_some() {
@@ -806,6 +834,11 @@ impl Workspace {
             self.close_next_dirty(window, cx);
         }
         false
+    }
+
+    /// Whether any tab is Dirty.
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.all_tabs().any(|t| t.editor.read(cx).buffer.is_dirty())
     }
 
     fn close_next_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1313,7 +1346,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    fn files(names: &[(&str, &str)]) -> (tempfile::TempDir, Vec<PathBuf>) {
+    pub(super) fn files(names: &[(&str, &str)]) -> (tempfile::TempDir, Vec<PathBuf>) {
         let dir = tempfile::tempdir().unwrap();
         let paths = names
             .iter()
@@ -1326,7 +1359,10 @@ mod tests {
         (dir, paths)
     }
 
-    fn workspace(cx: &mut TestAppContext, paths: Vec<PathBuf>) -> WindowHandle<Workspace> {
+    pub(super) fn workspace(
+        cx: &mut TestAppContext,
+        paths: Vec<PathBuf>,
+    ) -> WindowHandle<Workspace> {
         crate::ribbon::init_for_tests(cx);
         cx.add_window(move |window, cx| Workspace::new(None, paths, window, cx))
     }
@@ -1338,7 +1374,7 @@ mod tests {
         .unwrap()
     }
 
-    fn type_in(cx: &mut TestAppContext, w: WindowHandle<Workspace>, i: usize, s: &str) {
+    pub(super) fn type_in(cx: &mut TestAppContext, w: WindowHandle<Workspace>, i: usize, s: &str) {
         w.update(cx, |ws, _, cx| {
             let e = ws.editors().nth(i).unwrap().clone();
             e.update(cx, |e, cx| {
@@ -1961,6 +1997,22 @@ mod tests {
         assert!(vcx
             .update(|w, _| w.try_find_by_label("Apache License 2.0"))
             .is_some());
+    }
+
+    /// About from the app menu with no window open opens one to show it.
+    #[gpui_kit::test]
+    fn about_with_no_window_opens_one(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::app_menu::init);
+        cx.update(|cx| cx.dispatch_action(&crate::about::About));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1);
+        let shown = windows[0]
+            .update(cx, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap();
+        assert!(shown);
     }
 
     /// The Insert tab's pickers open nothing while editing is locked, and
