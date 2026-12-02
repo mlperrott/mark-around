@@ -451,3 +451,120 @@ fn tag_names_are_known() {
     let _ = TagEnd::Paragraph;
 }
 
+#[test]
+fn the_nesting_scan_reads_tags_as_the_parser_does() {
+    let n = MAX_NESTING + 1;
+    // A quoted value holds `>` and what looks like tags.
+    assert!(!nesting_ok(&"<div a=\"</div>\" b='>'>".repeat(n)));
+    assert!(nesting_ok(&"<div a=\"<div>\"></div>".repeat(n)));
+    // Unquoted, a value ends at the first `>`; `=` may start a name.
+    assert!(nesting_ok(&"<div a=x\"y =z></div>".repeat(n)));
+    // In SVG and MathML, `/>` closes the element, and elements HTML
+    // closes for itself (cells, items) nest.
+    let icon = format!(
+        "<p>An icon <svg viewBox=\"0 0 9 9\">{}<g/></svg> and text</p>",
+        "<path d=\"M0 0h9\"/>".repeat(2_000)
+    );
+    assert!(nesting_ok(&icon));
+    assert!(to_markdown(&icon, "\n").is_some());
+    assert!(!nesting_ok(&format!("<svg>{}", "<td>".repeat(n))));
+    assert!(!nesting_ok(&format!("<math>{}", "<tr>".repeat(n))));
+    // In HTML, `/>` closes nothing.
+    assert!(!nesting_ok(&"<div/>".repeat(n)));
+    // An SVG `<style>` or `<title>` holds markup, not text.
+    assert!(!nesting_ok(&format!("<svg><style>{}", "<g>".repeat(n))));
+    // Back in HTML (a breakout tag, or an integration point), it is text.
+    assert!(nesting_ok(&format!("<svg><p><style>{}", "<g>".repeat(n))));
+    assert!(nesting_ok(&format!(
+        "<svg><desc><style>{}",
+        "<g>".repeat(n)
+    )));
+    // `--!>` ends a comment; `<!-->` is one.
+    assert!(!nesting_ok(&format!("<!-- a --!>{}", "<div>".repeat(n))));
+    assert!(!nesting_ok(&format!("<!-->{}-->", "<div>".repeat(n))));
+    // CDATA is text in SVG, a bogus comment (to `>`) in HTML.
+    assert!(nesting_ok(&format!(
+        "<svg><![CDATA[{}]]></svg>",
+        "<g>".repeat(n)
+    )));
+    assert!(!nesting_ok(&format!("<![CDATA[>{}]]>", "<g>".repeat(n))));
+    // `</script>` in an escaped `<script>` inside a script is text.
+    let script = format!(
+        "{}<script><!--<script></script>{}--></script>{}",
+        "<div>".repeat(300),
+        "</div>".repeat(300),
+        "<div>".repeat(300)
+    );
+    assert!(!nesting_ok(&script));
+    // `</scriptx>` is not `</script>`.
+    let script = format!(
+        "{}<script></scriptx>{}</script>{}",
+        "<div>".repeat(300),
+        "</div>".repeat(300),
+        "<div>".repeat(300)
+    );
+    assert!(!nesting_ok(&script));
+    // End tags the parser ignores close nothing: past a special element
+    // (`</span>` with a `<div>` open in it), out of a select, across a
+    // table.
+    assert!(!nesting_ok(&"<span><div></span>".repeat(n)));
+    assert!(!nesting_ok(&"<div><select></div>".repeat(n)));
+    assert!(!nesting_ok(&"<div><table><caption></div>".repeat(n)));
+    // A heading's end tag closes the nearest heading.
+    assert!(!nesting_ok(&"<h1><div><h2></h1>".repeat(n)));
+    // `</form>` closes the form alone.
+    assert!(!nesting_ok(&"<form><div></form>".repeat(n)));
+}
+
+#[test]
+fn nesting_at_the_limit_converts_on_a_small_stack() {
+    for (open, close) in [
+        ("<div>", "</div>"),
+        ("<blockquote>", "</blockquote>"),
+        ("<ul><li>", "</li></ul>"),
+        ("<table><tr><td>", "</td></tr></table>"),
+    ] {
+        let per = open.matches('<').count();
+        let n = MAX_NESTING / per;
+        let html = format!("{}x{}", open.repeat(n), close.repeat(n));
+        assert!(nesting_ok(&html), "{open}");
+        let deeper = format!("{}x{}", open.repeat(n + 1), close.repeat(n + 1));
+        assert!(!nesting_ok(&deeper), "{open}");
+        let out = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let t = std::time::Instant::now();
+                let out = md(&html);
+                (out, t.elapsed())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(out.0.contains('x'), "{open}");
+        eprintln!("{open} at the limit: {:?}", out.1);
+    }
+}
+
+#[test]
+fn the_parse_gives_up_past_its_budget_and_drops_on_a_small_stack() {
+    // Deeper than the scan allows, as a gap in it would let through.
+    let deep = format!("{}x", "<div><span>".repeat(4_000));
+    let small = std::thread::Builder::new().stack_size(256 << 10);
+    let html = deep.clone();
+    let (gave_up, whole) = small
+        .spawn(move || {
+            // Given up partway: the tree built so far is dropped.
+            let gave_up = crate::parse::parse_within(&html, 100_000).is_none();
+            // Parsed whole, then taken apart.
+            let dom = crate::parse::parse_within(&html, u64::MAX).unwrap();
+            crate::parse::dismantle(dom.document);
+            (gave_up, true)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(gave_up && whole);
+    // Real HTML is far inside the budget.
+    let para = "<p>Lorem <b>ipsum</b> <a href=\"https://x.org\">sit</a> amet.</p>";
+    assert!(crate::parse::parse_within(&para.repeat(20_000), crate::parse::BUDGET / 10).is_some());
+}
