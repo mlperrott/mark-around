@@ -456,6 +456,23 @@ mod tests {
         assert!(!ribbon.read_with(&w.cx, |r, _| r.outline_shown()));
     }
 
+    /// The Ribbon's Outline (here by KeyTips, through the same dispatch as
+    /// the button) leaves the keyboard in the panel it showed.
+    #[gpui_kit::test]
+    fn the_ribbons_outline_leaves_the_keyboard_in_the_panel(cx: &mut TestAppContext) {
+        let mut w = window(cx, DOC);
+        let keytips = crate::ribbon::default_keytips_shortcut();
+        w.keys(keytips);
+        w.keys("w o");
+        assert!(w.shown());
+        assert!(w.panel_has_keyboard());
+        // Hidden the same way, the keyboard goes back to the Document.
+        w.keys(keytips);
+        w.keys("w o");
+        assert!(!w.shown());
+        assert!(w.in_document());
+    }
+
     #[gpui_kit::test]
     fn the_keyboard_moves_folds_and_goes_to_a_heading(cx: &mut TestAppContext) {
         let mut w = window(cx, DOC);
