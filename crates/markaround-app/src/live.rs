@@ -1769,12 +1769,19 @@ mod tests {
             let (a2, b2) = geometry(e);
             assert!(std::rc::Rc::ptr_eq(&a1, &a2) && std::rc::Rc::ptr_eq(&b1, &b2));
             assert!(!std::rc::Rc::ptr_eq(&a1, &b1));
-            assert_eq!(b1.height(3), super::TABLE_RULE_H, "a grid in the other view");
+            assert_eq!(
+                b1.height(3),
+                super::TABLE_RULE_H,
+                "a grid in the other view"
+            );
             assert_eq!(a1.height(3), LINE_H, "raw text in this one");
             e.move_to(e.buffer.len_bytes(), false, false);
             e.insert("# H\n", true);
             let (a3, b3) = geometry(e);
-            assert!(!std::rc::Rc::ptr_eq(&b2, &b3), "the parked view's is renewed");
+            assert!(
+                !std::rc::Rc::ptr_eq(&b2, &b3),
+                "the parked view's is renewed"
+            );
             assert!(b3.height(e.buffer.len_lines() - 2) > LINE_H);
             assert!(a3.height(e.buffer.len_lines() - 2) > LINE_H);
         })
