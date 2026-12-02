@@ -19,7 +19,9 @@
 //! file at a time (`set_results`, then `add_results`), listed in the order
 //! given under a heading per file (an `Entry`'s `group`), with the matched
 //! text marked (`marks`). Enter before the new query's first results come
-//! chooses the first of them, as with a background ranking.
+//! chooses the first of them, as with a background ranking. Its Match Case
+//! and Regular Expression toggles (Alt+C and Alt+R, Cmd+Alt+C and Cmd+Alt+R
+//! on macOS) go with each query and send it again when changed.
 //!
 //! The list is gpui-kit's Command palette (a ListBox of ListBoxOptions,
 //! arrows, Enter, disabled rows skipped), with ranking turned over to us.
@@ -29,9 +31,13 @@
 //! ancestor of the row, and focus is in the query field, which is not.
 
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
+use gpui_kit::component::Selectable as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::{Disableable as _, IndexPath};
 use gpui_kit::*;
+use markaround_search::fulltext::QueryOptions;
 use markaround_search::fuzzy::{self, Candidate, Hit};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -46,7 +52,11 @@ actions!(
         CommandPalette,
         SearchFolder,
         DismissOverlay,
-        ConfirmOverlay
+        ConfirmOverlay,
+        /// Folder search: match case, or ignore it.
+        ToggleMatchCase,
+        /// Folder search: the query is a regular expression, or plain text.
+        ToggleRegex
     ]
 );
 
@@ -71,6 +81,24 @@ pub(crate) fn bind_keys(cx: &mut App) {
         // Ahead of the palette's own Enter, which needs a highlighted row:
         // while the list is empty for want of results, it would do nothing.
         KeyBinding::new("enter", ConfirmOverlay, Some("Overlay > Command")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-c"
+            } else {
+                "alt-c"
+            },
+            ToggleMatchCase,
+            Some("Overlay"),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-r"
+            } else {
+                "alt-r"
+            },
+            ToggleRegex,
+            Some("Overlay"),
+        ),
     ]);
 }
 
@@ -84,6 +112,9 @@ pub(crate) enum Target {
     Run(Box<dyn Action>),
     /// Open a file, or show its tab, with a search match selected.
     OpenAt(PathBuf, Spot),
+    /// Show this window's tab of this Editor (an Untitled Document), with a
+    /// search match selected.
+    RevealAt(EntityId, Spot),
 }
 
 /// Where a search match is: checked against the Document's text before the
@@ -105,6 +136,7 @@ impl Clone for Target {
             Target::Reveal(id) => Target::Reveal(*id),
             Target::Run(a) => Target::Run(a.boxed_clone()),
             Target::OpenAt(p, at) => Target::OpenAt(p.clone(), at.clone()),
+            Target::RevealAt(id, at) => Target::RevealAt(*id, at.clone()),
         }
     }
 }
@@ -116,6 +148,7 @@ impl std::fmt::Debug for Target {
             Target::Reveal(id) => write!(f, "Reveal({id:?})"),
             Target::Run(a) => write!(f, "Run({})", a.name()),
             Target::OpenAt(p, at) => write!(f, "OpenAt({}, {:?})", p.display(), at.range),
+            Target::RevealAt(id, at) => write!(f, "RevealAt({id:?}, {:?})", at.range),
         }
     }
 }
@@ -233,8 +266,9 @@ impl Kind {
 pub(crate) enum OverlayEvent {
     Choose(Target),
     Dismiss,
-    /// The query changed, in a Folder search: the Workspace searches.
-    Query(String),
+    /// The query or its options changed, in a Folder search: the
+    /// Workspace searches.
+    Query(String, QueryOptions),
 }
 
 pub(crate) struct Overlay {
@@ -271,6 +305,8 @@ pub(crate) struct Overlay {
     jobs: usize,
     /// A note under the list (no Folder, still reading it, ...).
     hint: Option<SharedString>,
+    /// Folder search's Match Case and Regular Expression toggles.
+    options: QueryOptions,
 }
 
 impl EventEmitter<OverlayEvent> for Overlay {}
@@ -301,6 +337,7 @@ impl Overlay {
             selected: Some(0),
             sync_selection: false,
             hint,
+            options: QueryOptions::default(),
             #[cfg(test)]
             jobs: 0,
         };
@@ -331,16 +368,89 @@ impl Overlay {
         }
     }
 
+    /// A Folder search's query, or its options, changed: the rows shown
+    /// are no longer its results.
+    fn send_query(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.awaiting = true;
+        cx.emit(OverlayEvent::Query(self.query.clone(), self.options));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn options(&self) -> QueryOptions {
+        self.options
+    }
+
+    /// Change Folder search's options; a query typed is searched again.
+    pub(crate) fn set_options(&mut self, options: QueryOptions, cx: &mut Context<Self>) {
+        if self.kind != Kind::Search || self.options == options {
+            return;
+        }
+        self.options = options;
+        // An Enter waiting for results was for the options before.
+        self.confirm_when_ranked = false;
+        self.send_query(cx);
+    }
+
+    /// The Match Case and Regular Expression toggles, under the query.
+    fn option_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let o = self.options;
+        let toggle = |id: &'static str, face: &'static str, label: &'static str, on: bool| {
+            Button::new(id)
+                .debug_selector(move || id.to_string())
+                .ghost()
+                .xsmall()
+                .label(face)
+                .accessibility_label(label)
+                .selected(on)
+                .toggled(on)
+        };
+        let case = toggle("search-match-case", "Aa", "Match Case", o.match_case)
+            .tooltip_with_action("Match Case", &ToggleMatchCase, Some("Overlay"))
+            .on_click(cx.listener(|o, _, window, cx| {
+                o.toggle_option(|q| q.match_case = !q.match_case, window, cx)
+            }));
+        let regex = toggle("search-regex", ".*", "Regular Expression", o.regex)
+            .tooltip_with_action("Regular Expression", &ToggleRegex, Some("Overlay"))
+            .on_click(
+                cx.listener(|o, _, window, cx| o.toggle_option(|q| q.regex = !q.regex, window, cx)),
+            );
+        div()
+            .id("search-options")
+            .role(Role::Toolbar)
+            .aria_label("Search options")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .border_t_1()
+            .border_color(rgb(0xd0d7de))
+            .child(case)
+            .child(regex)
+    }
+
+    /// Flip an option from its toggle, keeping the keyboard in the query.
+    fn toggle_option(
+        &mut self,
+        flip: impl FnOnce(&mut QueryOptions),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut options = self.options;
+        flip(&mut options);
+        self.set_options(options, cx);
+        self.focus(window, cx);
+    }
+
     fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
         if self.query != query {
             self.query = query.to_string();
             // An Enter waiting for results was for the query before.
             self.confirm_when_ranked = false;
             if self.kind == Kind::Search {
-                self.generation += 1;
-                self.awaiting = true;
-                cx.emit(OverlayEvent::Query(self.query.clone()));
-                cx.notify();
+                self.send_query(cx);
             } else {
                 self.rank(cx);
             }
@@ -766,6 +876,7 @@ impl Render for Overlay {
                     .text_color(rgb(0x57606a))
                     .child(empty)
             });
+        let options = (self.kind == Kind::Search).then(|| self.option_bar(cx));
         // A full-window layer: a click outside the panel closes it.
         div()
             .id("overlay-backdrop")
@@ -792,6 +903,12 @@ impl Render for Overlay {
                         cx.listener(|_, _: &DismissOverlay, _, cx| cx.emit(OverlayEvent::Dismiss)),
                     )
                     .on_action(cx.listener(|o, _: &ConfirmOverlay, _, cx| o.confirm_early(cx)))
+                    .on_action(cx.listener(|o, _: &ToggleMatchCase, window, cx| {
+                        o.toggle_option(|q| q.match_case = !q.match_case, window, cx)
+                    }))
+                    .on_action(cx.listener(|o, _: &ToggleRegex, window, cx| {
+                        o.toggle_option(|q| q.regex = !q.regex, window, cx)
+                    }))
                     // Clicks inside stay inside.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(WIDTH))
@@ -806,6 +923,7 @@ impl Render for Overlay {
                     .overflow_hidden()
                     .text_size(px(13.))
                     .child(palette)
+                    .children(options)
                     .child(
                         div()
                             .id("overlay-status")

@@ -172,7 +172,7 @@ impl Workspace {
 
     fn on_overlay_event(&mut self, ev: OverlayEvent, window: &mut Window, cx: &mut Context<Self>) {
         let target = match ev {
-            OverlayEvent::Query(q) => return self.search_for(q, cx),
+            OverlayEvent::Query(q, options) => return self.search_for(q, options, cx),
             OverlayEvent::Dismiss => return self.close_overlay(window, cx),
             OverlayEvent::Choose(target) => target,
         };
@@ -180,6 +180,15 @@ impl Workspace {
         match target {
             Target::Open(path) => self.open_chosen(path, None, window, cx),
             Target::OpenAt(path, spot) => self.open_chosen(path, Some(spot), window, cx),
+            Target::RevealAt(id, spot) => {
+                if let Some(i) = self.index_of(id) {
+                    self.activate(i, window, cx);
+                    self.tabs[i].editor.update(cx, |e, cx| {
+                        e.go_to_match(&spot);
+                        cx.notify();
+                    });
+                }
+            }
             Target::Reveal(id) => match self.index_of(id) {
                 Some(i) => self.activate(i, window, cx),
                 None => {
