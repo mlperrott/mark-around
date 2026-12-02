@@ -69,6 +69,7 @@ pub(crate) struct ViewSlot {
     focus_mode: bool,
     focus_cache: Option<(crate::live::FocusKey, Option<std::ops::Range<usize>>)>,
     a11y_notice: Option<(usize, String)>,
+    drop_hint: Option<usize>,
 }
 
 /// Swap every per-view field between the Editor and a slot.
@@ -143,6 +144,7 @@ impl Editor {
                 focus_mode,
                 focus_cache,
                 a11y_notice,
+                drop_hint,
             ]
         );
         std::mem::swap(&mut self.view, &mut s.id);
@@ -199,6 +201,7 @@ impl Editor {
         self.drop_table_ui();
         self.live.cell_hint = None;
         self.a11y_notice = None;
+        self.drop_hint = None;
         // The text may have moved a lone caret onto a grid table's delimiter
         // row or a pipe, where typing would break the table.
         self.settle_in_cell();
@@ -291,6 +294,7 @@ impl Editor {
             focus_mode: self.focus_mode,
             focus_cache: None,
             a11y_notice: None,
+            drop_hint: None,
         });
         id
     }

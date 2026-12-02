@@ -40,6 +40,16 @@
 //! (also if the selection changed meanwhile); if it is saved elsewhere
 //! meanwhile, they are not inserted (their links would be wrong).
 //!
+//! With split panes (`views.rs`) a drop or paste belongs to one view of
+//! the Document: the drop caret shows only in the pane the pointer is
+//! over, the images go at that pane's drop point or in place of its
+//! selection, and its caret ends after them, though the user focused the
+//! other pane while they were copied (the other views' carets follow the
+//! inserted text). Markdown files dropped on a Document open in the pane
+//! it was dropped on, which gets focus, as images dropped there do. If
+//! that view closed meanwhile, the images go at the caret of the view
+//! that is resident then.
+//!
 //! Raw image data on the clipboard (a screenshot) is not pasted: it would
 //! need a file written for it, named and in a format MarkAround chose.
 
@@ -509,8 +519,8 @@ impl Editor {
         Some(self.settled(o).unwrap_or(o))
     }
 
-    /// Files dropped on the canvas: Markdown files open as tabs, and
-    /// images go where the pointer is.
+    /// Files dropped on this view's canvas: Markdown files open as tabs in
+    /// its pane, and images go where the pointer is.
     pub(crate) fn drop_files(
         &mut self,
         paths: &[PathBuf],
@@ -523,12 +533,10 @@ impl Editor {
             .cloned()
             .partition(|p| crate::folder::is_markdown(p) && p.is_file());
         if !docs.is_empty() {
-            let handle = window.window_handle();
+            let (handle, editor, view) = (window.window_handle(), cx.entity_id(), self.view);
             // The Workspace can't be updated from inside this Editor's update.
             cx.defer(move |cx| {
-                for p in docs {
-                    crate::workspace::open_in_window(handle, p, cx);
-                }
+                crate::workspace::open_dropped_in_window(handle, (editor, view), docs, cx);
             });
         }
         // The layout on screen is the one the pointer was over; without
@@ -543,7 +551,8 @@ impl Editor {
     }
 
     /// Insert the image files among `paths` at `spot`, copying them to the
-    /// attachments folder first if they must be (see the module docs).
+    /// attachments folder first if they must be (see the module docs), in
+    /// the resident view: the one dropped on or pasted in.
     /// The other files, Markdown included (a drop opens those before it
     /// gets here), are named in the status line. True if images are on
     /// their way.
@@ -578,7 +587,7 @@ impl Editor {
             self.images.folder.as_deref(),
             setting.as_deref(),
         );
-        let (revision, path) = (self.buffer.revision(), self.path.clone());
+        let (revision, path, view) = (self.buffer.revision(), self.path.clone(), self.view);
         let work = cx
             .background_executor()
             .spawn(async move { place_all(&images, &plan) });
@@ -589,12 +598,38 @@ impl Editor {
             let placed = work.await;
             let _ = this.update(cx, |e, cx| {
                 e.images_pending -= 1;
-                e.finish_image_files(placed, spot, revision, path);
+                e.finish_in_view(view, placed, spot, revision, path);
                 cx.notify();
             });
         })
         .detach();
         true
+    }
+
+    /// `finish_image_files` in view `view`, the one dropped on or pasted
+    /// in, though another is resident now. If it closed meanwhile, at the
+    /// resident view's caret: its selection is not the one pasted over.
+    fn finish_in_view(
+        &mut self,
+        view: crate::views::ViewId,
+        placed: Vec<Result<Placed, String>>,
+        spot: Spot,
+        revision: u64,
+        path: Option<PathBuf>,
+    ) {
+        let mut job = Some((placed, path));
+        self.with_view(view, |e| {
+            if let Some((placed, path)) = job.take() {
+                e.finish_image_files(placed, spot, revision, path);
+            }
+        });
+        if let Some((placed, path)) = job {
+            let spot = match spot {
+                Spot::At(_) => spot,
+                Spot::Selection { .. } => Spot::At(self.caret),
+            };
+            self.finish_image_files(placed, spot, revision, path);
+        }
     }
 
     /// Insert the images placed for a drop or paste made at `revision` of
