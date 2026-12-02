@@ -1,45 +1,157 @@
 # Packaging
 
-Metadata for opening `.md` files with MarkAround (PRD 4.6). No installers or
-signing yet: those arrive with v1.0, with the `.icns`/`.ico` icons generated
-from `assets/icon.svg`.
+The installers (PRD 6, v1.0): a macOS `.dmg` and a Windows installer `.exe`,
+each signed, with icons generated from `assets/icon.svg`. Both also register
+MarkAround for `.md` files (PRD 4.6).
 
 Every platform starts the app with the opened files as arguments, or (macOS)
 sends them to the running app. A file inside a Folder already open in a
 window opens as a tab there; any other file opens as a Loose Document in its
 own window.
 
+| Artifact | Built by | Signed with |
+|---|---|---|
+| `MarkAround-<version>-macos-universal.dmg` | `scripts/package-macos` | Developer ID, notarized; else ad-hoc |
+| `MarkAround-<version>-windows-x64-installer.exe` | `scripts/package-windows.ps1` | Authenticode certificate; else a throwaway self-signed one |
+
+Both scripts write to `dist/`. The
+[release workflow](../.github/workflows/release.yml) runs them: by hand
+(Actions > release > Run workflow) for artifacts, or on a pushed tag
+`v<version>` (the `Cargo.toml` version) to also attach them, with
+`SHA256SUMS.txt`, to a draft GitHub Release. It never runs on PRs: macOS
+minutes bill at 10x.
+
+## Icons
+
+[`icons/markaround.icns`](icons/) and `icons/markaround.ico` are generated
+from `assets/icon.svg` by `scripts/make-icons`, which runs a small workspace
+tool (`crates/markaround-icons`, not shipped) on resvg. Both files hold PNG
+images only. The `.ico` artwork fills its canvas (16 to 256 px); the `.icns`
+artwork fills the central 824 of 1024 px, Apple's icon grid, so it matches
+other apps in the Dock.
+
+The generated files are **committed**, not made in CI: `cargo bundle` and
+`build.rs` read them from disk, so every build, local ones included, works
+without an extra step. After changing the SVG, run `scripts/make-icons` and
+commit both files; `crates/markaround-icons/tests/fresh.rs` (part of
+`scripts/check`) fails while they are stale.
+
+The Windows executable embeds the `.ico` as icon resource 1, which the
+taskbar and window use, plus version information whose FileDescription
+("MarkAround") names the app in Open with and Task Manager. The app's
+`build.rs` does this with `winresource` (MIT), only when the target is
+Windows.
+
 ## macOS
 
-`cargo bundle --profile dist -p markaround-app` (cargo-bundle 0.12 or later;
-`cargo install cargo-bundle --locked`), run from the repository root, builds `MarkAround.app` from
-`[package.metadata.bundle]` in `crates/markaround-app/Cargo.toml`. It splices
-[`macos/document-types.plist`](macos/document-types.plist) into the
-bundle's `Info.plist` verbatim, so that file is a fragment of keys, not a
-whole plist. cargo-bundle resolves that path from the working directory and
-silently skips a missing file, so run it from the root or the document types
-vanish. `CFBundleDocumentTypes` declares MarkAround an Editor
-for `net.daringfireball.markdown`, and `UTImportedTypeDeclarations` declares
-that type (`.md`, `.markdown`, `.mdown`, `.mkd`) on systems that lack it.
+`scripts/package-macos` (on a Mac; `--native` builds only the Mac's own
+architecture, faster) does each step:
 
-Finder then lists MarkAround under Open With, and the user can make it the
+1. `cargo bundle --profile dist -p markaround-app` (cargo-bundle 0.12.0:
+   `cargo install cargo-bundle --locked --version 0.12.0`) builds
+   `MarkAround.app` from `[package.metadata.bundle]` in
+   `crates/markaround-app/Cargo.toml`, for `aarch64` and `x86_64` joined into
+   a universal binary. It splices
+   [`macos/document-types.plist`](macos/document-types.plist) into the
+   bundle's `Info.plist` verbatim, so that file is a fragment of keys, not a
+   whole plist. `CFBundleDocumentTypes` declares MarkAround an Editor for
+   `net.daringfireball.markdown`, and `UTImportedTypeDeclarations` declares
+   that type (`.md`, `.markdown`, `.mdown`, `.mkd`) on systems that lack it.
+   cargo-bundle resolves the metadata's paths (plist, icon, `LICENSE` and
+   `NOTICE` resources) from the working directory and silently skips a
+   missing one, so the script runs from the root and then checks that each
+   arrived.
+2. `codesign` signs the app: with a Developer ID, using the hardened runtime,
+   [`macos/entitlements.plist`](macos/entitlements.plist) (empty: the app
+   needs no exception) and a secure timestamp; without one, ad-hoc (`-`).
+3. `hdiutil` makes the `.dmg`: the app beside a link to `/Applications`. With
+   a Developer ID the image is signed too.
+4. With a Developer ID and the Apple credentials, `xcrun notarytool submit
+   --wait` notarizes the `.dmg` and `xcrun stapler` staples the ticket to
+   it. Otherwise the script logs that notarization was skipped.
+
+An ad-hoc signed app runs on the Mac that built it. Elsewhere Gatekeeper
+blocks it as from an unidentified developer: Control-click > Open, or
+`xattr -dr com.apple.quarantine MarkAround.app`, lets a tester through.
+
+Finder lists MarkAround under Open With, and the user can make it the
 default. Files opened while the app runs reach it through GPUI's open-URLs
 callback, not a new process.
 
 The bundle identifier `com.markaround.MarkAround` is a placeholder until the
-signing identity exists.
+signing identity exists. Choose the real one before the first notarized
+release: macOS keys the user's settings, permissions and the notarization
+record to it, so changing it later strands them.
 
 ## Windows
 
-Windows 10 and later do not let an app make itself the default handler; it
-registers as a candidate and the user chooses it under Open with.
-[`windows/markaround-md.reg`](windows/markaround-md.reg) writes those keys
-for the current user, for development: a ProgID `MarkAround.Markdown` whose
-open command passes `"%1"`, listed under `.md` and `.markdown`
-`OpenWithProgids`. The installer will write the same keys.
+`scripts/package-windows.ps1` (PowerShell 7 or Windows PowerShell 5.1; needs
+the Rust MSVC toolchain, the Windows SDK for `rc.exe` and `signtool.exe`, and
+[NSIS](https://nsis.sourceforge.io) 3.08 or later) builds
+`markaround-app.exe` with the `dist` profile, signs it, and builds the
+installer from [`windows/markaround.nsi`](windows/markaround.nsi). makensis
+signs the uninstaller and the installer itself, through `!uninstfinalize`
+and `!finalize`, with [`windows/sign.ps1`](windows/sign.ps1).
 
-The taskbar icon comes from the executable's icon resource (ID 1), which the
-`.ico` pipeline will embed.
+The installer is per user: no administrator prompt, installed in
+`%LOCALAPPDATA%\Programs\MarkAround`, with a Start menu shortcut and an entry
+in Settings > Apps whose uninstaller removes everything it wrote.
+
+Windows 10 and later do not let an app make itself the default handler; it
+registers as a candidate and the user chooses it under Open with. The
+installer writes the keys of
+[`windows/markaround-md.reg`](windows/markaround-md.reg) under
+`HKEY_CURRENT_USER`: a ProgID `MarkAround.Markdown` with the app's icon and an
+open command that passes `"%1"`, listed under `.md` and `.markdown`
+`OpenWithProgids`. That `.reg` file writes the same keys by hand, for a
+development build.
+
+**Why NSIS and not an `.msi`.** NSIS is zlib-licensed (its stub ships inside
+the installer), is preinstalled on GitHub's Windows runners, installs per
+user without elevation, and its script writes the registry keys directly.
+The WiX Toolset that cargo-wix drives is MS-RL, and from WiX v6 its use
+requires accepting the Open Source Maintenance Fee terms; cargo-bundle's
+WiX-free `.msi` writer has no Registry table, so it cannot register the
+file types. An `.msi` for managed (Group Policy, Intune) deployment can be
+added later beside the `.exe`.
+
+## Signing and the secrets
+
+Each script signs with what is configured and says so, as a warning in
+GitHub Actions, when it falls back. Real certificates need only these
+repository secrets (Settings > Secrets and variables > Actions); no code
+changes.
+
+| Secret | What it holds |
+|---|---|
+| `MACOS_CERT_P12` | A **Developer ID Application** certificate with its private key, exported from Keychain Access as `.p12`, base64-encoded: `base64 -i cert.p12 \| pbcopy` |
+| `MACOS_CERT_PASSWORD` | The `.p12` export password |
+| `MACOS_SIGN_IDENTITY` | Optional: the identity to use if the `.p12` holds several, e.g. `Developer ID Application: Name (TEAMID)` |
+| `APPLE_ID` | The Apple ID of the developer account, for notarization |
+| `APPLE_TEAM_ID` | Its 10-character Team ID |
+| `APPLE_APP_PASSWORD` | An app-specific password for that Apple ID (account.apple.com > Sign-In and Security) |
+| `WINDOWS_CERT_PFX` | An Authenticode code-signing certificate with its private key, `.pfx`, base64-encoded: `[Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))` |
+| `WINDOWS_CERT_PASSWORD` | The `.pfx` password |
+| `WINDOWS_TIMESTAMP_URL` | Optional: the CA's RFC 3161 timestamp server (default `http://timestamp.digicert.com`) |
+
+How each platform degrades:
+
+- **macOS, no `MACOS_CERT_P12`:** ad-hoc signature, no notarization.
+  Locally, `MACOS_SIGN_IDENTITY` alone names an identity already in the
+  login keychain.
+- **macOS, a Developer ID but no Apple credentials:** signed with the
+  hardened runtime, not notarized; Gatekeeper still warns on first launch.
+- **Windows, no `WINDOWS_CERT_PFX`:** each run makes a self-signed
+  certificate, `CN=MarkAround Development (self-signed, untrusted)`, signs
+  with it, and deletes it from the certificate store. This exercises the
+  signing path; to Windows the publisher is unknown, as if unsigned, and
+  SmartScreen warns.
+
+Code-signing certificates issued since June 2023 keep their keys in
+hardware (a token or a cloud HSM), so a new one may not export as a `.pfx`.
+Then `windows/sign.ps1` is the one file to change: point `signtool` at the
+token or at the signing service (for example Azure Trusted Signing's
+`/dlib`).
 
 ## Linux (development only; not a release target)
 
