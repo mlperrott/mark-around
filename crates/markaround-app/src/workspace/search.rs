@@ -227,8 +227,9 @@ impl Editor {
             && b.is_caret_boundary(r.end)
             && b.slice(r.clone()).as_deref() == Some(spot.matched.as_str());
         if there {
-            self.move_to(r.start, false, false);
-            self.move_to(r.end, true, false);
+            // Not move_to then extend: in a grid table, the first move
+            // would settle the anchor into a cell, away from the match.
+            self.select_range(r);
         } else if spot.line < b.len_lines() {
             self.move_to(b.line_start(spot.line), false, false);
         }
@@ -529,6 +530,58 @@ mod tests {
         assert_eq!(go(&e, &mut cx, spot(9, 90..95, "gone!")), (0, 0));
         // Still there.
         assert_eq!(go(&e, &mut cx, spot(1, 10..14, "line")), (10, 14));
+    }
+
+    /// A match in a grid table (Live Preview) is selected exactly, even on
+    /// a pipe, the delimiter row or an Overflow Cell: the anchor is not
+    /// settled into a cell. The table then shows as raw text, and typing
+    /// replaces the match and nothing else, or is refused.
+    #[gpui_kit::test]
+    fn a_match_in_a_table_is_selected_exactly(cx: &mut TestAppContext) {
+        use markaround_text::Buffer;
+        const DOC: &str = "para\n\n| a  | b |\n|----|---|\n| 1  | 2 |\n| x | y | z |\n\nend\n";
+        let w = cx.add_window(|_, cx| {
+            let mut e = crate::Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(DOC.as_bytes()).unwrap();
+            e.live.reset();
+            e
+        });
+        let at = |s: &str| DOC.find(s).unwrap();
+        // The delimiter row, a pipe, an Overflow Cell, and inside a cell.
+        let cases = [
+            (3, at("----")..at("----") + 4, true),
+            (2, at("| a")..at("| a") + 1, true),
+            (5, at("z")..at("z") + 1, true),
+            (4, at("1")..at("1") + 1, false),
+        ];
+        for (line, range, raw) in cases {
+            w.update(cx, |e, _, _| {
+                e.buffer = Buffer::open(DOC.as_bytes()).unwrap();
+                e.live.reset();
+                e.move_to(0, false, false);
+                let matched = DOC.get(range.clone()).unwrap().to_string();
+                e.go_to_match(&Spot {
+                    line,
+                    range: range.clone(),
+                    matched: matched.clone(),
+                });
+                assert_eq!((e.anchor, e.caret), (range.start, range.end), "{matched}");
+                assert_eq!(
+                    e.grid_table_at(range.start).is_none(),
+                    raw,
+                    "{matched}: drawn raw"
+                );
+                e.insert("Q", true);
+                let text = e.buffer.text();
+                let replaced = format!(
+                    "{}Q{}",
+                    DOC.get(..range.start).unwrap(),
+                    DOC.get(range.end..).unwrap()
+                );
+                assert!(text == replaced || text == DOC, "{matched}: {text:?}");
+            })
+            .unwrap();
+        }
     }
 
     /// Without a Folder the shortcut opens search, which says there is
