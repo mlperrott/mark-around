@@ -16,7 +16,7 @@
 //! reload) is [`Changes::All`], and every heading is read again.
 
 use crate::{dialect_options, BlockIndex, BlockKind};
-use pulldown_cmark::{BrokenLink, CowStr, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Parser, Tag, TagEnd};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -369,10 +369,23 @@ fn read_title(slice: &impl Fn(Range<usize>) -> Option<String>, r: Range<usize>) 
 /// breaks) become one space.
 ///
 /// The heading is parsed on its own, so a reference link's definition is
-/// not in sight: every reference link is taken to be defined, and shows
-/// its text, as GitHub shows a defined one.
+/// not in sight: every full or collapsed reference link (`[text][ref]`,
+/// `[text][]`) is taken to be defined, and shows its text, as GitHub shows
+/// a defined one. A shortcut one (`[text]`) is far more often just text in
+/// brackets (`# [WIP] Design`), so it keeps them.
 pub fn heading_title(source: &str) -> String {
-    let mut defined = |_: BrokenLink<'_>| Some((CowStr::Borrowed(""), CowStr::Borrowed("")));
+    // pulldown-cmark passes the link's own type here; the `*Unknown`
+    // types it reports the link with afterwards are taken too.
+    let mut defined = |l: BrokenLink<'_>| {
+        matches!(
+            l.link_type,
+            LinkType::Reference
+                | LinkType::Collapsed
+                | LinkType::ReferenceUnknown
+                | LinkType::CollapsedUnknown
+        )
+        .then_some((CowStr::Borrowed(""), CowStr::Borrowed("")))
+    };
     let parser =
         Parser::new_with_broken_link_callback(source, dialect_options(), Some(&mut defined));
     let mut out = String::new();
@@ -381,7 +394,11 @@ pub fn heading_title(source: &str) -> String {
         match ev {
             Event::Start(Tag::Heading { .. }) => inside = true,
             Event::End(TagEnd::Heading(_)) => break,
-            Event::Text(t) | Event::Code(t) | Event::InlineMath(t) if inside => out.push_str(&t),
+            Event::Text(t) | Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t)
+                if inside =>
+            {
+                out.push_str(&t)
+            }
             Event::SoftBreak | Event::HardBreak if inside => out.push(' '),
             _ => {}
         }
@@ -432,7 +449,10 @@ mod tests {
             ("Setext\none\n===\n", "Setext one"),
             ("Two\n---\n", "Two"),
             ("# Ref [link][r]\n", "Ref link"),
+            ("# Collapsed [link][]\n", "Collapsed link"),
+            ("# [WIP] Design\n", "[WIP] Design"),
             ("# Math $x^2$\n", "Math x^2"),
+            ("# Display $$y_1$$ math\n", "Display y_1 math"),
             ("#\n", ""),
         ];
         for (src, want) in cases {
