@@ -96,17 +96,18 @@ impl Editor {
                 return;
             }
         }
-        let Some(text) = item.and_then(|i| i.text()) else {
-            return;
-        };
-        let html = if !plain && self.wants_html(&text) {
+        // HTML may come without text: a clipboard of HTML alone still
+        // pastes it.
+        let text = item.and_then(|i| i.text());
+        let html = if !plain && self.wants_html(text.as_deref().unwrap_or_default()) {
             crate::clipboard_html::read()
         } else {
             None
         };
-        let outcome = match html {
-            Some(html) => self.paste_html(&html, &text),
-            None => self.paste_text(&text, plain),
+        let outcome = match (html, text) {
+            (Some(html), text) => self.paste_html(&html, text.as_deref().unwrap_or_default()),
+            (None, Some(text)) => self.paste_text(&text, plain),
+            (None, None) => return,
         };
         if let Outcome::Confirm(n) = outcome {
             self.ask_drop_overflow(n, window, cx);
@@ -147,7 +148,8 @@ impl Editor {
     }
 
     /// Paste `html` as Markdown at the selection, or `text` as
-    /// `paste_text` would when the HTML gives nothing.
+    /// `paste_text` would when the HTML gives nothing (and nothing, leaving
+    /// the selection, when `text` is empty too).
     pub(crate) fn paste_html(&mut self, html: &str, text: &str) -> Outcome {
         if self.locked() {
             return Outcome::Refused;
@@ -155,6 +157,9 @@ impl Editor {
         self.end_composition();
         let eol = self.buffer.line_ending().as_str();
         let Some(md) = markaround_html::to_markdown(html, eol) else {
+            if text.is_empty() {
+                return Outcome::Done;
+            }
             return self.paste_text(text, false);
         };
         if md.inline {
@@ -870,11 +875,7 @@ mod tests {
             // At the end of the Document: a final line break stays final.
             ("a\n", "a\n", "a\n\n## Title\n\nSome **bold** text\n"),
             ("a", "a", "a\n\n## Title\n\nSome **bold** text"),
-            (
-                "a\nb",
-                "a\nb",
-                "a\nb\n\n## Title\n\nSome **bold** text",
-            ),
+            ("a\nb", "a\nb", "a\nb\n\n## Title\n\nSome **bold** text"),
             ("", "", "## Title\n\nSome **bold** text"),
             // CRLF: the Document's line endings, the rest byte for byte.
             (
@@ -902,7 +903,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn html_ending_in_a_table_leaves_the_caret_in_its_last_cell(cx: &mut TestAppContext) {
-        let html = "<p>p</p><table><tr><th>h</th><th>i</th></tr><tr><td>c</td><td>d</td></tr></table>";
+        let html =
+            "<p>p</p><table><tr><th>h</th><th>i</th></tr><tr><td>c</td><td>d</td></tr></table>";
         let w = editor(cx, "para\n");
         w.update(cx, |e, _, _| {
             e.move_to(e.buffer.len_bytes(), false, false);
@@ -910,7 +912,11 @@ mod tests {
             assert_eq!(cell(e), Some((1, 1)));
             e.insert("q", false);
             assert_eq!(grid(e), [["h", "i"], ["c", "dq"]]);
-            assert!(e.buffer.text().contains("| --- | --- |"), "{:?}", e.buffer.text());
+            assert!(
+                e.buffer.text().contains("| --- | --- |"),
+                "{:?}",
+                e.buffer.text()
+            );
         })
         .unwrap();
     }
@@ -1093,6 +1099,41 @@ mod tests {
         cx.simulate_keystrokes(&format!("{m}-shift-v"));
         let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
         assert_eq!(text, "para\n\nTitle\nSome bold text");
+        crate::clipboard_html::set_for_test(None);
+    }
+
+    /// A clipboard of HTML and no text pastes the HTML; plain paste, or
+    /// HTML that shows nothing, pastes nothing and keeps the selection.
+    #[gpui_kit::test]
+    fn html_without_text_still_pastes(cx: &mut TestAppContext) {
+        cx.update(crate::bind_editor_keys);
+        let w = editor(cx, "para\n\n");
+        let cx = &mut VisualTestContext::from_window(w.into(), cx);
+        w.update(cx, |e, window, cx| {
+            e.move_to(e.buffer.len_bytes(), false, false);
+            window.focus(&e.focus, cx);
+        })
+        .unwrap();
+        assert!(cx.update(|_, cx| cx.read_from_clipboard()).is_none());
+        crate::clipboard_html::set_for_test(Some(HTML));
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        cx.simulate_keystrokes(&format!("{m}-v"));
+        let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, format!("para\n\n{HTML_MD}\n"));
+        w.update(cx, |e, _, _| e.undo()).unwrap();
+        cx.simulate_keystrokes(&format!("{m}-shift-v"));
+        let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, "para\n\n");
+        crate::clipboard_html::set_for_test(Some("<script>x()</script>"));
+        w.update(cx, |e, _, _| e.move_to(0, false, false)).unwrap();
+        w.update(cx, |e, _, _| e.move_to(4, true, false)).unwrap();
+        cx.simulate_keystrokes(&format!("{m}-v"));
+        let (text, sel) = w.update(cx, |e, _, _| (e.buffer.text(), e.sel())).unwrap();
+        assert_eq!((text.as_str(), sel), ("para\n\n", 0..4));
         crate::clipboard_html::set_for_test(None);
     }
 
