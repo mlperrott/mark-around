@@ -522,6 +522,22 @@ impl Editor {
         }
     }
 
+    /// Move the caret by a word (`Buffer::next_word_end`,
+    /// `Buffer::prev_word_start`), or with `extend` move only the caret,
+    /// growing or shrinking the selection. A lone caret in a grid cell
+    /// moves within the cell's text (`cell_word`).
+    pub(crate) fn move_word(&mut self, right: bool, extend: bool) {
+        if !extend && self.cell_word(right) {
+            return;
+        }
+        let to = if right {
+            self.buffer.next_word_end(self.caret)
+        } else {
+            self.buffer.prev_word_start(self.caret)
+        };
+        self.move_to(to, extend, false);
+    }
+
     /// Select `r` exactly (anchor at its start, caret at its end), with
     /// `move_to`'s cleanup but without settling into a grid cell: the
     /// anchor stays put even on a pipe, a delimiter row or an Overflow
@@ -665,6 +681,19 @@ impl Editor {
             k.key.as_str(),
             "left" | "right" | "up" | "down" | "home" | "end" | "enter"
         );
+        // Word movement: Ctrl+Left/Right, or Alt+Left/Right on macOS (where
+        // Alt+Shift+arrows are free; elsewhere they insert table columns).
+        let word = if cfg!(target_os = "macos") {
+            m.alt && !m.control && !m.platform
+        } else {
+            m.control && !m.alt && !m.platform
+        };
+        if word && matches!(k.key.as_str(), "left" | "right") {
+            self.move_word(k.key == "right", shift);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !cmd && !m.alt && table_key && self.cell_key(k.key.as_str(), shift) {
             cx.stop_propagation();
             cx.notify();
@@ -820,6 +849,14 @@ impl Render for Editor {
                     // Outside a table, Shift+Tab is focus navigation.
                     cx.propagate();
                 }
+            }))
+            .on_action(cx.listener(|this, _: &images::BlockRemoteImages, _, cx| {
+                this.block_remote(cx);
+                cx.notify();
+                // The remote images bar is drawn by the Workspace, and
+                // a kept answer taken back covered Documents in other
+                // windows: draw them all.
+                cx.refresh_windows();
             }))
             .size_full()
             .flex()

@@ -514,6 +514,75 @@ impl Buffer {
             && self.rope.char(c) == '\n')
     }
 
+    /// Where moving right by a word (Ctrl+Right, Alt+Right on macOS) takes
+    /// a caret at `offset`: past any whitespace, then to the end of the
+    /// run that follows (word characters, or other non-space characters,
+    /// as in `word_at`). A line break is a stop of its own: from the end
+    /// of a line, the move goes to the start of the next one. An offset
+    /// past the end or off a char boundary is first moved down onto one.
+    pub fn next_word_end(&self, offset: usize) -> usize {
+        let (line, at, text) = self.line_and_column(offset);
+        let start = self.line_start(line);
+        if at >= text.len() {
+            return if line + 1 < self.len_lines() {
+                self.line_start(line + 1)
+            } else {
+                self.rope.len_bytes()
+            };
+        }
+        let rest = text.get(at..).unwrap_or("");
+        let mut chars = rest.chars().peekable();
+        let mut moved = 0;
+        while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
+            moved += c.len_utf8();
+        }
+        if let Some(&first) = chars.peek() {
+            let k = word_class(first);
+            while let Some(c) = chars.next_if(|&c| word_class(c) == k) {
+                moved += c.len_utf8();
+            }
+        }
+        start + at + moved
+    }
+
+    /// Where moving left by a word (Ctrl+Left, Alt+Left on macOS) takes a
+    /// caret at `offset`: back over any whitespace, then to the start of
+    /// the run before it. From the start of a line, the move goes to the
+    /// end of the line before (a CRLF is one step).
+    pub fn prev_word_start(&self, offset: usize) -> usize {
+        let (line, at, text) = self.line_and_column(offset);
+        let start = self.line_start(line);
+        if at == 0 {
+            return self.prev_char(start);
+        }
+        let before = text.get(..at).unwrap_or("");
+        let mut chars = before.chars().rev().peekable();
+        let mut moved = 0;
+        while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
+            moved += c.len_utf8();
+        }
+        if let Some(&last) = chars.peek() {
+            let k = word_class(last);
+            while let Some(c) = chars.next_if(|&c| word_class(c) == k) {
+                moved += c.len_utf8();
+            }
+        }
+        start + at - moved
+    }
+
+    /// The line holding `offset` (clamped to the document), the offset's
+    /// column in bytes, moved down onto a char boundary and no further than
+    /// the line's end, and the line's text without its terminator.
+    fn line_and_column(&self, offset: usize) -> (usize, usize, String) {
+        let line = self.line_of(offset.min(self.rope.len_bytes()));
+        let text = self.line_text(line);
+        let mut at = offset.saturating_sub(self.line_start(line)).min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        (line, at, text)
+    }
+
     /// The word around `offset`, for double-click selection: a run of word
     /// characters (alphanumeric or `_`), a run of other non-space characters,
     /// or a run of whitespace. Never crosses a line break. An offset at the
@@ -526,15 +595,7 @@ impl Buffer {
         while !text.is_char_boundary(at) {
             at -= 1;
         }
-        let class = |c: char| {
-            if c.is_alphanumeric() || c == '_' {
-                0
-            } else if c.is_whitespace() {
-                1
-            } else {
-                2
-            }
-        };
+        let class = word_class;
         // The char the offset sits on, or the one before it at line end.
         let pivot = text
             .get(at..)
@@ -601,6 +662,18 @@ fn splits_crlf(s: &[u8], i: usize) -> bool {
 impl Default for Buffer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A char's kind for word movement and selection: a word character
+/// (alphanumeric or `_`), whitespace, or anything else (punctuation).
+fn word_class(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' {
+        0
+    } else if c.is_whitespace() {
+        1
+    } else {
+        2
     }
 }
 
@@ -904,6 +977,85 @@ mod tests {
         assert_eq!(b.line_range(3), 0..14);
         assert_eq!(b.line_range(15), 14..19);
         assert_eq!(b.line_range(b.len_bytes()), 19..19);
+    }
+
+    #[test]
+    fn word_movement_right() {
+        let b = Buffer::open("foo_bar  +=x, y\r\n\r\nnext\n".as_bytes()).unwrap();
+        // Over a word, then whitespace and a punctuation run, then a word.
+        assert_eq!(b.next_word_end(0), 7);
+        assert_eq!(b.next_word_end(3), 7);
+        assert_eq!(b.next_word_end(7), 11);
+        assert_eq!(b.next_word_end(11), 12);
+        assert_eq!(b.next_word_end(12), 13); // the comma
+        assert_eq!(b.next_word_end(13), 15); // " y": space, then the word
+                                             // A line break is its own stop; a CRLF is crossed as one.
+        assert_eq!(b.next_word_end(15), 17);
+        assert_eq!(b.next_word_end(17), 19); // an empty line
+        assert_eq!(b.next_word_end(19), 23);
+        assert_eq!(b.next_word_end(23), 24);
+        assert_eq!(b.next_word_end(24), 24); // the end stays put
+        assert_eq!(b.next_word_end(99), 24);
+        // Trailing whitespace stops at the line's end.
+        let t = Buffer::open("ab   \ncd".as_bytes()).unwrap();
+        assert_eq!(t.next_word_end(2), 5);
+        assert_eq!(t.next_word_end(5), 6);
+        // Multibyte: whole chars, and an offset inside one snaps down.
+        let u = Buffer::open("héllo wörld — ok".as_bytes()).unwrap();
+        assert_eq!(u.next_word_end(0), 6);
+        assert_eq!(u.next_word_end(2), 6);
+        assert_eq!(u.next_word_end(6), 13);
+        assert_eq!(u.next_word_end(13), 17); // the em dash, three bytes
+        assert_eq!(u.next_word_end(17), 20);
+        let cjk = Buffer::open("日本語 テスト".as_bytes()).unwrap();
+        assert_eq!(cjk.next_word_end(0), 9);
+        assert_eq!(cjk.next_word_end(9), 19);
+        assert_eq!(Buffer::new().next_word_end(0), 0);
+    }
+
+    #[test]
+    fn word_movement_left() {
+        let b = Buffer::open("foo_bar  +=x, y\r\n\r\nnext\n".as_bytes()).unwrap();
+        assert_eq!(b.prev_word_start(24), 23); // the empty last line
+        assert_eq!(b.prev_word_start(23), 19);
+        assert_eq!(b.prev_word_start(21), 19);
+        assert_eq!(b.prev_word_start(19), 17); // over the CRLF as one
+        assert_eq!(b.prev_word_start(17), 15);
+        assert_eq!(b.prev_word_start(15), 14);
+        assert_eq!(b.prev_word_start(14), 12); // ", " then the comma
+        assert_eq!(b.prev_word_start(12), 11);
+        assert_eq!(b.prev_word_start(11), 9); // "+=" after the spaces
+        assert_eq!(b.prev_word_start(9), 0);
+        assert_eq!(b.prev_word_start(5), 0);
+        assert_eq!(b.prev_word_start(0), 0);
+        // Leading whitespace stops at the line's start.
+        let t = Buffer::open("ab\n   cd".as_bytes()).unwrap();
+        assert_eq!(t.prev_word_start(6), 3);
+        assert_eq!(t.prev_word_start(3), 2);
+        let u = Buffer::open("héllo wörld — ok".as_bytes()).unwrap();
+        assert_eq!(u.prev_word_start(20), 18);
+        assert_eq!(u.prev_word_start(18), 14);
+        assert_eq!(u.prev_word_start(14), 7);
+        assert_eq!(u.prev_word_start(9), 7); // inside 'ö' snaps down first
+        assert_eq!(u.prev_word_start(7), 0);
+        assert_eq!(Buffer::new().prev_word_start(3), 0);
+    }
+
+    #[test]
+    fn word_moves_land_on_caret_boundaries() {
+        let b = Buffer::open("a, é\r\n\r\n日本 x_y!\r\n".as_bytes()).unwrap();
+        for o in 0..=b.len_bytes() {
+            if !b.is_caret_boundary(o) {
+                continue;
+            }
+            let r = b.next_word_end(o);
+            let l = b.prev_word_start(o);
+            assert!(
+                b.is_caret_boundary(r) && r > o || r == b.len_bytes(),
+                "{o} -> {r}"
+            );
+            assert!(b.is_caret_boundary(l) && l < o || o == 0, "{o} <- {l}");
+        }
     }
 
     #[test]

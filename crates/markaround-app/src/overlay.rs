@@ -19,7 +19,9 @@
 //! file at a time (`set_results`, then `add_results`), listed in the order
 //! given under a heading per file (an `Entry`'s `group`), with the matched
 //! text marked (`marks`). Enter before the new query's first results come
-//! chooses the first of them, as with a background ranking.
+//! chooses the first of them, as with a background ranking. Its Match Case
+//! and Regular Expression toggles (Alt+C and Alt+R, Cmd+Alt+C and Cmd+Alt+R
+//! on macOS) go with each query and send it again when changed.
 //!
 //! The list is gpui-kit's Command palette (a ListBox of ListBoxOptions,
 //! arrows, Enter, disabled rows skipped), with ranking turned over to us.
@@ -29,9 +31,13 @@
 //! ancestor of the row, and focus is in the query field, which is not.
 
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
+use gpui_kit::component::Selectable as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::{Disableable as _, IndexPath};
 use gpui_kit::*;
+use markaround_search::fulltext::QueryOptions;
 use markaround_search::fuzzy::{self, Candidate, Hit};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -46,7 +52,11 @@ actions!(
         CommandPalette,
         SearchFolder,
         DismissOverlay,
-        ConfirmOverlay
+        ConfirmOverlay,
+        /// Folder search: match case, or ignore it.
+        ToggleMatchCase,
+        /// Folder search: the query is a regular expression, or plain text.
+        ToggleRegex
     ]
 );
 
@@ -71,6 +81,24 @@ pub(crate) fn bind_keys(cx: &mut App) {
         // Ahead of the palette's own Enter, which needs a highlighted row:
         // while the list is empty for want of results, it would do nothing.
         KeyBinding::new("enter", ConfirmOverlay, Some("Overlay > Command")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-c"
+            } else {
+                "alt-c"
+            },
+            ToggleMatchCase,
+            Some("Overlay"),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-r"
+            } else {
+                "alt-r"
+            },
+            ToggleRegex,
+            Some("Overlay"),
+        ),
     ]);
 }
 
@@ -84,6 +112,9 @@ pub(crate) enum Target {
     Run(Box<dyn Action>),
     /// Open a file, or show its tab, with a search match selected.
     OpenAt(PathBuf, Spot),
+    /// Show this window's tab of this Editor (an Untitled Document), with a
+    /// search match selected.
+    RevealAt(EntityId, Spot),
 }
 
 /// Where a search match is: checked against the Document's text before the
@@ -105,6 +136,22 @@ impl Clone for Target {
             Target::Reveal(id) => Target::Reveal(*id),
             Target::Run(a) => Target::Run(a.boxed_clone()),
             Target::OpenAt(p, at) => Target::OpenAt(p.clone(), at.clone()),
+            Target::RevealAt(id, at) => Target::RevealAt(*id, at.clone()),
+        }
+    }
+}
+
+impl Target {
+    /// Both choose the same thing: how a highlighted row is found again
+    /// in a refreshed list.
+    fn same(&self, other: &Target) -> bool {
+        match (self, other) {
+            (Target::Open(a), Target::Open(b)) => a == b,
+            (Target::Reveal(a), Target::Reveal(b)) => a == b,
+            (Target::Run(a), Target::Run(b)) => a.partial_eq(&**b),
+            (Target::OpenAt(a, x), Target::OpenAt(b, y)) => a == b && x == y,
+            (Target::RevealAt(a, x), Target::RevealAt(b, y)) => a == b && x == y,
+            _ => false,
         }
     }
 }
@@ -116,6 +163,7 @@ impl std::fmt::Debug for Target {
             Target::Reveal(id) => write!(f, "Reveal({id:?})"),
             Target::Run(a) => write!(f, "Run({})", a.name()),
             Target::OpenAt(p, at) => write!(f, "OpenAt({}, {:?})", p.display(), at.range),
+            Target::RevealAt(id, at) => write!(f, "RevealAt({id:?}, {:?})", at.range),
         }
     }
 }
@@ -233,8 +281,9 @@ impl Kind {
 pub(crate) enum OverlayEvent {
     Choose(Target),
     Dismiss,
-    /// The query changed, in a Folder search: the Workspace searches.
-    Query(String),
+    /// The query or its options changed, in a Folder search: the
+    /// Workspace searches.
+    Query(String, QueryOptions),
 }
 
 pub(crate) struct Overlay {
@@ -253,6 +302,10 @@ pub(crate) struct Overlay {
     /// The generation `hits` were ranked for. A confirm carries the one its
     /// rows were drawn with, so it never picks a row of another list.
     shown: u64,
+    /// The query `hits` were ranked for. While it is the query, the rows
+    /// shown are its results, if maybe from an older source: a source
+    /// refresh keeps the highlighted entry, and Enter chooses it at once.
+    shown_query: String,
     /// The one background ranking in flight.
     ranking: Option<Task<()>>,
     /// Enter came while ranking: choose the best result once it is in.
@@ -271,6 +324,8 @@ pub(crate) struct Overlay {
     jobs: usize,
     /// A note under the list (no Folder, still reading it, ...).
     hint: Option<SharedString>,
+    /// Folder search's Match Case and Regular Expression toggles.
+    options: QueryOptions,
 }
 
 impl EventEmitter<OverlayEvent> for Overlay {}
@@ -294,6 +349,7 @@ impl Overlay {
             query: String::new(),
             generation: 0,
             shown: 0,
+            shown_query: String::new(),
             ranking: None,
             confirm_when_ranked: false,
             awaiting: false,
@@ -301,6 +357,7 @@ impl Overlay {
             selected: Some(0),
             sync_selection: false,
             hint,
+            options: QueryOptions::default(),
             #[cfg(test)]
             jobs: 0,
         };
@@ -318,7 +375,7 @@ impl Overlay {
     }
 
     /// Replace what is listed (a Folder's files, once read), keeping the
-    /// query.
+    /// query, and the highlighted entry if it is still listed.
     pub(crate) fn set_source(&mut self, source: Source, cx: &mut Context<Self>) {
         self.source = source;
         self.rank(cx);
@@ -331,16 +388,89 @@ impl Overlay {
         }
     }
 
+    /// A Folder search's query, or its options, changed: the rows shown
+    /// are no longer its results.
+    fn send_query(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.awaiting = true;
+        cx.emit(OverlayEvent::Query(self.query.clone(), self.options));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn options(&self) -> QueryOptions {
+        self.options
+    }
+
+    /// Change Folder search's options; a query typed is searched again.
+    pub(crate) fn set_options(&mut self, options: QueryOptions, cx: &mut Context<Self>) {
+        if self.kind != Kind::Search || self.options == options {
+            return;
+        }
+        self.options = options;
+        // An Enter waiting for results was for the options before.
+        self.confirm_when_ranked = false;
+        self.send_query(cx);
+    }
+
+    /// The Match Case and Regular Expression toggles, under the query.
+    fn option_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let o = self.options;
+        let toggle = |id: &'static str, face: &'static str, label: &'static str, on: bool| {
+            Button::new(id)
+                .debug_selector(move || id.to_string())
+                .ghost()
+                .xsmall()
+                .label(face)
+                .accessibility_label(label)
+                .selected(on)
+                .toggled(on)
+        };
+        let case = toggle("search-match-case", "Aa", "Match Case", o.match_case)
+            .tooltip_with_action("Match Case", &ToggleMatchCase, Some("Overlay"))
+            .on_click(cx.listener(|o, _, window, cx| {
+                o.toggle_option(|q| q.match_case = !q.match_case, window, cx)
+            }));
+        let regex = toggle("search-regex", ".*", "Regular Expression", o.regex)
+            .tooltip_with_action("Regular Expression", &ToggleRegex, Some("Overlay"))
+            .on_click(
+                cx.listener(|o, _, window, cx| o.toggle_option(|q| q.regex = !q.regex, window, cx)),
+            );
+        div()
+            .id("search-options")
+            .role(Role::Toolbar)
+            .aria_label("Search options")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .border_t_1()
+            .border_color(rgb(0xd0d7de))
+            .child(case)
+            .child(regex)
+    }
+
+    /// Flip an option from its toggle, keeping the keyboard in the query.
+    fn toggle_option(
+        &mut self,
+        flip: impl FnOnce(&mut QueryOptions),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut options = self.options;
+        flip(&mut options);
+        self.set_options(options, cx);
+        self.focus(window, cx);
+    }
+
     fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
         if self.query != query {
             self.query = query.to_string();
             // An Enter waiting for results was for the query before.
             self.confirm_when_ranked = false;
             if self.kind == Kind::Search {
-                self.generation += 1;
-                self.awaiting = true;
-                cx.emit(OverlayEvent::Query(self.query.clone()));
-                cx.notify();
+                self.send_query(cx);
             } else {
                 self.rank(cx);
             }
@@ -429,10 +559,24 @@ impl Overlay {
     }
 
     fn show(&mut self, hits: Vec<Hit>, generation: u64, cx: &mut Context<Self>) {
+        // Ranked again for the same query (the source changed): the
+        // highlighted entry stays highlighted, wherever it now is.
+        let keep = (self.kind != Kind::Search && self.rows_current())
+            .then(|| self.selected.and_then(|i| self.rows.get(i)))
+            .flatten()
+            .map(|e| e.target.clone());
         self.rows = hits.iter().map(|h| (self.source.entry)(h.index)).collect();
         self.hits = hits;
         self.shown = generation;
-        self.selected = self.rows.iter().position(|e| e.candidate.enabled);
+        self.shown_query.clone_from(&self.query);
+        let enabled = |e: &Entry| e.candidate.enabled;
+        self.selected = keep
+            .and_then(|t| {
+                self.rows
+                    .iter()
+                    .position(|e| enabled(e) && e.target.same(&t))
+            })
+            .or_else(|| self.rows.iter().position(enabled));
         self.sync_selection = true;
         if std::mem::take(&mut self.confirm_when_ranked) {
             if let Some(row) = self.selected {
@@ -475,10 +619,21 @@ impl Overlay {
         self.focus.clone()
     }
 
+    /// The rows shown are for the query typed: no ranking in flight is for
+    /// another (one may be, for a refreshed source).
+    fn rows_current(&self) -> bool {
+        self.query == self.shown_query
+    }
+
+    /// Results for the query typed are still to come.
+    fn waiting(&self) -> bool {
+        self.awaiting || (self.ranking.is_some() && !self.rows_current())
+    }
+
     /// The list confirmed row `row` of the rows drawn for generation
     /// `drawn`.
     fn confirm(&mut self, drawn: u64, row: usize, cx: &mut Context<Self>) {
-        if self.ranking.is_some() || self.awaiting {
+        if self.waiting() {
             // The rows on screen are for an older query.
             self.confirm_when_ranked = true;
         } else if drawn == self.shown {
@@ -491,7 +646,7 @@ impl Overlay {
     /// is listed yet (the palette ignores Enter with no row highlighted).
     /// Otherwise the palette confirms its highlighted row.
     fn confirm_early(&mut self, cx: &mut Context<Self>) {
-        if self.ranking.is_some() || self.awaiting {
+        if self.waiting() {
             self.confirm_when_ranked = true;
         } else {
             cx.propagate();
@@ -766,6 +921,7 @@ impl Render for Overlay {
                     .text_color(rgb(0x57606a))
                     .child(empty)
             });
+        let options = (self.kind == Kind::Search).then(|| self.option_bar(cx));
         // A full-window layer: a click outside the panel closes it.
         div()
             .id("overlay-backdrop")
@@ -792,6 +948,12 @@ impl Render for Overlay {
                         cx.listener(|_, _: &DismissOverlay, _, cx| cx.emit(OverlayEvent::Dismiss)),
                     )
                     .on_action(cx.listener(|o, _: &ConfirmOverlay, _, cx| o.confirm_early(cx)))
+                    .on_action(cx.listener(|o, _: &ToggleMatchCase, window, cx| {
+                        o.toggle_option(|q| q.match_case = !q.match_case, window, cx)
+                    }))
+                    .on_action(cx.listener(|o, _: &ToggleRegex, window, cx| {
+                        o.toggle_option(|q| q.regex = !q.regex, window, cx)
+                    }))
                     // Clicks inside stay inside.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(WIDTH))
@@ -806,6 +968,7 @@ impl Render for Overlay {
                     .overflow_hidden()
                     .text_size(px(13.))
                     .child(palette)
+                    .children(options)
                     .child(
                         div()
                             .id("overlay-status")
@@ -966,6 +1129,45 @@ mod tests {
             assert_eq!(o.shown()[0].title.as_ref(), "note-123.md");
         })
         .unwrap();
+    }
+
+    /// The Folder read again while the switcher is up (a source refresh,
+    /// ranked in the background) keeps the highlighted file, and an Enter
+    /// meanwhile chooses it, not the first row.
+    #[gpui_kit::test]
+    fn a_source_refresh_keeps_the_highlighted_entry(cx: &mut TestAppContext) {
+        let w = overlay(cx, 10_000);
+        let chosen = chosen(cx, w);
+        w.update(cx, |o, _, cx| o.set_query("note-12", cx)).unwrap();
+        cx.run_until_parked();
+        let picked = w
+            .update(cx, |o, _, cx| {
+                o.selected = Some(3);
+                let picked = format!("{:?}", o.rows[3].target);
+                // A file made at the top of the list, as a refresh finds.
+                let mut more = files(10_000);
+                more.insert(0, files(13).pop().unwrap());
+                o.set_source(Source::entries(more), cx);
+                assert!(o.is_ranking());
+                let drawn = o.shown;
+                o.confirm(drawn, 3, cx);
+                picked
+            })
+            .unwrap();
+        assert_eq!(chosen.borrow().len(), 1, "chosen at once");
+        assert_eq!(format!("Open({})", chosen.borrow()[0]), picked);
+        cx.run_until_parked();
+        w.update(cx, |o, _, _| {
+            let row = o.selected.unwrap();
+            assert_eq!(format!("{:?}", o.rows[row].target), picked);
+        })
+        .unwrap();
+        // A new query starts at its best row.
+        w.update(cx, |o, _, cx| o.set_query("note-123", cx))
+            .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |o, _, _| assert_eq!(o.selected, Some(0)))
+            .unwrap();
     }
 
     /// Rows map to the list's (section, row) and back: ungrouped (no

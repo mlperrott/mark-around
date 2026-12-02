@@ -17,11 +17,23 @@
 //! `Editor::go_to_match` has checked the text is still there; if not, the
 //! caret goes to the start of its line.
 //!
+//! This window's Untitled Documents are searched too, first, as they are
+//! now; choosing one of their matches shows its tab with the match
+//! selected.
+//!
+//! The overlay's Match Case and Regular Expression toggles come with each
+//! query (`QueryOptions`). The query is built after the pause, off the UI
+//! thread, as a large regular expression takes a while; one that does not
+//! parse, or is too large (`fulltext::MAX_PATTERN_BYTES`), lists nothing and
+//! says why.
+//!
 //! Without a Folder there is nothing to search, and the overlay says so.
 
 use super::*;
 use crate::overlay::{Entry, Kind, Overlay, Spot, Target};
-use markaround_search::fulltext::{self, FileHits, Query, Summary, MAX_RESULTS};
+use markaround_search::fulltext::{
+    self, FileHits, LineMatch, Query, QueryError, QueryOptions, Summary, MAX_RESULTS,
+};
 use markaround_search::fuzzy::Candidate;
 use markaround_text::Snapshot;
 use std::collections::HashMap;
@@ -37,6 +49,9 @@ pub(super) struct FolderSearch {
     /// The open Documents' text, by canonical path, taken when search
     /// opened.
     docs: Arc<HashMap<PathBuf, OpenText>>,
+    /// This window's Untitled Documents, taken when search opened: each
+    /// Editor's id, the heading its matches are listed under, and its text.
+    untitled: Arc<Vec<(EntityId, String, OpenText)>>,
     /// The search in flight; dropping it cancels it.
     running: Option<Running>,
     /// Matching lines listed so far, for the footer.
@@ -57,6 +72,12 @@ impl OpenText {
             .get_or_init(|| self.snapshot.text().into())
             .clone()
     }
+}
+
+/// A document's matching lines, as the background search finds them.
+enum Found {
+    File(FileHits),
+    Untitled(EntityId, String, Vec<LineMatch>),
 }
 
 struct Running {
@@ -104,6 +125,23 @@ impl Workspace {
             })
             .collect();
         self.search.docs = Arc::new(docs);
+        // Untitled Documents have no path: listed by their tab's place.
+        let untitled = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.path.is_none())
+            .map(|(i, t)| {
+                let e = t.editor.read(cx);
+                let heading = format!("{} (tab {})", e.file_name(), i + 1);
+                let text = OpenText {
+                    snapshot: e.buffer.snapshot(),
+                    text: OnceLock::new(),
+                };
+                (t.id, heading, text)
+            })
+            .collect();
+        self.search.untitled = Arc::new(untitled);
     }
 
     /// The overlay, if it is Folder search: results never go to another.
@@ -112,9 +150,14 @@ impl Workspace {
             .filter(|o| o.read(cx).kind() == Kind::Search)
     }
 
-    /// The query changed: cancel the search in flight and start another
-    /// after a pause.
-    pub(super) fn search_for(&mut self, text: String, cx: &mut Context<Self>) {
+    /// The query or its options changed: cancel the search in flight and
+    /// start another after a pause.
+    pub(super) fn search_for(
+        &mut self,
+        text: String,
+        options: QueryOptions,
+        cx: &mut Context<Self>,
+    ) {
         self.search.running = None;
         self.search.lines = 0;
         let Some(view) = self.search_view(cx) else {
@@ -127,24 +170,79 @@ impl Workspace {
             });
             return;
         };
-        let Some(query) = Query::new(&text) else {
+        if fulltext::is_blank(&text) {
             view.update(cx, |o, cx| {
                 o.set_results(vec![], cx);
-                o.set_hint(Some(type_hint().into()), cx);
+                o.set_hint(Some(type_hint(options).into()), cx);
             });
             return;
-        };
+        }
         view.update(cx, |o, cx| o.set_hint(Some("Searching…".into()), cx));
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, docs) = (cancel.clone(), self.search.docs.clone());
+        let untitled = self.search.untitled.clone();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
-            let (tx, rx) = async_channel::unbounded::<FileHits>();
+            // Building a large regular expression takes a while: after the
+            // pause, and off the UI thread.
+            let built = cx
+                .background_executor()
+                .spawn(async move { Query::with_options(&text, options) })
+                .await;
+            let query = match built {
+                Ok(Some(q)) => q,
+                refused => {
+                    let hint = match refused {
+                        Err(QueryError::Invalid(why)) => {
+                            format!("Not a valid regular expression: {}", one_line(&why))
+                        }
+                        Err(QueryError::TooLarge) => {
+                            "Too large to search for: shorten it, or use smaller repeats."
+                                .to_string()
+                        }
+                        Ok(_) => type_hint(options).to_string(),
+                    };
+                    let _ = this.update(cx, |ws, cx| ws.search_refused(hint, cx));
+                    return;
+                }
+            };
+            let (tx, rx) = async_channel::unbounded::<Found>();
             let job = cx.background_executor().spawn(async move {
+                // Fails only once the receiving task is gone.
+                let send = |f: Found| {
+                    let _ = tx.send_blocking(f);
+                };
+                let mut before = Summary::default();
+                for (id, heading, text) in untitled.iter() {
+                    if stop.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let left = MAX_RESULTS - before.lines;
+                    let mut lines =
+                        fulltext::search_text_until(&query, &text.text(), left + 1, &stop)?;
+                    if lines.len() > left {
+                        lines.truncate(left);
+                        before.truncated = true;
+                    }
+                    if !lines.is_empty() {
+                        before.files += 1;
+                        before.lines += lines.len();
+                        send(Found::Untitled(*id, heading.clone(), lines));
+                    }
+                    if before.truncated {
+                        return Some(before);
+                    }
+                }
                 let open = |k: &Path| docs.get(k).map(OpenText::text);
-                fulltext::search_folder(&root, &query, open, MAX_RESULTS, &stop, |hits| {
-                    // Fails only once the receiving task is gone.
-                    let _ = tx.send_blocking(hits);
+                let left = MAX_RESULTS - before.lines;
+                let s = fulltext::search_folder(&root, &query, open, left, &stop, |hits| {
+                    send(Found::File(hits))
+                })?;
+                Some(Summary {
+                    files: before.files + s.files,
+                    lines: before.lines + s.lines,
+                    truncated: s.truncated,
+                    skipped: s.skipped,
                 })
             });
             let mut first = true;
@@ -173,11 +271,27 @@ impl Workspace {
 
     /// Files with matches came in: list them, the first replacing the
     /// last query's results.
-    fn search_found(&mut self, batch: Vec<FileHits>, first: bool, cx: &mut Context<Self>) {
+    fn search_found(&mut self, batch: Vec<Found>, first: bool, cx: &mut Context<Self>) {
         let Some(view) = self.search_view(cx) else {
             return;
         };
-        let entries: Vec<Entry> = batch.iter().flat_map(result_entries).collect();
+        let entries: Vec<Entry> = batch
+            .iter()
+            .flat_map(|f| match f {
+                Found::File(hits) => {
+                    let (path, rel) = (hits.path.clone(), hits.rel.clone());
+                    result_entries(rel, &hits.lines, move |spot| {
+                        Target::OpenAt(path.clone(), spot)
+                    })
+                }
+                Found::Untitled(id, heading, lines) => {
+                    let id = *id;
+                    result_entries(heading.clone(), lines, move |spot| {
+                        Target::RevealAt(id, spot)
+                    })
+                }
+            })
+            .collect();
         self.search.lines += entries.len();
         let hint = format!("Searching… {}", matches(self.search.lines));
         view.update(cx, |o, cx| {
@@ -186,6 +300,18 @@ impl Workspace {
             } else {
                 o.add_results(entries, cx);
             }
+            o.set_hint(Some(hint.into()), cx);
+        });
+    }
+
+    /// The query cannot be searched for: list nothing, and say why.
+    fn search_refused(&mut self, hint: String, cx: &mut Context<Self>) {
+        self.search.running = None;
+        let Some(view) = self.search_view(cx) else {
+            return;
+        };
+        view.update(cx, |o, cx| {
+            o.set_results(vec![], cx);
             o.set_hint(Some(hint.into()), cx);
         });
     }
@@ -261,10 +387,15 @@ impl Editor {
     }
 }
 
-/// A file's results as overlay rows.
-fn result_entries(hits: &FileHits) -> impl Iterator<Item = Entry> + '_ {
-    let file: SharedString = hits.rel.clone().into();
-    hits.lines.iter().map(move |m| {
+/// A document's results as overlay rows, under its heading `file`, each
+/// choosing the target `to` makes for its match.
+fn result_entries<'a>(
+    file: String,
+    lines: &'a [LineMatch],
+    to: impl Fn(Spot) -> Target + 'a,
+) -> Box<dyn Iterator<Item = Entry> + 'a> {
+    let file: SharedString = file.into();
+    Box::new(lines.iter().map(move |m| {
         // The marked byte ranges as char positions, as the overlay marks.
         let marks = m
             .preview
@@ -283,16 +414,23 @@ fn result_entries(hits: &FileHits) -> impl Iterator<Item = Entry> + '_ {
             disabled_note: "",
             group: Some(file.clone()),
             marks,
-            target: Target::OpenAt(
-                hits.path.clone(),
-                Spot {
-                    line: m.line,
-                    range: m.range.clone(),
-                    matched: m.matched.clone(),
-                },
-            ),
+            target: to(Spot {
+                line: m.line,
+                range: m.range.clone(),
+                matched: m.matched.clone(),
+            }),
         }
-    })
+    }))
+}
+
+/// The first line of a message (a regular expression's error can run to
+/// several, with a caret under the bad part).
+fn one_line(why: &str) -> &str {
+    why.lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with("error:"))
+        .or_else(|| why.lines().next())
+        .unwrap_or(why)
 }
 
 fn matches(n: usize) -> String {
@@ -321,8 +459,17 @@ fn summary_hint(s: &Summary) -> String {
     out
 }
 
-pub(super) fn type_hint() -> &'static str {
-    "Type to search the Folder's Markdown files. Case is ignored."
+pub(super) fn type_hint(o: QueryOptions) -> &'static str {
+    match (o.match_case, o.regex) {
+        (false, false) => "Type to search the Folder's Markdown files. Case is ignored.",
+        (true, false) => "Type to search the Folder's Markdown files. Case must match.",
+        (false, true) => {
+            "Type a regular expression to search the Folder's Markdown files. Case is ignored."
+        }
+        (true, true) => {
+            "Type a regular expression to search the Folder's Markdown files. Case must match."
+        }
+    }
 }
 
 fn no_folder_hint() -> &'static str {
@@ -335,7 +482,7 @@ fn no_folder_hint() -> &'static str {
 
 pub(super) fn initial_hint(has_folder: bool) -> SharedString {
     if has_folder {
-        type_hint().into()
+        type_hint(QueryOptions::default()).into()
     } else {
         no_folder_hint().into()
     }
@@ -347,6 +494,7 @@ mod tests {
     use super::DEBOUNCE;
     use crate::overlay::{Kind, Spot};
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use markaround_search::fulltext::QueryOptions;
     use std::fs;
     use std::path::PathBuf;
 
@@ -490,6 +638,118 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(active(&ws, &mut cx).0, "crlf.md");
         assert_eq!(selected(&ws, &mut cx), "Needle");
+    }
+
+    /// Match Case and Regular Expression, from their keys and buttons,
+    /// search again; a regular expression that does not parse says why.
+    #[gpui_kit::test]
+    fn match_case_and_regex_toggles_search_again(cx: &mut TestAppContext) {
+        let d = folder(&[("a.md", "Todo one\nTODO two\nfix 12\n")]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        let alt = if cfg!(target_os = "macos") {
+            "cmd-alt"
+        } else {
+            "alt"
+        };
+        let lines = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            rows(ws, cx).into_iter().map(|r| r.1).collect::<Vec<_>>()
+        };
+        cx.simulate_keystrokes(&format!("{M}-shift-f"));
+        search(&mut cx, "TODO");
+        assert_eq!(lines(&ws, &mut cx), ["1", "2"]);
+        cx.simulate_keystrokes(&format!("{alt}-c"));
+        settle(&mut cx);
+        assert_eq!(lines(&ws, &mut cx), ["2"], "case must match");
+        search(&mut cx, "|fix");
+        assert!(lines(&ws, &mut cx).is_empty(), "plain text: no `|`");
+        cx.simulate_keystrokes(&format!("{alt}-r"));
+        settle(&mut cx);
+        assert_eq!(lines(&ws, &mut cx), ["2", "3"]);
+        let options = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.overlay_view().unwrap().read(cx).options())
+        };
+        assert_eq!(
+            options(&ws, &mut cx),
+            QueryOptions {
+                match_case: true,
+                regex: true
+            }
+        );
+        search(&mut cx, "(");
+        assert!(rows(&ws, &mut cx).is_empty());
+        let h = hint(&ws, &mut cx);
+        assert!(h.starts_with("Not a valid regular expression: "), "{h}");
+        assert!(!h.contains('\n'), "one line: {h}");
+        // One that would compile too large is refused, and says so.
+        cx.simulate_keystrokes("backspace");
+        search(&mut cx, r"\w{1000}");
+        assert!(rows(&ws, &mut cx).is_empty());
+        let h = hint(&ws, &mut cx);
+        assert!(h.starts_with("Too large to search for"), "{h}");
+        for _ in 0..r"\w{1000}".len() {
+            cx.simulate_keystrokes("backspace");
+        }
+        search(&mut cx, "(");
+        // The buttons do as the keys do, and the keyboard stays in the
+        // query.
+        let regex = cx.debug_bounds("search-regex").expect("the Regex toggle");
+        cx.simulate_click(regex.center(), gpui_kit::Modifiers::none());
+        settle(&mut cx);
+        assert!(!options(&ws, &mut cx).regex);
+        assert!(lines(&ws, &mut cx).is_empty(), "`TODO|fix(` as plain text");
+        cx.simulate_keystrokes("backspace");
+        settle(&mut cx);
+        assert!(lines(&ws, &mut cx).is_empty(), "the keys still type there");
+        let case = cx
+            .debug_bounds("search-match-case")
+            .expect("the Case toggle");
+        cx.simulate_click(case.center(), gpui_kit::Modifiers::none());
+        settle(&mut cx);
+        assert!(!options(&ws, &mut cx).match_case);
+        cx.simulate_keystrokes(&format!("{alt}-r"));
+        settle(&mut cx);
+        assert_eq!(lines(&ws, &mut cx), ["1", "2", "3"]);
+    }
+
+    /// This window's Untitled Documents are searched, first, as they are
+    /// now; choosing a match there shows its tab with the match selected.
+    #[gpui_kit::test]
+    fn untitled_documents_are_searched_too(cx: &mut TestAppContext) {
+        let d = folder(&[("a.md", "a needle on disk\n")]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-n"));
+        cx.run_until_parked();
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        e.update(&mut cx, |e, cx| {
+            e.insert("first\nsecond NEEDLE\n", true);
+            cx.notify();
+        });
+        // Away from it, so choosing the match must show it again.
+        let a = d.path().join("a.md");
+        ws.update_in(&mut cx, |ws, window, cx| ws.open_path(a, window, cx));
+        cx.run_until_parked();
+        assert_eq!(active(&ws, &mut cx).0, "a.md");
+        cx.simulate_keystrokes(&format!("{M}-shift-f"));
+        search(&mut cx, "needle");
+        assert_eq!(
+            rows(&ws, &mut cx),
+            [
+                (
+                    "Untitled.md (tab 1)".into(),
+                    "2".into(),
+                    "second NEEDLE".into()
+                ),
+                ("a.md".into(), "1".into(), "a needle on disk".into()),
+            ]
+        );
+        assert_eq!(hint(&ws, &mut cx), "2 matches in 2 files");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), None);
+        let (name, _, _, focused) = active(&ws, &mut cx);
+        assert_eq!(name, "Untitled.md");
+        assert_eq!(selected(&ws, &mut cx), "NEEDLE");
+        assert!(focused);
     }
 
     /// A Document with unsaved edits is searched as edited, and the match
@@ -721,7 +981,7 @@ mod tests {
             ),
         };
         ws.update(&mut cx, |ws, cx| {
-            ws.search_found(vec![hits], true, cx);
+            ws.search_found(vec![super::Found::File(hits)], true, cx);
             ws.search_done(Default::default(), true, cx);
         });
         assert_eq!(rows(&ws, &mut cx), palette);

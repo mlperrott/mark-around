@@ -2,7 +2,11 @@
 //! `ignore` and `grep-searcher` (PRD 5).
 //!
 //! A `Query` is plain text, matched case-insensitively (Unicode simple case
-//! folding), never as a regular expression; only its first line counts.
+//! folding), unless its `QueryOptions` ask for case to match or for a
+//! regular expression (Rust `regex` syntax, matched within a line, `$`
+//! before a CRLF too); only its first line counts. A regular expression's
+//! empty matches are not matches: a line is listed for its first non-empty
+//! one.
 //! `search_folder` walks the Folder as the Quick Switcher's index does
 //! (`index::walker`: `.gitignore` and `.ignore` honoured, `.git` left out,
 //! hidden files kept), in file-name order, and searches each `.md` file,
@@ -38,13 +42,47 @@ pub const MAX_FILE_BYTES: u64 = 4 << 20;
 pub const PREVIEW_CHARS: usize = 100;
 /// How many chars of a long line a preview keeps before its first match.
 pub const PREVIEW_BEFORE: usize = 24;
+/// The most heap a query's compiled form may take. A larger one (`\w{1000}`
+/// is tens of MiB) is refused at once, not built for seconds.
+pub const MAX_PATTERN_BYTES: usize = 4 << 20;
+/// The most a query's lazy DFA caches while it searches, per thread.
+const DFA_CACHE_BYTES: usize = 8 << 20;
 
 const BOM: &str = "\u{FEFF}";
+
+/// How a query's text is matched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueryOptions {
+    /// Case must match; otherwise it is ignored (Unicode simple case
+    /// folding).
+    pub match_case: bool,
+    /// The text is a regular expression, not plain text.
+    pub regex: bool,
+}
+
+/// Why a query's text cannot be searched for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    /// Not a valid regular expression, and the parser's reason.
+    Invalid(String),
+    /// It would take more than `MAX_PATTERN_BYTES` compiled.
+    TooLarge,
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryError::Invalid(why) => write!(f, "not a valid regular expression: {why}"),
+            QueryError::TooLarge => f.write_str("too large to search for"),
+        }
+    }
+}
 
 /// What to look for.
 #[derive(Debug, Clone)]
 pub struct Query {
     text: String,
+    options: QueryOptions,
     matcher: RegexMatcher,
 }
 
@@ -52,25 +90,75 @@ impl Query {
     /// Plain text, ignoring case. `None` if there is nothing to look for
     /// (empty or only spaces); only the first line is used.
     pub fn new(text: &str) -> Option<Self> {
+        Self::with_options(text, QueryOptions::default())
+            .ok()
+            .flatten()
+    }
+
+    /// `text` matched as `options` say. `Ok(None)` if there is nothing to
+    /// look for (empty or only spaces); `Err` if it is not a valid regular
+    /// expression, or too large. Only the first line is used. Building a
+    /// large pattern takes a while, up to `MAX_PATTERN_BYTES`: not on the UI
+    /// thread.
+    pub fn with_options(text: &str, options: QueryOptions) -> Result<Option<Self>, QueryError> {
         let text = text.lines().next().unwrap_or_default();
-        if text.trim().is_empty() {
-            return None;
+        if is_blank(text) {
+            return Ok(None);
         }
         let matcher = RegexMatcherBuilder::new()
-            .fixed_strings(true)
-            .case_insensitive(true)
+            .fixed_strings(!options.regex)
+            .case_insensitive(!options.match_case)
+            // `^` and `$` at line ends, a CRLF's too; then lines end at
+            // `\n`, so no match spans one (in this order: `crlf` sets the
+            // line terminator, which must be the searcher's).
+            .multi_line(true)
+            .crlf(true)
             .line_terminator(Some(b'\n'))
+            .size_limit(MAX_PATTERN_BYTES)
+            .dfa_size_limit(DFA_CACHE_BYTES)
             .build(text)
-            .ok()?;
-        Some(Self {
+            .map_err(|e| {
+                // grep-regex reports the limit only in its message.
+                let why = e.to_string();
+                if why.contains("exceeds size limit") {
+                    QueryError::TooLarge
+                } else {
+                    QueryError::Invalid(why)
+                }
+            })?;
+        Ok(Some(Self {
             text: text.to_string(),
+            options,
             matcher,
-        })
+        }))
     }
 
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    pub fn options(&self) -> QueryOptions {
+        self.options
+    }
+}
+
+/// `text` has nothing to look for: its first line is empty or only
+/// spaces. Cheap, unlike building the `Query`.
+pub fn is_blank(text: &str) -> bool {
+    text.lines().next().unwrap_or_default().trim().is_empty()
+}
+
+/// The first non-empty match in `line`, if any.
+fn first_match(matcher: &RegexMatcher, line: &[u8]) -> Option<Range<usize>> {
+    let mut found = None;
+    let _ = matcher.find_iter(line, |m| {
+        if m.start() < m.end() {
+            found = Some(m.start()..m.end());
+            return false;
+        }
+        true
+    });
+    found
 }
 
 /// One line with a match.
@@ -121,6 +209,19 @@ pub fn search_text(query: &Query, text: &str, limit: usize) -> Vec<LineMatch> {
     search_cancellable(&mut searcher(), query, text, limit, &AtomicBool::new(false))
 }
 
+/// `search_text`, stopping at the next match once `cancel` is set: `None`
+/// if it was. Blocking, and a long text takes a while: call it off the UI
+/// thread.
+pub fn search_text_until(
+    query: &Query,
+    text: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Option<Vec<LineMatch>> {
+    let lines = search_cancellable(&mut searcher(), query, text, limit, cancel);
+    (!cancel.load(Ordering::Relaxed)).then_some(lines)
+}
+
 fn search_cancellable(
     searcher: &mut Searcher,
     query: &Query,
@@ -168,10 +269,9 @@ impl Sink for Collect<'_> {
             return Ok(true);
         };
         let line = line.trim_end_matches(['\n', '\r']);
-        let Ok(Some(first)) = self.query.matcher.find(line.as_bytes()) else {
+        let Some(first) = first_match(&self.query.matcher, line.as_bytes()) else {
             return Ok(true);
         };
-        let first = first.start()..first.end();
         let Some(matched) = line.get(first.clone()) else {
             return Ok(true);
         };
@@ -191,7 +291,8 @@ impl Sink for Collect<'_> {
 /// `line` (without its terminator) cut to about `PREVIEW_CHARS` chars
 /// around its `first` match (a byte range on char boundaries), and the
 /// matches wholly shown, as byte ranges of the preview. Only the preview's
-/// part of the line is searched and walked, however long the line is.
+/// part of the line is walked, and searched up to the last match that
+/// starts in it, however long the line is.
 fn preview(matcher: &RegexMatcher, line: &str, first: Range<usize>) -> (String, Vec<Range<usize>>) {
     // Leading indentation says nothing, unless the match is in it.
     let indent = line.len() - line.trim_start().len();
@@ -231,12 +332,15 @@ fn preview(matcher: &RegexMatcher, line: &str, first: Range<usize>) -> (String, 
     if cut_after {
         out.push('…');
     }
-    // The matches from the first on, in the shown part only: one cut off
-    // at `to` is not found, as it is not wholly shown.
+    // The matches from the first on, wholly in the shown part. The whole
+    // line is the haystack, not the shown part: a `$` or `\b` must not
+    // match at the cut, nor a match the cut shortens be marked.
     let mut marked = vec![];
-    let shown = line.as_bytes().get(..to).unwrap_or_default();
-    let _ = matcher.find_iter_at(shown, first.start, |r| {
-        if r.start() < r.end() {
+    let _ = matcher.find_iter_at(line.as_bytes(), first.start, |r| {
+        if r.start() >= to {
+            return false;
+        }
+        if r.start() < r.end() && r.end() <= to {
             marked.push(r.start() - from + shift..r.end() - from + shift);
         }
         true
@@ -405,6 +509,88 @@ mod tests {
         assert_eq!(m[0].matched, "été");
     }
 
+    fn opts(s: &str, match_case: bool, regex: bool) -> Query {
+        Query::with_options(s, QueryOptions { match_case, regex })
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn matches_case_when_asked() {
+        let text = "Todo\nTODO\ntodo\n";
+        let m = search_text(&opts("TODO", true, false), text, 10);
+        assert_eq!(m.iter().map(|m| m.line).collect::<Vec<_>>(), [1]);
+        let m = search_text(&opts("été", true, false), "ÉTÉ\nété\n", 10);
+        assert_eq!(m.iter().map(|m| m.line).collect::<Vec<_>>(), [1]);
+        // Still plain text: no regular expression.
+        assert!(search_text(&opts("a.b", true, false), "axb\n", 10).is_empty());
+    }
+
+    #[test]
+    fn matches_a_regular_expression_when_asked() {
+        let text = "# Title\nTODO: one\nfix 12 and 345\n- todo later\n";
+        let m = search_text(&opts(r"\d+", false, true), text, 10);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].matched, "12");
+        assert_eq!(marks(&m[0]), ["12", "345"]);
+        // Case ignored unless asked.
+        let m = search_text(&opts("^(- )?todo", false, true), text, 10);
+        assert_eq!(m.iter().map(|m| m.line).collect::<Vec<_>>(), [1, 3]);
+        let m = search_text(&opts("^(- )?todo", true, true), text, 10);
+        assert_eq!(m.iter().map(|m| m.line).collect::<Vec<_>>(), [3]);
+        // `$` before a CRLF, and a match never spans lines.
+        let crlf = "one end\r\ntwo\r\n";
+        let m = search_text(&opts("end$", false, true), crlf, 10);
+        assert_eq!(m[0].range, 4..7);
+        assert!(search_text(&opts(r"end\s+two", false, true), crlf, 10).is_empty());
+        // Empty matches are not listed; a later non-empty one is the target.
+        let m = search_text(&opts("x*", false, true), "abc\nabxx\n", 10);
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].line, m[0].matched.as_str()), (1, "xx"));
+        assert!(search_text(&opts("^", false, true), "a\nb\n", 10).is_empty());
+    }
+
+    #[test]
+    fn a_bad_regular_expression_says_why() {
+        let o = QueryOptions {
+            match_case: false,
+            regex: true,
+        };
+        let err = Query::with_options("(unclosed", o).unwrap_err();
+        assert!(matches!(err, QueryError::Invalid(ref why) if !why.is_empty()));
+        assert!(Query::with_options("  ", o).unwrap().is_none());
+        assert!(is_blank("  \nmore") && !is_blank(" a"));
+        // As plain text it is fine.
+        assert!(Query::new("(unclosed").is_some());
+    }
+
+    /// A pattern that would compile to many MiB is refused, and quickly:
+    /// grep-regex would otherwise allow 100 MiB, and seconds of work.
+    #[test]
+    fn a_huge_pattern_is_refused_quickly() {
+        let o = QueryOptions {
+            match_case: false,
+            regex: true,
+        };
+        for p in [r"\w{1000}", r"\w{100}{100}", r"(\w{50}|\d{50}){200}"] {
+            let t = std::time::Instant::now();
+            assert_eq!(
+                Query::with_options(p, o).unwrap_err(),
+                QueryError::TooLarge,
+                "{p}"
+            );
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{p}");
+        }
+        assert_eq!(QueryError::TooLarge.to_string(), "too large to search for");
+        // Ordinary ones still build, and search.
+        let m = search_text(
+            &opts(r"\w{20}", false, true),
+            "a abcdefghijklmnopqrstuvwxyz\n",
+            10,
+        );
+        assert_eq!(m.len(), 1);
+    }
+
     #[test]
     fn every_match_on_a_line_is_marked_and_the_first_is_the_target() {
         let text = "intro\nab ab ab\n";
@@ -506,10 +692,25 @@ mod tests {
 
     /// The fast preview (only its window searched and walked) agrees with
     /// the full one, for matches at every distance from the cuts, after
-    /// indentation and multi-byte text, with repeats that straddle a cut.
+    /// indentation and multi-byte text, with repeats that straddle a cut;
+    /// and for regular expressions whose matches depend on what is past the
+    /// cut (`$`, `\b`, `\w+`).
     #[test]
     fn the_preview_agrees_with_the_full_computation() {
-        let query = q("Ab");
+        let mut checked = 0;
+        for query in [
+            q("Ab"),
+            opts(r"\w+", false, true),
+            opts(r"[ab]\b", false, true),
+            opts(r"[ab]$", false, true),
+            opts(r"b\w*", false, true),
+        ] {
+            checked += preview_agreement(&query);
+        }
+        assert!(checked > 5000);
+    }
+
+    fn preview_agreement(query: &Query) -> usize {
         let fills = ["x", "é", "漢", "🎉", "a", " "];
         let mut checked = 0;
         for indent in ["", "  ", "\t "] {
@@ -525,18 +726,28 @@ mod tests {
                             );
                             let mut found = vec![];
                             let _ = query.matcher.find_iter(line.as_bytes(), |r| {
-                                found.push(r.start()..r.end());
+                                if r.start() < r.end() {
+                                    found.push(r.start()..r.end());
+                                }
                                 true
                             });
-                            let fast = preview(&query.matcher, &line, found[0].clone());
-                            assert_eq!(fast, full_preview(&line, &found), "{line:?}");
+                            let Some(first) = found.first() else {
+                                continue;
+                            };
+                            let fast = preview(&query.matcher, &line, first.clone());
+                            assert_eq!(
+                                fast,
+                                full_preview(&line, &found),
+                                "{:?} in {line:?}",
+                                query.text()
+                            );
                             checked += 1;
                         }
                     }
                 }
             }
         }
-        assert!(checked > 1000);
+        checked
     }
 
     #[test]
@@ -647,6 +858,20 @@ mod tests {
         let r = search_folder(d.path(), &q("x"), |_| None, 10, &cancel, |_| called = true);
         assert_eq!(r, None);
         assert!(!called);
+    }
+
+    /// A text's search stops at the next match once cancelled, and gives
+    /// nothing.
+    #[test]
+    fn a_cancelled_text_search_gives_nothing() {
+        let text = "x\n".repeat(1000);
+        let go = AtomicBool::new(false);
+        assert_eq!(
+            search_text_until(&q("x"), &text, 5, &go).map(|m| m.len()),
+            Some(5)
+        );
+        let cancel = AtomicBool::new(true);
+        assert_eq!(search_text_until(&q("x"), &text, 2000, &cancel), None);
     }
 
     /// Cancelling from the callback (as a closed overlay does, between

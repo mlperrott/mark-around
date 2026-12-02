@@ -852,10 +852,16 @@ impl Ribbon {
         let (flags, enabled, table, convertible, view, target, revision) = match editor {
             Some(e) => e.update(cx, |e, _| {
                 let enabled = !e.locked();
+                // Reading Mode shows tables rendered, with no caret in a
+                // cell to edit: no Table Tools there.
+                let table = match e.live.mode {
+                    ViewMode::Reading => None,
+                    _ => e.table_state(),
+                };
                 (
                     e.format_flags(),
                     enabled,
-                    e.table_state(),
+                    table,
                     enabled && insert && e.can_convert_to_table(),
                     (true, e.live.mode, e.focus_mode),
                     Some(e.focus.clone()),
@@ -2241,6 +2247,39 @@ mod tests {
             assert_eq!(e.buffer.text(), doc);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn table_tools_hide_in_reading_mode(cx: &mut TestAppContext) {
+        use super::RibbonTab;
+        let doc = "para\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let w = editor(cx, doc);
+        let ribbon = cx.new(|_| Ribbon::new());
+        let e = w.root(cx).unwrap();
+        let at = doc.find("1 |").unwrap() + 1;
+        select(cx, w, at, at);
+        ribbon.update(cx, |r, cx| {
+            r.refresh(Some(&e), cx);
+            assert!(r.table().is_some());
+            r.show_tab(RibbonTab::Table, cx);
+            assert_eq!(r.tab(), RibbonTab::Table);
+        });
+        w.update(cx, |e, _, _| e.toggle_reading_mode()).unwrap();
+        ribbon.update(cx, |r, cx| {
+            r.refresh(Some(&e), cx);
+            // The caret is still in the table, but Table Tools is gone and
+            // cannot be shown.
+            assert_eq!(r.table(), None);
+            assert_eq!(r.tab(), RibbonTab::Home);
+            r.show_tab(RibbonTab::Table, cx);
+            assert_eq!(r.tab(), RibbonTab::Home);
+        });
+        // Back in Live Preview it returns.
+        w.update(cx, |e, _, _| e.toggle_reading_mode()).unwrap();
+        ribbon.update(cx, |r, cx| {
+            r.refresh(Some(&e), cx);
+            assert!(r.table().is_some());
+        });
     }
 
     #[gpui_kit::test]
