@@ -9,7 +9,10 @@ $ErrorActionPreference = 'Stop'
 
 if (-not $env:MARKAROUND_SIGN_PFX) { throw 'sign.ps1: MARKAROUND_SIGN_PFX is not set' }
 
-$signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
+# Through the pipeline: under StrictMode, which package-windows.ps1 passes
+# on to this script, reading .Source off a missing command's $null throws.
+$signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue |
+  Select-Object -First 1 -ExpandProperty Source
 if (-not $signtool) {
   # The newest Windows SDK's x64 signtool.
   $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
