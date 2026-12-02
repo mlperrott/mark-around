@@ -4214,6 +4214,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "markaround-icons"
+version = "0.0.1"
+dependencies = [
+ "resvg 0.46.0",
+]
+
+[[package]]
 name = "markaround-search"
 version = "0.0.1"
 dependencies = [
