@@ -187,10 +187,17 @@ pub(crate) struct LiveState {
     tables: Vec<TableSpan>,
     /// The tables (indices into `tables`) shown as raw text when the
     /// geometry was built; None when it must be rebuilt.
-    geometry_raw: Option<Range<usize>>,
+    pub(crate) geometry_raw: Option<Range<usize>>,
     /// The block image line heights the geometry was built with.
-    geometry_images: Vec<(usize, f32)>,
-    geometry: Rc<Geometry>,
+    pub(crate) geometry_images: Vec<(usize, f32)>,
+    pub(crate) geometry: Rc<Geometry>,
+    /// The `generation` the geometry was built from. The geometry and its
+    /// keys are the resident view's own (`views.rs`): panes of different
+    /// widths or selections each keep theirs.
+    pub(crate) geometry_gen: u64,
+    /// Counts rebuilds of the line sizes and tables, so a view's geometry
+    /// knows it is stale even if it was parked when they changed.
+    generation: u64,
     /// Block images (`images.rs`), by line.
     images: Vec<BlockImage>,
     /// The Document path their sources were resolved against.
@@ -234,6 +241,8 @@ impl LiveState {
             geometry_raw: None,
             geometry_images: vec![],
             geometry: Rc::new(Geometry::uniform(LINE_H)),
+            geometry_gen: 0,
+            generation: 0,
             images: vec![],
             images_doc: None,
             col_widths: HashMap::new(),
@@ -313,7 +322,10 @@ impl Editor {
         }
         let raw = self.raw_tables();
         let images = self.image_line_heights();
-        if self.live.geometry_raw.as_ref() != Some(&raw) || self.live.geometry_images != images {
+        if self.live.geometry_raw.as_ref() != Some(&raw)
+            || self.live.geometry_images != images
+            || self.live.geometry_gen != self.live.generation
+        {
             let mut sized = self.live.sized.clone();
             sized.extend(images.iter().copied());
             self.live.geometry_images = images;
@@ -325,6 +337,7 @@ impl Editor {
             }
             self.live.geometry = Rc::new(Geometry::new(LINE_H, sized));
             self.live.geometry_raw = Some(raw);
+            self.live.geometry_gen = self.live.generation;
         }
         self.live.geometry.clone()
     }
@@ -483,6 +496,7 @@ impl Editor {
             self.live.tables.clear();
             self.live.images.clear();
             self.live.geometry_raw = None;
+            self.live.generation += 1;
             if !self.live.keep_index {
                 self.live.pending = Pending::Full;
                 self.live.blocks = BlockIndex::default();
@@ -697,6 +711,7 @@ impl Editor {
             })
             .collect();
         self.live.geometry_raw = None;
+        self.live.generation += 1;
     }
 
     /// The table row `line` is drawn as, if it is in a table shown as a
@@ -1730,6 +1745,38 @@ mod tests {
             e.geometry();
             assert!(e.live.tables.is_empty());
             assert!(e.live.blocks.blocks().is_empty());
+        })
+        .unwrap();
+    }
+
+    /// Two views that draw a table differently (one selects across it, so
+    /// it shows raw) each keep their own geometry rather than rebuilding
+    /// the other's on every frame; an edit in either renews both.
+    #[gpui_kit::test]
+    fn each_view_keeps_its_own_geometry(cx: &mut TestAppContext) {
+        let doc = "# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\ntext\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            e.move_to(0, false, false);
+            e.move_to(e.buffer.len_bytes(), true, false);
+            let geometry = |e: &mut Editor| {
+                let mine = e.geometry_rc();
+                let theirs = e.with_view(other, |e| e.geometry_rc()).unwrap();
+                (mine, theirs)
+            };
+            let (a1, b1) = geometry(e);
+            let (a2, b2) = geometry(e);
+            assert!(std::rc::Rc::ptr_eq(&a1, &a2) && std::rc::Rc::ptr_eq(&b1, &b2));
+            assert!(!std::rc::Rc::ptr_eq(&a1, &b1));
+            assert_eq!(b1.height(3), super::TABLE_RULE_H, "a grid in the other view");
+            assert_eq!(a1.height(3), LINE_H, "raw text in this one");
+            e.move_to(e.buffer.len_bytes(), false, false);
+            e.insert("# H\n", true);
+            let (a3, b3) = geometry(e);
+            assert!(!std::rc::Rc::ptr_eq(&b2, &b3), "the parked view's is renewed");
+            assert!(b3.height(e.buffer.len_lines() - 2) > LINE_H);
+            assert!(a3.height(e.buffer.len_lines() - 2) > LINE_H);
         })
         .unwrap();
     }

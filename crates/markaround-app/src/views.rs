@@ -38,6 +38,13 @@ pub(crate) struct ViewSlot {
     focus_sub: Option<Subscription>,
     mode: ViewMode,
     cell_hint: Option<(usize, usize)>,
+    /// This view's line geometry and what it was built for (`live.rs`).
+    geometry: std::rc::Rc<crate::geometry::Geometry>,
+    geometry_raw: Option<std::ops::Range<usize>>,
+    geometry_images: Vec<(usize, f32)>,
+    geometry_gen: u64,
+    /// This view's text column width and display scale.
+    metrics: (f32, f32),
     caret: usize,
     anchor: usize,
     goal_col: Option<usize>,
@@ -123,6 +130,11 @@ impl Editor {
         std::mem::swap(&mut self.view_focus_sub, &mut s.focus_sub);
         std::mem::swap(&mut self.live.mode, &mut s.mode);
         std::mem::swap(&mut self.live.cell_hint, &mut s.cell_hint);
+        std::mem::swap(&mut self.live.geometry, &mut s.geometry);
+        std::mem::swap(&mut self.live.geometry_raw, &mut s.geometry_raw);
+        std::mem::swap(&mut self.live.geometry_images, &mut s.geometry_images);
+        std::mem::swap(&mut self.live.geometry_gen, &mut s.geometry_gen);
+        std::mem::swap(&mut self.images.metrics, &mut s.metrics);
     }
 
     /// Make parked view `i` resident and park the resident view in its
@@ -216,6 +228,11 @@ impl Editor {
             focus_sub,
             mode: self.live.mode,
             cell_hint: None,
+            geometry: self.live.geometry.clone(),
+            geometry_raw: None,
+            geometry_images: vec![],
+            geometry_gen: 0,
+            metrics: self.images.metrics,
             caret: self.caret,
             anchor: self.anchor,
             goal_col: None,
