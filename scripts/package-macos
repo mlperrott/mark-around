@@ -159,8 +159,13 @@ else
     --output-format plist >"$tmp/notary.plist" || true
   status=$(plutil -extract status raw -o - "$tmp/notary.plist" 2>/dev/null || echo "no result")
   if [[ "$status" != Accepted ]]; then
+    # What Apple said (id, status, message; no credentials), then its log
+    # of the problems found, all to stderr.
+    echo "package-macos: notarytool's result:" >&2
+    cat "$tmp/notary.plist" >&2 || true
     if id=$(plutil -extract id raw -o - "$tmp/notary.plist" 2>/dev/null); then
-      xcrun notarytool log "$id" "${auth[@]}" || true
+      echo "package-macos: notarytool log $id:" >&2
+      xcrun notarytool log "$id" "${auth[@]}" >&2 || true
     fi
     die "notarization failed: $status"
   fi
