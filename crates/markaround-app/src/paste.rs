@@ -36,6 +36,14 @@
 //! line break and blank line added where text shares the line (and a final
 //! line break kept final), nothing outside the selection removed. One undo
 //! step either way.
+//!
+//! Image files on the clipboard, as a file manager copies them, come
+//! before all of this: a paste that is not plain inserts them as images
+//! (`attach.rs`), whatever HTML or text comes with them.
+//!
+//! With split Panes (`views.rs`) a paste acts on the View of the Pane
+//! focus is in, which a pasted table leaves in its last cell; the
+//! Document's other Views follow the inserted text when next shown.
 
 use crate::live::ViewMode;
 use crate::structure::Outcome;
@@ -1134,6 +1142,57 @@ mod tests {
         cx.simulate_keystrokes(&format!("{m}-v"));
         let (text, sel) = w.update(cx, |e, _, _| (e.buffer.text(), e.sel())).unwrap();
         assert_eq!((text.as_str(), sel), ("para\n\n", 0..4));
+        crate::clipboard_html::set_for_test(None);
+    }
+
+    /// Image files on the clipboard win over its HTML (and its text): a
+    /// paste inserts the images, a plain paste the text, never the HTML.
+    /// Files with no image among them leave the HTML to paste as Markdown.
+    #[gpui_kit::test]
+    fn image_files_win_over_html(cx: &mut TestAppContext) {
+        use gpui_kit::{ClipboardEntry, ClipboardString, ExternalPaths};
+        cx.update(crate::bind_editor_keys);
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        std::fs::write(&doc, "say hi\n").unwrap();
+        let img = d.path().join("pic.png");
+        std::fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        let notes = d.path().join("notes.md");
+        std::fs::write(&notes, "# notes\n").unwrap();
+        let w = cx.add_window(move |_, cx| {
+            let mut e = Editor::open(Some(doc), cx.focus_handle());
+            e.select_range(4..6);
+            e
+        });
+        let cx = &mut VisualTestContext::from_window(w.into(), cx);
+        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+            .unwrap();
+        let item = |files: Vec<std::path::PathBuf>| ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(ExternalPaths(files.into_iter().collect())),
+                ClipboardEntry::String(ClipboardString::new("plain".into())),
+            ],
+        };
+        crate::clipboard_html::set_for_test(Some("<b>bold</b>"));
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        cx.write_to_clipboard(item(vec![img.clone()]));
+        cx.simulate_keystrokes(&format!("{m}-v"));
+        cx.run_until_parked();
+        let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, "say ![pic](pic.png)\n", "the image, not the HTML");
+        cx.simulate_keystrokes(&format!("{m}-shift-v"));
+        cx.run_until_parked();
+        let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, "say ![pic](pic.png)plain\n", "plain: the text");
+        cx.write_to_clipboard(item(vec![notes]));
+        cx.simulate_keystrokes(&format!("{m}-v"));
+        cx.run_until_parked();
+        let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, "say ![pic](pic.png)plain**bold**\n", "no image: HTML");
         crate::clipboard_html::set_for_test(None);
     }
 

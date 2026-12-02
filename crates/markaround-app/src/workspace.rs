@@ -2320,4 +2320,74 @@ mod tests {
             assert_eq!(e.buffer.text(), "say ![pic](pic.png)![pic](pic.png)\n");
         });
     }
+
+    /// HTML pasted in one pane of a Document open in two: it goes in at
+    /// the focused pane's selection, whose caret ends in the pasted
+    /// table's last cell; the other view's selection follows the inserted
+    /// text, and a lone caret it carries to the table's last pipe settles
+    /// into a cell, not on a pipe.
+    #[gpui_kit::test]
+    fn html_pastes_in_the_focused_pane_and_the_other_follows(cx: &mut TestAppContext) {
+        use gpui_kit::{ClipboardItem, VisualTestContext};
+        cx.update(crate::bind_editor_keys);
+        let (_d, p) = files(&[("doc.md", "one\n\ntwo")]);
+        let w = workspace(cx, p);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let (editor, left, right) = w
+            .update(&mut vcx, |ws, window, cx| {
+                ws.split(super::SplitAxis::Right, window, cx);
+                let (l, r) = (&ws.other.as_ref().unwrap().tabs[0], &ws.tabs[0]);
+                (l.editor.clone(), l.view, r.view)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        let table = "<table><tr><th>h</th><th>i</th></tr><tr><td>c</td><td>d</td></tr></table>";
+        let md = "| h   | i   |\n| --- | --- |\n| c   | d   |";
+        crate::clipboard_html::set_for_test(Some(table));
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let cell = |e: &mut crate::Editor| e.cell_cursor().map(|c| (c.row, c.col));
+
+        // The left view selects "one\n\ntw"; the right, focused, pastes
+        // after "one".
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!(e.view_id(), right);
+            e.with_view(left, |e| e.select_range(0..7)).unwrap();
+            e.select_range(3..3);
+        });
+        vcx.write_to_clipboard(ClipboardItem::new_string("h i c d".into()));
+        vcx.simulate_keystrokes(&format!("{m}-v"));
+        vcx.run_until_parked();
+        let inserted = 2 + md.len();
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!(e.buffer.text(), format!("one\n\n{md}\n\ntwo"));
+            assert_eq!(e.view_id(), right, "the paste stays in its pane");
+            assert_eq!(cell(e), Some((1, 1)), "in the pasting view's last cell");
+            let l = e.with_view(left, |e| (e.anchor, e.caret, cell(e)));
+            assert_eq!(l, Some((0, 7 + inserted, None)), "the left one follows");
+            e.undo();
+        });
+
+        // The left view's caret at the end, where the right one pastes: it
+        // is carried past the table, to its last pipe, and settles in its
+        // last cell.
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!(e.buffer.text(), "one\n\ntwo");
+            e.with_view(left, |e| e.select_range(8..8)).unwrap();
+            e.select_range(8..8);
+        });
+        vcx.simulate_keystrokes(&format!("{m}-v"));
+        vcx.run_until_parked();
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!(e.buffer.text(), format!("one\n\ntwo\n\n{md}"));
+            assert_eq!(cell(e), Some((1, 1)));
+            let l = e.with_view(left, |e| (e.caret == e.anchor, cell(e)));
+            assert_eq!(l, Some((true, Some((1, 1)))), "the left one in a cell");
+        });
+        crate::clipboard_html::set_for_test(None);
+    }
 }
