@@ -51,6 +51,7 @@ if (-not (Test-Path $exe)) { throw "package-windows: cargo wrote no $exe" }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("markaround-sign-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 $realCert = [bool]$env:WINDOWS_CERT_PFX
+$devSubject = 'CN=MarkAround Development (self-signed, untrusted)'
 try {
   # 2. The signing certificate, handed to packaging\windows\sign.ps1.
   $pfx = Join-Path $tmp 'signing.pfx'
@@ -63,7 +64,7 @@ try {
   } else {
     Warn 'no WINDOWS_CERT_PFX: DEV SIGNATURE with a throwaway self-signed certificate (Windows shows an unknown publisher)'
     $cert = New-SelfSignedCertificate -Type CodeSigningCert `
-      -Subject 'CN=MarkAround Development (self-signed, untrusted)' `
+      -Subject $devSubject `
       -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 `
       -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(7)
     $password = [guid]::NewGuid().ToString()
@@ -90,13 +91,21 @@ try {
     (Join-Path $root 'packaging\windows\markaround.nsi')
   if ($LASTEXITCODE -ne 0) { throw 'package-windows: makensis failed' }
 
-  # 4. Check the signatures. A dev signature chains to no trusted root, so
-  #    only a real certificate must verify as Valid.
+  # 4. Check the signatures. A real certificate must verify as Valid. A dev
+  #    signature chains to an untrusted root, which PowerShell reports as
+  #    UnknownError (CERT_E_UNTRUSTEDROOT; NotTrusted is explicit distrust):
+  #    accept only those, by the dev certificate, so a bad hash
+  #    (HashMismatch) or a missing signature (NotSigned) still fails.
+  $allowed = if ($realCert) { @('Valid') } else { @('Valid', 'UnknownError', 'NotTrusted') }
   foreach ($file in @($exe, $installer)) {
     $signature = Get-AuthenticodeSignature -FilePath $file
     if (-not $signature.SignerCertificate) { throw "package-windows: $file is not signed" }
-    Say "$(Split-Path $file -Leaf): signed by $($signature.SignerCertificate.Subject), status $($signature.Status)"
-    if ($realCert -and $signature.Status -ne 'Valid') { throw "package-windows: the signature on $file is not valid" }
+    $status = $signature.Status.ToString()
+    Say "$(Split-Path $file -Leaf): signed by $($signature.SignerCertificate.Subject), status $status ($($signature.StatusMessage))"
+    if ($allowed -notcontains $status) { throw "package-windows: the signature on $file is not valid: $status" }
+    if (-not $realCert -and $signature.SignerCertificate.Subject -ne $devSubject) {
+      throw "package-windows: $file is signed by $($signature.SignerCertificate.Subject), not the dev certificate"
+    }
   }
   Say "wrote $installer"
 } finally {
