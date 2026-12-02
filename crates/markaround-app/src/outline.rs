@@ -1,23 +1,27 @@
-//! The Outline panel (PRD 4.2, 4.5): the active Document's headings as a
-//! tree, docked on the right of the window (the Folder tree is on the
-//! left), in every View Mode.
+//! The Outline panel (PRD 4.2, 4.5): the focused pane's active Document's
+//! headings as a tree, docked on the right of the window (the Folder tree
+//! is on the left), in every View Mode.
 //!
 //! The headings come from the block index (`markaround_syntax::outline`,
 //! ADR-0003). The Editor keeps its Outline (`DocOutline`) and patches it
 //! after each edit from the edited range alone, so typing reads only the
-//! heading it changed; an undo or a reload reads every heading again. In
-//! Source Mode the block index is kept while the panel shows the
-//! Document, as it is for assistive technology.
+//! heading it changed; an undo or a reload reads every heading again. While
+//! every view of the Document is in Source Mode, the block index is kept
+//! only while the panel shows the Document, as it is for assistive
+//! technology.
 //!
 //! The panel's state is the window's: whether it shows (the View tab's
 //! Outline, `ToggleOutline`; the last choice is the default for new
 //! windows), its scroll and the keyboard's row. Which sections are
 //! collapsed is each Document's, by heading id, so typing in a heading
-//! keeps its section collapsed.
+//! keeps its section collapsed, and both panes' views of a Document share
+//! them.
 //!
-//! A click on a heading puts the caret at its start, scrolled to the top
-//! of the view, and gives the Editor the keyboard. The heading whose
-//! section holds the caret is highlighted, or the nearest one shown if its
+//! The panel follows the focused pane's view of the Document (`views.rs`),
+//! resident or not. A click on a heading puts that view's caret at its
+//! start, scrolled to the top of the view, and gives it the keyboard; a
+//! view in the other pane does not move. The heading whose section holds
+//! that view's caret is highlighted, or the nearest one shown if its
 //! section is collapsed. From the keyboard: Up and Down move between rows,
 //! Left collapses or goes to the parent, Right expands or goes to the first
 //! child, Home and End, Enter goes to the heading, Space shows it without

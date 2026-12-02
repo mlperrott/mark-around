@@ -2,7 +2,8 @@
 //! (see `crate::outline`).
 
 use super::Workspace;
-use crate::outline::Row;
+use crate::outline::{OutlineView, Row};
+use crate::views::ViewId;
 use crate::Editor;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,8 +24,8 @@ pub(crate) struct OutlinePanel {
     cursor: Option<u64>,
     /// Its index when last seen, to find it again without a search.
     cursor_row: usize,
-    /// The Document and current heading last scrolled to.
-    followed: Option<(EntityId, Option<u64>)>,
+    /// The Document, view and current heading last scrolled to.
+    followed: Option<(EntityId, ViewId, Option<u64>)>,
     /// The Editor whose block index is kept for the panel.
     pub(crate) editor: Option<WeakEntity<Editor>>,
 }
@@ -84,27 +85,45 @@ impl Workspace {
         self.outline.editor = editor.map(Entity::downgrade);
     }
 
+    /// What the panel shows: the focused pane's active Document, and that
+    /// pane's view of it, whose caret it follows and moves. The other
+    /// pane may show the same Document; its view is left alone.
+    fn outline_target(&self) -> Option<(Entity<Editor>, ViewId)> {
+        self.tabs
+            .get(self.active)
+            .map(|t| (t.editor.clone(), t.view))
+    }
+
+    /// The rows of the Document the panel shows, and its view's caret's
+    /// row.
+    fn outline_rows(&self, cx: &mut App) -> Option<OutlineView> {
+        let (e, view) = self.outline_target()?;
+        e.update(cx, |e, _| e.with_view(view, Editor::outline_view))
+    }
+
+    /// The keyboard back to the focused pane's view.
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.active_editor() {
-            Some(e) => e.read(cx).focus.clone().focus(window, cx),
-            None => self.focus.focus(window, cx),
+        if self.tabs.is_empty() {
+            self.focus.focus(window, cx);
+        } else {
+            self.activate(self.active, window, cx);
         }
     }
 
-    /// Go to heading `id` in the active Document; `keep` leaves the
+    /// Go to heading `id` in the focused pane's view; `keep` leaves the
     /// keyboard in the panel.
     fn outline_go(&mut self, id: u64, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(e) = self.active_editor().cloned() else {
+        let Some((e, view)) = self.outline_target() else {
             return;
         };
         self.outline.cursor = Some(id);
         e.update(cx, |e, cx| {
-            if e.go_to_heading(id) {
+            if e.with_view(view, |e| e.go_to_heading(id)) == Some(true) {
                 cx.notify();
             }
         });
         if !keep {
-            e.read(cx).focus.clone().focus(window, cx);
+            self.focus_editor(window, cx);
         }
         cx.notify();
     }
@@ -123,10 +142,9 @@ impl Workspace {
         if m.control || m.alt || m.platform || m.shift {
             return;
         }
-        let Some(e) = self.active_editor().cloned() else {
+        let Some(view) = self.outline_rows(cx) else {
             return;
         };
-        let view = e.update(cx, |e, _| e.outline_view());
         let rows = &view.rows;
         if rows.is_empty() {
             if ev.keystroke.key == "escape" {
@@ -194,15 +212,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let editor = self.active_editor().cloned().filter(|_| self.outline.shown);
-        self.follow_outline(editor.as_ref(), cx);
-        let editor = editor?;
-        let view = editor.update(cx, |e, _| e.outline_view());
+        let target = self.outline_target().filter(|_| self.outline.shown);
+        self.follow_outline(target.as_ref().map(|t| &t.0), cx);
+        let (editor, view_id) = target?;
+        let view = self.outline_rows(cx)?;
         let focused = self.outline.focus.contains_focused(window, cx);
         let rows = view.rows.clone();
-        // Follow the caret: scroll its heading into view when it changes.
+        // Follow the caret: scroll its heading into view when it, or the
+        // view the panel follows, changes.
         let current_id = view.current.and_then(|i| rows.get(i)).map(|r| r.id);
-        let followed = Some((editor.entity_id(), current_id));
+        let followed = Some((editor.entity_id(), view_id, current_id));
         if self.outline.followed != followed {
             self.outline.followed = followed;
             if let Some(i) = view.current {
@@ -648,5 +667,196 @@ mod tests {
         w.cx.run_until_parked();
         let labels: Vec<String> = w.items().into_iter().map(|i| i.0).collect();
         assert_eq!(labels, ["Theirs", "Setext too"]);
+    }
+
+    const FOCUS_OTHER: &str = if cfg!(target_os = "macos") {
+        "cmd-alt-shift-p"
+    } else {
+        "ctrl-alt-shift-p"
+    };
+
+    const TITLES: [&str; 4] = ["One", "Two", "Three", "Four"];
+
+    impl Win {
+        /// What the panel drew: its rows' titles and the highlighted
+        /// heading's. It must be following the focused pane's view.
+        fn drawn(&mut self) -> (Vec<String>, Option<String>) {
+            let (view, followed, target) = self.ws.update(&mut self.cx, |ws, cx| {
+                let target = ws.outline_target().map(|(e, v)| (e.entity_id(), v));
+                (ws.outline_rows(cx), ws.outline.followed, target)
+            });
+            let (editor, view_id, current) = followed.expect("the panel was drawn");
+            assert_eq!(
+                target,
+                Some((editor, view_id)),
+                "it follows the focused view"
+            );
+            let rows = view.map(|v| v.rows).unwrap_or_default();
+            let titles = rows
+                .iter()
+                .filter(|r| self.cx.debug_bounds(row(&r.title)).is_some())
+                .map(|r| r.title.to_string())
+                .collect();
+            let current = current
+                .and_then(|id| rows.iter().find(|r| r.id == id))
+                .map(|r| r.title.to_string());
+            (titles, current)
+        }
+
+        /// Move the resident view's caret to the start of `text`.
+        fn caret_to(&mut self, text: &str) {
+            let text = text.to_string();
+            self.editor.update(&mut self.cx, |e, cx| {
+                let at = e.buffer.text().find(&text).unwrap();
+                e.move_to(at, false, false);
+                cx.notify();
+            });
+            self.cx.run_until_parked();
+        }
+
+        fn split(&mut self) {
+            self.ws.update_in(&mut self.cx, |ws, window, cx| {
+                ws.split(crate::workspace::SplitAxis::Right, window, cx)
+            });
+            self.cx.run_until_parked();
+        }
+
+        /// The views of the focused pane's tab and of the other pane's.
+        fn views(&mut self) -> (crate::views::ViewId, Option<crate::views::ViewId>) {
+            self.ws.read_with(&self.cx, |ws, _| {
+                let other = ws.other.as_ref().map(|p| p.tabs[p.active].view);
+                (ws.tabs[ws.active].view, other)
+            })
+        }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The panel shows the focused pane's Document and highlights its
+    /// view's caret, through a focus move by Focus Other Pane or by any
+    /// other path (a click, Tab), a Document opened in a pane, Move Tab
+    /// and Close Split.
+    #[gpui_kit::test]
+    fn the_panel_follows_the_focused_pane(cx: &mut TestAppContext) {
+        let mut w = window(cx, DOC);
+        let b = w._dir.path().join("b.md");
+        std::fs::write(&b, "# Bee\n\n## Sting\n").unwrap();
+        w.keys(SHORTCUT);
+        w.keys("escape");
+        w.caret_to("### Three");
+        // The new pane's view of the Document, its caret moved on.
+        w.split();
+        w.caret_to("# Four");
+        assert_eq!(w.drawn(), (strings(&TITLES), Some("Four".into())));
+        w.keys(FOCUS_OTHER);
+        assert_eq!(w.drawn(), (strings(&TITLES), Some("Three".into())));
+        let (_, other) = w.views();
+        let focus = w
+            .editor
+            .read_with(&w.cx, |e, _| e.focus_of(other.unwrap()).unwrap());
+        w.cx.update(|window, cx| window.focus(&focus, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.drawn().1.as_deref(), Some("Four"));
+        // Another Document in the focused pane; then back to the first.
+        w.ws.update_in(&mut w.cx, |ws, window, cx| ws.open_path(b, window, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.drawn().0, ["Bee", "Sting"]);
+        assert!(!w.editor.read_with(&w.cx, |e, _| e.live.outline_index));
+        w.keys(FOCUS_OTHER);
+        assert_eq!(w.drawn(), (strings(&TITLES), Some("Three".into())));
+        // Moved to the pane that shows it too, that pane's view stays.
+        w.ws.update_in(&mut w.cx, |ws, window, cx| {
+            ws.move_tab_to_other_pane(window, cx)
+        });
+        w.cx.run_until_parked();
+        assert!(!w.ws.read_with(&w.cx, |ws, _| ws.is_split()));
+        assert_eq!(w.drawn(), (strings(&TITLES), Some("Four".into())));
+        // Close Split keeps the focused pane's view.
+        w.split();
+        w.caret_to("## Two");
+        w.keys(FOCUS_OTHER);
+        assert_eq!(w.drawn().1.as_deref(), Some("Four"));
+        w.keys(FOCUS_OTHER);
+        w.ws.update_in(&mut w.cx, |ws, window, cx| ws.close_split(window, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.drawn(), (strings(&TITLES), Some("Two".into())));
+    }
+
+    /// A heading chosen in the panel moves the focused pane's view of the
+    /// Document only, even while the other pane's view is the resident one,
+    /// and gives that view the keyboard.
+    #[gpui_kit::test]
+    fn a_jump_moves_only_the_focused_view(cx: &mut TestAppContext) {
+        let mut w = window(cx, DOC);
+        w.split();
+        let (mine, other) = w.views();
+        let other = other.unwrap();
+        w.keys(SHORTCUT);
+        assert!(w.panel_has_keyboard());
+        w.editor.update(&mut w.cx, |e, cx| {
+            assert!(e.make_resident(other));
+            cx.notify();
+        });
+        w.cx.run_until_parked();
+        w.keys("end enter");
+        let four = DOC.find("# Four").unwrap();
+        let (resident, mine_at, other_at, other_top) = w.editor.update(&mut w.cx, |e, _| {
+            let at = |e: &mut Editor, v| e.with_view(v, |e| (e.caret, e.reveal_top)).unwrap();
+            (e.view_id(), at(e, mine).0, at(e, other).0, at(e, other).1)
+        });
+        assert_eq!(mine_at, four);
+        assert_eq!(other_at, 0, "the other pane's caret stays");
+        assert!(!other_top);
+        assert_eq!(resident, mine);
+        let focus = w.editor.read_with(&w.cx, |e, _| e.focus_of(mine).unwrap());
+        assert!(w.cx.update(|window, _| focus.is_focused(window)));
+        assert_eq!(w.drawn().1.as_deref(), Some("Four"));
+    }
+
+    /// A Document in Source Mode in one pane and Live Preview in the other
+    /// is outlined right; with every view in Source Mode, its block index
+    /// is kept only while the panel shows it.
+    #[gpui_kit::test]
+    fn source_mode_in_one_pane(cx: &mut TestAppContext) {
+        use crate::live::ViewMode;
+        let mut w = window(cx, DOC);
+        w.keys(SHORTCUT);
+        w.keys("escape");
+        w.split();
+        let append = |w: &mut Win, text: &'static str| {
+            w.editor.update(&mut w.cx, |e, cx| {
+                let end = e.buffer.len_bytes();
+                e.replace_range(end..end, text, true);
+                cx.notify();
+            });
+            w.cx.run_until_parked();
+        };
+        w.editor
+            .update(&mut w.cx, |e, _| e.set_view_mode(ViewMode::Source));
+        append(&mut w, "\n# Five\n");
+        assert_eq!(w.drawn().0, [&TITLES[..], &["Five"]].concat());
+        w.keys(FOCUS_OTHER);
+        assert_eq!(w.drawn().0, [&TITLES[..], &["Five"]].concat());
+        w.editor
+            .update(&mut w.cx, |e, _| e.set_view_mode(ViewMode::Source));
+        append(&mut w, "\n## Six\n");
+        assert_eq!(w.drawn().0, [&TITLES[..], &["Five", "Six"]].concat());
+        assert!(w.editor.read_with(&w.cx, |e, _| e.live.outline_index));
+        // Hidden: no view draws from the index, so it goes.
+        w.keys(SHORTCUT);
+        assert!(!w.shown());
+        w.editor.update(&mut w.cx, |e, _| {
+            assert!(!e.live.outline_index);
+            e.refresh_live_for_tests();
+            assert!(e.live.blocks().blocks().is_empty());
+        });
+        append(&mut w, "\n# Seven\n");
+        w.keys(SHORTCUT);
+        assert_eq!(
+            w.drawn().0,
+            [&TITLES[..], &["Five", "Six", "Seven"]].concat()
+        );
     }
 }
