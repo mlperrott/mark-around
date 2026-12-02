@@ -145,6 +145,7 @@ mod win {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[cfg_attr(test, allow(dead_code))]
 mod x11 {
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{
@@ -154,9 +155,28 @@ mod x11 {
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
 
-    /// How long the selection's owner has to answer, and to send each part
-    /// of a large answer.
-    const TIMEOUT: Duration = Duration::from_millis(500);
+    /// How long a whole read may take, from asking to the last part of a
+    /// large (INCR) answer. The paste waits on it on the UI thread, so it
+    /// is short: an owner that is slower pastes its text.
+    const TIMEOUT: Duration = Duration::from_millis(750);
+
+    /// Our connection, its window and the atoms we use: made on the first
+    /// read and kept, so a paste pays only the owner's answer. Dropped
+    /// after a read that did not end cleanly, whose late events must not
+    /// reach the next read.
+    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+    struct Session {
+        conn: RustConnection,
+        win: Window,
+        clipboard: Atom,
+        html: Atom,
+        prop: Atom,
+        incr: Atom,
+    }
+
+    /// A read that ended uncleanly: its connection is not reused.
+    struct Broken;
 
     pub(super) fn read(limit: usize) -> Option<Vec<u8>> {
         // GPUI runs on Wayland when it can (`select_backend`); the X11
@@ -164,91 +184,211 @@ mod x11 {
         if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
             return None;
         }
-        let (conn, screen) = x11rb::connect(None).ok()?;
-        let root = conn.setup().roots.get(screen)?.root;
-        let win = conn.generate_id().ok()?;
-        conn.create_window(
-            x11rb::COPY_DEPTH_FROM_PARENT,
-            win,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            x11rb::COPY_FROM_PARENT,
-            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-        )
-        .ok()?;
-        let atom = |name: &[u8]| -> Option<Atom> {
-            Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom)
-        };
-        let clipboard = atom(b"CLIPBOARD")?;
-        let html = atom(b"text/html")?;
-        let prop = atom(b"MARKAROUND_PASTE")?;
-        let incr = atom(b"INCR")?;
-        conn.convert_selection(win, clipboard, html, prop, x11rb::CURRENT_TIME)
-            .ok()?;
-        conn.flush().ok()?;
-        // The owner's answer: the HTML in our property, or no property.
         let deadline = Instant::now() + TIMEOUT;
-        loop {
-            if let Event::SelectionNotify(e) = next_event(&conn, deadline)? {
-                if e.requestor == win {
-                    if e.property == x11rb::NONE {
-                        return None;
-                    }
-                    break;
-                }
+        let mut session = SESSION.lock().unwrap_or_else(|p| p.into_inner());
+        if session.is_none() {
+            *session = Session::open();
+        }
+        match session.as_ref()?.read(limit, deadline) {
+            Ok(html) => html,
+            Err(Broken) => {
+                *session = None;
+                None
             }
         }
-        let first = take(&conn, win, prop)?;
-        if first.0 != incr {
-            return (first.1.len() <= limit).then_some(first.1);
+    }
+
+    impl Session {
+        fn open() -> Option<Session> {
+            let (conn, screen) = x11rb::connect(None).ok()?;
+            let root = conn.setup().roots.get(screen)?.root;
+            let win = conn.generate_id().ok()?;
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .ok()?;
+            // Asked together: one round trip.
+            let cookies = [
+                &b"CLIPBOARD"[..],
+                b"text/html",
+                b"MARKAROUND_PASTE",
+                b"INCR",
+            ]
+            .map(|name| conn.intern_atom(false, name).ok());
+            let [clipboard, html, prop, incr] =
+                cookies.map(|c| Some(c?.reply().ok()?.atom));
+            Some(Session {
+                win,
+                clipboard: clipboard?,
+                html: html?,
+                prop: prop?,
+                incr: incr?,
+                conn,
+            })
         }
-        // INCR (ICCCM 2.7.2): taking the property asked for the first part;
-        // each part comes as a new value, and an empty one ends it.
-        let mut data = vec![];
-        loop {
-            let deadline = Instant::now() + TIMEOUT;
+
+        /// The CLIPBOARD selection as `text/html`: None when its owner has
+        /// none, or more than `limit` bytes.
+        fn read(&self, limit: usize, deadline: Instant) -> Result<Option<Vec<u8>>, Broken> {
+            let conn = &self.conn;
+            // Nothing is left from an earlier read that ended cleanly but
+            // stray events (our own property deletions).
+            while conn.poll_for_event().map_err(|_| Broken)?.is_some() {}
+            conn.convert_selection(
+                self.win,
+                self.clipboard,
+                self.html,
+                self.prop,
+                x11rb::CURRENT_TIME,
+            )
+            .map_err(|_| Broken)?;
+            conn.flush().map_err(|_| Broken)?;
+            // The owner's answer: the HTML in our property, or no property.
             loop {
-                if let Event::PropertyNotify(e) = next_event(&conn, deadline)? {
-                    if e.window == win && e.atom == prop && e.state == Property::NEW_VALUE {
+                if let Event::SelectionNotify(e) = self.next_event(deadline)? {
+                    if e.requestor == self.win {
+                        if e.property == x11rb::NONE {
+                            return Ok(None);
+                        }
                         break;
                     }
                 }
             }
-            let (_, part) = take(&conn, win, prop)?;
-            if part.is_empty() {
-                return Some(data);
+            let first = self.take(limit)?;
+            if first.type_ != self.incr {
+                return Ok(first.whole.then_some(first.value));
             }
-            data.extend_from_slice(&part);
-            if data.len() > limit {
-                return None;
+            // INCR (ICCCM 2.7.2): the value is a lower bound on the size.
+            // Taking the property asked for the first part; each part
+            // comes as a new value, and an empty one ends it.
+            let hint = first.word.unwrap_or(0) as usize;
+            if hint > limit {
+                return Err(Broken);
+            }
+            let mut data = Vec::with_capacity(hint);
+            loop {
+                loop {
+                    if let Event::PropertyNotify(e) = self.next_event(deadline)? {
+                        if e.window == self.win
+                            && e.atom == self.prop
+                            && e.state == Property::NEW_VALUE
+                        {
+                            break;
+                        }
+                    }
+                }
+                let part = self.take(limit - data.len())?;
+                if !part.whole {
+                    return Err(Broken);
+                }
+                if part.value.is_empty() {
+                    return Ok(Some(data));
+                }
+                data.extend_from_slice(&part.value);
+            }
+        }
+
+        /// Read and delete the property, at most `limit` bytes of it.
+        fn take(&self, limit: usize) -> Result<Part, Broken> {
+            // In 32-bit units, rounded up: a value of exactly `limit`
+            // bytes is whole.
+            let words = u32::try_from(limit.div_ceil(4)).unwrap_or(u32::MAX / 4);
+            let r = self
+                .conn
+                .get_property(true, self.win, self.prop, AtomEnum::ANY, 0, words)
+                .map_err(|_| Broken)?
+                .reply()
+                .map_err(|_| Broken)?;
+            let whole = r.bytes_after == 0 && r.value.len() <= limit;
+            if r.bytes_after > 0 {
+                // Too long: the server deletes only a property read whole.
+                self.conn
+                    .delete_property(self.win, self.prop)
+                    .map_err(|_| Broken)?;
+            }
+            let word = r.value32().and_then(|mut w| w.next());
+            Ok(Part {
+                type_: r.type_,
+                value: r.value,
+                word,
+                whole,
+            })
+        }
+
+        fn next_event(&self, deadline: Instant) -> Result<Event, Broken> {
+            loop {
+                if let Some(e) = self.conn.poll_for_event().map_err(|_| Broken)? {
+                    return Ok(e);
+                }
+                if Instant::now() >= deadline {
+                    return Err(Broken);
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
 
-    /// Read and delete the property: its type and bytes.
-    fn take(conn: &RustConnection, win: Window, prop: Atom) -> Option<(Atom, Vec<u8>)> {
-        let r = conn
-            .get_property(true, win, prop, AtomEnum::ANY, 0, u32::MAX / 4)
-            .ok()?
-            .reply()
-            .ok()?;
-        Some((r.type_, r.value))
+    struct Part {
+        type_: Atom,
+        value: Vec<u8>,
+        /// Its first 32-bit value, when its format is 32.
+        word: Option<u32>,
+        /// All of the property was read, and it fits the limit.
+        whole: bool,
     }
 
-    fn next_event(conn: &RustConnection, deadline: Instant) -> Option<Event> {
-        loop {
-            if let Some(e) = conn.poll_for_event().ok()? {
-                return Some(e);
+    /// Under an X server with xclip (`xvfb-run cargo test -p markaround-app
+    /// --bins x11_ -- --ignored`): a real owner's HTML, small and INCR.
+    #[cfg(test)]
+    mod tests {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        fn own(html: &[u8]) -> std::process::Child {
+            let mut c = Command::new("xclip")
+                .args(["-selection", "clipboard", "-t", "text/html", "-loops", "1"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(html).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            c
+        }
+
+        #[test]
+        #[ignore = "needs an X server and xclip"]
+        fn x11_reads_html_small_and_incr() {
+            let small = b"<b>hi</b>".to_vec();
+            let mut c = own(&small);
+            assert_eq!(super::read(1 << 20), Some(small.clone()));
+            let _ = c.wait();
+            // Over xclip's 4 MB chunk (a quarter of Xvfb's largest
+            // request): sent INCR.
+            let big: Vec<u8> = b"<p>x</p>".repeat(600_000);
+            let mut c = own(&big);
+            assert_eq!(super::read(8 << 20).map(|b| b.len()), Some(big.len()));
+            let _ = c.wait();
+            // Over the limit, as one value and INCR: none, and the next
+            // read still works.
+            for (len, limit) in [(100_000, 1000), (600_000, 1 << 20)] {
+                let mut c = own(&b"<p>x</p>".repeat(len));
+                assert_eq!(super::read(limit), None);
+                let _ = c.kill();
+                let _ = c.wait();
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+            let mut c = own(&small);
+            assert_eq!(super::read(1 << 20), Some(small));
+            let _ = c.wait();
         }
     }
 }
