@@ -12,6 +12,7 @@ markaround-text = { path = "../markaround-text" }
 markaround-syntax = { path = "../markaround-syntax" }
 markaround-table = { path = "../markaround-table" }
 markaround-search = { path = "../markaround-search" }
+markaround-html = { path = "../markaround-html" }
 # All three are already in GPUI's tree, at these versions: the window icon
 # and the open-documents channel add no new crates.
 async-channel = "2"
@@ -27,6 +28,20 @@ resvg = { version = "0.46", default-features = false, features = ["text", "syste
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider"] }
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# The clipboard's HTML, which GPUI does not read (clipboard_html.rs). Each
+# is already in GPUI's tree on its platform, at this version, with these
+# features: HTML paste adds no crates.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSPasteboard"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSString"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+x11rb = { version = "0.13", default-features = false }
 
 # Windows only, at build time: embeds packaging/icons/markaround.ico as
 # icon resource 1 and the version information (build.rs). Without its toml

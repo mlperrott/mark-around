@@ -502,6 +502,15 @@ impl Workspace {
             .into_iter()
             .chain(self.ribbon.read(cx).options())
             .map(|c| (c.label, c.tab, c.action, c.enabled));
+        // The Editor's commands that have no Ribbon button.
+        let editable = editor.as_ref().is_some_and(|e| !e.read(cx).locked());
+        let edit: [(&'static str, Box<dyn Action>); 2] = [
+            ("Paste", Box::new(crate::Paste)),
+            ("Paste as Plain Text", Box::new(crate::PasteAsPlainText)),
+        ];
+        let edit = edit
+            .into_iter()
+            .map(move |(label, action)| (label, "Edit", action, editable));
         let own = self
             .window_commands()
             .into_iter()
@@ -518,6 +527,7 @@ impl Workspace {
             remote,
         )];
         ribbon
+            .chain(edit)
             .chain(own)
             .chain(document)
             .map(|(label, tab, action, enabled)| {

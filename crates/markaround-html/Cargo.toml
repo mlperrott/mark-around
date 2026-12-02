@@ -1,0 +1,23 @@
+[package]
+name = "markaround-html"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Both already in the app's tree (gpui-component), at these versions:
+# HTML paste adds no crates. MIT OR Apache-2.0.
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+markaround-table = { path = "../markaround-table" }
+
+[dev-dependencies]
+# Reads the Markdown back, to check it means what the HTML did.
+markaround-syntax = { path = "../markaround-syntax" }
+pulldown-cmark = { version = "0.13", default-features = false }
+proptest = "1"
+
+[lints]
+workspace = true
