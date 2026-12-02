@@ -134,7 +134,7 @@ fn place(src: &Path, plan: &Plan) -> Result<Placed, String> {
         return Err(format!("{name}: not a file"));
     }
     // By the name it was dropped as, not a symlink's target.
-    let alt = alt_text(src);
+    let (alt, dropped) = (alt_text(src), src);
     let src = std::fs::canonicalize(src).map_err(why)?;
     let Some(doc_dir) = &plan.doc_dir else {
         return Ok(Placed {
@@ -146,29 +146,31 @@ fn place(src: &Path, plan: &Plan) -> Result<Placed, String> {
     let inside =
         src.starts_with(&doc_dir) || plan.folder.as_ref().is_some_and(|f| src.starts_with(f));
     let target = match &plan.attachments {
-        Some(dir) if !inside => copy_into(&src, dir).map_err(why)?,
+        Some(dir) if !inside => copy_into(&src, dropped, dir).map_err(why)?,
         _ => src,
     };
     let dest = link_dest(&target, &doc_dir).map_err(|e| format!("{name}: {e}"))?;
     Ok(Placed { alt, dest })
 }
 
-/// Copy `src` into folder `dir` (made if missing) and return the copy: a
-/// file there of the same name with the same bytes is reused, and one with
-/// other bytes is never overwritten (`name-1.png`, ...). A file already in
-/// `dir` is its own copy.
+/// Copy `src` (canonical) into folder `dir` (made if missing) under the
+/// name of `dropped`, the path it was dropped as (a symlink's own name and
+/// extension, not its target's), and return the copy: a file there of the
+/// same name with the same bytes is reused, and one with other bytes is
+/// never overwritten (`name-1.png`, ...). A file already in `dir` is its
+/// own copy.
 ///
 /// The bytes go to a hidden file in `dir` first, synced and closed, and
 /// only then take the name: a crash or a failed read never leaves part of
 /// an image under it, and a drop racing this one never reads one.
-fn copy_into(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+fn copy_into(src: &Path, dropped: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let dir = std::fs::canonicalize(dir)?;
     if src.parent() == Some(dir.as_path()) {
         return Ok(src.to_path_buf());
     }
     let tmp = Temp::copy_of(src, &dir)?;
-    let (stem, ext) = file_parts(src);
+    let (stem, ext) = file_parts(dropped);
     let mut links = true;
     for n in 0..MAX_NAMES {
         let name = if n == 0 {
@@ -938,6 +940,28 @@ mod tests {
         publish(&tmp, &d.path().join("b.png"), &mut links).unwrap();
         assert!(links);
         assert_eq!(fs::read(d.path().join("b.png")).unwrap(), b"x");
+    }
+
+    /// A symlink is copied under its own name, not its target's.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_copied_under_its_own_name() {
+        let notes = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let target = outside.path().join("blob.dat");
+        fs::write(&target, b"png").unwrap();
+        let link = outside.path().join("pic.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let placed = place(&link, &Plan::new(Some(&doc), None, None)).unwrap();
+        assert_eq!(
+            (placed.alt.as_str(), placed.dest.as_str()),
+            ("pic", "assets/pic.png")
+        );
+        assert_eq!(
+            fs::read(notes.path().join("assets/pic.png")).unwrap(),
+            b"png"
+        );
     }
 
     #[test]
