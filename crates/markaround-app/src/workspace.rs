@@ -838,14 +838,14 @@ impl Render for Workspace {
             };
             window.set_window_title(&title);
         }
-        crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), cx);
+        crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), window, cx);
         let main = div()
             .flex_1()
             .min_w(px(0.))
             .flex()
             .flex_col()
             .child(self.tab_strip(cx))
-            .child(crate::ribbon::Ribbon::view(&self.ribbon, window))
+            .child(crate::ribbon::Ribbon::view(&self.ribbon, window, cx))
             .children(self.notice.clone().map(|n| {
                 div()
                     .id("notice")
@@ -878,7 +878,7 @@ impl Render for Workspace {
                         "Choose a Markdown file in the Folder, or press Ctrl+O."
                     }),
             });
-        div()
+        let root = div()
             .key_context("Workspace")
             .track_focus(&self.focus)
             .size_full()
@@ -907,7 +907,12 @@ impl Render for Workspace {
                 cx.listener(|ws, _: &crate::overlay::CommandPalette, window, cx| {
                     ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
                 }),
-            )
+            );
+        let ws = cx.entity().downgrade();
+        let root = crate::ribbon::on_workspace_actions(root, &self.ribbon, move |cx| {
+            ws.upgrade().is_some_and(|ws| ws.read(cx).overlay.is_some())
+        });
+        crate::ribbon::watch_alt(root, &self.ribbon)
             .children(self.sidebar(cx))
             .child(main)
             .children(self.overlay_view())

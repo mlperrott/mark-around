@@ -112,6 +112,23 @@ impl Ribbon {
     }
 }
 
+impl Ribbon {
+    /// The Ribbon's own commands, which are not buttons in a tab: the next
+    /// Display Mode (the switcher's menu picks one directly) and KeyTips.
+    /// Always on, and each with its shortcut, as every palette entry has.
+    pub(crate) fn options(&self) -> Vec<RibbonCommand> {
+        vec![
+            cmd(
+                "Ribbon",
+                "Next Ribbon Display Mode",
+                Box::new(CycleRibbonDisplayMode),
+                true,
+            ),
+            cmd("Ribbon", "Show KeyTips", Box::new(ShowKeyTips), true),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Ribbon, RibbonTab};
