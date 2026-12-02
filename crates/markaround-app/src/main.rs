@@ -1,6 +1,9 @@
 //! MarkAround app shell (v0.1 step): Documents in tabs, with typing,
 //! caret, selection, undo/redo, clipboard, explicit save, the crash-recovery
 //! journal and external-change handling.
+// A shipped Windows build is a GUI app: no console window opens with it.
+// Debug builds keep the console for their diagnostics.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
