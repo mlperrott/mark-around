@@ -1141,64 +1141,80 @@ impl Render for Workspace {
         } else {
             main.child(self.pane_body(false, cx))
         };
-        let root =
-            div()
-                .key_context("Workspace")
-                .track_focus(&self.focus)
-                .size_full()
-                .relative()
-                .flex()
-                .bg(rgb(0xffffff))
-                // Markdown files dropped outside the Document (the tabs, the
-                // tree) open as tabs; the canvas handles its own drops.
-                .on_drop::<ExternalPaths>(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
-                    for p in paths.paths() {
-                        if crate::folder::is_markdown(p) && p.is_file() {
-                            ws.open_path(p.clone(), window, cx);
-                        }
+        let root = div()
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .flex()
+            .bg(rgb(0xffffff))
+            // A click anywhere acts on the pane keyboard focus is in,
+            // even before the frame that reports a focus change.
+            .capture_any_mouse_down(cx.listener(|ws, _, window, cx| ws.sync_focus(window, cx)))
+            // Markdown files dropped outside the Document (the tabs, the
+            // tree) open as tabs; the canvas handles its own drops.
+            .on_drop::<ExternalPaths>(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
+                for p in paths.paths() {
+                    if crate::folder::is_markdown(p) && p.is_file() {
+                        ws.open_path(p.clone(), window, cx);
                     }
-                }))
-                .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
-                .on_action(
-                    cx.listener(|ws, _: &OpenFolder, window, cx| ws.open_folder_dialog(window, cx)),
-                )
-                .on_action(cx.listener(|ws, _: &NewFile, window, cx| ws.add_tab(None, window, cx)))
-                .on_action(
-                    cx.listener(|ws, _: &CloseTab, window, cx| ws.close_tab(ws.active, window, cx)),
-                )
-                .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.cycle(1, window, cx)))
-                .on_action(cx.listener(|ws, _: &PrevTab, window, cx| ws.cycle(-1, window, cx)))
-                .on_action(cx.listener(|ws, _: &SplitRight, window, cx| {
-                    ws.split(SplitAxis::Right, window, cx)
-                }))
-                .on_action(cx.listener(|ws, _: &SplitDown, window, cx| {
-                    ws.split(SplitAxis::Down, window, cx)
-                }))
-                .on_action(cx.listener(|ws, _: &CloseSplit, window, cx| ws.close_split(window, cx)))
-                .on_action(cx.listener(|ws, _: &FocusOtherPane, window, cx| {
-                    ws.focus_pane(!ws.second_focused, window, cx)
-                }))
-                .on_action(cx.listener(|ws, _: &MoveTabToOtherPane, window, cx| {
-                    ws.move_tab_to_other_pane(window, cx)
-                }))
-                .on_action(
-                    cx.listener(|ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx)),
-                )
-                .on_action(
-                    cx.listener(|ws, _: &crate::overlay::QuickSwitcher, window, cx| {
-                        ws.toggle_overlay(crate::overlay::Kind::Switcher, window, cx)
-                    }),
-                )
-                .on_action(
-                    cx.listener(|ws, _: &crate::overlay::CommandPalette, window, cx| {
-                        ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
-                    }),
-                )
-                .on_action(
-                    cx.listener(|ws, _: &crate::overlay::SearchFolder, window, cx| {
-                        ws.toggle_overlay(crate::overlay::Kind::Search, window, cx)
-                    }),
-                );
+                }
+            }))
+            .on_action(Self::act(cx, |ws, _: &OpenFile, window, cx| {
+                ws.open_dialog(window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &OpenFolder, window, cx| {
+                ws.open_folder_dialog(window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &NewFile, window, cx| {
+                ws.add_tab(None, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &CloseTab, window, cx| {
+                ws.close_tab(ws.active, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &NextTab, window, cx| {
+                ws.cycle(1, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &PrevTab, window, cx| {
+                ws.cycle(-1, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &SplitRight, window, cx| {
+                ws.split(SplitAxis::Right, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &SplitDown, window, cx| {
+                ws.split(SplitAxis::Down, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &CloseSplit, window, cx| {
+                ws.close_split(window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &FocusOtherPane, window, cx| {
+                ws.focus_pane(!ws.second_focused, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &MoveTabToOtherPane, window, cx| {
+                ws.move_tab_to_other_pane(window, cx)
+            }))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx),
+            ))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::overlay::QuickSwitcher, window, cx| {
+                    ws.toggle_overlay(crate::overlay::Kind::Switcher, window, cx)
+                },
+            ))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::overlay::CommandPalette, window, cx| {
+                    ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
+                },
+            ))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::overlay::SearchFolder, window, cx| {
+                    ws.toggle_overlay(crate::overlay::Kind::Search, window, cx)
+                },
+            ));
         let ws = cx.entity().downgrade();
         let root = crate::ribbon::on_workspace_actions(root, &self.ribbon, move |cx| {
             ws.upgrade().is_some_and(|ws| ws.read(cx).overlay.is_some())
@@ -2019,6 +2035,34 @@ mod tests {
         cx.simulate_prompt_answer("Don't Save");
         cx.run_until_parked();
         assert!(w.update(cx, |_, _, _| ()).is_err(), "the window closed");
+    }
+
+    /// An Action dispatched after focus moved into the other pane, before
+    /// the frame that reports the move, acts on the pane focus is in.
+    #[gpui_kit::test]
+    fn an_action_right_after_a_focus_move_acts_on_the_focused_pane(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.activate(1, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+        })
+        .unwrap();
+        // a.md in the first pane, b.md in the second, focused.
+        assert_eq!(
+            pane_names(cx, w),
+            [vec!["a.md".to_string()], vec!["b.md".to_string()]]
+        );
+        w.update(cx, |ws, window, cx| {
+            let a = &ws.other.as_ref().unwrap().tabs[0];
+            let focus = a.editor.read(cx).focus_of(a.view).unwrap();
+            // As Tab or assistive technology moves it: no Workspace call.
+            window.focus(&focus, cx);
+            window.dispatch_action(Box::new(super::CloseTab), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(pane_names(cx, w), [vec!["b.md".to_string()], vec![]]);
     }
 
     #[gpui_kit::test]
