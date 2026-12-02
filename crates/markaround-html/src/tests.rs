@@ -568,3 +568,24 @@ fn the_parse_gives_up_past_its_budget_and_drops_on_a_small_stack() {
     let para = "<p>Lorem <b>ipsum</b> <a href=\"https://x.org\">sit</a> amet.</p>";
     assert!(crate::parse::parse_within(&para.repeat(20_000), crate::parse::BUDGET / 10).is_some());
 }
+
+#[test]
+fn a_carriage_return_in_the_html_is_a_line_break() {
+    // `&#13;` survives parsing as a CR; the Markdown must have one kind of
+    // line ending, the one asked for.
+    for html in [
+        "<pre>a&#13;\nb&#13;c</pre>",
+        "<pre><code>a&#13;&#10;b&#13;c</code></pre>",
+    ] {
+        assert_eq!(md(html), "```\na\nb\nc\n```", "{html}");
+        let crlf = to_markdown(html, "\r\n").unwrap().markdown;
+        assert_eq!(crlf, "```\r\na\r\nb\r\nc\r\n```", "{html}");
+    }
+    assert_eq!(md("<p>a&#13;b</p>"), "a b");
+    let table =
+        md("<table><tr><th>h</th><th>a&#13;b</th></tr><tr><td>1</td><td>2</td></tr></table>");
+    assert!(
+        table.contains("| a b |") && !table.contains('\r'),
+        "{table:?}"
+    );
+}
