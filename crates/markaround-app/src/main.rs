@@ -741,7 +741,8 @@ impl Editor {
                 if let Some(files) =
                     files.filter(|f| !shift && f.iter().any(|p| attach::is_image(p)))
                 {
-                    self.insert_image_files(&files, attach::Spot::Selection, cx);
+                    let spot = self.selection_spot();
+                    self.insert_image_files(&files, spot, cx);
                 } else if let Some(t) = item.and_then(|i| i.text()) {
                     if let structure::Outcome::Confirm(n) = self.paste_text(&t, shift) {
                         self.ask_drop_overflow(n, window, cx);
