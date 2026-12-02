@@ -544,7 +544,9 @@ fn write_link(
     let base = stack.len();
     out.push('[');
     write_items(content, ctx, out, stack, base);
-    transition(out, stack, base, link_style(content));
+    // Emphasis opened inside the brackets closes there: the caller opened
+    // what goes around the link before `[`.
+    transition(out, stack, base, Style::default());
     out.push_str("](");
     out.push_str(&destination(href));
     write_title(title, out);
