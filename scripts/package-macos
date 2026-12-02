@@ -40,6 +40,12 @@ esac
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 [[ -n "$version" ]] || die "no version in Cargo.toml"
 target_dir="${CARGO_TARGET_DIR:-target}"
+# Build every slice, C dependencies included, for the oldest macOS the
+# bundle declares (LSMinimumSystemVersion). Unset, rustc's defaults differ
+# by architecture and C code may target whatever its build picks.
+minimum=$(sed -n 's/^minimum_system_version = "\(.*\)"$/\1/p' crates/markaround-app/Cargo.toml)
+[[ -n "$minimum" ]] || die "no minimum_system_version in crates/markaround-app/Cargo.toml"
+export MACOSX_DEPLOYMENT_TARGET="$minimum"
 tmp=$(mktemp -d)
 keychain=""
 cleanup() {
