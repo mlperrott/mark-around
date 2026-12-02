@@ -634,3 +634,26 @@ fn scripts_hidden_by_white_space_or_controls_are_not_links() {
         "[go](/a?q=javascript:x)"
     );
 }
+
+#[test]
+fn a_natural_language_around_code_is_not_its_language() {
+    for (html, want) in [
+        ("<body lang=\"en\"><pre>x</pre></body>", "```\nx\n```"),
+        (
+            "<div lang=\"en-US\"><pre><code>x</code></pre></div>",
+            "```\nx\n```",
+        ),
+        (
+            "<div data-lang=\"rust\"><pre>x</pre></div>",
+            "```rust\nx\n```",
+        ),
+        (
+            "<div class=\"language-go\"><pre>x</pre></div>",
+            "```go\nx\n```",
+        ),
+        ("<pre lang=\"python\">x</pre>", "```python\nx\n```"),
+        ("<pre><code lang=\"js\">x</code></pre>", "```js\nx\n```"),
+    ] {
+        assert_eq!(md(html), want, "{html}");
+    }
+}
