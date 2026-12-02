@@ -36,6 +36,40 @@ pub struct FolderIndex {
     pub truncated: bool,
 }
 
+/// How the Folder is walked, for the index and for full-text search
+/// alike: `.gitignore` and `.ignore` files count, `.git` does not, hidden
+/// files are kept and directory links are not followed.
+pub(crate) fn walker(root: &Path) -> ignore::WalkBuilder {
+    let mut b = ignore::WalkBuilder::new(root);
+    b.hidden(false)
+        .follow_links(false)
+        // A Folder need not be a Git repository for its .gitignore to count;
+        // but then ignore files above it (a stray one in a home directory)
+        // must not, so only the Folder's own are read.
+        .require_git(false)
+        .parents(false)
+        // Never applied to the root itself, so a Folder named .git is read.
+        .filter_entry(|e| e.file_name() != ".git");
+    b
+}
+
+/// A file, or a link to one; a link to a directory is not followed.
+pub(crate) fn is_file(entry: &ignore::DirEntry) -> bool {
+    match entry.file_type() {
+        Some(t) if t.is_symlink() => entry.path().is_file(),
+        Some(t) => t.is_file(),
+        None => false,
+    }
+}
+
+/// A path relative to the Folder, `/`-separated on every platform.
+pub(crate) fn rel_string(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub fn is_markdown(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
@@ -49,28 +83,11 @@ pub fn walk(root: &Path, limit: usize, cancel: &AtomicBool) -> Option<FolderInde
     let mut files = vec![];
     let mut markdown = 0;
     let mut truncated = false;
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .follow_links(false)
-        // A Folder need not be a Git repository for its .gitignore to count;
-        // but then ignore files above it (a stray one in a home directory)
-        // must not, so only the Folder's own are read.
-        .require_git(false)
-        .parents(false)
-        // Never applied to the root itself, so a Folder named .git is read.
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-    for entry in walker.filter_map(Result::ok) {
+    for entry in walker(root).build().filter_map(Result::ok) {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        // A symlink to a file counts; one to a directory is not followed.
-        let is_file = match entry.file_type() {
-            Some(t) if t.is_symlink() => entry.path().is_file(),
-            Some(t) => t.is_file(),
-            None => false,
-        };
-        if !is_file {
+        if !is_file(&entry) {
             continue;
         }
         let opens = is_markdown(entry.path());
@@ -86,11 +103,7 @@ pub fn walk(root: &Path, limit: usize, cancel: &AtomicBool) -> Option<FolderInde
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
-        let rel = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+        let rel = rel_string(rel);
         markdown += usize::from(opens);
         files.push(IndexedFile { opens, rel, path });
     }
