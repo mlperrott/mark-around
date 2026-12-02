@@ -74,12 +74,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Not every windows-latest image has NSIS. choco installs it in
+      # Program Files (x86)\NSIS without touching PATH, which is where
+      # package-windows.ps1 looks next.
       - name: NSIS
         shell: pwsh
         run: |
+          $fallback = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
           if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and
-              -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+              -not (Test-Path $fallback)) {
             choco install nsis --yes --no-progress
+            if (-not (Test-Path $fallback)) { throw "NSIS installed, but $fallback is missing" }
           }
       - name: Build and sign the installer
         shell: pwsh

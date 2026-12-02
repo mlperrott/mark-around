@@ -108,8 +108,9 @@ open command that passes `"%1"`, listed under `.md` and `.markdown`
 development build.
 
 **Why NSIS and not an `.msi`.** NSIS is zlib-licensed (its stub ships inside
-the installer), is preinstalled on GitHub's Windows runners, installs per
-user without elevation, and its script writes the registry keys directly.
+the installer), is on GitHub's Windows runners or one `choco install` away,
+installs per user without elevation, and its script writes the registry keys
+directly.
 The WiX Toolset that cargo-wix drives is MS-RL, and from WiX v6 its use
 requires accepting the Open Source Maintenance Fee terms; cargo-bundle's
 WiX-free `.msi` writer has no Registry table, so it cannot register the

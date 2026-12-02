@@ -31,7 +31,11 @@ $version = $match.Matches[0].Groups[1].Value
 # Windows version resources take four numbers: 1.2.3-beta.1 becomes 1.2.3.0.
 $version4 = (($version -split '[-+]')[0]) + '.0'
 
-$makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+# Through the pipeline: under StrictMode, reading .Source off a missing
+# command's $null throws before the fallback runs. NSIS's installer (and
+# choco's package) puts makensis in Program Files (x86)\NSIS, not on PATH.
+$makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue |
+  Select-Object -First 1 -ExpandProperty Source
 if (-not $makensis -and (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
   $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
 }
