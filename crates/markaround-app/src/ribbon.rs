@@ -1075,8 +1075,8 @@ impl Ribbon {
 
     /// Run `action` on the active Editor and give it the keyboard back,
     /// unless the action put focus somewhere itself (Split Right focuses
-    /// the new pane). A command run closes KeyTips and the Collapsed
-    /// overlay.
+    /// the new pane; the Outline, shown, takes the keyboard). A command run
+    /// closes KeyTips and the Collapsed overlay.
     fn dispatch(&mut self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
         self.keytips = keytips::KeyTips::Off;
         self.close_overlay(false, window, cx);
