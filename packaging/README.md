@@ -144,7 +144,7 @@ How each platform degrades:
 - **macOS, a Developer ID but no Apple credentials:** signed with the
   hardened runtime, not notarized; Gatekeeper still warns on first launch.
 - **Windows, no `WINDOWS_CERT_PFX`:** each run makes a self-signed
-  certificate, `CN=MarkAround Development (self-signed, untrusted)`, signs
+  certificate, `CN=MarkAround Development (untrusted self-signed)`, signs
   with it, and deletes it from the certificate store. This exercises the
   signing path; to Windows the publisher is unknown, as if unsigned, and
   SmartScreen warns.

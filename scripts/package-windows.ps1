@@ -51,7 +51,9 @@ if (-not (Test-Path $exe)) { throw "package-windows: cargo wrote no $exe" }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("markaround-sign-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 $realCert = [bool]$env:WINDOWS_CERT_PFX
-$devSubject = 'CN=MarkAround Development (self-signed, untrusted)'
+# No comma: in an X.500 name it separates attributes.
+$devSubject = 'CN=MarkAround Development (untrusted self-signed)'
+$devThumbprint = $null
 try {
   # 2. The signing certificate, handed to packaging\windows\sign.ps1.
   $pfx = Join-Path $tmp 'signing.pfx'
@@ -67,6 +69,7 @@ try {
       -Subject $devSubject `
       -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 `
       -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(7)
+    $devThumbprint = $cert.Thumbprint
     $password = [guid]::NewGuid().ToString()
     try {
       Export-PfxCertificate -Cert $cert -FilePath $pfx `
@@ -103,7 +106,7 @@ try {
     $status = $signature.Status.ToString()
     Say "$(Split-Path $file -Leaf): signed by $($signature.SignerCertificate.Subject), status $status ($($signature.StatusMessage))"
     if ($allowed -notcontains $status) { throw "package-windows: the signature on $file is not valid: $status" }
-    if (-not $realCert -and $signature.SignerCertificate.Subject -ne $devSubject) {
+    if (-not $realCert -and $signature.SignerCertificate.Thumbprint -ne $devThumbprint) {
       throw "package-windows: $file is signed by $($signature.SignerCertificate.Subject), not the dev certificate"
     }
   }
