@@ -154,11 +154,21 @@ fn place(src: &Path, plan: &Plan) -> Result<Placed, String> {
 
 /// Copy `src` into folder `dir` (made if missing) and return the copy: a
 /// file there of the same name with the same bytes is reused, and one with
-/// other bytes is never overwritten (`name-1.png`, ...).
+/// other bytes is never overwritten (`name-1.png`, ...). A file already in
+/// `dir` is its own copy.
+///
+/// The bytes go to a hidden file in `dir` first, synced and closed, and
+/// only then take the name: a crash or a failed read never leaves part of
+/// an image under it, and a drop racing this one never reads one.
 fn copy_into(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let dir = std::fs::canonicalize(dir)?;
+    if src.parent() == Some(dir.as_path()) {
+        return Ok(src.to_path_buf());
+    }
+    let tmp = Temp::copy_of(src, &dir)?;
     let (stem, ext) = file_parts(src);
+    let mut links = true;
     for n in 0..MAX_NAMES {
         let name = if n == 0 {
             format!("{stem}{ext}")
@@ -166,27 +176,10 @@ fn copy_into(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
             format!("{stem}-{n}{ext}")
         };
         let to = dir.join(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&to)
-        {
-            Ok(mut out) => {
-                let copied = (|| {
-                    let mut from = std::fs::File::open(src)?;
-                    std::io::copy(&mut from, &mut out)?;
-                    out.flush()?;
-                    out.sync_all()
-                })();
-                if let Err(e) = copied {
-                    // Best effort: the copy's own error is the one to report.
-                    let _ = std::fs::remove_file(&to);
-                    return Err(e);
-                }
-                return Ok(to);
-            }
+        match publish(&tmp.0, &to, &mut links) {
+            Ok(()) => return Ok(to),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if same_bytes(src, &to) {
+                if same_bytes(&tmp.0, &to) {
                     return Ok(to);
                 }
             }
@@ -194,6 +187,85 @@ fn copy_into(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
         }
     }
     Err(std::io::Error::other("too many files of that name"))
+}
+
+/// A copy under a hidden name, removed when dropped (if it still is there).
+struct Temp(PathBuf);
+
+impl Temp {
+    /// Copy `src`, a regular file of at most `MAX_FILE` bytes, to a new
+    /// hidden file in `dir`, synced and closed.
+    fn copy_of(src: &Path, dir: &Path) -> std::io::Result<Self> {
+        let too_large = || {
+            std::io::Error::other(format!(
+                "larger than {} MiB, which is not copied",
+                crate::images::MAX_FILE >> 20
+            ))
+        };
+        // Its metadata first: opening a FIFO could block.
+        let m = std::fs::metadata(src)?;
+        if !m.is_file() {
+            return Err(std::io::Error::other("not a file"));
+        }
+        if m.len() > crate::images::MAX_FILE {
+            return Err(too_large());
+        }
+        let from = std::fs::File::open(src)?;
+        let (path, mut out) = (0..MAX_NAMES)
+            .find_map(|k| {
+                let p = dir.join(format!(".markaround-{}-{k}.part", std::process::id()));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&p)
+                {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    r => Some(r.map(|f| (p, f))),
+                }
+            })
+            .unwrap_or_else(|| Err(std::io::Error::other("no name free for a copy")))?;
+        let tmp = Self(path);
+        // It may have grown since its metadata was read.
+        let n = std::io::copy(&mut from.take(crate::images::MAX_FILE + 1), &mut out)?;
+        if n > crate::images::MAX_FILE {
+            return Err(too_large());
+        }
+        out.flush()?;
+        out.sync_all()?;
+        // Closed before it is linked, renamed or removed (Windows).
+        drop(out);
+        Ok(tmp)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        // Best effort: after a rename it is gone, and a leftover hidden
+        // file is no one's data.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Give finished copy `tmp` the name `to`, never replacing what is there
+/// (`AlreadyExists`). A hard link does it in one step; where the file
+/// system has none (`links` is then cleared), `to` is claimed as a new
+/// empty file and the copy renamed over it.
+fn publish(tmp: &Path, to: &Path, links: &mut bool) -> std::io::Result<()> {
+    if *links {
+        match std::fs::hard_link(tmp, to) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => *links = false,
+            r => return r,
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::fs::rename(tmp, to).inspect_err(|_| {
+        // The empty file claimed above; the rename's error is the one to
+        // report.
+        let _ = std::fs::remove_file(to);
+    })
 }
 
 /// The name of `src` for its copy, as (stem, `.ext`), with characters no
@@ -579,7 +651,9 @@ impl Editor {
 #[cfg(test)]
 #[allow(clippy::string_slice)]
 mod tests {
-    use super::{absolute_dest, alt_text, is_image, link_dest, place, Placed, Plan, Spot};
+    use super::{
+        absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot,
+    };
     use crate::Editor;
     use gpui_kit::{TestAppContext, WindowHandle};
     use markaround_text::Buffer;
@@ -771,6 +845,77 @@ mod tests {
         let plan = Plan::new(Some(&doc), None, None);
         assert_eq!(place(&src, &plan).unwrap().dest, "assets/pic-4.png");
         assert!(assets.join("pic-4.png").is_file());
+    }
+
+    /// The files in `dir`, sorted, hidden ones included.
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A copy leaves no hidden file behind, refuses an image larger than
+    /// the canvas reads, and an image already in the attachments folder is
+    /// its own copy.
+    #[test]
+    fn copies_are_capped_and_leave_nothing_behind() {
+        let notes = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let assets = notes.path().join("assets");
+        let plan = Plan::new(Some(&doc), None, None);
+        let src = outside.path().join("a.png");
+        fs::write(&src, b"a").unwrap();
+        assert_eq!(place(&src, &plan).unwrap().dest, "assets/a.png");
+        assert_eq!(listing(&assets), ["a.png"]);
+
+        let big = outside.path().join("big.png");
+        fs::File::create(&big)
+            .unwrap()
+            .set_len(crate::images::MAX_FILE + 1)
+            .unwrap();
+        let e = place(&big, &plan).unwrap_err();
+        assert!(e.starts_with("big.png: larger than 64 MiB"), "{e}");
+        assert_eq!(listing(&assets), ["a.png"]);
+
+        // The attachments folder outside the Document's: an image in it
+        // is linked where it is, not copied beside itself.
+        let shared = tempfile::tempdir().unwrap();
+        let pic = shared.path().join("b.png");
+        fs::write(&pic, b"b").unwrap();
+        let setting = canon(shared.path()).to_string_lossy().into_owned();
+        let plan = Plan::new(Some(&doc), None, Some(&setting));
+        assert_eq!(
+            place(&pic, &plan).unwrap().dest,
+            link_dest(&canon(&pic), &canon(notes.path())).unwrap()
+        );
+        assert_eq!(listing(shared.path()), ["b.png"]);
+    }
+
+    /// Without hard links, a copy still never replaces a file.
+    #[test]
+    fn publishing_without_hard_links_never_overwrites() {
+        let d = tempfile::tempdir().unwrap();
+        let (tmp, to) = (d.path().join(".t"), d.path().join("a.png"));
+        fs::write(&tmp, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+        let mut links = false;
+        let e = publish(&tmp, &to, &mut links).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        let free = d.path().join("a-1.png");
+        publish(&tmp, &free, &mut links).unwrap();
+        assert_eq!(fs::read(&free).unwrap(), b"new");
+        assert!(!tmp.exists());
+        // With them, the copy keeps both names until its guard goes.
+        fs::write(&tmp, b"x").unwrap();
+        let mut links = true;
+        publish(&tmp, &d.path().join("b.png"), &mut links).unwrap();
+        assert!(links);
+        assert_eq!(fs::read(d.path().join("b.png")).unwrap(), b"x");
     }
 
     #[test]
