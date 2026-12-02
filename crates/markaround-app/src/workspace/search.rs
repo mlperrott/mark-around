@@ -834,7 +834,7 @@ mod tests {
             )
         });
         let key = if cfg!(target_os = "macos") {
-            "⌘⇧F"
+            "⇧⌘F"
         } else {
             "Ctrl+Shift+F"
         };
