@@ -589,3 +589,26 @@ fn a_carriage_return_in_the_html_is_a_line_break() {
         "{table:?}"
     );
 }
+
+#[test]
+fn emphasis_around_code_glued_to_words_reads_back() {
+    for (html, want) in [
+        // Glued on both sides: the delimiters could not open or close.
+        ("<p>foo<b><code>bar</code></b>baz</p>", "foo`bar`baz"),
+        ("<p>foo<i><code>bar</code></i> baz</p>", "foo`bar` baz"),
+        ("<p>foo <s><code>bar</code></s>baz</p>", "foo `bar`baz"),
+        // Not glued: kept.
+        (
+            "<p>foo <b><code>bar</code></b> baz</p>",
+            "foo **`bar`** baz",
+        ),
+        // Emphasis open across the code stays open.
+        ("<p><b>foo<code>bar</code>baz</b></p>", "**foo`bar`baz**"),
+        // Closed between the code and a word, it closes before the code.
+        ("<p><b>foo<code>bar</code></b>baz</p>", "**foo**`bar`baz"),
+    ] {
+        assert_eq!(md(html), want, "{html}");
+        // And it means what the HTML did: no stray delimiters.
+        assert!(!shown(&md(html)).contains('*'), "{html}");
+    }
+}

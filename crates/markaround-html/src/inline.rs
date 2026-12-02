@@ -370,7 +370,19 @@ fn write_items(
                 out.push_str(t);
             }
             Inline::Code(c, st) => {
-                transition(out, stack, base, *st);
+                // A delimiter between a word and a code span (`` ` `` is
+                // punctuation) can neither open nor close emphasis: glued
+                // to a word, the code keeps only the emphasis already open
+                // before it, or still open after it.
+                let mut st = *st;
+                if out.chars().last().is_some_and(is_word) {
+                    st = st.common(open_style(stack));
+                }
+                let next = items.get(i + 1);
+                if next.and_then(first_char).is_some_and(is_word) {
+                    st = st.common(style_of(next));
+                }
+                transition(out, stack, base, st);
                 write_code(c, out);
             }
             Inline::Link {
@@ -441,6 +453,16 @@ fn last_char(item: &Inline) -> Option<char> {
         Inline::Link { .. } | Inline::Image { .. } => Some(')'),
         Inline::Break => Some('\n'),
         Inline::Tag(t) => t.chars().last(),
+    }
+}
+
+/// The emphasis open in `stack`.
+fn open_style(stack: &[Mark]) -> Style {
+    Style {
+        bold: stack.contains(&Mark::Bold),
+        italic: stack.contains(&Mark::Italic),
+        strike: stack.contains(&Mark::Strike),
+        code: false,
     }
 }
 
