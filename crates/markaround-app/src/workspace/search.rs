@@ -8,9 +8,10 @@
 //! says when there were more). Closing the overlay, or switching to another,
 //! cancels the search; results only ever go to a Folder search overlay.
 //!
-//! The open Documents in the Folder, in every window, are searched as they
-//! are now, unsaved edits and all: their text is taken once, when search
-//! opens (nothing can be edited while it is up). So a match's offsets are
+//! The open Documents the Folder reaches (through a link too), in every
+//! window, are searched as they are now, unsaved edits and all: their text
+//! is taken once, when search opens (nothing can be edited while it is
+//! up). So a match's offsets are
 //! valid in the buffer it names. Choosing one opens its file (or shows its
 //! tab) and selects the match, once `Editor::go_to_match` has checked the
 //! text is still there; if not, the caret goes to the start of its line.
@@ -56,9 +57,9 @@ impl Workspace {
     /// Search opened: take the open Documents' text, and say what to do.
     pub(super) fn start_search(&mut self, cx: &mut Context<Self>) {
         self.search = FolderSearch::default();
-        let Some(root) = self.folder_root().map(Path::to_path_buf) else {
+        if self.folder_root().is_none() {
             return;
-        };
+        }
         let me = cx.entity_id();
         let tabs = self.tabs.iter().map(|t| (t.key.clone(), t.editor.clone()));
         let others: Vec<_> = all(cx)
@@ -74,10 +75,9 @@ impl Workspace {
             .collect();
         let docs = tabs
             .chain(others)
-            .filter_map(|(key, editor)| {
-                let key = key.filter(|k| k.starts_with(&root))?;
-                Some((key, Arc::from(editor.read(cx).buffer.text())))
-            })
+            // Every open Document, not only those under the Folder's path:
+            // a link in the Folder may reach one outside it.
+            .filter_map(|(key, editor)| Some((key?, Arc::from(editor.read(cx).buffer.text()))))
             .collect();
         self.search.docs = Arc::new(docs);
     }
@@ -495,6 +495,34 @@ mod tests {
         assert!(
             e.read_with(&cx, |e, _| e.buffer.is_dirty()),
             "still unsaved"
+        );
+    }
+
+    /// A link in the Folder to a Document outside it, open and edited, is
+    /// searched as it is in the editor, not as it is on disk.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_link_to_an_open_document_outside_is_searched_as_open(cx: &mut TestAppContext) {
+        let outside = folder(&[("real.md", "on disk\n")]);
+        let d = folder(&[]);
+        std::os::unix::fs::symlink(outside.path().join("real.md"), d.path().join("link.md"))
+            .unwrap();
+        let (ws, mut cx) = window(
+            cx,
+            Some(d.path().to_path_buf()),
+            vec![outside.path().join("real.md")],
+        );
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        e.update(&mut cx, |e, cx| {
+            e.move_to(0, false, false);
+            e.insert("edited ", true);
+            cx.notify();
+        });
+        cx.simulate_keystrokes(&format!("{M}-shift-f"));
+        search(&mut cx, "edited");
+        assert_eq!(
+            rows(&ws, &mut cx),
+            [("link.md".into(), "1".into(), "edited on disk".into())]
         );
     }
 
