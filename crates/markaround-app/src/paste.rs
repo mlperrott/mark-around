@@ -135,9 +135,13 @@ impl Editor {
         if literal(self, sel.start) || literal(self, sel.end) {
             return false;
         }
-        let flags = self.format_flags();
-        if flags.contains(Flags::CODE) || flags.contains(Flags::CODE_BLOCK) {
-            return false;
+        // In a code span or a code block (one in a quote or list too), at
+        // either end.
+        for p in [sel.start, sel.end] {
+            let flags = self.format_flags_at(p..p);
+            if flags.contains(Flags::CODE) || flags.contains(Flags::CODE_BLOCK) {
+                return false;
+            }
         }
         tabular::detect(text, Mode::Paste).is_none()
     }
@@ -948,6 +952,8 @@ mod tests {
     fn html_is_not_wanted_where_markdown_is_literal(cx: &mut TestAppContext) {
         for (doc, at) in [
             ("```\ncode\n```\n", "co"),
+            ("> ```\n> code\n> ```\n", "co"),
+            ("- item\n\n  ```\n  code\n  ```\n", "co"),
             ("see `code` here\n", "`co"),
             ("| a | b |\n|---|---|\n| 1 | 2 |\n", "| 1"),
             ("<div>\nhtml\n</div>\n", "ht"),
@@ -986,6 +992,22 @@ mod tests {
             assert!(!e.wants_html("text"), "a selection ending in a table");
         })
         .unwrap();
+        // A selection with either end in a code span or a code block.
+        for (doc, from, to) in [
+            ("see `code` here\n", "se", "`co"),
+            ("see `code` here\n", "`co", "her"),
+            ("para\n\n> ```\n> code\n> ```\n", "pa", "co"),
+            ("> ```\n> code\n> ```\n\npara\n", "co", "pa"),
+        ] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                after(e, from);
+                let to = e.buffer.text().find(to).unwrap() + to.len();
+                e.move_to(to, true, false);
+                assert!(!e.wants_html("text"), "{doc:?} {from:?}..{to:?}");
+            })
+            .unwrap();
+        }
     }
 
     /// Pasting HTML anywhere in a Document changes only the selection:
