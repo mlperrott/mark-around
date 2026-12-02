@@ -1077,8 +1077,11 @@ impl Element for EditorCanvas {
                 && hitbox.is_hovered(window)
             {
                 editor.update(cx, |e, cx| {
-                    // A click in a view makes it the focused one.
-                    e.make_resident(view);
+                    // A click in a view makes it the focused one. A view
+                    // closed since this frame was drawn takes no clicks.
+                    if !e.make_resident(view) {
+                        return;
+                    }
                     window.focus(&e.focus, cx);
                     let plain = ev.click_count == 1 && !ev.modifiers.shift;
                     // In Reading Mode a click follows a link (PRD 4.3);
@@ -1147,7 +1150,7 @@ impl Element for EditorCanvas {
                 return;
             }
             editor.update(cx, |e, cx| {
-                e.in_view(view, |e| {
+                e.with_view(view, |e| {
                     // The button may have been released outside the window.
                     if ev.pressed_button != Some(MouseButton::Left) {
                         e.dragging = false;
@@ -1176,7 +1179,7 @@ impl Element for EditorCanvas {
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
                 editor.update(cx, |e, cx| {
-                    e.in_view(view, |e| {
+                    e.with_view(view, |e| {
                         e.dragging = false;
                         e.drag_unit = None;
                         e.drag_cell = None;
@@ -1192,7 +1195,7 @@ impl Element for EditorCanvas {
         window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                 editor.update(cx, |e, cx| {
-                    e.in_view(view, |e| {
+                    e.with_view(view, |e| {
                         let max = e.layout.as_ref().map_or(px(0.), |l| l.max_scroll);
                         let next =
                             (e.scroll_y - ev.delta.pixel_delta(px(LINE_H)).y).clamp(px(0.), max);
