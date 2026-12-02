@@ -96,6 +96,28 @@ impl Changes {
     }
 }
 
+/// What an [`Outline::update`] changed of what a reader of the Outline
+/// sees: the headings' ids, levels and titles (and so their depths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    /// Nothing: only the headings' ranges may have moved. A caller drawing
+    /// the Outline need not redraw it after typing in a paragraph.
+    Nothing,
+    /// Only the titles of some headings in this range of indices; the
+    /// headings, ids and levels are as they were. Typing in a heading
+    /// changes its title alone.
+    Titles(Range<usize>),
+    /// Anything may have changed.
+    Headings,
+}
+
+impl Changed {
+    /// Anything a reader sees changed.
+    pub fn any(&self) -> bool {
+        *self != Changed::Nothing
+    }
+}
+
 /// The headings of a Document, in order.
 #[derive(Debug, Clone, Default)]
 pub struct Outline {
@@ -119,23 +141,18 @@ impl Outline {
     /// Bring the Outline up to date with `index` after `changes`; `text_len`
     /// is the indexed text's length. Only headings the changes touched are
     /// read through `slice`.
-    ///
-    /// True unless the headings' ids, levels and titles (and so their
-    /// depths) are as they were: only their ranges may have moved. A
-    /// caller drawing the Outline need not redraw it after typing in a
-    /// paragraph.
     pub fn update(
         &mut self,
         index: &BlockIndex,
         slice: impl Fn(Range<usize>) -> Option<String>,
         changes: &Changes,
         text_len: usize,
-    ) -> bool {
+    ) -> Changed {
         match *changes {
-            Changes::None => false,
+            Changes::None => Changed::Nothing,
             Changes::All => {
                 self.rebuild(index, &slice);
-                true
+                Changed::Headings
             }
             Changes::Edit {
                 start,
@@ -146,7 +163,7 @@ impl Outline {
                 // read again in full.
                 if start > old_end.min(new_end) || new_end > text_len {
                     self.rebuild(index, &slice);
-                    true
+                    Changed::Headings
                 } else {
                     self.patch(index, &slice, start, old_end, new_end)
                 }
@@ -156,7 +173,6 @@ impl Outline {
 
     /// The fast path: old headings outside `start..old_end` keep their
     /// titles where the index still has them, shifted; the rest are read.
-    /// True if any heading's id, level or title changed.
     fn patch(
         &mut self,
         index: &BlockIndex,
@@ -164,7 +180,7 @@ impl Outline {
         start: usize,
         old_end: usize,
         new_end: usize,
-    ) -> bool {
+    ) -> Changed {
         let shift = |o: usize| o - old_end + new_end;
         // Each old heading's first byte in the new text, if it survived,
         // and its whole range there if none of its bytes was edited. The
@@ -255,14 +271,24 @@ impl Outline {
                 None => self.new_id(),
             };
         }
-        // What a reader sees is as it was if every heading kept the id, level
-        // and title of the old heading at its place.
-        let changed = fresh.len() != old.len()
-            || fresh
+        // The same headings if each kept the id and level of the old one at
+        // its place; then only the titles of those not `kept` changed.
+        let same = fresh.len() == old.len()
+            && fresh
                 .iter()
                 .zip(&old)
-                .zip(&kept)
-                .any(|((n, o), &k)| n.id != o.id || !k);
+                .all(|(n, o)| n.id == o.id && n.level == o.level);
+        let changed = if !same {
+            Changed::Headings
+        } else {
+            match kept.iter().position(|k| !k) {
+                None => Changed::Nothing,
+                Some(lo) => {
+                    let hi = kept.iter().rposition(|k| !k).unwrap_or(lo) + 1;
+                    Changed::Titles(lo..hi)
+                }
+            }
+        };
         self.headings = fresh;
         self.set_depths();
         changed
@@ -548,7 +574,7 @@ mod tests {
             &c,
             text.len(),
         );
-        assert!(changed);
+        assert_eq!(changed, Changed::Titles(1..2));
         assert_eq!(reads.borrow().len(), 1);
         assert_eq!(o.headings()[1].title, "Two!!");
         assert_eq!(o.headings().iter().map(|h| h.id).collect::<Vec<_>>(), ids);
@@ -576,7 +602,7 @@ mod tests {
             &c,
             text.len(),
         );
-        assert!(!changed);
+        assert_eq!(changed, Changed::Nothing);
         assert!(reads.borrow().is_empty());
     }
 
@@ -610,7 +636,7 @@ mod tests {
                 let t = std::time::Instant::now();
                 let changed = o.update(&index, |r| text.get(r).map(str::to_owned), &c, text.len());
                 best = best.min(t.elapsed());
-                assert_eq!(changed, k == 0);
+                assert_eq!(changed.any(), k == 0);
             }
             assert!(best < budget, "{needle:?}: {best:?} (budget {budget:?})");
         }
@@ -626,6 +652,7 @@ mod tests {
         let mut c = Changes::None;
         c.edit(at, len, ins.len());
         o.update(&index, |r| text.get(r).map(str::to_owned), &c, text.len())
+            .any()
     }
 
     /// An edit at a heading's first byte (the Ribbon changing its level,
@@ -717,6 +744,30 @@ mod tests {
         prop::collection::vec(piece(), 0..30).prop_map(|v| v.concat())
     }
 
+    /// `changed` says truly what changed from `before` to `after`.
+    fn check_changed(
+        changed: &Changed,
+        before: &[(u64, u8, String)],
+        after: &[(u64, u8, String)],
+    ) -> Result<(), TestCaseError> {
+        match changed {
+            Changed::Nothing => prop_assert_eq!(before, after),
+            Changed::Titles(r) => {
+                prop_assert_eq!(before.len(), after.len());
+                prop_assert!(!r.is_empty() && r.end <= after.len());
+                for (i, (b, a)) in before.iter().zip(after).enumerate() {
+                    prop_assert_eq!((b.0, b.1), (a.0, a.1));
+                    if !r.contains(&i) {
+                        prop_assert_eq!(&b.2, &a.2);
+                    }
+                }
+                prop_assert!(before[r.clone()] != after[r.clone()]);
+            }
+            Changed::Headings => prop_assert!(before != after),
+        }
+        Ok(())
+    }
+
     proptest! {
         /// After any series of edits, the patched Outline has exactly the
         /// headings, levels, depths and titles of one built from scratch.
@@ -745,13 +796,13 @@ mod tests {
                     let changed = o.update(&index, |r| text.get(r).map(str::to_owned), &changes, text.len());
                     changes = Changes::None;
                     prop_assert_eq!(summary(&o), summary(&outline(&text)), "{:?}", text);
-                    prop_assert_eq!(changed, shown(&o) != before, "{:?}", text);
+                    check_changed(&changed, &before, &shown(&o))?;
                 }
             }
             let before = shown(&o);
             let changed = o.update(&index, |r| text.get(r).map(str::to_owned), &changes, text.len());
             prop_assert_eq!(summary(&o), summary(&outline(&text)), "{:?}", text);
-            prop_assert_eq!(changed, shown(&o) != before, "{:?}", text);
+            check_changed(&changed, &before, &shown(&o))?;
             let mut ids: Vec<u64> = o.headings().iter().map(|h| h.id).collect();
             ids.sort_unstable();
             ids.dedup();

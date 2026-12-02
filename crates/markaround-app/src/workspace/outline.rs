@@ -2,6 +2,7 @@
 //! (see `crate::outline`).
 
 use super::Workspace;
+use crate::outline::Row;
 use crate::Editor;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,6 +21,8 @@ pub(crate) struct OutlinePanel {
     scroll: UniformListScrollHandle,
     /// The keyboard's row, by heading id.
     cursor: Option<u64>,
+    /// Its index when last seen, to find it again without a search.
+    cursor_row: usize,
     /// The Document and current heading last scrolled to.
     followed: Option<(EntityId, Option<u64>)>,
     /// The Editor whose block index is kept for the panel.
@@ -33,6 +36,7 @@ impl OutlinePanel {
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             cursor: None,
+            cursor_row: 0,
             followed: None,
             editor: None,
         }
@@ -134,7 +138,7 @@ impl Workspace {
         let at = self
             .outline
             .cursor
-            .and_then(|id| rows.iter().position(|r| r.id == id))
+            .and_then(|id| row_of(rows, id, self.outline.cursor_row))
             .or(view.current)
             .unwrap_or(0);
         let row = &rows[at];
@@ -176,6 +180,7 @@ impl Workspace {
             _ => return,
         }
         self.outline.cursor = rows.get(to).map(|r| r.id);
+        self.outline.cursor_row = to;
         self.outline
             .scroll
             .scroll_to_item(to, ScrollStrategy::Nearest);
@@ -207,6 +212,7 @@ impl Workspace {
             }
             if !focused {
                 self.outline.cursor = current_id;
+                self.outline.cursor_row = view.current.unwrap_or(0);
             }
         }
         // The keyboard's row: kept while it is shown, else the caret's,
@@ -214,10 +220,11 @@ impl Workspace {
         let cursor_row = self
             .outline
             .cursor
-            .and_then(|id| rows.iter().position(|r| r.id == id))
+            .and_then(|id| row_of(&rows, id, self.outline.cursor_row))
             .or(view.current)
             .or((!rows.is_empty()).then_some(0));
         self.outline.cursor = cursor_row.and_then(|i| rows.get(i)).map(|r| r.id);
+        self.outline.cursor_row = cursor_row.unwrap_or(0);
         let cursor = self.outline.cursor;
         let current = view.current;
         let ws = cx.entity().downgrade();
@@ -329,6 +336,15 @@ impl Workspace {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// The row of heading `id`: `hint` if it still is (it is, unless the
+/// rows changed), else wherever it is.
+fn row_of(rows: &[Row], id: u64, hint: usize) -> Option<usize> {
+    match rows.get(hint) {
+        Some(r) if r.id == id => Some(hint),
+        _ => rows.iter().position(|r| r.id == id),
     }
 }
 

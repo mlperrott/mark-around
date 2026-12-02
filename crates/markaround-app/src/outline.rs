@@ -28,7 +28,7 @@
 
 use crate::Editor;
 use gpui_kit::SharedString;
-use markaround_syntax::outline::{Changes, Outline};
+use markaround_syntax::outline::{Changed, Changes, Outline};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -82,9 +82,16 @@ impl Editor {
         let index = self.live.blocks();
         match &mut d.outline {
             Some(o) => {
-                // Typing in a paragraph moves headings but changes no row.
-                if o.update(index, |r| buffer.slice(r), &changes, buffer.len_bytes()) {
-                    d.rows = None;
+                // Typing in a paragraph moves headings but changes no row;
+                // typing in a heading, only its row's title.
+                match o.update(index, |r| buffer.slice(r), &changes, buffer.len_bytes()) {
+                    Changed::Nothing => {}
+                    Changed::Titles(r) => {
+                        if let Some(rows) = &mut d.rows {
+                            set_titles(Rc::<Vec<Row>>::make_mut(rows), o, r);
+                        }
+                    }
+                    Changed::Headings => d.rows = None,
                 }
             }
             None => {
@@ -111,8 +118,10 @@ impl Editor {
             .rows
             .get_or_insert_with(|| {
                 // Ids of headings gone since are dropped.
-                let live: HashSet<u64> = o.headings().iter().map(|h| h.id).collect();
-                d.collapsed.retain(|id| live.contains(id));
+                if !d.collapsed.is_empty() {
+                    let live: HashSet<u64> = o.headings().iter().map(|h| h.id).collect();
+                    d.collapsed.retain(|id| live.contains(id));
+                }
                 Rc::new(visible_rows(o, &d.collapsed))
             })
             .clone();
@@ -159,6 +168,18 @@ impl Editor {
         self.move_to(start, false, false);
         self.reveal_top = true;
         true
+    }
+}
+
+/// Read again the titles of the rows of headings `r`, whose titles alone
+/// changed.
+fn set_titles(rows: &mut [Row], o: &Outline, r: std::ops::Range<usize>) {
+    // The rows are in heading order.
+    let first = rows.partition_point(|row| row.index < r.start);
+    for row in rows[first..].iter_mut().take_while(|row| row.index < r.end) {
+        if let Some(h) = o.headings().get(row.index) {
+            row.title = h.title.clone().into();
+        }
     }
 }
 
@@ -360,6 +381,39 @@ mod tests {
             let caret = e.caret;
             assert!(!e.go_to_heading(four));
             assert_eq!(e.caret, caret);
+        })
+        .unwrap();
+    }
+
+    /// PRD 3: with 5,000 headings, typing in one patches the panel's rows
+    /// within a frame: only that row's title is made again.
+    #[gpui_kit::test]
+    fn typing_in_a_heading_of_a_large_document_stays_within_budget(cx: &mut TestAppContext) {
+        let mut doc = String::new();
+        for i in 0..5_000 {
+            doc.push_str(&format!("## Section *{i}*\n\n{}\n\n", "word ".repeat(40)));
+        }
+        let w = editor(cx, &doc);
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.outline_view().rows.len(), 5_000);
+            let budget =
+                std::time::Duration::from_millis(if cfg!(debug_assertions) { 30 } else { 2 });
+            let mut best = std::time::Duration::MAX;
+            let first = e.buffer.text().find("Section *2500*").unwrap() + 3;
+            for n in 0..5 {
+                let before = e.outline_view().rows;
+                let other = before[10].title.as_ptr();
+                drop(before);
+                let at = first + n;
+                e.replace_range(at..at, "x", true);
+                let t = std::time::Instant::now();
+                let view = e.outline_view();
+                best = best.min(t.elapsed());
+                assert!(view.rows[2_500].title.starts_with("Secx"));
+                // The other rows are as they were, not made again.
+                assert_eq!(view.rows[10].title.as_ptr(), other);
+            }
+            assert!(best < budget, "{best:?} (budget {budget:?})");
         })
         .unwrap();
     }
