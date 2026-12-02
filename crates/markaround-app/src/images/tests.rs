@@ -335,6 +335,45 @@ fn blocking_again_takes_back_the_answers(cx: &mut TestAppContext) {
     assert!(blocked(w, &mut vcx));
 }
 
+/// An "always" answer given in one Document is taken back there by Block
+/// Remote Images from another it covers: it was not also a "once" answer.
+#[gpui_kit::test]
+fn a_kept_answer_taken_back_elsewhere_blocks_here_too(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let blocked = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+        w.update(vcx, |e, _, _| matches!(look(e, 2), Look::Blocked))
+            .unwrap()
+    };
+    let folder = s.dir.path().join("f");
+    let (a, mut acx) = open(cx, &s, "f/a.md", REMOTE, Some(&folder));
+    a.update(&mut acx, |e, _, cx| {
+        let f = e.images.folder.clone().unwrap();
+        e.allow_remote(Some(Scope::Folder(f)), cx);
+        assert!(!e.images.once);
+    })
+    .unwrap();
+    for scope in [None, Some(Scope::Global)] {
+        let (b, mut bcx) = open(cx, &s, "f/b.md", REMOTE, Some(&folder));
+        assert!(!blocked(b, &mut bcx));
+        b.update(&mut bcx, |e, _, cx| assert!(e.block_remote(cx)))
+            .unwrap();
+        settle(a, &mut acx);
+        assert!(blocked(a, &mut acx), "taken back in a.md too");
+        // Allowed again, for the next round.
+        a.update(&mut acx, |e, _, cx| {
+            let f = e.images.folder.clone().unwrap();
+            e.allow_remote(scope.clone().or(Some(Scope::Folder(f))), cx);
+        })
+        .unwrap();
+    }
+    // A "once" answer stays with its Document.
+    a.update(&mut acx, |e, _, cx| {
+        e.allow_remote(None, cx);
+        assert!(e.images.once);
+    })
+    .unwrap();
+}
+
 /// When taking the answers back cannot be saved, the status bar says
 /// remote images are blocked until the Document closes: so they are, in
 /// that Document, though the kept answer stands.
