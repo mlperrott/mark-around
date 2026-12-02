@@ -35,6 +35,9 @@ pub(crate) struct Item {
     pub blocks: Vec<Block>,
 }
 
+/// The largest number an ordered list marker holds (nine digits).
+const MAX_NUMBER: u64 = 999_999_999;
+
 /// `blocks` as lines, a blank line between blocks.
 pub(crate) fn lines(blocks: &[Block]) -> Vec<String> {
     let mut out = vec![];
@@ -105,13 +108,16 @@ fn list_lines(list: &List) -> Vec<String> {
                 && !marker_apart(it)
         }
     });
+    // An ordered list marker has at most nine digits: the last item's too.
+    let last = (list.items.len() as u64).saturating_sub(1);
+    let start = list.start.min(MAX_NUMBER.saturating_sub(last));
     let mut out = vec![];
     for (n, it) in list.items.iter().enumerate() {
         if n > 0 && !tight {
             out.push(String::new());
         }
         let marker = if list.ordered {
-            format!("{}.", list.start.saturating_add(n as u64))
+            format!("{}.", start.saturating_add(n as u64))
         } else {
             "-".to_string()
         };

@@ -202,6 +202,10 @@ fn lists_nested_ordered_and_tasks() {
         md("<ul><li>a</li><li><input type=\"checkbox\"><h3>B</h3></li></ul>"),
         "- a\n\n- [ ]\n\n  ### B"
     );
+    // Numbers stay within an ordered list marker's nine digits.
+    let m = md("<ol start=\"999999999\"><li>a</li><li>b</li></ol>");
+    assert_eq!(m, "999999998. a\n999999999. b");
+    assert_eq!(tags(&m), ["List(Some(999999998))", "Item", "Item"]);
     // Code in an item is indented with it.
     assert_eq!(
         md("<ol><li>run<pre>make\nmake install</pre></li></ol>"),
@@ -231,6 +235,31 @@ fn tables_are_gfm_tables() {
          | Pear      |   3 | a \\| b<br>c |\n\
          | **Total** |     |   x<br>y    |"
     );
+}
+
+#[test]
+fn code_with_a_backslash_before_a_pipe_keeps_it_in_a_cell() {
+    let m = md(
+        "<table><tr><th><code>a\\|b</code> <code>c|d</code></th><th>2</th></tr>\
+                <tr><td><code>e\\\\|f</code></td><td>x</td></tr></table>",
+    );
+    // The Dialect reads the cells' text back, two columns.
+    assert_eq!(
+        shown(&m),
+        "{html:<code>}a\\|b c|d{html:</code>}2{html:<code>}e\\\\|f{html:</code>}x",
+        "{m}"
+    );
+    assert_eq!(
+        tags(&m)
+            .iter()
+            .filter(|t| t.starts_with("TableCell"))
+            .count(),
+        4,
+        "{m}"
+    );
+    // So does the table model.
+    let t = markaround_table::Table::parse(&m).unwrap();
+    assert_eq!((t.rows(), t.cols()), (2, 2), "{m}");
 }
 
 #[test]
