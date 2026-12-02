@@ -53,6 +53,11 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+# Exit on a signal, through the EXIT trap, so an interrupted run still
+# takes its temporary keychain off the search list (bash 3.2 may not run
+# the EXIT trap on a signal by itself).
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Fail before the long build if the committed icon is malformed.
 iconutil --convert iconset --output "$tmp/check.iconset" packaging/icons/markaround.icns \
