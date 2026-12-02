@@ -335,6 +335,37 @@ mod tests {
         e.move_to(end, false, false);
     }
 
+    /// Split panes: assistive technology selecting text in the other view
+    /// of the Document makes that view the focused one, ending the
+    /// composition in this one as a click there would, rather than closing
+    /// its undo group under it.
+    #[gpui_kit::test]
+    fn a_selection_set_in_another_view_ends_this_ones_composition(cx: &mut TestAppContext) {
+        let w = editor(cx, "ab");
+        with(cx, w, |e, win, cx| {
+            let first = e.view_id();
+            let other = e.add_view(win, cx);
+            at_end(e);
+            e.replace_and_mark_text_in_range(None, "n", None, win, cx);
+            assert!(e.marked.is_some());
+            let sel = gpui_kit::accesskit::TextSelection {
+                anchor: gpui_kit::accesskit::TextPosition {
+                    node: gpui_kit::accesskit::NodeId(0),
+                    character_index: 0,
+                },
+                focus: gpui_kit::accesskit::TextPosition {
+                    node: gpui_kit::accesskit::NodeId(0),
+                    character_index: 0,
+                },
+            };
+            e.a11y_select_in(other, &sel, win, cx);
+            assert_eq!(e.view_id(), other);
+            assert!(e.focus.is_focused(win));
+            assert_eq!(e.with_view(first, |e| e.marked.clone()), Some(None));
+            assert_eq!(e.buffer.text(), "abn", "the composed text stays");
+        });
+    }
+
     #[gpui_kit::test]
     fn composition_is_one_undo_step(cx: &mut TestAppContext) {
         let w = editor(cx, "ab");

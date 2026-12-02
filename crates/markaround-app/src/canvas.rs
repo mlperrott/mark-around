@@ -270,13 +270,15 @@ pub(crate) struct CanvasLayout {
     pub(crate) hitbox: Hitbox,
 }
 
+/// The canvas of one view of a Document (`views.rs`).
 pub(crate) struct EditorCanvas {
     editor: Entity<Editor>,
+    view: crate::views::ViewId,
 }
 
 impl EditorCanvas {
-    pub fn new(editor: Entity<Editor>) -> Self {
-        Self { editor }
+    pub fn new(editor: Entity<Editor>, view: crate::views::ViewId) -> Self {
+        Self { editor, view }
     }
 }
 
@@ -553,437 +555,442 @@ impl Element for EditorCanvas {
         let pad = px(PAD);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let active = window.is_window_active();
+        let view = self.view;
         self.editor.update(cx, |e, cx| {
-            e.attach_images(cx);
-            // A file drag that left the window, or was dropped elsewhere,
-            // sends this Editor nothing more.
-            if !cx.has_active_drag() {
-                e.drop_hint = None;
-            }
-            // Block image heights depend on the column and the display.
-            e.images.metrics = (
-                f32::from(bounds.size.width - pad * 2.),
-                window.scale_factor(),
-            );
-            let scroll_before = e.scroll_y;
-            let n_lines = e.buffer.len_lines();
-            let caret_line = e.buffer.line_of(e.caret);
-            let geometry = e.geometry_rc();
-            let g = &*geometry;
-            let total = px(g.y_of(n_lines) + 2.0 * PAD);
-            let (caret_top, caret_h) = (
-                px(g.y_of(caret_line) + PAD),
-                px(e.text_row_h(caret_line, g)),
-            );
-            let max_scroll = (total - bounds.size.height).max(px(0.));
-            e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
-            // Wait for a real viewport before consuming the request.
-            if e.follow_caret && bounds.size.height > px(0.) {
-                // Keep a margin, but never more than fits around one line.
-                let margin = pad.min(((bounds.size.height - caret_h) / 2.).max(px(0.)));
-                if caret_top - margin < e.scroll_y {
-                    e.scroll_y = caret_top - margin;
-                } else if caret_top + caret_h + margin > e.scroll_y + bounds.size.height {
-                    e.scroll_y = caret_top + caret_h + margin - bounds.size.height;
+            e.in_view(view, |e| {
+                e.attach_images(cx);
+                // A file drag that left the window, or was dropped elsewhere,
+                // sends this Editor nothing more.
+                if !cx.has_active_drag() {
+                    e.drop_hint = None;
                 }
+                // Block image heights depend on the column and the display.
+                e.images.metrics = (
+                    f32::from(bounds.size.width - pad * 2.),
+                    window.scale_factor(),
+                );
+                let scroll_before = e.scroll_y;
+                let n_lines = e.buffer.len_lines();
+                let caret_line = e.buffer.line_of(e.caret);
+                let geometry = e.geometry_rc();
+                let g = &*geometry;
+                let total = px(g.y_of(n_lines) + 2.0 * PAD);
+                let (caret_top, caret_h) = (
+                    px(g.y_of(caret_line) + PAD),
+                    px(e.text_row_h(caret_line, g)),
+                );
+                let max_scroll = (total - bounds.size.height).max(px(0.));
                 e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
-                e.follow_caret = false;
-            }
-            // Keep the IME candidate window next to the text when it moves.
-            if e.marked.is_some() && e.scroll_y != scroll_before {
-                window.invalidate_character_coordinates();
-            }
-            let focused = e.focus.is_focused(window) && active;
-            // Reading Mode has no caret to type at, nor table chrome.
-            let reading = e.live.mode == crate::live::ViewMode::Reading;
-            let show_caret = focused && !reading;
-            // Focus mode: the lines outside the caret's block are dimmed.
-            let lit = e.focus_lines();
-            let mut dim: Vec<Bounds<Pixels>> = vec![];
-            let scroll_y = e.scroll_y;
-
-            let first = g.line_at(f32::from(scroll_y - pad), n_lines);
-            let last = (g.line_at(f32::from(scroll_y + bounds.size.height - pad), n_lines) + 1)
-                .min(n_lines);
-            let color: Hsla = rgb(TEXT).into();
-            let sel_color: Hsla = rgba(0x2563eb55).into();
-            let sel = e.sel();
-            let marked = e.marked.clone();
-            // The caret's cell, when it is in a table drawn as a grid.
-            let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));
-            let cell_sel = e.cell_selection().map(|(_, s)| s);
-            let mut boxes: Vec<TableBox> = vec![];
-
-            let mut lines = vec![];
-            let mut quads = vec![];
-            let mut under = vec![];
-            let mut checks = vec![];
-            let mut images = vec![];
-            let mut remote_buttons = vec![];
-            let mut painted = vec![];
-            // Where the text of lines outside grid tables is drawn, from
-            // the text area's left edge (bullets, checkboxes and quote bars
-            // included); table chrome keeps off it.
-            let mut content: Vec<Bounds<Pixels>> = vec![];
-            let mut caret = None;
-            let mut drop_caret = None;
-            let drop_hint = e.drop_hint;
-            for line in first..last {
-                let (top, h) = (g.y_of(line), px(g.height(line)));
-                if lit.as_ref().is_some_and(|l| !l.contains(&line)) {
-                    let y = bounds.top() + pad + px(top) - scroll_y;
-                    match dim.last_mut() {
-                        Some(d) if d.bottom() == y => d.size.height += h,
-                        _ => dim.push(Bounds::new(
-                            point(bounds.left(), y),
-                            size(bounds.size.width, h),
-                        )),
+                // Wait for a real viewport before consuming the request.
+                if e.follow_caret && bounds.size.height > px(0.) {
+                    // Keep a margin, but never more than fits around one line.
+                    let margin = pad.min(((bounds.size.height - caret_h) / 2.).max(px(0.)));
+                    if caret_top - margin < e.scroll_y {
+                        e.scroll_y = caret_top - margin;
+                    } else if caret_top + caret_h + margin > e.scroll_y + bounds.size.height {
+                        e.scroll_y = caret_top + caret_h + margin - bounds.size.height;
                     }
+                    e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll);
+                    e.follow_caret = false;
                 }
-                let view = e.line_view(line);
-                if let Some(t) = &view.table {
-                    let top = bounds.top() + pad + px(top) - scroll_y;
-                    let cols = table_columns(e, t, window);
-                    let cells = table_quads(
-                        t, &view, &cols, bounds, top, h, window, &mut under, &mut quads,
-                    );
-                    for c in &cells {
-                        let at = point(bounds.left() + pad + c.text_x, top);
-                        lines.push((at, h, c.shaped.clone()));
-                    }
-                    let row = match t.kind {
-                        RowKind::Header => Some(0),
-                        RowKind::Body(i) => Some(i + 1),
-                        RowKind::Delimiter => None,
-                    };
-                    let left = bounds.left() + pad;
-                    let col_x: Vec<_> = cells
-                        .iter()
-                        .map(|c| (left + c.x, left + c.x + c.w))
-                        .collect();
-                    if boxes.last().is_none_or(|b| b.lines != t.lines) {
-                        boxes.push(TableBox {
-                            lines: t.lines.clone(),
-                            span_start: e.buffer.line_start(t.lines.start),
-                            left,
-                            right: left + px(cols.iter().sum::<f32>()),
-                            top,
-                            bottom: top + h,
-                            rows: vec![],
-                            cols: vec![],
-                            chrome: vec![],
-                            shown: false,
-                            caret_in: t.caret_line.is_some(),
-                        });
-                    }
-                    if let Some(b) = boxes.last_mut() {
-                        b.bottom = top + h;
-                        if b.cols.is_empty() {
-                            b.cols = col_x;
-                        }
-                        b.rows.extend(row.map(|r| (r, top, top + h)));
-                    }
-                    // Selected cells.
-                    let in_sel = cell_sel
-                        .as_ref()
-                        .filter(|s| s.lines_start == t.lines.start)
-                        .zip(row)
-                        .filter(|(s, r)| s.rows().contains(r));
-                    if let Some((s, _)) = in_sel {
-                        for c in s.cols().filter_map(|c| cells.get(c)) {
-                            quads.push(fill(
-                                Bounds::new(point(left + c.x, top), size(c.w, h)),
-                                sel_color,
-                            ));
+                // Keep the IME candidate window next to the text when it moves.
+                if e.marked.is_some() && e.scroll_y != scroll_before {
+                    window.invalidate_character_coordinates();
+                }
+                let focused = e.focus.is_focused(window) && active;
+                // Reading Mode has no caret to type at, nor table chrome.
+                let reading = e.live.mode == crate::live::ViewMode::Reading;
+                let show_caret = focused && !reading;
+                // Focus mode: the lines outside the caret's block are dimmed.
+                let lit = e.focus_lines();
+                let mut dim: Vec<Bounds<Pixels>> = vec![];
+                let scroll_y = e.scroll_y;
+
+                let first = g.line_at(f32::from(scroll_y - pad), n_lines);
+                let last = (g.line_at(f32::from(scroll_y + bounds.size.height - pad), n_lines) + 1)
+                    .min(n_lines);
+                let color: Hsla = rgb(TEXT).into();
+                let sel_color: Hsla = rgba(0x2563eb55).into();
+                let sel = e.sel();
+                let marked = e.marked.clone();
+                // The caret's cell, when it is in a table drawn as a grid.
+                let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));
+                let cell_sel = e.cell_selection().map(|(_, s)| s);
+                let mut boxes: Vec<TableBox> = vec![];
+
+                let mut lines = vec![];
+                let mut quads = vec![];
+                let mut under = vec![];
+                let mut checks = vec![];
+                let mut images = vec![];
+                let mut remote_buttons = vec![];
+                let mut painted = vec![];
+                // Where the text of lines outside grid tables is drawn, from
+                // the text area's left edge (bullets, checkboxes and quote bars
+                // included); table chrome keeps off it.
+                let mut content: Vec<Bounds<Pixels>> = vec![];
+                let mut caret = None;
+                let mut drop_caret = None;
+                let drop_hint = e.drop_hint;
+                for line in first..last {
+                    let (top, h) = (g.y_of(line), px(g.height(line)));
+                    if lit.as_ref().is_some_and(|l| !l.contains(&line)) {
+                        let y = bounds.top() + pad + px(top) - scroll_y;
+                        match dim.last_mut() {
+                            Some(d) if d.bottom() == y => d.size.height += h,
+                            _ => dim.push(Bounds::new(
+                                point(bounds.left(), y),
+                                size(bounds.size.width, h),
+                            )),
                         }
                     }
-                    // Reading Mode keeps tables as grids under any
-                    // selection: each cell shows its part of it, a cell
-                    // the selection runs through whole.
-                    if reading && !sel.is_empty() {
-                        let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line));
-                        if sel.start <= end && start <= sel.end {
-                            let d = |o: usize| view.disp_of(o.clamp(start, end) - start);
-                            let (ds, de) = (d(sel.start), d(sel.end));
-                            for c in &cells {
-                                let left = bounds.left() + pad;
-                                let through = ds <= c.disp.start
-                                    && c.disp.end <= de
-                                    && (ds < c.disp.start || c.disp.end < de);
-                                let (a, b) = (ds.max(c.disp.start), de.min(c.disp.end));
-                                let r = if through {
-                                    Bounds::new(point(left + c.x, top), size(c.w, h))
-                                } else if a < b {
-                                    let x = |i: usize| {
-                                        left + c.text_x + c.shaped.x_for_index(i - c.disp.start)
-                                    };
-                                    Bounds::from_corners(point(x(a), top), point(x(b), top + h))
-                                } else {
-                                    continue;
-                                };
-                                quads.push(fill(r, sel_color));
+                    let view = e.line_view(line);
+                    if let Some(t) = &view.table {
+                        let top = bounds.top() + pad + px(top) - scroll_y;
+                        let cols = table_columns(e, t, window);
+                        let cells = table_quads(
+                            t, &view, &cols, bounds, top, h, window, &mut under, &mut quads,
+                        );
+                        for c in &cells {
+                            let at = point(bounds.left() + pad + c.text_x, top);
+                            lines.push((at, h, c.shaped.clone()));
+                        }
+                        let row = match t.kind {
+                            RowKind::Header => Some(0),
+                            RowKind::Body(i) => Some(i + 1),
+                            RowKind::Delimiter => None,
+                        };
+                        let left = bounds.left() + pad;
+                        let col_x: Vec<_> = cells
+                            .iter()
+                            .map(|c| (left + c.x, left + c.x + c.w))
+                            .collect();
+                        if boxes.last().is_none_or(|b| b.lines != t.lines) {
+                            boxes.push(TableBox {
+                                lines: t.lines.clone(),
+                                span_start: e.buffer.line_start(t.lines.start),
+                                left,
+                                right: left + px(cols.iter().sum::<f32>()),
+                                top,
+                                bottom: top + h,
+                                rows: vec![],
+                                cols: vec![],
+                                chrome: vec![],
+                                shown: false,
+                                caret_in: t.caret_line.is_some(),
+                            });
+                        }
+                        if let Some(b) = boxes.last_mut() {
+                            b.bottom = top + h;
+                            if b.cols.is_empty() {
+                                b.cols = col_x;
+                            }
+                            b.rows.extend(row.map(|r| (r, top, top + h)));
+                        }
+                        // Selected cells.
+                        let in_sel = cell_sel
+                            .as_ref()
+                            .filter(|s| s.lines_start == t.lines.start)
+                            .zip(row)
+                            .filter(|(s, r)| s.rows().contains(r));
+                        if let Some((s, _)) = in_sel {
+                            for c in s.cols().filter_map(|c| cells.get(c)) {
+                                quads.push(fill(
+                                    Bounds::new(point(left + c.x, top), size(c.w, h)),
+                                    sel_color,
+                                ));
                             }
                         }
-                    }
-                    // The caret, and a selection or composition, are inside
-                    // the caret's cell: anything wider shows the table raw.
-                    let here = cell_cursor.filter(|(l, _)| *l == line);
-                    if let Some(c) = here.and_then(|(_, col)| cells.get(col)) {
+                        // Reading Mode keeps tables as grids under any
+                        // selection: each cell shows its part of it, a cell
+                        // the selection runs through whole.
+                        if reading && !sel.is_empty() {
+                            let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line));
+                            if sel.start <= end && start <= sel.end {
+                                let d = |o: usize| view.disp_of(o.clamp(start, end) - start);
+                                let (ds, de) = (d(sel.start), d(sel.end));
+                                for c in &cells {
+                                    let left = bounds.left() + pad;
+                                    let through = ds <= c.disp.start
+                                        && c.disp.end <= de
+                                        && (ds < c.disp.start || c.disp.end < de);
+                                    let (a, b) = (ds.max(c.disp.start), de.min(c.disp.end));
+                                    let r = if through {
+                                        Bounds::new(point(left + c.x, top), size(c.w, h))
+                                    } else if a < b {
+                                        let x = |i: usize| {
+                                            left + c.text_x + c.shaped.x_for_index(i - c.disp.start)
+                                        };
+                                        Bounds::from_corners(point(x(a), top), point(x(b), top + h))
+                                    } else {
+                                        continue;
+                                    };
+                                    quads.push(fill(r, sel_color));
+                                }
+                            }
+                        }
+                        // The caret, and a selection or composition, are inside
+                        // the caret's cell: anything wider shows the table raw.
+                        let here = cell_cursor.filter(|(l, _)| *l == line);
+                        if let Some(c) = here.and_then(|(_, col)| cells.get(col)) {
+                            let start = e.buffer.line_start(line);
+                            let x_of = |o: usize| {
+                                let d = view.disp_of(o.saturating_sub(start));
+                                let left = bounds.left() + pad + c.text_x;
+                                left + c
+                                    .shaped
+                                    .x_for_index(d.clamp(c.disp.start, c.disp.end) - c.disp.start)
+                            };
+                            if !sel.is_empty() && !reading {
+                                quads.push(fill(
+                                    Bounds::from_corners(
+                                        point(x_of(sel.start), top),
+                                        point(x_of(sel.end), top + h),
+                                    ),
+                                    sel_color,
+                                ));
+                            }
+                            if let Some(m) = &marked {
+                                let (a, b) = (x_of(m.start), x_of(m.end));
+                                quads.push(fill(
+                                    Bounds::from_corners(
+                                        point(a, top + h - px(3.0)),
+                                        point(b.max(a + px(1.0)), top + h - px(2.0)),
+                                    ),
+                                    color,
+                                ));
+                            }
+                            if show_caret {
+                                caret = Some(fill(
+                                    Bounds::new(point(x_of(e.caret), top), size(px(2.0), h)),
+                                    rgb(0x2563eb),
+                                ));
+                            }
+                        }
                         let start = e.buffer.line_start(line);
-                        let x_of = |o: usize| {
-                            let d = view.disp_of(o.saturating_sub(start));
-                            let left = bounds.left() + pad + c.text_x;
-                            left + c
-                                .shaped
-                                .x_for_index(d.clamp(c.disp.start, c.disp.end) - c.disp.start)
-                        };
-                        if !sel.is_empty() && !reading {
-                            quads.push(fill(
-                                Bounds::from_corners(
-                                    point(x_of(sel.start), top),
-                                    point(x_of(sel.end), top + h),
-                                ),
-                                sel_color,
-                            ));
+                        let in_row =
+                            drop_hint.filter(|o| (start..=e.buffer.line_end(line)).contains(o));
+                        if let Some(o) = in_row {
+                            let d = view.disp_of(o - start);
+                            if let Some(c) =
+                                cells.iter().find(|c| c.disp.start <= d && d <= c.disp.end)
+                            {
+                                let x = bounds.left()
+                                    + pad
+                                    + c.text_x
+                                    + c.shaped.x_for_index(d - c.disp.start);
+                                drop_caret = Some(fill(
+                                    Bounds::new(point(x - px(1.0), top), size(px(3.0), h)),
+                                    rgb(DROP_CARET),
+                                ));
+                            }
                         }
-                        if let Some(m) = &marked {
-                            let (a, b) = (x_of(m.start), x_of(m.end));
-                            quads.push(fill(
-                                Bounds::from_corners(
-                                    point(a, top + h - px(3.0)),
-                                    point(b.max(a + px(1.0)), top + h - px(2.0)),
-                                ),
-                                color,
-                            ));
-                        }
-                        if show_caret {
-                            caret = Some(fill(
-                                Bounds::new(point(x_of(e.caret), top), size(px(2.0), h)),
-                                rgb(0x2563eb),
-                            ));
-                        }
+                        painted.push(PaintedLine {
+                            line,
+                            shaped: ShapedLine::default(),
+                            view,
+                            indent: px(0.),
+                            cells,
+                        });
+                        continue;
                     }
+                    let sl = shape(&view, window);
+                    let indent = indent(&view);
+                    // A block image's line: a row of text, then the image.
+                    let image = e.block_image_at(line);
+                    let h = if image.is_some() { line_h } else { h };
+                    let origin = point(
+                        bounds.left() + pad + indent,
+                        bounds.top() + pad + px(top) - scroll_y,
+                    );
                     let start = e.buffer.line_start(line);
-                    let in_row =
-                        drop_hint.filter(|o| (start..=e.buffer.line_end(line)).contains(o));
-                    if let Some(o) = in_row {
-                        let d = view.disp_of(o - start);
-                        if let Some(c) = cells.iter().find(|c| c.disp.start <= d && d <= c.disp.end)
-                        {
-                            let x = bounds.left()
-                                + pad
-                                + c.text_x
-                                + c.shaped.x_for_index(d - c.disp.start);
-                            drop_caret = Some(fill(
-                                Bounds::new(point(x - px(1.0), top), size(px(3.0), h)),
-                                rgb(DROP_CARET),
-                            ));
+                    let end = e.buffer.line_end(line);
+                    let x_of = |o: usize| sl.x_for_index(view.disp_of(o.clamp(start, end) - start));
+                    let right = bounds.right() - pad;
+                    if view.code_block && right > origin.x - px(6.0) {
+                        quads.push(fill(
+                            Bounds::from_corners(
+                                point(origin.x - px(6.0), origin.y),
+                                point(right, origin.y + h),
+                            ),
+                            rgb(CODE_BLOCK_BG),
+                        ));
+                    }
+                    block_quads(&view, &sl, bounds, origin, h, &mut quads, &mut checks);
+                    // Selection: the part of this line inside the selection, plus
+                    // a stub when the line break itself is selected.
+                    if sel.start < sel.end && sel.start <= end && sel.end > start {
+                        let (x0, mut x1) = (x_of(sel.start), x_of(sel.end));
+                        if sel.end > end {
+                            x1 += px(6.0);
                         }
+                        let (left, right) = (x0.min(x1), x0.max(x1));
+                        quads.push(fill(
+                            Bounds::from_corners(
+                                point(origin.x + left, origin.y),
+                                point(origin.x + right, origin.y + h),
+                            ),
+                            sel_color,
+                        ));
+                    }
+                    // IME composition: underline the marked text.
+                    if let Some(m) = marked.as_ref().filter(|m| m.start < end && m.end > start) {
+                        let (a, b) = (x_of(m.start), x_of(m.end));
+                        quads.push(fill(
+                            Bounds::from_corners(
+                                point(origin.x + a, origin.y + h - px(3.0)),
+                                point(origin.x + b.max(a + px(1.0)), origin.y + h - px(2.0)),
+                            ),
+                            color,
+                        ));
+                    }
+                    if show_caret && e.caret >= start && e.caret <= end {
+                        let x = origin.x + x_of(e.caret);
+                        caret = Some(fill(
+                            Bounds::new(point(x, origin.y), size(px(2.0), h)),
+                            rgb(0x2563eb),
+                        ));
+                    }
+                    if let Some(o) = drop_hint.filter(|o| *o >= start && *o <= end) {
+                        let x = origin.x + x_of(o);
+                        drop_caret = Some(fill(
+                            Bounds::new(point(x - px(1.0), origin.y), size(px(3.0), h)),
+                            rgb(DROP_CARET),
+                        ));
+                    }
+                    if sl.width > px(0.) {
+                        content.push(Bounds::from_corners(
+                            point(bounds.left() + pad, origin.y),
+                            point(origin.x + sl.width, origin.y + h),
+                        ));
+                    }
+                    lines.push((origin, h, sl.clone()));
+                    if let Some(b) = &image {
+                        let at = point(origin.x, origin.y + h + px(crate::images::GAP));
+                        let r = block_image(e, b, at, window, &mut quads, &mut lines, &mut images);
+                        remote_buttons.extend(r);
                     }
                     painted.push(PaintedLine {
                         line,
-                        shaped: ShapedLine::default(),
+                        shaped: sl,
                         view,
-                        indent: px(0.),
-                        cells,
+                        indent,
+                        cells: vec![],
                     });
-                    continue;
                 }
-                let sl = shape(&view, window);
-                let indent = indent(&view);
-                // A block image's line: a row of text, then the image.
-                let image = e.block_image_at(line);
-                let h = if image.is_some() { line_h } else { h };
-                let origin = point(
-                    bounds.left() + pad + indent,
-                    bounds.top() + pad + px(top) - scroll_y,
-                );
-                let start = e.buffer.line_start(line);
-                let end = e.buffer.line_end(line);
-                let x_of = |o: usize| sl.x_for_index(view.disp_of(o.clamp(start, end) - start));
-                let right = bounds.right() - pad;
-                if view.code_block && right > origin.x - px(6.0) {
-                    quads.push(fill(
-                        Bounds::from_corners(
-                            point(origin.x - px(6.0), origin.y),
-                            point(right, origin.y + h),
-                        ),
-                        rgb(CODE_BLOCK_BG),
-                    ));
-                }
-                block_quads(&view, &sl, bounds, origin, h, &mut quads, &mut checks);
-                // Selection: the part of this line inside the selection, plus
-                // a stub when the line break itself is selected.
-                if sel.start < sel.end && sel.start <= end && sel.end > start {
-                    let (x0, mut x1) = (x_of(sel.start), x_of(sel.end));
-                    if sel.end > end {
-                        x1 += px(6.0);
+                // Grips and `+` buttons for the table under the pointer or
+                // holding the caret, and where a dragged grip would drop.
+                for b in &mut boxes {
+                    let dragged = e
+                        .grip_drag
+                        .as_ref()
+                        .filter(|g| g.lines_start == b.lines.start);
+                    b.place_chrome();
+                    if e.locked() {
+                        b.chrome.clear();
                     }
-                    let (left, right) = (x0.min(x1), x0.max(x1));
-                    quads.push(fill(
-                        Bounds::from_corners(
-                            point(origin.x + left, origin.y),
-                            point(origin.x + right, origin.y + h),
-                        ),
-                        sel_color,
-                    ));
-                }
-                // IME composition: underline the marked text.
-                if let Some(m) = marked.as_ref().filter(|m| m.start < end && m.end > start) {
-                    let (a, b) = (x_of(m.start), x_of(m.end));
-                    quads.push(fill(
-                        Bounds::from_corners(
-                            point(origin.x + a, origin.y + h - px(3.0)),
-                            point(origin.x + b.max(a + px(1.0)), origin.y + h - px(2.0)),
-                        ),
-                        color,
-                    ));
-                }
-                if show_caret && e.caret >= start && e.caret <= end {
-                    let x = origin.x + x_of(e.caret);
-                    caret = Some(fill(
-                        Bounds::new(point(x, origin.y), size(px(2.0), h)),
-                        rgb(0x2563eb),
-                    ));
-                }
-                if let Some(o) = drop_hint.filter(|o| *o >= start && *o <= end) {
-                    let x = origin.x + x_of(o);
-                    drop_caret = Some(fill(
-                        Bounds::new(point(x - px(1.0), origin.y), size(px(3.0), h)),
-                        rgb(DROP_CARET),
-                    ));
-                }
-                if sl.width > px(0.) {
-                    content.push(Bounds::from_corners(
-                        point(bounds.left() + pad, origin.y),
-                        point(origin.x + sl.width, origin.y + h),
-                    ));
-                }
-                lines.push((origin, h, sl.clone()));
-                if let Some(b) = &image {
-                    let at = point(origin.x, origin.y + h + px(crate::images::GAP));
-                    let r = block_image(e, b, at, window, &mut quads, &mut lines, &mut images);
-                    remote_buttons.extend(r);
-                }
-                painted.push(PaintedLine {
-                    line,
-                    shaped: sl,
-                    view,
-                    indent,
-                    cells: vec![],
-                });
-            }
-            // Grips and `+` buttons for the table under the pointer or
-            // holding the caret, and where a dragged grip would drop.
-            for b in &mut boxes {
-                let dragged = e
-                    .grip_drag
-                    .as_ref()
-                    .filter(|g| g.lines_start == b.lines.start);
-                b.place_chrome();
-                if e.locked() {
-                    b.chrome.clear();
-                }
-                // The column grips and the `+` under the table reach onto
-                // the lines above and below, which belong to other blocks:
-                // where they would cover text or a checkbox, they are left
-                // out, neither drawn nor hit.
-                b.chrome.retain(|(ch, r)| {
-                    matches!(ch, Chrome::RowGrip(_) | Chrome::AddCol)
-                        || !content.iter().any(|c| c.intersects(&r.dilate(px(2.))))
-                });
-                b.shown = b.caret_in || e.table_hover == Some(b.lines.start) || dragged.is_some();
-                if !b.shown {
-                    continue;
-                }
-                for &(ch, r) in &b.chrome {
-                    let hot = e.chrome_hover == Some((b.lines.start, ch))
-                        || dragged.is_some_and(|g| match (g.axis, ch) {
-                            (crate::structure::Axis::Row, Chrome::RowGrip(i))
-                            | (crate::structure::Axis::Col, Chrome::ColGrip(i)) => i == g.from,
-                            _ => false,
-                        });
-                    match ch {
-                        Chrome::RowGrip(_) | Chrome::ColGrip(_) => quads.push(quad(
-                            r,
-                            px(2.),
-                            rgb(if hot { GRIP_HOVER } else { GRIP }),
-                            px(0.),
-                            rgb(GRIP),
-                            BorderStyle::Solid,
-                        )),
-                        Chrome::AddRow | Chrome::AddCol => {
-                            quads.push(quad(
+                    // The column grips and the `+` under the table reach onto
+                    // the lines above and below, which belong to other blocks:
+                    // where they would cover text or a checkbox, they are left
+                    // out, neither drawn nor hit.
+                    b.chrome.retain(|(ch, r)| {
+                        matches!(ch, Chrome::RowGrip(_) | Chrome::AddCol)
+                            || !content.iter().any(|c| c.intersects(&r.dilate(px(2.))))
+                    });
+                    b.shown =
+                        b.caret_in || e.table_hover == Some(b.lines.start) || dragged.is_some();
+                    if !b.shown {
+                        continue;
+                    }
+                    for &(ch, r) in &b.chrome {
+                        let hot = e.chrome_hover == Some((b.lines.start, ch))
+                            || dragged.is_some_and(|g| match (g.axis, ch) {
+                                (crate::structure::Axis::Row, Chrome::RowGrip(i))
+                                | (crate::structure::Axis::Col, Chrome::ColGrip(i)) => i == g.from,
+                                _ => false,
+                            });
+                        match ch {
+                            Chrome::RowGrip(_) | Chrome::ColGrip(_) => quads.push(quad(
                                 r,
-                                px(3.),
-                                rgb(if hot { ADD_HOVER } else { ADD_BG }),
-                                px(1.),
+                                px(2.),
+                                rgb(if hot { GRIP_HOVER } else { GRIP }),
+                                px(0.),
                                 rgb(GRIP),
                                 BorderStyle::Solid,
-                            ));
-                            let c = r.center();
-                            let ink = rgb(if hot { 0x1f2328 } else { 0x57606a });
-                            quads.push(fill(
-                                Bounds::new(
-                                    point(c.x - px(4.), c.y - px(1.)),
-                                    size(px(8.), px(2.)),
-                                ),
-                                ink,
-                            ));
-                            quads.push(fill(
-                                Bounds::new(
-                                    point(c.x - px(1.), c.y - px(4.)),
-                                    size(px(2.), px(8.)),
-                                ),
-                                ink,
-                            ));
+                            )),
+                            Chrome::AddRow | Chrome::AddCol => {
+                                quads.push(quad(
+                                    r,
+                                    px(3.),
+                                    rgb(if hot { ADD_HOVER } else { ADD_BG }),
+                                    px(1.),
+                                    rgb(GRIP),
+                                    BorderStyle::Solid,
+                                ));
+                                let c = r.center();
+                                let ink = rgb(if hot { 0x1f2328 } else { 0x57606a });
+                                quads.push(fill(
+                                    Bounds::new(
+                                        point(c.x - px(4.), c.y - px(1.)),
+                                        size(px(8.), px(2.)),
+                                    ),
+                                    ink,
+                                ));
+                                quads.push(fill(
+                                    Bounds::new(
+                                        point(c.x - px(1.), c.y - px(4.)),
+                                        size(px(2.), px(8.)),
+                                    ),
+                                    ink,
+                                ));
+                            }
                         }
                     }
-                }
-                if let Some(g) = dragged.filter(|g| g.to != g.from) {
-                    let mark = match g.axis {
-                        crate::structure::Axis::Row => {
-                            b.rows.iter().find(|r| r.0 == g.to).map(|r| {
-                                let y = if g.to > g.from { r.2 } else { r.1 };
+                    if let Some(g) = dragged.filter(|g| g.to != g.from) {
+                        let mark = match g.axis {
+                            crate::structure::Axis::Row => {
+                                b.rows.iter().find(|r| r.0 == g.to).map(|r| {
+                                    let y = if g.to > g.from { r.2 } else { r.1 };
+                                    Bounds::from_corners(
+                                        point(b.left, y - px(1.)),
+                                        point(b.right, y + px(1.)),
+                                    )
+                                })
+                            }
+                            crate::structure::Axis::Col => b.cols.get(g.to).map(|c| {
+                                let x = if g.to > g.from { c.1 } else { c.0 };
                                 Bounds::from_corners(
-                                    point(b.left, y - px(1.)),
-                                    point(b.right, y + px(1.)),
+                                    point(x - px(1.), b.top),
+                                    point(x + px(1.), b.bottom),
                                 )
-                            })
-                        }
-                        crate::structure::Axis::Col => b.cols.get(g.to).map(|c| {
-                            let x = if g.to > g.from { c.1 } else { c.0 };
-                            Bounds::from_corners(
-                                point(x - px(1.), b.top),
-                                point(x + px(1.), b.bottom),
-                            )
-                        }),
-                    };
-                    quads.extend(mark.map(|m| fill(m, rgb(DROP_MARK))));
+                            }),
+                        };
+                        quads.extend(mark.map(|m| fill(m, rgb(DROP_MARK))));
+                    }
                 }
-            }
-            Prepaint {
-                lines,
-                under,
-                quads,
-                checks,
-                caret,
-                drop_caret,
-                dim,
-                images,
-                layout: CanvasLayout {
-                    bounds,
-                    lines: painted,
-                    geometry: geometry.clone(),
-                    scroll_y,
-                    max_scroll,
-                    page_lines: ((bounds.size.height / line_h).floor() as usize).max(1),
-                    tables: boxes,
-                    remote_buttons,
-                    hitbox: hitbox.clone(),
-                },
-                hitbox,
-            }
+                Prepaint {
+                    lines,
+                    under,
+                    quads,
+                    checks,
+                    caret,
+                    drop_caret,
+                    dim,
+                    images,
+                    layout: CanvasLayout {
+                        bounds,
+                        lines: painted,
+                        geometry: geometry.clone(),
+                        scroll_y,
+                        max_scroll,
+                        page_lines: ((bounds.size.height / line_h).floor() as usize).max(1),
+                        tables: boxes,
+                        remote_buttons,
+                        hitbox: hitbox.clone(),
+                    },
+                    hitbox,
+                }
+            })
         })
     }
 
@@ -1013,9 +1020,12 @@ impl Element for EditorCanvas {
                 hitbox,
             },
         );
+        let view = self.view;
         let focus = self.editor.update(cx, |e, _| {
-            e.layout = Some(layout);
-            e.focus.clone()
+            e.in_view(view, |e| {
+                e.layout = Some(layout);
+                e.focus.clone()
+            })
         });
         window.handle_input(
             &focus,
@@ -1067,6 +1077,11 @@ impl Element for EditorCanvas {
                 && hitbox.is_hovered(window)
             {
                 editor.update(cx, |e, cx| {
+                    // A click in a view makes it the focused one. A view
+                    // closed since this frame was drawn takes no clicks.
+                    if !e.make_resident(view) {
+                        return;
+                    }
                     window.focus(&e.focus, cx);
                     let plain = ev.click_count == 1 && !ev.modifiers.shift;
                     // In Reading Mode a click follows a link (PRD 4.3);
@@ -1135,40 +1150,44 @@ impl Element for EditorCanvas {
                 return;
             }
             editor.update(cx, |e, cx| {
-                // The button may have been released outside the window.
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    e.dragging = false;
-                    e.drag_unit = None;
-                    e.drag_cell = None;
-                    e.grip_drag = None;
-                    let hover = e.table_hover_at(ev.position);
-                    let chrome = e.chrome_at(ev.position).map(|(ls, _, c)| (ls, c));
-                    if (hover, chrome) != (e.table_hover, e.chrome_hover) {
-                        e.table_hover = hover;
-                        e.chrome_hover = chrome;
+                e.with_view(view, |e| {
+                    // The button may have been released outside the window.
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        e.dragging = false;
+                        e.drag_unit = None;
+                        e.drag_cell = None;
+                        e.grip_drag = None;
+                        let hover = e.table_hover_at(ev.position);
+                        let chrome = e.chrome_at(ev.position).map(|(ls, _, c)| (ls, c));
+                        if (hover, chrome) != (e.table_hover, e.chrome_hover) {
+                            e.table_hover = hover;
+                            e.chrome_hover = chrome;
+                            cx.notify();
+                        }
+                    } else if e.grip_drag.is_some() {
+                        if e.drag_grip(ev.position) {
+                            cx.notify();
+                        }
+                    } else if e.dragging {
+                        e.drag_to(ev.position);
                         cx.notify();
                     }
-                } else if e.grip_drag.is_some() {
-                    if e.drag_grip(ev.position) {
-                        cx.notify();
-                    }
-                } else if e.dragging {
-                    e.drag_to(ev.position);
-                    cx.notify();
-                }
+                })
             });
         });
         let editor = self.editor.clone();
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
                 editor.update(cx, |e, cx| {
-                    e.dragging = false;
-                    e.drag_unit = None;
-                    e.drag_cell = None;
-                    if let Some(g) = e.grip_drag.take() {
-                        e.drop_grip(g, window, cx);
-                        cx.notify();
-                    }
+                    e.with_view(view, |e| {
+                        e.dragging = false;
+                        e.drag_unit = None;
+                        e.drag_cell = None;
+                        if let Some(g) = e.grip_drag.take() {
+                            e.drop_grip(g, window, cx);
+                            cx.notify();
+                        }
+                    })
                 });
             }
         });
@@ -1176,16 +1195,19 @@ impl Element for EditorCanvas {
         window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                 editor.update(cx, |e, cx| {
-                    let max = e.layout.as_ref().map_or(px(0.), |l| l.max_scroll);
-                    let next = (e.scroll_y - ev.delta.pixel_delta(px(LINE_H)).y).clamp(px(0.), max);
-                    if next != e.scroll_y {
-                        e.scroll_y = next;
-                        // The table under the pointer moved with the text;
-                        // the next mouse move finds it again.
-                        e.table_hover = None;
-                        e.chrome_hover = None;
-                        cx.notify();
-                    }
+                    e.with_view(view, |e| {
+                        let max = e.layout.as_ref().map_or(px(0.), |l| l.max_scroll);
+                        let next =
+                            (e.scroll_y - ev.delta.pixel_delta(px(LINE_H)).y).clamp(px(0.), max);
+                        if next != e.scroll_y {
+                            e.scroll_y = next;
+                            // The table under the pointer moved with the text;
+                            // the next mouse move finds it again.
+                            e.table_hover = None;
+                            e.chrome_hover = None;
+                            cx.notify();
+                        }
+                    })
                 });
             }
         });

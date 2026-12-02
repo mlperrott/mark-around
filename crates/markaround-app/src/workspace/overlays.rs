@@ -192,20 +192,19 @@ impl Workspace {
             Target::Open(path) => self.open_chosen(path, None, window, cx),
             Target::OpenAt(path, spot) => self.open_chosen(path, Some(spot), window, cx),
             Target::RevealAt(id, spot) => {
-                if let Some(i) = self.index_of(id) {
-                    self.activate(i, window, cx);
+                let shown = self.show_editor(id, window, cx);
+                if let Some(i) = self.index_of(id).filter(|_| shown) {
                     self.tabs[i].editor.update(cx, |e, cx| {
                         e.go_to_match(&spot);
                         cx.notify();
                     });
                 }
             }
-            Target::Reveal(id) => match self.index_of(id) {
-                Some(i) => self.activate(i, window, cx),
-                None => {
+            Target::Reveal(id) => {
+                if !self.show_editor(id, window, cx) {
                     self.show_elsewhere(id, cx);
                 }
-            },
+            }
             Target::Run(action) => {
                 // To the Editor, as the Ribbon does; the window's own
                 // commands reach the Workspace from there. Deferred: a
@@ -376,7 +375,7 @@ impl Workspace {
             .enumerate()
             .map(|(i, k)| (k.clone(), 40 - 4 * i as u32))
             .collect();
-        for t in &self.tabs {
+        for t in self.all_tabs() {
             if let Some(k) = t.key.as_ref().filter(|k| Some(*k) != current) {
                 boosts.entry(k.clone()).or_insert(8);
             }
@@ -405,8 +404,11 @@ impl Workspace {
     /// The Documents open in every window, for a window without a Folder.
     fn open_documents(&self, cx: &Context<Self>) -> Vec<Entry> {
         // Untitled ones too, by the name their tab shows.
-        let docs = |tabs: &[Tab]| {
-            tabs.iter()
+        // A Document open in both panes of a window is listed once.
+        let docs = |ws: &Workspace| {
+            let mut seen = std::collections::HashSet::new();
+            ws.all_tabs()
+                .filter(|t| seen.insert(t.id))
                 .map(|t| {
                     let (name, dir) = match &t.path {
                         Some(path) => (
@@ -428,9 +430,9 @@ impl Workspace {
         let others = all(cx)
             .into_iter()
             .filter(|(_, ws)| ws.entity_id() != me)
-            .flat_map(|(_, ws)| docs(&ws.read(cx).tabs));
+            .flat_map(|(_, ws)| docs(ws.read(cx)));
         let boosts = self.boosts();
-        docs(&self.tabs)
+        docs(self)
             .into_iter()
             .chain(others)
             .map(|(id, name, dir, key)| {
@@ -456,6 +458,7 @@ impl Workspace {
     /// The window's own commands: (name, Action, on).
     fn window_commands(&self) -> Vec<(&'static str, Box<dyn Action>, bool)> {
         let tabs = self.tabs.len();
+        let split = self.is_split();
         vec![
             ("Go to File", Box::new(crate::overlay::QuickSwitcher), true),
             (
@@ -469,6 +472,13 @@ impl Workspace {
             ("Close Tab", Box::new(CloseTab), tabs > 0),
             ("Next Tab", Box::new(NextTab), tabs > 1),
             ("Previous Tab", Box::new(PrevTab), tabs > 1),
+            // Split Right, Split Down and Close Split are the View tab's.
+            ("Focus Other Pane", Box::new(super::FocusOtherPane), split),
+            (
+                "Move Tab to Other Pane",
+                Box::new(super::MoveTabToOtherPane),
+                tabs > 1 || (split && tabs > 0),
+            ),
         ]
     }
 

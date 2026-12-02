@@ -14,7 +14,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod overlays;
+mod panes;
 mod search;
+
+pub(crate) use panes::{
+    CloseSplit, FocusOtherPane, MoveTabToOtherPane, SplitAxis, SplitDown, SplitRight,
+};
+use panes::{Pane, PaneView};
 
 actions!(
     markaround,
@@ -54,6 +60,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         )
     };
     crate::overlay::bind_keys(cx);
+    panes::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new(o, crate::overlay::QuickSwitcher, Some("Workspace")),
         KeyBinding::new(p, crate::overlay::CommandPalette, Some("Workspace")),
@@ -72,6 +79,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
 struct Tab {
     editor: Entity<Editor>,
     id: EntityId,
+    /// The Editor's view this tab shows (`views.rs`), and the element that
+    /// draws it.
+    view: crate::views::ViewId,
+    pane: Entity<PaneView>,
     /// What the tab strip shows (name, Dirty), to redraw only on change.
     header: (String, bool),
     /// The Document's path as last seen, and its canonical form, so render
@@ -89,8 +100,14 @@ struct Workspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
 impl Global for Workspaces {}
 
 pub(crate) struct Workspace {
+    /// The focused pane's tabs and active tab (`panes.rs`).
     tabs: Vec<Tab>,
     active: usize,
+    /// The other pane, while the editor area is split.
+    other: Option<Pane>,
+    /// The focused pane is the second one: right, or bottom.
+    second_focused: bool,
+    split_axis: SplitAxis,
     /// The window is closing: Dirty tabs are being asked one at a time.
     closing_window: bool,
     /// The tab whose "Save changes?" (or the Save As it led to) is up.
@@ -136,17 +153,13 @@ pub(crate) fn all(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
 pub(crate) fn reveal(id: EntityId, cx: &mut App) -> bool {
     let Some((handle, ws)) = all(cx)
         .into_iter()
-        .find(|(_, ws)| ws.read(cx).index_of(id).is_some())
+        .find(|(_, ws)| ws.read(cx).has_editor(id))
     else {
         return false;
     };
     handle
         .update(cx, |_, window, cx| {
-            ws.update(cx, |ws, cx| {
-                if let Some(i) = ws.index_of(id) {
-                    ws.activate(i, window, cx);
-                }
-            });
+            ws.update(cx, |ws, cx| ws.show_editor(id, window, cx));
             window.activate_window();
         })
         .is_ok()
@@ -181,6 +194,31 @@ pub(crate) fn open_window(
 /// Open `path` as a tab in the Workspace of window `handle` (a followed
 /// link). Call it outside any update of that window.
 pub(crate) fn open_in_window(handle: AnyWindowHandle, path: PathBuf, cx: &mut App) {
+    update_in_window(handle, cx, |ws, window, cx| ws.open_path(path, window, cx));
+}
+
+/// Open Markdown files `paths`, dropped on view `on.1` of Editor `on.0`,
+/// as tabs in the pane showing that view (`attach.rs`). Call it outside
+/// any update of window `handle`.
+pub(crate) fn open_dropped_in_window(
+    handle: AnyWindowHandle,
+    on: (EntityId, crate::views::ViewId),
+    paths: Vec<PathBuf>,
+    cx: &mut App,
+) {
+    update_in_window(handle, cx, |ws, window, cx| {
+        ws.focus_pane_of(on, window, cx);
+        for p in paths {
+            ws.open_path(p, window, cx);
+        }
+    });
+}
+
+fn update_in_window(
+    handle: AnyWindowHandle,
+    cx: &mut App,
+    f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>),
+) {
     let ws = cx.try_global::<Workspaces>().and_then(|all| {
         all.0
             .iter()
@@ -189,7 +227,7 @@ pub(crate) fn open_in_window(handle: AnyWindowHandle, path: PathBuf, cx: &mut Ap
     });
     if let Some(ws) = ws {
         let _ = handle.update(cx, |_, window, cx| {
-            ws.update(cx, |ws, cx| ws.open_path(path, window, cx));
+            ws.update(cx, |ws, cx| f(ws, window, cx));
         });
     }
 }
@@ -210,6 +248,9 @@ impl Workspace {
         let mut ws = Self {
             tabs: vec![],
             active: 0,
+            other: None,
+            second_focused: false,
+            split_axis: SplitAxis::Right,
             closing_window: false,
             prompting: None,
             opening: false,
@@ -253,10 +294,10 @@ impl Workspace {
         // Open tabs follow the window's new Folder, for remote image
         // consent "always for this Folder"; their blocked images may now
         // load, which changes their heights.
-        for t in &self.tabs {
+        for t in self.all_tabs() {
             t.editor.update(cx, |e, cx| {
                 e.images.folder = Some(root.clone());
-                e.layout = None;
+                e.drop_layouts();
                 cx.notify();
             });
         }
@@ -394,7 +435,7 @@ impl Workspace {
 
     #[cfg(test)]
     pub(crate) fn editors(&self) -> impl Iterator<Item = &Entity<Editor>> {
-        self.tabs.iter().map(|t| &t.editor)
+        self.all_tabs().map(|t| &t.editor)
     }
 
     pub(crate) fn active_editor(&self) -> Option<&Entity<Editor>> {
@@ -407,6 +448,17 @@ impl Workspace {
         let key = canonical_path(&path);
         if let Some(i) = self.tabs.iter().position(|t| t.key.as_ref() == Some(&key)) {
             self.activate(i, window, cx);
+            return;
+        }
+        // Open in the other pane: a view of it opens in this one too.
+        let there = self.other.as_ref().and_then(|p| {
+            p.tabs
+                .iter()
+                .find(|t| t.key.as_ref() == Some(&key))
+                .map(|t| t.editor.clone())
+        });
+        if let Some(editor) = there {
+            self.add_view_tab(editor, window, cx);
             return;
         }
         // Open in another window: show it there. A second Editor would share
@@ -427,7 +479,7 @@ impl Workspace {
     /// into this window replaces it.
     /// Not while an Open dialog is up: its answer is still coming here.
     pub(crate) fn is_pristine(&self, cx: &App) -> bool {
-        !self.opening && self.tabs.len() == 1 && {
+        !self.opening && !self.is_split() && self.tabs.len() == 1 && {
             let e = self.tabs[0].editor.read(cx);
             e.path.is_none()
                 && e.buffer.len_bytes() == 0
@@ -449,7 +501,7 @@ impl Workspace {
         let me = cx.entity_id();
         if !all(cx)
             .iter()
-            .any(|(_, ws)| ws.entity_id() != me && ws.read(cx).index_of(id).is_some())
+            .any(|(_, ws)| ws.entity_id() != me && ws.read(cx).has_editor(id))
         {
             return false;
         }
@@ -469,6 +521,34 @@ impl Workspace {
             e.watch(window, cx);
             e
         });
+        let view = editor.read(cx).view_id();
+        let tab = self.new_tab(editor, view, window, cx);
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// Open another view of `editor`, whose Document the other pane shows,
+    /// as a tab in the focused pane.
+    fn add_view_tab(
+        &mut self,
+        editor: Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = editor.update(cx, |e, cx| e.add_view(window, cx));
+        let tab = self.new_tab(editor, view, window, cx);
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// A tab showing `view` of `editor`.
+    fn new_tab(
+        &mut self,
+        editor: Entity<Editor>,
+        view: crate::views::ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Tab {
         let closed = cx.subscribe_in(&editor, window, |ws, editor, ev, window, cx| {
             ws.on_close_event(editor, *ev, window, cx)
         });
@@ -478,15 +558,19 @@ impl Workspace {
             let e = editor.read(cx);
             let new = header(e);
             let path = e.path.clone();
-            if let Some(t) = ws.tabs.iter_mut().find(|t| t.editor == editor) {
+            let other = ws.other.iter_mut().flat_map(|p| p.tabs.iter_mut());
+            for t in ws.tabs.iter_mut().chain(other) {
+                if t.editor != editor {
+                    continue;
+                }
                 if t.path != path {
                     // Save As: a new file, maybe with the same name.
                     t.key = path.as_deref().map(canonical_path);
-                    t.path = path;
+                    t.path = path.clone();
                     cx.notify();
                 }
                 if t.header != new {
-                    t.header = new;
+                    t.header = new.clone();
                     cx.notify();
                 }
             }
@@ -494,15 +578,17 @@ impl Workspace {
         let e = editor.read(cx);
         let (id, head, path) = (editor.entity_id(), header(e), e.path.clone());
         let key = path.as_deref().map(canonical_path);
-        self.tabs.push(Tab {
+        let pane = cx.new(|cx| PaneView::new(editor.clone(), view, cx));
+        Tab {
             editor,
             id,
+            view,
+            pane,
             header: head,
             path,
             key,
             _subscriptions: [closed, changed],
-        });
-        self.activate(self.tabs.len() - 1, window, cx);
+        }
     }
 
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -511,7 +597,17 @@ impl Workspace {
             return;
         };
         self.active = i;
-        tab.editor.read(cx).focus.clone().focus(window, cx);
+        // The tab's view becomes the one keys and the Ribbon act on.
+        let view = tab.view;
+        let focus = tab.editor.update(cx, |e, cx| {
+            if e.view_id() != view {
+                e.make_resident(view);
+                // The Ribbon follows the view's caret and focus.
+                cx.notify();
+            }
+            e.focus.clone()
+        });
+        focus.focus(window, cx);
         if let Some(key) = tab.key.clone() {
             self.note_recent(key);
         }
@@ -536,13 +632,55 @@ impl Workspace {
         }
     }
 
-    /// Close a tab by its Editor's id, so a click meant for one tab can never
-    /// close another that has moved into its place. Ignored while another
-    /// tab is asking "Save changes?".
+    /// Close a tab of the focused pane by its Editor's id, so a click meant
+    /// for one tab can never close another that has moved into its place.
+    /// If the other pane shows the Document too, only this view of it
+    /// closes, without asking. Ignored while another tab is asking "Save
+    /// changes?".
     fn close_tab_id(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
         if self.prompting.is_some() {
             return;
+        }
+        let Some(i) = self.index_of(id) else {
+            return;
+        };
+        let t = &self.tabs[i];
+        let (editor, view) = (t.editor.clone(), t.view);
+        if editor.update(cx, |e, _| e.view_count() > 1 && e.remove_view(view)) {
+            self.tabs.remove(i);
+            self.after_tab_removed(i, window, cx);
+            return;
+        }
+        self.close_document(id, window, cx);
+    }
+
+    /// A tab's close button in the first or `second` pane was clicked:
+    /// focus that pane and close the tab. Ignored while a tab is asking
+    /// "Save changes?", so the panes stay as they are until it is answered.
+    fn close_from_strip(
+        &mut self,
+        second: bool,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prompting.is_some() {
+            return;
+        }
+        self.focus_pane(second, window, cx);
+        self.close_tab_id(id, window, cx);
+    }
+
+    /// Close Editor `id`'s Document, asking first if it is Dirty; every
+    /// tab showing it goes once it closes. Ignored while another tab is
+    /// asking "Save changes?".
+    fn close_document(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompting.is_some() || !self.has_editor(id) {
+            return;
+        }
+        if self.index_of(id).is_none() {
+            self.focus_pane(!self.second_focused, window, cx);
         }
         let Some(i) = self.index_of(id) else {
             return;
@@ -575,42 +713,67 @@ impl Workspace {
                 }
             }
             CloseEvent::Closed => {
-                let Some(i) = self.index_of(id) else {
-                    return;
-                };
-                self.tabs.remove(i);
-                if self.tabs.is_empty() {
-                    // A Folder window stays open on its tree.
-                    if self.folder.is_some() && !self.closing_window {
-                        self.active = 0;
-                        self.focus.focus(window, cx);
-                        cx.notify();
-                    } else {
-                        window.remove_window();
+                // Its tab in the other pane goes too.
+                if let Some(p) = self.other.as_mut() {
+                    if let Some(j) = p.tabs.iter().position(|t| t.id == id) {
+                        p.tabs.remove(j);
+                        if p.active > j {
+                            p.active -= 1;
+                        }
+                        p.active = p.active.min(p.tabs.len().saturating_sub(1));
                     }
-                    return;
                 }
-                let next = if self.active > i {
-                    self.active - 1
-                } else {
-                    self.active.min(self.tabs.len() - 1)
-                };
-                self.activate(next, window, cx);
-                if self.closing_window && was_asking {
+                match self.index_of(id) {
+                    Some(i) => {
+                        self.tabs.remove(i);
+                        self.after_tab_removed(i, window, cx);
+                    }
+                    // Its only tab was in the other pane (the panes were
+                    // swapped while it asked).
+                    None => {
+                        self.drop_empty_pane();
+                        cx.notify();
+                    }
+                }
+                if self.closing_window && was_asking && !self.tabs.is_empty() {
                     self.close_next_dirty(window, cx);
                 }
             }
         }
     }
 
+    /// Tab `i` of the focused pane was removed: show its neighbour, or close
+    /// the pane if it was the last, or the window if nothing is left.
+    fn after_tab_removed(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // An emptied pane closes; if it was the focused one, the other
+        // takes its place.
+        let emptied = self.tabs.is_empty();
+        self.drop_empty_pane();
+        if self.tabs.is_empty() {
+            // A Folder window stays open on its tree.
+            if self.folder.is_some() && !self.closing_window {
+                self.active = 0;
+                self.focus.focus(window, cx);
+                cx.notify();
+            } else {
+                window.remove_window();
+            }
+            return;
+        }
+        let next = if emptied {
+            self.active
+        } else if self.active > i {
+            self.active - 1
+        } else {
+            self.active.min(self.tabs.len() - 1)
+        };
+        self.activate(next, window, cx);
+    }
+
     /// The window wants to close. With Dirty tabs, ask each in turn and close
     /// the window once none are left; until then it stays open.
     pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self
-            .tabs
-            .iter()
-            .any(|t| t.editor.read(cx).buffer.is_dirty())
-        {
+        if !self.all_tabs().any(|t| t.editor.read(cx).buffer.is_dirty()) {
             return true;
         }
         if self.prompting.is_some() {
@@ -625,12 +788,12 @@ impl Workspace {
     }
 
     fn close_next_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self
-            .tabs
-            .iter()
-            .position(|t| t.editor.read(cx).buffer.is_dirty())
-        {
-            Some(i) => self.close_tab(i, window, cx),
+        let dirty = self
+            .all_tabs()
+            .find(|t| t.editor.read(cx).buffer.is_dirty())
+            .map(|t| t.id);
+        match dirty {
+            Some(id) => self.close_document(id, window, cx),
             None => window.remove_window(),
         }
     }
@@ -668,10 +831,21 @@ impl Workspace {
         .detach();
     }
 
-    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = self.tabs.iter().enumerate().map(|(i, t)| {
+    /// The tabs of the first or the `second` pane.
+    fn pane_tabs(&self, second: bool) -> (&[Tab], usize) {
+        match &self.other {
+            Some(p) if second != self.second_focused => (&p.tabs, p.active),
+            _ => (&self.tabs, self.active),
+        }
+    }
+
+    /// The tab strip of the first or the `second` pane. A click on a tab
+    /// of the other pane focuses that pane too.
+    fn tab_strip(&self, second: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tabs, current) = self.pane_tabs(second);
+        let tabs = tabs.iter().enumerate().map(|(i, t)| {
             let (name, dirty) = t.header.clone();
-            let active = i == self.active;
+            let active = i == current;
             let id = t.id;
             let key = id.as_u64() as usize;
             // Assistive technology's Click lands on an element's centre,
@@ -682,6 +856,7 @@ impl Workspace {
                 .id(("tab", key))
                 .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                     let _ = me.update(cx, |ws, cx| {
+                        ws.focus_pane(second, window, cx);
                         if let Some(i) = ws.index_of(id) {
                             ws.activate(i, window, cx)
                         }
@@ -709,6 +884,7 @@ impl Workspace {
                 })
                 .cursor_pointer()
                 .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.focus_pane(second, window, cx);
                     if let Some(i) = ws.index_of(id) {
                         ws.activate(i, window, cx)
                     }
@@ -720,7 +896,8 @@ impl Workspace {
                         .role(Role::Button)
                         .aria_label(format!("Close {name}"))
                         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                            let _ = me2.update(cx, |ws, cx| ws.close_tab_id(id, window, cx));
+                            let _ = me2
+                                .update(cx, |ws, cx| ws.close_from_strip(second, id, window, cx));
                         })
                         .w(px(14.))
                         .text_color(rgb(0x57606a))
@@ -730,12 +907,12 @@ impl Workspace {
                         .child(if dirty { "●" } else { "×" })
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             cx.stop_propagation();
-                            ws.close_tab_id(id, window, cx)
+                            ws.close_from_strip(second, id, window, cx)
                         })),
                 )
         });
         div()
-            .id("tabs")
+            .id(if second { "tabs-2" } else { "tabs" })
             .role(Role::TabList)
             .aria_label("Open Documents")
             .flex()
@@ -838,6 +1015,115 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// The editor area of the first or the `second` pane: its active tab's
+    /// view, or a hint when it has none.
+    fn pane_body(&self, second: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (tabs, active) = self.pane_tabs(second);
+        let Some(t) = tabs.get(active) else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(0x57606a))
+                .child(if cfg!(target_os = "macos") {
+                    "Choose a Markdown file in the Folder, or press Cmd+O."
+                } else {
+                    "Choose a Markdown file in the Folder, or press Ctrl+O."
+                })
+                .into_any_element();
+        };
+        let ribbon = self.ribbon.clone();
+        let focus = t.editor.read(cx).focus_of(t.view);
+        let me = cx.entity().downgrade();
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            // A click in a pane focuses it. A click that closes the
+            // Collapsed overlay only closes it: it neither moves the caret
+            // nor starts a selection, but the keyboard comes here.
+            .capture_any_mouse_down(move |_, window, cx| {
+                if crate::ribbon::Ribbon::dismiss_overlay(&ribbon, window, cx) {
+                    if let Some(f) = &focus {
+                        window.focus(f, cx);
+                    }
+                }
+                let _ = me.update(cx, |ws, cx| ws.focus_pane(second, window, cx));
+            })
+            .child(t.pane.clone())
+            .into_any_element()
+    }
+
+    /// Both panes, with a divider to drag between them. Each is a region
+    /// named by where it is, for assistive technology.
+    fn split_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+        let names = match self.split_axis {
+            SplitAxis::Right => ["Left pane", "Right pane"],
+            SplitAxis::Down => ["Top pane", "Bottom pane"],
+        };
+        let mut panels = vec![];
+        for (second, name) in [(false, names[0]), (true, names[1])] {
+            let focused = second == self.second_focused;
+            let region = div()
+                .id(if second { "pane-2" } else { "pane-1" })
+                .role(Role::Region)
+                .aria_label(name)
+                .size_full()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                // The focused pane's tabs are underlined.
+                .border_t_2()
+                .border_color(if focused {
+                    rgb(0x0969da)
+                } else {
+                    rgb(0xeaeef2)
+                })
+                // Markdown files dropped on this pane's tabs open here.
+                .on_drop::<ExternalPaths>(cx.listener(
+                    move |ws, paths: &ExternalPaths, window, cx| {
+                        ws.open_dropped(Some(second), paths.paths(), window, cx);
+                    },
+                ))
+                .child(self.tab_strip(second, cx))
+                .child(self.pane_body(second, cx));
+            panels.push(resizable_panel().child(region));
+        }
+        let group = match self.split_axis {
+            SplitAxis::Right => h_resizable("split-right"),
+            SplitAxis::Down => v_resizable("split-down"),
+        };
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .child(group.children(panels))
+            .into_any_element()
+    }
+
+    /// Only the focused pane's view names the window.
+    fn title_panes(&self, cx: &mut Context<Self>) {
+        for second in [false, true] {
+            let (tabs, active) = self.pane_tabs(second);
+            let titled = second == self.second_focused || !self.is_split();
+            if let Some(t) = tabs.get(active) {
+                t.pane.update(cx, |p, cx| {
+                    if p.titled != titled {
+                        p.titled = titled;
+                        cx.notify();
+                    }
+                });
+            }
+        }
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.tabs.is_empty() {
@@ -848,61 +1134,44 @@ impl Render for Workspace {
             };
             window.set_window_title(&title);
         }
+        self.follow_focus(window, cx);
+        self.title_panes(cx);
         crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), window, cx);
+        let split = self.is_split();
+        self.ribbon.update(cx, |r, cx| r.set_split(split, cx));
+        let notice = self.notice.clone().map(|n| {
+            div()
+                .id("notice")
+                .role(Role::Alert)
+                .aria_label(n.clone())
+                .px_3()
+                .py_1()
+                .bg(rgb(0xfee2e2))
+                .text_size(px(12.0))
+                .child(n)
+        });
+        // Outside the Editor, so its buttons are in the focus order
+        // and Tab moves between them (in the Editor, Tab is a tab).
+        let remote = self.active_editor().cloned().and_then(|e| {
+            e.update(cx, |e, cx| {
+                e.remote_banner(cx).map(IntoElement::into_any_element)
+            })
+        });
         let main = div()
             .flex_1()
             .min_w(px(0.))
             .flex()
             .flex_col()
-            .child(self.tab_strip(cx))
+            // One pane: its tabs head the window, as they always have.
+            .when(!split, |d| d.child(self.tab_strip(false, cx)))
             .child(crate::ribbon::Ribbon::view(&self.ribbon, window, cx))
-            .children(self.notice.clone().map(|n| {
-                div()
-                    .id("notice")
-                    .role(Role::Alert)
-                    .aria_label(n.clone())
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0xfee2e2))
-                    .text_size(px(12.0))
-                    .child(n)
-            }))
-            // Outside the Editor, so its buttons are in the focus order
-            // and Tab moves between them (in the Editor, Tab is a tab).
-            .children(self.active_editor().cloned().and_then(|e| {
-                e.update(cx, |e, cx| {
-                    e.remote_banner(cx).map(IntoElement::into_any_element)
-                })
-            }))
-            .child(match self.active_editor().cloned() {
-                Some(e) => {
-                    let ribbon = self.ribbon.clone();
-                    let focus = e.read(cx).focus.clone();
-                    div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        // A click that closes the Collapsed overlay only
-                        // closes it: it neither moves the caret nor starts
-                        // a selection, but the keyboard comes here.
-                        .capture_any_mouse_down(move |_, window, cx| {
-                            if crate::ribbon::Ribbon::dismiss_overlay(&ribbon, window, cx) {
-                                window.focus(&focus, cx);
-                            }
-                        })
-                        .child(e)
-                }
-                None => div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(0x57606a))
-                    .child(if cfg!(target_os = "macos") {
-                        "Choose a Markdown file in the Folder, or press Cmd+O."
-                    } else {
-                        "Choose a Markdown file in the Folder, or press Ctrl+O."
-                    }),
-            });
+            .children(notice)
+            .children(remote);
+        let main = if split {
+            main.child(self.split_view(cx))
+        } else {
+            main.child(self.pane_body(false, cx))
+        };
         let root = div()
             .key_context("Workspace")
             .track_focus(&self.focus)
@@ -910,43 +1179,69 @@ impl Render for Workspace {
             .relative()
             .flex()
             .bg(rgb(0xffffff))
-            // Markdown files dropped outside the Document (the tabs, the
-            // tree) open as tabs; the canvas handles its own drops.
+            // A click anywhere acts on the pane keyboard focus is in,
+            // even before the frame that reports a focus change.
+            .capture_any_mouse_down(cx.listener(|ws, _, window, cx| ws.sync_focus(window, cx)))
+            // Markdown files dropped outside the Document (the tree) open
+            // as tabs; a pane (its tabs) and the canvas handle their own.
             .on_drop::<ExternalPaths>(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
-                for p in paths.paths() {
-                    if crate::folder::is_markdown(p) && p.is_file() {
-                        ws.open_path(p.clone(), window, cx);
-                    }
-                }
+                ws.open_dropped(None, paths.paths(), window, cx);
             }))
-            .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
-            .on_action(
-                cx.listener(|ws, _: &OpenFolder, window, cx| ws.open_folder_dialog(window, cx)),
-            )
-            .on_action(cx.listener(|ws, _: &NewFile, window, cx| ws.add_tab(None, window, cx)))
-            .on_action(
-                cx.listener(|ws, _: &CloseTab, window, cx| ws.close_tab(ws.active, window, cx)),
-            )
-            .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.cycle(1, window, cx)))
-            .on_action(cx.listener(|ws, _: &PrevTab, window, cx| ws.cycle(-1, window, cx)))
-            .on_action(
-                cx.listener(|ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx)),
-            )
-            .on_action(
-                cx.listener(|ws, _: &crate::overlay::QuickSwitcher, window, cx| {
+            .on_action(Self::act(cx, |ws, _: &OpenFile, window, cx| {
+                ws.open_dialog(window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &OpenFolder, window, cx| {
+                ws.open_folder_dialog(window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &NewFile, window, cx| {
+                ws.add_tab(None, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &CloseTab, window, cx| {
+                ws.close_tab(ws.active, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &NextTab, window, cx| {
+                ws.cycle(1, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &PrevTab, window, cx| {
+                ws.cycle(-1, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &SplitRight, window, cx| {
+                ws.split(SplitAxis::Right, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &SplitDown, window, cx| {
+                ws.split(SplitAxis::Down, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &CloseSplit, window, cx| {
+                ws.close_split(window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &FocusOtherPane, window, cx| {
+                ws.focus_pane(!ws.second_focused, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &MoveTabToOtherPane, window, cx| {
+                ws.move_tab_to_other_pane(window, cx)
+            }))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx),
+            ))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::overlay::QuickSwitcher, window, cx| {
                     ws.toggle_overlay(crate::overlay::Kind::Switcher, window, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|ws, _: &crate::overlay::CommandPalette, window, cx| {
+                },
+            ))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::overlay::CommandPalette, window, cx| {
                     ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|ws, _: &crate::overlay::SearchFolder, window, cx| {
+                },
+            ))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::overlay::SearchFolder, window, cx| {
                     ws.toggle_overlay(crate::overlay::Kind::Search, window, cx)
-                }),
-            );
+                },
+            ));
         let ws = cx.entity().downgrade();
         let root = crate::ribbon::on_workspace_actions(root, &self.ribbon, move |cx| {
             ws.upgrade().is_some_and(|ws| ws.read(cx).overlay.is_some())
@@ -1594,5 +1889,434 @@ mod tests {
         assert_eq!(open(&mut vcx), (false, false, false));
         click(&mut vcx, "insert-table");
         assert_eq!(open(&mut vcx), (false, true, false));
+    }
+
+    // MARK: Split panes
+
+    fn pane_names(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> [Vec<String>; 2] {
+        w.update(cx, |ws, _, cx| {
+            let names = |second: bool| -> Vec<String> {
+                ws.pane_tabs(second)
+                    .0
+                    .iter()
+                    .map(|t| t.editor.read(cx).file_name())
+                    .collect()
+            };
+            if ws.is_split() {
+                [names(false), names(true)]
+            } else {
+                [names(false), vec![]]
+            }
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_split_shows_one_document_in_two_panes(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Right, window, cx)
+        })
+        .unwrap();
+        w.update(cx, |ws, window, cx| {
+            assert!(ws.is_split() && ws.second_focused);
+            let (a, b) = (&ws.tabs[0], &ws.other.as_ref().unwrap().tabs[0]);
+            assert_eq!(a.editor, b.editor, "one Editor, one Buffer");
+            assert_ne!(a.view, b.view);
+            let e = a.editor.read(cx);
+            assert_eq!(e.view_id(), a.view, "the focused pane's view is resident");
+            assert!(e.focus.is_focused(window));
+        })
+        .unwrap();
+        type_in(cx, w, 0, "x");
+        cx.run_until_parked();
+        w.update(cx, |ws, _, _| {
+            assert!(ws.all_tabs().all(|t| t.header == ("a.md".into(), true)));
+        })
+        .unwrap();
+        // Closing it in one pane while the other shows it asks nothing.
+        w.update(cx, |ws, window, cx| ws.close_tab(ws.active, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        w.update(cx, |ws, _, cx| {
+            assert!(!ws.is_split(), "the empty pane closed");
+            let e = ws.tabs[0].editor.read(cx);
+            assert_eq!((e.view_count(), e.buffer.is_dirty()), (1, true));
+            assert_eq!(e.view_id(), ws.tabs[0].view);
+        })
+        .unwrap();
+        // Closing its last view asks, as ever.
+        w.update(cx, |ws, window, cx| ws.close_tab(0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().unwrap().0.contains("a.md"));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(pane_names(cx, w), [vec!["a.md".to_string()], vec![]]);
+    }
+
+    #[gpui_kit::test]
+    fn open_and_move_act_on_the_focused_pane(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b"), ("c.md", "c")]);
+        let w = workspace(cx, p[..2].to_vec());
+        w.update(cx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Down, window, cx);
+            // In the other pane: a second view of it opens here.
+            ws.open_path(p[0].clone(), window, cx);
+            ws.open_path(p[2].clone(), window, cx);
+        })
+        .unwrap();
+        let s = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            pane_names(cx, w),
+            [s(&["a.md", "b.md"]), s(&["b.md", "a.md", "c.md"])]
+        );
+        w.update(cx, |ws, window, cx| {
+            let a = ws.tabs[1].editor.clone();
+            assert_eq!(a.read(cx).view_count(), 2);
+            // Move a.md to the first pane, which has it: its view there stays.
+            ws.activate(1, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+            assert!(!ws.second_focused, "focus went with the tab");
+            assert_eq!(ws.tabs[ws.active].editor, a);
+            assert_eq!(a.read(cx).view_count(), 1);
+            // And c.md over to the second pane, back through Focus Other Pane.
+            ws.focus_pane(true, window, cx);
+            let c = ws.tabs.iter().position(|t| t.path.as_ref() == Some(&p[2]));
+            ws.activate(c.unwrap(), window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+        })
+        .unwrap();
+        assert_eq!(
+            pane_names(cx, w),
+            [s(&["a.md", "b.md", "c.md"]), s(&["b.md"])]
+        );
+        // Back to one pane: b.md's two views become one.
+        w.update(cx, |ws, window, cx| {
+            ws.close_split(window, cx);
+            assert!(ws.all_tabs().all(|t| t.editor.read(cx).view_count() == 1));
+        })
+        .unwrap();
+        assert_eq!(pane_names(cx, w), [s(&["a.md", "b.md", "c.md"]), vec![]]);
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_asks_once_for_a_document_in_both_panes(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Right, window, cx)
+        })
+        .unwrap();
+        type_in(cx, w, 0, "x");
+        w.update(cx, |ws, window, cx| assert!(!ws.should_close(window, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().unwrap().0.contains("a.md"));
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "asked once");
+        assert!(w.update(cx, |_, _, _| ()).is_err(), "the window closed");
+    }
+
+    /// Closing the window carries on to the next Dirty Document when the
+    /// one asking was moved to the other pane meanwhile, and the panes
+    /// cannot be split, joined or rearranged while it asks.
+    #[gpui_kit::test]
+    fn closing_the_window_goes_on_after_the_asking_tab_changes_pane(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.activate(1, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+        })
+        .unwrap();
+        // a.md alone in the first pane, b.md in the second, focused.
+        type_in(cx, w, 0, "x");
+        type_in(cx, w, 1, "y");
+        w.update(cx, |ws, window, cx| assert!(!ws.should_close(window, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().unwrap().0.contains("b.md"));
+        let names = |cx: &mut TestAppContext| pane_names(cx, w);
+        let before = names(cx);
+        w.update(cx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Down, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+            ws.close_split(window, cx);
+            ws.close_from_strip(false, ws.tabs[0].id, window, cx);
+            // Focusing the other pane is allowed: the asking tab is there now.
+            ws.focus_pane(false, window, cx);
+            assert_eq!(ws.split_axis, super::SplitAxis::Right);
+        })
+        .unwrap();
+        assert_eq!(names(cx), before, "nothing moved while it asked");
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(
+            cx.pending_prompt().unwrap().0.contains("a.md"),
+            "a.md is asked next"
+        );
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(w.update(cx, |_, _, _| ()).is_err(), "the window closed");
+    }
+
+    /// An Action dispatched after focus moved into the other pane, before
+    /// the frame that reports the move, acts on the pane focus is in.
+    #[gpui_kit::test]
+    fn an_action_right_after_a_focus_move_acts_on_the_focused_pane(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.activate(1, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+        })
+        .unwrap();
+        // a.md in the first pane, b.md in the second, focused.
+        assert_eq!(
+            pane_names(cx, w),
+            [vec!["a.md".to_string()], vec!["b.md".to_string()]]
+        );
+        w.update(cx, |ws, window, cx| {
+            let a = &ws.other.as_ref().unwrap().tabs[0];
+            let focus = a.editor.read(cx).focus_of(a.view).unwrap();
+            // As Tab or assistive technology moves it: no Workspace call.
+            window.focus(&focus, cx);
+            window.dispatch_action(Box::new(super::CloseTab), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(pane_names(cx, w), [vec!["b.md".to_string()], vec![]]);
+    }
+
+    /// A search result opened from another window selects its match in
+    /// the view that window shows it in, which may not be the view of it
+    /// that was resident.
+    #[gpui_kit::test]
+    fn a_search_result_in_another_window_selects_in_the_view_shown(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "one two\n"), ("c.md", "c"), ("x.md", "x")]);
+        let there = workspace(cx, vec![p[0].clone()]);
+        there
+            .update(cx, |ws, window, cx| {
+                ws.split(super::SplitAxis::Right, window, cx);
+                ws.open_path(p[1].clone(), window, cx);
+                // a.md's first-pane view is resident; the focused second
+                // pane shows c.md, with a.md's other view behind it.
+                ws.focus_pane(false, window, cx);
+                ws.focus_pane(true, window, cx);
+            })
+            .unwrap();
+        let here = workspace(cx, vec![p[2].clone()]);
+        let spot = crate::overlay::Spot {
+            line: 0,
+            range: 4..7,
+            matched: "two".into(),
+        };
+        here.update(cx, |ws, window, cx| {
+            ws.open_at(p[0].clone(), spot, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        there
+            .update(cx, |ws, _, cx| {
+                let t = &ws.tabs[ws.active];
+                let e = t.editor.read(cx);
+                assert_eq!(e.view_id(), t.view, "the view shown is resident");
+                assert_eq!(e.selected_text(), "two");
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_reveal_finds_a_document_in_the_other_pane(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.activate(0, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+            // a.md is alone in the second, focused pane; b.md in the first.
+            let b = ws.other.as_ref().unwrap().tabs[0].id;
+            assert!(ws.show_editor(b, window, cx));
+            assert!(!ws.second_focused);
+            assert_eq!(ws.tabs[ws.active].id, b);
+        })
+        .unwrap();
+    }
+
+    /// The window point mid-way down `line` of view `view` of `editor`, as
+    /// last painted, a little into its text.
+    fn point_in_view(
+        cx: &mut gpui_kit::VisualTestContext,
+        editor: &gpui_kit::Entity<crate::Editor>,
+        view: crate::views::ViewId,
+        line: usize,
+    ) -> gpui_kit::Point<gpui_kit::Pixels> {
+        editor
+            .update(cx, |e, _| {
+                e.with_view(view, |e| {
+                    let b = e.layout.as_ref().expect("painted").bounds;
+                    gpui_kit::point(
+                        b.left() + gpui_kit::px(crate::PAD + 4.0),
+                        b.top() + gpui_kit::px(crate::PAD + crate::LINE_H * (line as f32 + 0.5)),
+                    )
+                })
+            })
+            .expect("a view of it")
+    }
+
+    /// Files dragged from the OS over the pane without focus, which shows
+    /// the same Document as the focused one: only that pane shows the drop
+    /// caret; dropped, the image goes at its drop point, the Markdown file
+    /// opens in it, it gets focus, and the other view's caret follows the
+    /// inserted text.
+    #[gpui_kit::test]
+    fn a_file_drop_goes_into_the_pane_under_the_pointer(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let (d, p) = files(&[("doc.md", "hello\n\nworld\n"), ("other.md", "# other\n")]);
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        let w = workspace(cx, vec![p[0].clone()]);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        // doc.md on both sides; the right pane has focus, its caret on "world".
+        let (editor, left, right) = w
+            .update(&mut vcx, |ws, window, cx| {
+                ws.split(super::SplitAxis::Right, window, cx);
+                let (l, r) = (&ws.other.as_ref().unwrap().tabs[0], &ws.tabs[0]);
+                r.editor.update(cx, |e, _| {
+                    assert_eq!(e.view_id(), r.view);
+                    e.move_to(7, false, false);
+                });
+                (l.editor.clone(), l.view, r.view)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        let hints =
+            |vcx: &mut VisualTestContext| editor.update(vcx, |e, _| hints_of(e, [left, right]));
+        let drag = || ExternalPaths([img.clone(), p[1].clone()].into_iter().collect());
+
+        let at = point_in_view(&mut vcx, &editor, left, 1);
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: at,
+            paths: drag(),
+        });
+        vcx.simulate_event(FileDropEvent::Pending { position: at });
+        assert_eq!(
+            hints(&mut vcx),
+            [Some(6), None],
+            "the pane under the pointer"
+        );
+        // Over the focused pane instead: the hint moves there.
+        let there = point_in_view(&mut vcx, &editor, right, 1);
+        vcx.simulate_event(FileDropEvent::Pending { position: there });
+        assert_eq!(hints(&mut vcx), [None, Some(6)]);
+
+        vcx.simulate_event(FileDropEvent::Pending { position: at });
+        vcx.simulate_event(FileDropEvent::Submit { position: at });
+        vcx.run_until_parked();
+        let doc = |s: &[&str]| s.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            pane_names(&mut vcx, w),
+            [doc(&["doc.md", "other.md"]), doc(&["doc.md"])],
+            "opened in the pane dropped on"
+        );
+        w.update(&mut vcx, |ws, _, _| {
+            assert!(!ws.second_focused, "the pane dropped on has focus")
+        })
+        .unwrap();
+        let text = "hello\n\n![pic](pic.png)\n\nworld\n";
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!(e.buffer.text(), text);
+            assert_eq!(e.images_pending, 0);
+            let caret = |e: &mut crate::Editor, v| e.with_view(v, |e| (e.anchor, e.caret));
+            let end = text.find(".png)").unwrap() + 5;
+            assert_eq!(caret(e, left), Some((end, end)), "after the image");
+            let world = text.find("world").unwrap();
+            assert_eq!(caret(e, right), Some((world, world)), "still on \"world\"");
+            assert_eq!(hints_of(e, [left, right]), [None, None]);
+        });
+    }
+
+    fn hints_of(e: &mut crate::Editor, views: [crate::views::ViewId; 2]) -> [Option<usize>; 2] {
+        views.map(|v| e.with_view(v, |e| e.drop_hint).unwrap())
+    }
+
+    /// Image files pasted in one pane, which loses focus to the other before
+    /// they are copied: they replace the selection pasted over, in the
+    /// pane that pasted. One pasted in a view closed meanwhile goes at the
+    /// caret of the view left.
+    #[gpui_kit::test]
+    fn a_paste_lands_in_the_pane_that_pasted(cx: &mut TestAppContext) {
+        use gpui_kit::{
+            ClipboardEntry, ClipboardItem, ExternalPaths, Keystroke, VisualTestContext,
+        };
+        let (d, p) = files(&[("doc.md", "say hi\n")]);
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        let w = workspace(cx, p);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let (editor, left, right) = w
+            .update(&mut vcx, |ws, window, cx| {
+                ws.split(super::SplitAxis::Right, window, cx);
+                let (l, r) = (&ws.other.as_ref().unwrap().tabs[0], &ws.tabs[0]);
+                r.editor.update(cx, |e, _| e.select_range(4..6));
+                (l.editor.clone(), l.view, r.view)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        let ctrl_v = Keystroke::parse(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        })
+        .unwrap();
+        let paste = |vcx: &mut VisualTestContext| {
+            vcx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                    [img.clone()].into_iter().collect(),
+                ))],
+            });
+            // Not run until parked: the copy is still on its way after.
+            vcx.dispatch_keystroke(w.into(), ctrl_v.clone());
+        };
+
+        // Pasted over "hi" on the right; then the left pane gets focus and
+        // its own selection before the copy ends.
+        paste(&mut vcx);
+        w.update(&mut vcx, |ws, window, cx| {
+            ws.focus_pane(false, window, cx);
+            let e = ws.tabs[ws.active].editor.clone();
+            e.update(cx, |e, _| {
+                assert_eq!(e.images_pending, 1, "still copying");
+                assert_eq!(e.view_id(), left);
+                e.select_range(0..3);
+            });
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!(e.buffer.text(), "say ![pic](pic.png)\n");
+            assert_eq!(e.view_id(), left, "focus stays where the user put it");
+            assert_eq!((e.anchor, e.caret), (0, 3), "the left selection is kept");
+            let r = e.with_view(right, |e| (e.anchor, e.caret));
+            assert_eq!(r, Some((19, 19)), "after the image, on the right");
+        });
+
+        // Pasted over "say" on the left, whose view then closes: at the
+        // caret of the right view, the one left.
+        paste(&mut vcx);
+        w.update(&mut vcx, |ws, window, cx| {
+            ws.close_tab(ws.active, window, cx)
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        editor.update(&mut vcx, |e, _| {
+            assert_eq!((e.view_count(), e.view_id()), (1, right));
+            assert_eq!(e.buffer.text(), "say ![pic](pic.png)![pic](pic.png)\n");
+        });
     }
 }

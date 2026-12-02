@@ -258,7 +258,7 @@ impl Editor {
             }
         });
         self.images.once = !kept;
-        self.layout = None;
+        self.drop_layouts();
     }
 
     /// Block remote images in this Document again: forget its "once"
@@ -269,7 +269,7 @@ impl Editor {
     pub(crate) fn block_remote(&mut self, cx: &mut App) -> bool {
         self.attach_images(cx);
         let once = std::mem::take(&mut self.images.once);
-        self.layout = None;
+        self.drop_layouts();
         let Some(store) = self.images.store.clone() else {
             return once;
         };

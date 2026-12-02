@@ -100,14 +100,13 @@ impl Workspace {
             return;
         }
         let me = cx.entity_id();
-        let tabs = self.tabs.iter().map(|t| (t.key.clone(), t.editor.clone()));
+        let tabs = self.all_tabs().map(|t| (t.key.clone(), t.editor.clone()));
         let others: Vec<_> = all(cx)
             .into_iter()
             .filter(|(_, ws)| ws.entity_id() != me)
             .flat_map(|(_, ws)| {
                 ws.read(cx)
-                    .tabs
-                    .iter()
+                    .all_tabs()
                     .map(|t| (t.key.clone(), t.editor.clone()))
                     .collect::<Vec<_>>()
             })
@@ -126,9 +125,11 @@ impl Workspace {
             .collect();
         self.search.docs = Arc::new(docs);
         // Untitled Documents have no path: listed by their tab's place.
+        // A Document open in both panes is searched once.
+        let mut seen = std::collections::HashSet::new();
         let untitled = self
-            .tabs
-            .iter()
+            .all_tabs()
+            .filter(|t| seen.insert(t.id))
             .enumerate()
             .filter(|(_, t)| t.path.is_none())
             .map(|(i, t)| {
@@ -340,27 +341,31 @@ impl Workspace {
     ) {
         self.open_path(path.clone(), window, cx);
         let key = canonical_path(&path);
-        let me = cx.entity_id();
-        let editor = self
-            .tabs
-            .iter()
-            .find(|t| t.key.as_ref() == Some(&key))
-            .map(|t| t.editor.clone())
-            .or_else(|| {
-                all(cx)
-                    .into_iter()
-                    .filter(|(_, ws)| ws.entity_id() != me)
-                    .find_map(|(_, ws)| {
-                        let ws = ws.read(cx);
-                        let t = ws.tabs.iter().find(|t| t.key.as_ref() == Some(&key))?;
-                        Some(t.editor.clone())
-                    })
-            });
-        if let Some(editor) = editor {
+        let go = move |editor: &Entity<Editor>, cx: &mut App| {
             editor.update(cx, |e, cx| {
                 e.go_to_match(&spot);
                 cx.notify();
             });
+        };
+        // Here: its view in the focused pane is resident now.
+        if let Some(t) = self.all_tabs().find(|t| t.key.as_ref() == Some(&key)) {
+            let editor = t.editor.clone();
+            go(&editor, cx);
+            return;
+        }
+        // In another window, which shows it once this update is done (and
+        // may make another of its views resident): select the match after.
+        let me = cx.entity_id();
+        let editor = all(cx)
+            .into_iter()
+            .filter(|(_, ws)| ws.entity_id() != me)
+            .find_map(|(_, ws)| {
+                let ws = ws.read(cx);
+                let t = ws.all_tabs().find(|t| t.key.as_ref() == Some(&key))?;
+                Some(t.editor.clone())
+            });
+        if let Some(editor) = editor {
+            cx.defer(move |cx| go(&editor, cx));
         }
     }
 }

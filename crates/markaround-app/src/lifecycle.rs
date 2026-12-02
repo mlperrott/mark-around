@@ -6,7 +6,7 @@
 //! a Dirty one shows a banner and is never overwritten without the user's say:
 //! saving is refused while the file differs from the version it was based on.
 
-use crate::{journal_dir, live, Editor};
+use crate::{journal_dir, Editor};
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
 use markaround_text::{Buffer, Replaced};
@@ -143,6 +143,7 @@ impl Editor {
     /// Start watching the file (a timer, plus a check on window activation)
     /// and claim it in the app-wide list of open files.
     pub(crate) fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_resident_focus(window, cx);
         let sub = cx.observe_window_activation(window, |e, window, cx| {
             if window.is_window_active() {
                 e.spawn_check(cx);
@@ -335,7 +336,7 @@ impl Editor {
                     ),
                 };
                 if read_only.is_some() {
-                    self.live.mode = live::ViewMode::Source;
+                    self.source_mode_in_every_view();
                 }
                 self.buffer = buffer;
                 self.read_only = read_only;
@@ -760,6 +761,25 @@ mod tests {
             e.check_disk();
             assert!(e.read_only.is_some());
             assert!(!e.buffer.is_dirty());
+        });
+    }
+
+    /// Split panes: a reload into bytes that are not UTF-8 shows every
+    /// view of the Document in Source Mode, not only the focused one.
+    #[gpui_kit::test]
+    fn a_reload_to_read_only_puts_every_view_in_source_mode(cx: &mut TestAppContext) {
+        use crate::live::ViewMode;
+        let d = open(cx, b"# Title\n\n| a | b |\n|---|---|\n");
+        with(cx, &d, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            assert_eq!(e.with_view(other, |e| e.live.mode), Some(ViewMode::Live));
+            fs::write(&d.path, b"\xFFbad").unwrap();
+            e.check_disk();
+            assert!(e.read_only.is_some());
+            assert_eq!(e.live.mode, ViewMode::Source);
+            let theirs = e.with_view(other, |e| (e.live.mode, e.layout.is_none()));
+            assert_eq!(theirs, Some((ViewMode::Source, true)));
+            assert!(!e.any_view_rendered());
         });
     }
 
