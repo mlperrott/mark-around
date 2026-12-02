@@ -47,11 +47,12 @@ Windows.
 `scripts/package-macos` (on a Mac; `--native` builds only the Mac's own
 architecture, faster) does each step:
 
-1. `cargo bundle --profile dist -p markaround-app` (cargo-bundle 0.12.0:
-   `cargo install cargo-bundle --locked --version 0.12.0`) builds
-   `MarkAround.app` from `[package.metadata.bundle]` in
-   `crates/markaround-app/Cargo.toml`, for `aarch64` and `x86_64` joined into
-   a universal binary. It splices
+1. `cargo build --profile dist` builds the app for `aarch64` and `x86_64`,
+   and `lipo` joins them into a universal binary. `cargo bundle --binary-path`
+   (cargo-bundle 0.12.0: `cargo install cargo-bundle --locked --version
+   0.12.0`) wraps it in `MarkAround.app` from `[package.metadata.bundle]` in
+   `crates/markaround-app/Cargo.toml`; left to build by itself, cargo bundle
+   would build every workspace member. It splices
    [`macos/document-types.plist`](macos/document-types.plist) into the
    bundle's `Info.plist` verbatim, so that file is a fragment of keys, not a
    whole plist. `CFBundleDocumentTypes` declares MarkAround an Editor for
