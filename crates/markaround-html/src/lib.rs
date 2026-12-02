@@ -22,6 +22,7 @@ mod clipboard;
 mod convert;
 mod inline;
 mod markdown;
+mod nesting;
 
 pub use clipboard::{cf_html, decode};
 
@@ -29,6 +30,11 @@ pub use clipboard::{cf_html, decode};
 /// text: converting runs on the UI thread, at about 50 ms per MiB in a
 /// release build.
 pub const MAX_HTML: usize = 1 << 20;
+
+/// The deepest element nesting converted. The parser takes time
+/// quadratic in depth (20 000 levels: seconds); real clipboards nest a few
+/// dozen deep. Deeper HTML is pasted as its plain text.
+pub const MAX_NESTING: usize = 512;
 
 /// Markdown converted from HTML.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,10 +47,11 @@ pub struct Converted {
 }
 
 /// `html` as Markdown, lines joined by `eol`. None when it is longer than
-/// `MAX_HTML` or shows nothing Markdown can hold.
+/// `MAX_HTML`, nests deeper than `MAX_NESTING`, or shows nothing Markdown
+/// can hold.
 pub fn to_markdown(html: &str, eol: &str) -> Option<Converted> {
     use html5ever::tendril::TendrilSink;
-    if html.len() > MAX_HTML {
+    if html.len() > MAX_HTML || !nesting::nesting_ok(html) {
         return None;
     }
     let dom = html5ever::parse_document(markup5ever_rcdom::RcDom::default(), Default::default())

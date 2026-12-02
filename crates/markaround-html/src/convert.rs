@@ -535,6 +535,21 @@ impl Walker {
     }
 
     fn list(&self, el: &Handle, ordered: bool, style: Style, depth: usize) -> List {
+        if depth > MAX_DEPTH {
+            // Lists nested right inside lists, too deep to walk: the text.
+            let mut inl = Inlines::default();
+            inl.text(&text_content(el), style);
+            let blocks = if inl.is_empty() {
+                vec![]
+            } else {
+                vec![Block::Para(inl.finish())]
+            };
+            return List {
+                ordered,
+                start: 1,
+                items: vec![Item { task: None, blocks }],
+            };
+        }
         let start = attr(el, "start")
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(1)
