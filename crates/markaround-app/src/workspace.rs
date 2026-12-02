@@ -2065,6 +2065,44 @@ mod tests {
         assert_eq!(pane_names(cx, w), [vec!["b.md".to_string()], vec![]]);
     }
 
+    /// A search result opened from another window selects its match in
+    /// the view that window shows it in, which may not be the view of it
+    /// that was resident.
+    #[gpui_kit::test]
+    fn a_search_result_in_another_window_selects_in_the_view_shown(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "one two\n"), ("c.md", "c"), ("x.md", "x")]);
+        let there = workspace(cx, vec![p[0].clone()]);
+        there
+            .update(cx, |ws, window, cx| {
+                ws.split(super::SplitAxis::Right, window, cx);
+                ws.open_path(p[1].clone(), window, cx);
+                // a.md's first-pane view is resident; the focused second
+                // pane shows c.md, with a.md's other view behind it.
+                ws.focus_pane(false, window, cx);
+                ws.focus_pane(true, window, cx);
+            })
+            .unwrap();
+        let here = workspace(cx, vec![p[2].clone()]);
+        let spot = crate::overlay::Spot {
+            line: 0,
+            range: 4..7,
+            matched: "two".into(),
+        };
+        here.update(cx, |ws, window, cx| {
+            ws.open_at(p[0].clone(), spot, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        there
+            .update(cx, |ws, _, cx| {
+                let t = &ws.tabs[ws.active];
+                let e = t.editor.read(cx);
+                assert_eq!(e.view_id(), t.view, "the view shown is resident");
+                assert_eq!(e.selected_text(), "two");
+            })
+            .unwrap();
+    }
+
     #[gpui_kit::test]
     fn a_reveal_finds_a_document_in_the_other_pane(cx: &mut TestAppContext) {
         let (_d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
