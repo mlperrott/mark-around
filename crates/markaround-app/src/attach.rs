@@ -469,13 +469,22 @@ impl Editor {
     }
 
     /// Files dragged over the canvas: show the drop caret where images
-    /// would go, if any would.
+    /// would go, if any would. GPUI sends this wherever the pointer is,
+    /// even over an overlay, dialog or popover drawn above the canvas,
+    /// where a drop would not reach it: only a canvas the pointer is over
+    /// (its hitbox hovered) shows one.
     pub(crate) fn drag_files_over(
         &mut self,
         ev: &DragMoveEvent<ExternalPaths>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let wanted = ev.bounds.contains(&ev.event.position)
+        let over = self
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.hitbox.is_hovered(window));
+        let wanted = over
+            && ev.bounds.contains(&ev.event.position)
             && self.image_lock().is_none()
             && ev.drag(cx).paths().iter().any(|p| is_image(p));
         let hint = if wanted {
@@ -1228,6 +1237,44 @@ mod tests {
             "beside the Document: linked in place"
         );
         assert_eq!(active_text(cx, w).2, "other.md");
+    }
+
+    /// No drop caret under an overlay over the canvas, where a drop would
+    /// not reach it.
+    #[gpui_kit::test]
+    fn no_drop_caret_under_an_overlay(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        fs::write(&doc, "hello\n\nworld\n").unwrap();
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        let w = cx.add_window({
+            let doc = doc.clone();
+            move |window, cx| crate::workspace::Workspace::new(None, vec![doc], window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let at = point_at(cx, w, 1, 4.0);
+        let drag = |vcx: &mut VisualTestContext| {
+            vcx.simulate_event(FileDropEvent::Entered {
+                position: at,
+                paths: ExternalPaths([img.clone()].into_iter().collect()),
+            });
+            vcx.simulate_event(FileDropEvent::Pending { position: at });
+        };
+        drag(&mut vcx);
+        assert_eq!(active_text(cx, w).1, Some(6), "uncovered: a drop caret");
+        vcx.simulate_event(FileDropEvent::Exited);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.activate_window();
+            window.dispatch_action(Box::new(crate::overlay::CommandPalette), cx)
+        });
+        vcx.run_until_parked();
+        drag(&mut vcx);
+        assert_eq!(active_text(cx, w).1, None);
     }
 
     /// A Markdown file dropped outside the canvas (here, the tab strip)

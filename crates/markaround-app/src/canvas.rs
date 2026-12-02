@@ -266,6 +266,8 @@ pub(crate) struct CanvasLayout {
     pub(crate) tables: Vec<TableBox>,
     /// The placeholders of blocked remote images: a click loads them.
     pub(crate) remote_buttons: Vec<Bounds<Pixels>>,
+    /// The canvas's hitbox: hovered unless something is over it.
+    pub(crate) hitbox: Hitbox,
 }
 
 pub(crate) struct EditorCanvas {
@@ -978,6 +980,7 @@ impl Element for EditorCanvas {
                     page_lines: ((bounds.size.height / line_h).floor() as usize).max(1),
                     tables: boxes,
                     remote_buttons,
+                    hitbox: hitbox.clone(),
                 },
                 hitbox,
             }
@@ -995,6 +998,7 @@ impl Element for EditorCanvas {
         cx: &mut App,
     ) {
         // Share the layout with the mouse handlers.
+        let hitbox = prepaint.hitbox.clone();
         let layout = std::mem::replace(
             &mut prepaint.layout,
             CanvasLayout {
@@ -1006,6 +1010,7 @@ impl Element for EditorCanvas {
                 page_lines: 1,
                 tables: vec![],
                 remote_buttons: vec![],
+                hitbox,
             },
         );
         let focus = self.editor.update(cx, |e, _| {
