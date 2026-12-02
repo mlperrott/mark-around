@@ -77,6 +77,27 @@ fn links_and_images() {
 }
 
 #[test]
+fn emphasis_in_a_link_glued_to_a_word_closes_inside_it() {
+    for html in [
+        "<p>foo<a href=x><b>bar</b></a></p>",
+        "<p>foo<a href=x><b>bar</b><img src=i.png></a></p>",
+        "<p>foo<a href=x><b>bar <i>baz</i></b></a>qux</p>",
+        "<p><a href=x><b>bar</b><img src=i.png alt=pic></a>qux</p>",
+    ] {
+        let out = md(html);
+        let close = out.find("](").unwrap();
+        let link = out.get(..close).unwrap();
+        assert_eq!(
+            link.matches("**").count() % 2,
+            0,
+            "{html} -> {out}: emphasis left open across ](url)"
+        );
+        assert!(!shown(&out).contains('*'), "{html} -> {out}");
+    }
+    assert_eq!(md("<p>foo<a href=x><b>bar</b></a></p>"), "foo[**bar**](x)");
+}
+
+#[test]
 fn line_breaks() {
     assert_eq!(
         md("<p>one<br>two <br> three<br></p>"),
@@ -429,3 +450,4 @@ fn tag_names_are_known() {
     assert_eq!(format!("{t:?}"), "Paragraph");
     let _ = TagEnd::Paragraph;
 }
+
