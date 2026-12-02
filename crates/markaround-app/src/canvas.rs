@@ -152,6 +152,8 @@ const GRIP_HOVER: u32 = 0x8c959f;
 const ADD_BG: u32 = 0xf6f8fa;
 const ADD_HOVER: u32 = 0xeaeef2;
 const DROP_MARK: u32 = 0x2563eb;
+/// Where dragged image files would be inserted.
+const DROP_CARET: u32 = 0xea580c;
 
 /// A grid table as painted: its painted rows and columns, in window
 /// coordinates, and its chrome when shown. Kept for hit-testing.
@@ -250,7 +252,7 @@ impl TableBox {
 /// What the last paint produced, kept for mouse hit-testing. It is dropped
 /// whenever the text changes, because it no longer matches the buffer.
 pub(crate) struct CanvasLayout {
-    bounds: Bounds<Pixels>,
+    pub(crate) bounds: Bounds<Pixels>,
     lines: Vec<PaintedLine>,
     /// The geometry these lines were painted with. Moving the caret into or
     /// out of a table changes the current one; hit-tests use this.
@@ -500,6 +502,9 @@ pub(crate) struct Prepaint {
     /// Check marks in ticked task checkboxes, drawn over the text.
     checks: Vec<Path>,
     caret: Option<PaintQuad>,
+    /// Where dragged image files would go (`attach.rs`), drawn like the
+    /// caret but in its own colour, focused or not.
+    drop_caret: Option<PaintQuad>,
     /// Focus mode's veils over the lines outside the caret's block.
     dim: Vec<Bounds<Pixels>>,
     /// Block images' pixels, drawn over the quads.
@@ -548,6 +553,11 @@ impl Element for EditorCanvas {
         let active = window.is_window_active();
         self.editor.update(cx, |e, cx| {
             e.attach_images(cx);
+            // A file drag that left the window, or was dropped elsewhere,
+            // sends this Editor nothing more.
+            if !cx.has_active_drag() {
+                e.drop_hint = None;
+            }
             // Block image heights depend on the column and the display.
             e.images.metrics = (
                 f32::from(bounds.size.width - pad * 2.),
@@ -614,6 +624,8 @@ impl Element for EditorCanvas {
             // included); table chrome keeps off it.
             let mut content: Vec<Bounds<Pixels>> = vec![];
             let mut caret = None;
+            let mut drop_caret = None;
+            let drop_hint = e.drop_hint;
             for line in first..last {
                 let (top, h) = (g.y_of(line), px(g.height(line)));
                 if lit.as_ref().is_some_and(|l| !l.contains(&line)) {
@@ -749,6 +761,23 @@ impl Element for EditorCanvas {
                             ));
                         }
                     }
+                    let start = e.buffer.line_start(line);
+                    let in_row =
+                        drop_hint.filter(|o| (start..=e.buffer.line_end(line)).contains(o));
+                    if let Some(o) = in_row {
+                        let d = view.disp_of(o - start);
+                        if let Some(c) = cells.iter().find(|c| c.disp.start <= d && d <= c.disp.end)
+                        {
+                            let x = bounds.left()
+                                + pad
+                                + c.text_x
+                                + c.shaped.x_for_index(d - c.disp.start);
+                            drop_caret = Some(fill(
+                                Bounds::new(point(x - px(1.0), top), size(px(3.0), h)),
+                                rgb(DROP_CARET),
+                            ));
+                        }
+                    }
                     painted.push(PaintedLine {
                         line,
                         shaped: ShapedLine::default(),
@@ -813,6 +842,13 @@ impl Element for EditorCanvas {
                     caret = Some(fill(
                         Bounds::new(point(x, origin.y), size(px(2.0), h)),
                         rgb(0x2563eb),
+                    ));
+                }
+                if let Some(o) = drop_hint.filter(|o| *o >= start && *o <= end) {
+                    let x = origin.x + x_of(o);
+                    drop_caret = Some(fill(
+                        Bounds::new(point(x - px(1.0), origin.y), size(px(3.0), h)),
+                        rgb(DROP_CARET),
                     ));
                 }
                 if sl.width > px(0.) {
@@ -930,6 +966,7 @@ impl Element for EditorCanvas {
                 quads,
                 checks,
                 caret,
+                drop_caret,
                 dim,
                 images,
                 layout: CanvasLayout {
@@ -1011,6 +1048,9 @@ impl Element for EditorCanvas {
                 window.paint_quad(fill(d, rgba(FOCUS_DIM)));
             }
             if let Some(c) = prepaint.caret.take() {
+                window.paint_quad(c);
+            }
+            if let Some(c) = prepaint.drop_caret.take() {
                 window.paint_quad(c);
             }
         });

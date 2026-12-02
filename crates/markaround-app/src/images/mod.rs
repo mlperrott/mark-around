@@ -46,6 +46,9 @@ actions!(
         BlockRemoteImages
     ]
 );
+
+#[cfg(test)]
+pub(crate) use source::resolve;
 pub(crate) use source::ImageSource;
 pub(crate) use store::{ImageStore, Size, Status};
 
