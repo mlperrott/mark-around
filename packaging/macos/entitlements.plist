@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime entitlements for the Developer ID signature
+  (scripts/package-macos). MarkAround needs no exception: it runs no JIT,
+  loads no unsigned libraries and is not sandboxed, so outgoing connections
+  (remote images) need no entitlement either. Add a key here only with the
+  reason beside it; each one weakens the runtime's protection.
+-->
+<plist version="1.0">
+<dict/>
+</plist>

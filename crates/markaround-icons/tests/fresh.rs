@@ -1,0 +1,68 @@
+//! The committed icons in packaging/icons match assets/icon.svg: after
+//! changing the SVG, run scripts/make-icons and commit the result.
+//!
+//! Pixels are compared with a small tolerance, not bytes: tiny-skia's SIMD
+//! paths differ by a unit or two between x86_64 and aarch64.
+
+use markaround_icons::{
+    icns_images, ico_images, Icon, OsType, ICNS_ENTRIES, ICO_SIZES, MACOS_BODY,
+};
+use resvg::tiny_skia::Pixmap;
+
+const SVG: &[u8] = include_bytes!("../../../assets/icon.svg");
+const ICO: &[u8] = include_bytes!("../../../packaging/icons/markaround.ico");
+const ICNS: &[u8] = include_bytes!("../../../packaging/icons/markaround.icns");
+const TOLERANCE: u8 = 4;
+
+fn assert_close(what: &str, committed: &[u8], fresh: &Pixmap) {
+    let Ok(committed) = Pixmap::decode_png(committed) else {
+        panic!("{what}: not a PNG; run scripts/make-icons");
+    };
+    assert_eq!(
+        (committed.width(), committed.height()),
+        (fresh.width(), fresh.height()),
+        "{what}: size differs; run scripts/make-icons"
+    );
+    let worst = committed
+        .data()
+        .iter()
+        .zip(fresh.data())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        worst <= TOLERANCE,
+        "{what}: pixels differ by up to {worst} from assets/icon.svg; run scripts/make-icons"
+    );
+}
+
+#[test]
+fn committed_ico_matches_the_svg() {
+    let icon = Icon::parse(SVG).unwrap();
+    let images = ico_images(ICO).unwrap();
+    let sizes: Vec<u32> = images.iter().map(|(s, _)| *s).collect();
+    assert_eq!(sizes, ICO_SIZES, "run scripts/make-icons");
+    for (size, png) in images {
+        assert_close(
+            &format!("markaround.ico {size} px"),
+            &png,
+            &icon.render(size, 1.0).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn committed_icns_matches_the_svg() {
+    let icon = Icon::parse(SVG).unwrap();
+    let entries = icns_images(ICNS).unwrap();
+    let kinds: Vec<OsType> = entries.iter().map(|(k, _)| *k).collect();
+    let want: Vec<OsType> = ICNS_ENTRIES.iter().map(|(k, _)| **k).collect();
+    assert_eq!(kinds, want, "run scripts/make-icons");
+    for ((kind, png), (_, size)) in entries.iter().zip(ICNS_ENTRIES) {
+        assert_close(
+            &format!("markaround.icns {}", String::from_utf8_lossy(kind)),
+            png,
+            &icon.render(size, MACOS_BODY).unwrap(),
+        );
+    }
+}

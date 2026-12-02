@@ -1,12 +1,16 @@
 Windows Registry Editor Version 5.00
 
 ; Registers MarkAround as an "Open with" handler for .md files, for the
-; current user only. A template for development: replace the path below
+; current user only. A template for development: replace the paths below
 ; with where markaround-app.exe is (escape each backslash as \\), then
-; double-click this file. The v1.0 installer writes these keys instead.
+; double-click this file. The installer (markaround.nsi) writes the same
+; keys, with its install folder.
 
 [HKEY_CURRENT_USER\Software\Classes\MarkAround.Markdown]
 @="Markdown Document"
+
+[HKEY_CURRENT_USER\Software\Classes\MarkAround.Markdown\DefaultIcon]
+@="C:\\Program Files\\MarkAround\\markaround-app.exe,0"
 
 [HKEY_CURRENT_USER\Software\Classes\MarkAround.Markdown\shell\open\command]
 @="\"C:\\Program Files\\MarkAround\\markaround-app.exe\" \"%1\""

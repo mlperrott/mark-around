@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Builds MarkAround.app and its .dmg in dist/ (macOS only). See
+# packaging/README.md.
+#   scripts/package-macos            universal binary (arm64 + x86_64)
+#   scripts/package-macos --native   this Mac's architecture only (faster)
+#
+# Signing uses what is configured, from these environment variables (the
+# release workflow maps its secrets onto them; unset and empty are alike):
+#   MACOS_CERT_P12, MACOS_CERT_PASSWORD
+#       A base64 Developer ID Application .p12 and its password: signed with
+#       the hardened runtime and packaging/macos/entitlements.plist, and
+#       timestamped. MACOS_SIGN_IDENTITY picks one identity if it holds several.
+#   MACOS_SIGN_IDENTITY alone
+#       An identity already in the login keychain (local use).
+#   none
+#       Ad-hoc signature: runs on this Mac; Gatekeeper blocks it on others.
+#   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD
+#       With a Developer ID signature: notarize the .dmg and staple the
+#       ticket. Otherwise notarization is skipped.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+die() { echo "package-macos: $*" >&2; exit 1; }
+say() { echo "package-macos: $*"; }
+# A weaker signature than a release needs: an annotation in GitHub Actions.
+warn() {
+  if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::warning::package-macos: $*"; else say "$*"; fi
+}
+
+[[ "$(uname -s)" == Darwin ]] || die "builds on macOS only"
+command -v cargo-bundle >/dev/null || die "cargo-bundle is missing: cargo install cargo-bundle --locked --version 0.12.0"
+
+native=false
+case "${1:-}" in
+  "") ;;
+  --native) native=true ;;
+  *) die "usage: scripts/package-macos [--native]" ;;
+esac
+
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+[[ -n "$version" ]] || die "no version in Cargo.toml"
+target_dir="${CARGO_TARGET_DIR:-target}"
+# Build every slice, C dependencies included, for the oldest macOS the
+# bundle declares (LSMinimumSystemVersion). Unset, rustc's defaults differ
+# by architecture and C code may target whatever its build picks.
+minimum=$(sed -n 's/^minimum_system_version = "\(.*\)"$/\1/p' crates/markaround-app/Cargo.toml)
+[[ -n "$minimum" ]] || die "no minimum_system_version in crates/markaround-app/Cargo.toml"
+export MACOSX_DEPLOYMENT_TARGET="$minimum"
+tmp=$(mktemp -d)
+keychain=""
+cleanup() {
+  if [[ -n "$keychain" ]]; then security delete-keychain "$keychain" || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+# Exit on a signal, through the EXIT trap, so an interrupted run still
+# takes its temporary keychain off the search list (bash 3.2 may not run
+# the EXIT trap on a signal by itself).
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Fail before the long build if the committed icon is malformed.
+iconutil --convert iconset --output "$tmp/check.iconset" packaging/icons/markaround.icns \
+  || die "packaging/icons/markaround.icns is not a valid icon: run scripts/make-icons"
+
+# 1. Build the binary, then the bundle around it. cargo bundle's own build
+#    step would build every workspace member, so it gets the binary built
+#    here. It resolves its metadata paths from the working directory: this
+#    runs from the repository root.
+if $native; then
+  arch=$(uname -m)
+  cargo build --profile dist -p markaround-app
+  cp "$target_dir/dist/markaround-app" "$tmp/markaround-app"
+else
+  arch=universal
+  if command -v rustup >/dev/null; then
+    rustup target add aarch64-apple-darwin x86_64-apple-darwin
+  fi
+  for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+    cargo build --profile dist -p markaround-app --target "$triple"
+  done
+  lipo -create -output "$tmp/markaround-app" \
+    "$target_dir/aarch64-apple-darwin/dist/markaround-app" \
+    "$target_dir/x86_64-apple-darwin/dist/markaround-app"
+fi
+cargo bundle --profile dist -p markaround-app --format osx --binary-path "$tmp/markaround-app"
+app="$target_dir/dist/bundle/osx/MarkAround.app"
+[[ -d "$app" ]] || die "cargo bundle wrote no $app"
+
+# cargo-bundle silently skips a metadata path that matches nothing.
+for f in Resources/markaround.icns Resources/LICENSE Resources/NOTICE MacOS/markaround-app; do
+  [[ -f "$app/Contents/$f" ]] || die "the bundle lacks Contents/$f"
+done
+plutil -extract CFBundleDocumentTypes xml1 -o /dev/null "$app/Contents/Info.plist" \
+  || die "Info.plist lacks CFBundleDocumentTypes (packaging/macos/document-types.plist)"
+say "architectures: $(lipo -archs "$app/Contents/MacOS/markaround-app")"
+
+# 2. Choose the signing identity.
+identity="-"
+if [[ -n "${MACOS_CERT_P12:-}" ]]; then
+  [[ -n "${MACOS_CERT_PASSWORD:-}" ]] || die "MACOS_CERT_P12 is set but MACOS_CERT_PASSWORD is not"
+  keychain="$tmp/signing.keychain-db"
+  keychain_password=$(uuidgen)
+  security create-keychain -p "$keychain_password" "$keychain"
+  security set-keychain-settings -lut 21600 "$keychain"
+  security unlock-keychain -p "$keychain_password" "$keychain"
+  printf '%s' "$MACOS_CERT_P12" | base64 --decode >"$tmp/cert.p12"
+  security import "$tmp/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
+  rm -f "$tmp/cert.p12"
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+  # codesign finds identities only in keychains on the search list.
+  existing=()
+  while IFS= read -r k; do
+    k="${k#"${k%%[![:space:]]*}"}"
+    k="${k#\"}"
+    existing+=("${k%\"}")
+  done < <(security list-keychains -d user)
+  # (The guard keeps bash 3.2, macOS's own, from failing on an empty list.)
+  security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
+  if [[ -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+    identity="$MACOS_SIGN_IDENTITY"
+  else
+    identity=$(security find-identity -v -p codesigning "$keychain" \
+      | awk -F '"' '/Developer ID Application/ { print $2; exit }')
+    [[ -n "$identity" ]] || die "MACOS_CERT_P12 holds no Developer ID Application identity"
+  fi
+elif [[ -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+  identity="$MACOS_SIGN_IDENTITY"
+fi
+
+# 3. Sign the app.
+if [[ "$identity" == "-" ]]; then
+  warn "no signing identity: ad-hoc signature (runs on this Mac; Gatekeeper blocks it on others)"
+  codesign --force --sign - "$app"
+else
+  say "signing with \"$identity\", hardened runtime"
+  codesign --force --timestamp --options runtime \
+    --entitlements packaging/macos/entitlements.plist --sign "$identity" "$app"
+fi
+codesign --verify --strict --verbose=2 "$app"
+
+# 4. The disk image: the app beside a link to /Applications.
+mkdir -p dist "$tmp/dmg"
+ditto "$app" "$tmp/dmg/MarkAround.app"
+ln -s /Applications "$tmp/dmg/Applications"
+dmg="dist/MarkAround-$version-macos-$arch.dmg"
+rm -f "$dmg"
+hdiutil create -volname "MarkAround $version" -srcfolder "$tmp/dmg" -fs HFS+ -format UDZO -ov "$dmg"
+if [[ "$identity" != "-" ]]; then
+  codesign --force --timestamp --sign "$identity" "$dmg"
+fi
+
+# 5. Notarize and staple, only with a Developer ID and Apple credentials.
+if [[ "$identity" == "-" ]]; then
+  warn "notarization skipped: it needs a Developer ID signature (MACOS_CERT_P12)"
+elif [[ -z "${APPLE_ID:-}" || -z "${APPLE_TEAM_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" ]]; then
+  warn "notarization skipped: APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD are not all set"
+else
+  say "notarizing $dmg (this takes minutes)"
+  auth=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+  # notarytool's exit status does not say whether Apple accepted the
+  # submission: read the status from its output.
+  xcrun notarytool submit "$dmg" "${auth[@]}" --wait --timeout 1h \
+    --output-format plist >"$tmp/notary.plist" || true
+  status=$(plutil -extract status raw -o - "$tmp/notary.plist" 2>/dev/null || echo "no result")
+  if [[ "$status" != Accepted ]]; then
+    # What Apple said (id, status, message; no credentials), then its log
+    # of the problems found, all to stderr.
+    echo "package-macos: notarytool's result:" >&2
+    cat "$tmp/notary.plist" >&2 || true
+    if id=$(plutil -extract id raw -o - "$tmp/notary.plist" 2>/dev/null); then
+      echo "package-macos: notarytool log $id:" >&2
+      xcrun notarytool log "$id" "${auth[@]}" >&2 || true
+    fi
+    die "notarization failed: $status"
+  fi
+  xcrun stapler staple "$dmg"
+  xcrun stapler validate "$dmg"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+fi
+
+say "wrote $dmg"
