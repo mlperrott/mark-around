@@ -707,9 +707,12 @@ mod tests {
     fn alt_text_is_the_name_escaped() {
         assert_eq!(alt_text(Path::new("/x/My photo.png")), "My photo");
         assert_eq!(
-            alt_text(Path::new("a[1]*b`c<d>\\e!.png")),
-            "a\\[1\\]\\*b\\`c\\<d>\\\\e!"
+            alt_text(Path::new("a[1]*b`c<d>e!.png")),
+            "a\\[1\\]\\*b\\`c\\<d>e!"
         );
+        // `\` is a path separator on Windows, so only Unix has it in a name.
+        #[cfg(unix)]
+        assert_eq!(alt_text(Path::new("a\\e.png")), "a\\\\e");
         assert_eq!(alt_text(Path::new("two\nlines.png")), "two lines");
         assert_eq!(alt_text(Path::new("a&copy;b.png")), "a\\&copy;b");
         assert_eq!(alt_text(Path::new("x.tar.gz")), "x.tar");
