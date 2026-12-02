@@ -70,8 +70,10 @@ pub(crate) fn empty_state(
     let rows = actions.into_iter().enumerate().map(|(i, (label, action))| {
         let kbd = Kbd::binding_for_action(&*action, Some("Workspace"), window);
         div()
+            .w(px(300.))
             .flex()
             .items_center()
+            .justify_between()
             .gap_2()
             .child(
                 Button::new((id, i))
@@ -103,7 +105,7 @@ pub(crate) fn empty_state(
                 .child(title),
         )
         .child(div().text_size(px(13.)).text_center().child(hint))
-        .child(div().mt_2().flex().flex_col().items_start().children(rows))
+        .child(div().mt_2().flex().flex_col().children(rows))
 }
 
 /// What the About dialog shows.
@@ -297,7 +299,6 @@ impl AboutView {
                     .border_1()
                     .border_color(rgb(0xd0d7de))
                     .bg(rgb(0xf6f8fa))
-                    .font_family("monospace")
                     .text_size(px(12.))
                     .line_height(px(LINE_H))
                     .child(list),
