@@ -6,7 +6,8 @@
 //! same way at the selection. Each image:
 //!
 //! - **Is one the canvas draws**: PNG, JPEG, GIF, WebP or SVG, by its
-//!   extension. Other files are not inserted, and the status line says so.
+//!   extension. Other files are not inserted, and the status line says so,
+//!   except that Markdown files dropped (not pasted) open as tabs.
 //! - **Is copied to the attachments folder** (the PRD), unless it is
 //!   already inside the Document's folder or the open Folder, where it is
 //!   linked in place: a second copy beside the first helps no one. The
@@ -517,11 +518,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.drop_hint = None;
-        let docs: Vec<PathBuf> = paths
+        let (docs, rest): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .iter()
-            .filter(|p| crate::folder::is_markdown(p) && p.is_file())
             .cloned()
-            .collect();
+            .partition(|p| crate::folder::is_markdown(p) && p.is_file());
         if !docs.is_empty() {
             let handle = window.window_handle();
             // The Workspace can't be updated from inside this Editor's update.
@@ -536,7 +536,7 @@ impl Editor {
         let at = self
             .drop_point(window.mouse_position())
             .unwrap_or(self.caret);
-        if self.insert_image_files(paths, Spot::At(at), cx) {
+        if self.insert_image_files(&rest, Spot::At(at), cx) {
             window.focus(&self.focus, cx);
         }
         cx.notify();
@@ -544,8 +544,9 @@ impl Editor {
 
     /// Insert the image files among `paths` at `spot`, copying them to the
     /// attachments folder first if they must be (see the module docs).
-    /// Files that are neither images nor Markdown are named in the status
-    /// line. True if images are on their way.
+    /// The other files, Markdown included (a drop opens those before it
+    /// gets here), are named in the status line. True if images are on
+    /// their way.
     pub(crate) fn insert_image_files(
         &mut self,
         paths: &[PathBuf],
@@ -555,7 +556,7 @@ impl Editor {
         let images: Vec<PathBuf> = paths.iter().filter(|p| is_image(p)).cloned().collect();
         let others: Vec<String> = paths
             .iter()
-            .filter(|p| !is_image(p) && !crate::folder::is_markdown(p))
+            .filter(|p| !is_image(p))
             .map(|p| shown(p))
             .collect();
         if !others.is_empty() {
@@ -1268,6 +1269,13 @@ mod tests {
             })
             .unwrap();
         assert_eq!(doc_text, "hello\n\n![pic](pic.png)\n\nworld\n");
+        // Opened, so not named as not inserted.
+        let status = w
+            .update(cx, |ws, _, cx| {
+                ws.editors().next().unwrap().read(cx).status.clone()
+            })
+            .unwrap();
+        assert!(status.is_none(), "{status:?}");
         assert!(
             !d.path().join("assets").exists(),
             "beside the Document: linked in place"
@@ -1440,6 +1448,10 @@ mod tests {
         fs::write(&doc, "say hi\n").unwrap();
         let img = d.path().join("pic.png");
         fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        // A paste inserts: a Markdown file with the images is named as not
+        // inserted, not opened.
+        let notes = d.path().join("notes.md");
+        fs::write(&notes, "# notes\n").unwrap();
         let w = cx.add_window({
             let doc = doc.clone();
             move |_, cx| {
@@ -1453,7 +1465,9 @@ mod tests {
             .unwrap();
         let item = ClipboardItem {
             entries: vec![
-                ClipboardEntry::ExternalPaths(ExternalPaths([img.clone()].into_iter().collect())),
+                ClipboardEntry::ExternalPaths(ExternalPaths(
+                    [img.clone(), notes.clone()].into_iter().collect(),
+                )),
                 ClipboardEntry::String(ClipboardString::new("pic.png".into())),
             ],
         };
@@ -1465,8 +1479,17 @@ mod tests {
         vcx.write_to_clipboard(item.clone());
         vcx.simulate_keystrokes(&format!("{m}-v"));
         vcx.run_until_parked();
-        let text = w.update(&mut vcx, |e, _, _| e.buffer.text()).unwrap();
+        let (text, status) = w
+            .update(&mut vcx, |e, _, _| (e.buffer.text(), e.status.clone()))
+            .unwrap();
         assert_eq!(text, "say ![pic](pic.png)\n");
+        assert!(
+            status
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Not inserted: notes.md"),
+            "{status:?}"
+        );
         vcx.write_to_clipboard(item);
         vcx.simulate_keystrokes(&format!("{m}-shift-v"));
         vcx.run_until_parked();
