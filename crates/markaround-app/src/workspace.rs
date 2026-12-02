@@ -2253,6 +2253,7 @@ mod tests {
         use gpui_kit::{
             ClipboardEntry, ClipboardItem, ExternalPaths, Keystroke, VisualTestContext,
         };
+        cx.update(crate::bind_editor_keys);
         let (d, p) = files(&[("doc.md", "say hi\n")]);
         let img = d.path().join("pic.png");
         fs::write(&img, crate::images::tests_png(2, 2)).unwrap();

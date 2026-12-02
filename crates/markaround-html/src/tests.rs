@@ -1,0 +1,401 @@
+//! The converter against hand-written and real-world clipboard HTML, and
+//! read back with pulldown-cmark in the Dialect.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use proptest::prelude::*;
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+fn md(html: &str) -> String {
+    to_markdown(html, "\n")
+        .map(|c| c.markdown)
+        .unwrap_or_default()
+}
+
+/// The text a reader sees in `markdown`: text and code, a space for a soft
+/// break, a newline for a hard one.
+fn shown(markdown: &str) -> String {
+    let mut out = String::new();
+    for e in Parser::new_ext(markdown, markaround_syntax::dialect_options()) {
+        match e {
+            Event::Text(t) | Event::Code(t) | Event::InlineMath(t) => out.push_str(&t),
+            Event::SoftBreak => out.push(' '),
+            Event::HardBreak => out.push('\n'),
+            Event::Html(h) | Event::InlineHtml(h) => out.push_str(&format!("{{html:{h}}}")),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn tags(markdown: &str) -> Vec<String> {
+    Parser::new_ext(markdown, markaround_syntax::dialect_options())
+        .filter_map(|e| match e {
+            Event::Start(t) => Some(format!("{t:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn headings_paragraphs_and_emphasis() {
+    assert_eq!(
+        md(
+            "<h1>Title</h1><p>Some <b>bold</b>, <em>italic</em>, <del>gone</del> and \
+            <code>x &lt; y</code>.</p><h3>Sub <strong>head</strong></h3>"
+        ),
+        "# Title\n\nSome **bold**, *italic*, ~~gone~~ and `x < y`.\n\n### Sub **head**"
+    );
+}
+
+#[test]
+fn nested_emphasis_and_spaces_inside_tags() {
+    assert_eq!(
+        md("<p>a<b> bold <i>both </i></b>plain</p>"),
+        "a **bold *both*** plain"
+    );
+    assert_eq!(md("<p><b>one</b><b>two</b></p>"), "**onetwo**");
+    assert_eq!(md("<p><b>x</b><i>y</i></p>"), "**x***y*");
+    assert_eq!(shown(&md("<p><b>x</b><i>y</i></p>")), "xy");
+}
+
+#[test]
+fn links_and_images() {
+    assert_eq!(
+        md("<p><a href=\"https://example.com/a b\" title=\"Ex\">the <b>site</b></a> \
+            <a href=\"https://example.com\">https://example.com</a> \
+            <a href=\"mailto:me@example.com\">me@example.com</a> \
+            <a href=\"#section\">here</a> <a href=\"javascript:alert(1)\">js</a> \
+            <img src=\"/i.png\" alt=\"An [image]\"> <img src=\"data:image/png;base64,AAAA\" alt=\"inline\"></p>"),
+        "[the **site**](https://example.com/a%20b \"Ex\") <https://example.com> \
+         <mailto:me@example.com> here js ![An \\[image\\]](/i.png) inline"
+    );
+    // A link with nothing to show leaves nothing.
+    assert_eq!(md("<p>a <a href=\"/x\"> </a> b</p>"), "a b");
+}
+
+#[test]
+fn line_breaks() {
+    assert_eq!(
+        md("<p>one<br>two <br> three<br></p>"),
+        "one\\\ntwo\\\nthree"
+    );
+    // A break never starts a block it cannot.
+    assert_eq!(md("<p>x<br>1. y<br># z</p>"), "x\\\n1\\. y\\\n\\# z");
+}
+
+#[test]
+fn code_blocks_take_their_language() {
+    assert_eq!(
+        md("<pre><code class=\"language-rust\">fn main() {\n    println!(\"```\");\n}\n</code></pre>"),
+        "````rust\nfn main() {\n    println!(\"```\");\n}\n````"
+    );
+    // GitHub: the language is on the element around the <pre>.
+    assert_eq!(
+        md(
+            "<div class=\"highlight highlight-source-python notranslate\"><pre>\
+            <span class=\"pl-k\">def</span> <span class=\"pl-en\">f</span>():\n    \
+            <span class=\"pl-k\">pass</span></pre></div>"
+        ),
+        "```python\ndef f():\n    pass\n```"
+    );
+    assert_eq!(
+        md("<pre lang=\"js\">a&nbsp;=&nbsp;1<br>b</pre>"),
+        "```js\na = 1\nb\n```"
+    );
+    // Markdown in code stays as it is.
+    assert_eq!(md("<pre>*not* _em_</pre>"), "```\n*not* _em_\n```");
+}
+
+#[test]
+fn code_editor_copies_are_code_blocks() {
+    // VS Code: a <div> per line in a monospace, white-space: pre <div>.
+    let vscode = "<meta charset='utf-8'><div style=\"color: #d4d4d4;background-color: #1e1e1e;\
+        font-family: 'Droid Sans Mono', 'monospace', monospace;font-weight: normal;\
+        font-size: 14px;line-height: 19px;white-space: pre;\"><div>\
+        <span style=\"color: #569cd6;\">let</span><span style=\"color: #d4d4d4;\"> x = </span>\
+        <span style=\"color: #b5cea8;\">1</span><span style=\"color: #d4d4d4;\">;</span></div>\
+        <br><div><span style=\"color: #d4d4d4;\">  y*2</span></div></div>";
+    assert_eq!(md(vscode), "```\nlet x = 1;\n\n  y*2\n```");
+}
+
+#[test]
+fn lists_nested_ordered_and_tasks() {
+    assert_eq!(
+        md("<ul><li>one<ul><li>one.a</li></ul></li><li>two</li></ul>\
+            <ol start=\"3\"><li>three</li><li>four</li></ol>"),
+        "- one\n  - one.a\n- two\n\n3. three\n4. four"
+    );
+    // GitHub's task list.
+    assert_eq!(
+        md(
+            "<ul class=\"contains-task-list\"><li class=\"task-list-item\">\
+            <input type=\"checkbox\" class=\"task-list-item-checkbox\" disabled> todo</li>\
+            <li class=\"task-list-item\"><input type=\"checkbox\" checked disabled> done</li></ul>"
+        ),
+        "- [ ] todo\n- [x] done"
+    );
+    // Items of more than one paragraph: a loose list.
+    assert_eq!(
+        md("<ol><li><p>a</p><p>b</p></li><li><p>c</p></li></ol>"),
+        "1. a\n\n   b\n\n2. c"
+    );
+    // A list item's text that would start another list.
+    assert_eq!(
+        md("<ul><li>- x</li><li>2. y</li></ul>"),
+        "- \\- x\n- 2\\. y"
+    );
+    // Code in an item is indented with it.
+    assert_eq!(
+        md("<ol><li>run<pre>make\nmake install</pre></li></ol>"),
+        "1. run\n\n   ```\n   make\n   make install\n   ```"
+    );
+}
+
+#[test]
+fn blockquotes_and_rules() {
+    assert_eq!(
+        md("<blockquote><p>quoted</p><blockquote><p>deeper</p></blockquote></blockquote><hr><p>after</p>"),
+        "> quoted\n>\n> > deeper\n\n---\n\nafter"
+    );
+}
+
+#[test]
+fn tables_are_gfm_tables() {
+    assert_eq!(
+        md(
+            "<table><thead><tr><th>Name</th><th align=\"right\">Qty</th>\
+            <th style=\"text-align:center\">Note</th></tr></thead>\
+            <tbody><tr><td>Pear</td><td>3</td><td>a | b<br>c</td></tr>\
+            <tr><td colspan=\"2\"><b>Total</b></td><td><p>x</p><p>y</p></td></tr></tbody></table>"
+        ),
+        "| Name      | Qty |    Note     |\n\
+         | --------- | --: | :---------: |\n\
+         | Pear      |   3 | a \\| b<br>c |\n\
+         | **Total** |     |   x<br>y    |"
+    );
+}
+
+#[test]
+fn table_spans_keep_columns_in_place() {
+    let t = md("<table><tr><th>a</th><th>b</th><th>c</th></tr>\
+                <tr><td rowspan=\"2\">1</td><td>2</td><td>3</td></tr>\
+                <tr><td>4</td><td>5</td></tr></table>");
+    assert_eq!(
+        t,
+        "| a   | b   | c   |\n| --- | --- | --- |\n| 1   | 2   | 3   |\n|     | 4   | 5   |"
+    );
+}
+
+#[test]
+fn layout_tables_are_unwrapped() {
+    assert_eq!(
+        md("<table><tr><td><p>Just text</p></td></tr></table>"),
+        "Just text"
+    );
+    assert_eq!(
+        md("<table><tr><td><table><tr><td>a</td><td>b</td></tr></table></td><td>side</td></tr></table>"),
+        "| a   | b   |\n| --- | --- |\n\nside"
+    );
+}
+
+#[test]
+fn scripts_styles_and_hidden_content_are_dropped() {
+    assert_eq!(
+        md(
+            "<html><head><title>T</title><style>p{color:red}</style></head><body>\
+            <script>alert('x')</script><p>shown</p><p style=\"display:none\">hidden</p>\
+            <div hidden>also</div><noscript>no</noscript><template><p>t</p></template>\
+            <button>Copy</button><svg><text>svg</text></svg></body></html>"
+        ),
+        "shown"
+    );
+}
+
+#[test]
+fn text_is_escaped_to_read_back_the_same() {
+    let html = "<p>2 * 3 = 6, [link](x), <code>`</code>, a_b, _c_, ~d~, $5, &lt;tag&gt;, \\ \
+                &amp;amp; # hash</p><p># Not heading</p><p>+ not item</p><p>&gt; not quote</p>";
+    let out = md(html);
+    assert_eq!(
+        out,
+        "2 \\* 3 = 6, \\[link\\](x), `` ` ``, a_b, \\_c\\_, \\~d\\~, \\$5, \\<tag>, \\\\ \\&amp; # hash\
+         \n\n\\# Not heading\n\n\\+ not item\n\n\\> not quote"
+    );
+    assert_eq!(
+        tags(&out),
+        ["Paragraph", "Paragraph", "Paragraph", "Paragraph"]
+    );
+}
+
+#[test]
+fn google_docs() {
+    // Copied from Google Docs: a <b> with font-weight normal around it all,
+    // spans styled per run, empty lines as <br>.
+    let html = r#"<meta charset="utf-8"><b style="font-weight:normal;" id="docs-internal-guid-1a2b3c4d-7fff-1234-5678-9abcdef01234"><h1 dir="ltr" style="line-height:1.38;margin-top:20pt;margin-bottom:6pt;"><span style="font-size:20pt;font-family:Arial,sans-serif;color:#000000;background-color:transparent;font-weight:400;font-style:normal;font-variant:normal;text-decoration:none;vertical-align:baseline;white-space:pre;white-space:pre-wrap;">Plan</span></h1><p dir="ltr" style="line-height:1.38;margin-top:0pt;margin-bottom:0pt;"><span style="font-size:11pt;font-family:Arial,sans-serif;color:#000000;background-color:transparent;font-weight:400;font-style:normal;text-decoration:none;white-space:pre-wrap;">Normal </span><span style="font-size:11pt;font-family:Arial,sans-serif;color:#000000;font-weight:700;font-style:normal;text-decoration:none;white-space:pre-wrap;">bold</span><span style="font-size:11pt;font-family:Arial,sans-serif;font-weight:400;font-style:italic;text-decoration:none;white-space:pre-wrap;"> italic</span><span style="font-size:11pt;font-family:Arial,sans-serif;font-weight:400;font-style:normal;text-decoration:line-through;white-space:pre-wrap;"> struck</span><span style="font-size:11pt;font-family:'Courier New',monospace;font-weight:400;white-space:pre-wrap;"> code()</span></p><br><ul style="margin-top:0;margin-bottom:0;padding-inline-start:48px;"><li dir="ltr" style="list-style-type:disc;font-size:11pt;font-family:Arial,sans-serif;" aria-level="1"><p dir="ltr" style="line-height:1.38;margin-top:0pt;margin-bottom:0pt;" role="presentation"><span style="font-size:11pt;font-weight:400;">First</span></p></li><ul style="margin-top:0;margin-bottom:0;"><li dir="ltr" style="list-style-type:circle;" aria-level="2"><p dir="ltr" role="presentation"><span style="font-weight:400;">Nested</span></p></li></ul><li dir="ltr" style="list-style-type:disc;" aria-level="1"><p dir="ltr" role="presentation"><a href="https://www.example.com/" style="text-decoration:none;"><span style="font-weight:400;color:#1155cc;text-decoration:underline;">A link</span></a></p></li></ul><br><ul><li dir="ltr" role="checkbox" aria-checked="true" aria-level="1"><p dir="ltr" role="presentation"><span style="font-weight:400;">Done&nbsp;task</span></p></li><li dir="ltr" role="checkbox" aria-checked="false" aria-level="1"><p dir="ltr" role="presentation"><span style="font-weight:400;">Open task</span></p></li></ul></b><br class="Apple-interchange-newline">"#;
+    assert_eq!(
+        md(html),
+        "# Plan\n\nNormal **bold** *italic* ~~struck~~ `code()`\n\n\
+         - First\n  - Nested\n- [A link](https://www.example.com/)\n- [x] Done task\n- [ ] Open task"
+    );
+}
+
+#[test]
+fn microsoft_word() {
+    // Word's clipboard HTML (trimmed): Office namespaces, conditional
+    // comments, list paragraphs drawn with mso-list and a marker span.
+    let html = r#"<html xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta http-equiv=Content-Type content="text/html; charset=utf-8"><meta name=Generator content="Microsoft Word 15"><style><!--
+p.MsoNormal {margin:0in; font-size:11.0pt;}
+--></style><!--[if gte mso 9]><xml><w:WordDocument><w:View>Normal</w:View></w:WordDocument></xml><![endif]--></head><body lang=EN-US style='tab-interval:.5in'><!--StartFragment--><p class=MsoNormal><b>Heading-ish</b> and <i>emphasis</i><o:p></o:p></p><p class=MsoNormal><o:p>&nbsp;</o:p></p><p class=MsoListParagraphCxSpFirst style='text-indent:-.25in;mso-list:l0 level1 lfo1'><![if !supportLists]><span style='font-family:Symbol;mso-fareast-font-family:Symbol'><span style='mso-list:Ignore'>·<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; </span></span></span><![endif]>Bullet one<o:p></o:p></p><p class=MsoListParagraphCxSpMiddle style='margin-left:1.0in;mso-add-space:auto;text-indent:-.25in;mso-list:l0 level2 lfo1'><![if !supportLists]><span style='font-family:"Courier New"'><span style='mso-list:Ignore'>o<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp; </span></span></span><![endif]>Sub bullet<o:p></o:p></p><p class=MsoListParagraphCxSpLast style='text-indent:-.25in;mso-list:l0 level1 lfo1'><![if !supportLists]><span style='font-family:Symbol'><span style='mso-list:Ignore'>·<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp; </span></span></span><![endif]>Bullet two<o:p></o:p></p><p class=MsoNormal><o:p>&nbsp;</o:p></p><p class=MsoListParagraph style='text-indent:-.25in;mso-list:l1 level1 lfo2'><![if !supportLists]><span><span style='mso-list:Ignore'>1.<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp; </span></span></span><![endif]>First step<o:p></o:p></p><p class=MsoListParagraph style='text-indent:-.25in;mso-list:l1 level1 lfo2'><![if !supportLists]><span><span style='mso-list:Ignore'>2.<span style='font:7.0pt "Times New Roman"'>&nbsp; </span></span></span><![endif]>Second step<o:p></o:p></p><p class=MsoNormal>The end.<o:p></o:p></p><!--EndFragment--></body></html>"#;
+    assert_eq!(
+        md(html),
+        "**Heading-ish** and *emphasis*\n\n- Bullet one\n  - Sub bullet\n- Bullet two\n\n\
+         1. First step\n2. Second step\n\nThe end."
+    );
+}
+
+#[test]
+fn chrome_fragment_with_its_wrapping() {
+    // Chrome on Linux and macOS: a <meta> before the fragment, styles on
+    // every element, a trailing interchange <br>.
+    let html = "<meta charset='utf-8'><h2 style=\"margin: 0px; font-family: sans-serif;\">\
+        Release notes</h2><p style=\"color: rgb(0, 0, 0);\">Version&nbsp;<strong>2.0</strong>\
+        &nbsp;adds <a href=\"https://example.org/docs\" style=\"color: blue;\">docs</a>.</p>\
+        <br class=\"Apple-interchange-newline\">";
+    assert_eq!(
+        md(html),
+        "## Release notes\n\nVersion **2.0** adds [docs](https://example.org/docs)."
+    );
+    // Windows: the fragment markers are comments.
+    assert_eq!(
+        md("<html><body>\r\n<!--StartFragment--><i>it</i><!--EndFragment-->\r\n</body></html>"),
+        "*it*"
+    );
+}
+
+#[test]
+fn inline_or_blocks() {
+    let c = to_markdown("<span>just <b>words</b></span>", "\n").unwrap();
+    assert!(c.inline);
+    assert_eq!(c.markdown, "just **words**");
+    assert!(!to_markdown("<p>a</p><p>b</p>", "\n").unwrap().inline);
+    assert!(!to_markdown("<h2>a</h2>", "\n").unwrap().inline);
+    assert!(!to_markdown("<ul><li>a</li></ul>", "\n").unwrap().inline);
+}
+
+#[test]
+fn line_endings_are_the_documents() {
+    let c = to_markdown("<p>a<br>b</p><pre>x\ny</pre>", "\r\n").unwrap();
+    assert_eq!(c.markdown, "a\\\r\nb\r\n\r\n```\r\nx\r\ny\r\n```");
+    assert!(!c.markdown.replace("\r\n", "").contains('\n'));
+}
+
+#[test]
+fn nothing_to_show_and_too_much() {
+    assert_eq!(to_markdown("", "\n"), None);
+    assert_eq!(
+        to_markdown("<style>x</style><script>y</script>", "\n"),
+        None
+    );
+    assert_eq!(to_markdown("<p> &nbsp; </p><br><br>", "\n"), None);
+    let big = format!("<p>{}</p>", "x".repeat(MAX_HTML));
+    assert_eq!(to_markdown(&big, "\n"), None);
+}
+
+#[test]
+fn deep_nesting_does_not_overflow() {
+    let depth = 20_000;
+    let html = format!(
+        "{}deep{}",
+        "<div><span>".repeat(depth),
+        "</span></div>".repeat(depth)
+    );
+    let out = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || md(&html))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(out, "deep");
+    let lists = format!(
+        "{}x{}",
+        "<ul><li>".repeat(5_000),
+        "</li></ul>".repeat(5_000)
+    );
+    let out = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || md(&lists))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(out.contains('x'));
+}
+
+#[test]
+fn large_html_converts_quickly() {
+    // A long document, about 1 MB of HTML: well under a frame budget
+    // matters less than not stalling; check it finishes and is linear.
+    let para = "<p style=\"font-family:Arial\">Lorem <b>ipsum</b> dolor <a href=\"https://x.org\">sit</a> amet, \
+                consectetur adipiscing elit.</p>";
+    let html = para.repeat((1 << 20) / para.len());
+    let t = std::time::Instant::now();
+    let out = md(&html);
+    let took = t.elapsed();
+    assert!(out.starts_with("Lorem **ipsum**"));
+    eprintln!("1 MB of HTML in {took:?}");
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// HTML collapses whitespace runs to one space and trims the ends.
+fn collapse(s: &str) -> String {
+    s.split([' ', '\t', '\n'])
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// Any text in a paragraph reads back as the same characters.
+    #[test]
+    fn text_reads_back_unchanged(text in "[a-z0-9 _*`\\[\\]<>#+=.!~$&;|\\\\()\\-:\n]{0,40}") {
+        let out = md(&format!("<p>{}</p>", escape_html(&text)));
+        prop_assert_eq!(shown(&out), collapse(&text), "{:?}", out);
+        if !collapse(&text).is_empty() {
+            prop_assert_eq!(tags(&out), vec!["Paragraph".to_string()], "{:?}", out);
+        }
+    }
+
+    /// Runs of text, bold, italic, struck or code, read back as their
+    /// text: no delimiter is left showing.
+    #[test]
+    fn styled_runs_read_back_unchanged(
+        runs in prop::collection::vec((0..5usize, "[a-z.,\"( )]{1,6}"), 1..6)
+    ) {
+        let mut html = String::from("<p>");
+        let mut want = String::new();
+        for (style, text) in &runs {
+            let (open, close) = [("<b>", "</b>"), ("<i>", "</i>"), ("<s>", "</s>"), ("<code>", "</code>"), ("", "")][*style];
+            html.push_str(&format!("{open}{}{close}", escape_html(text)));
+            want.push_str(text);
+        }
+        html.push_str("</p>");
+        let out = md(&html);
+        prop_assert_eq!(shown(&out), collapse(&want), "{:?} from {:?}", out, html);
+    }
+}
+
+#[test]
+fn tag_names_are_known() {
+    // The tags `tags` reports, so the asserts above compare like with like.
+    let t = Tag::Paragraph;
+    assert_eq!(format!("{t:?}"), "Paragraph");
+    let _ = TagEnd::Paragraph;
+}

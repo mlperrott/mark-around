@@ -13,13 +13,34 @@
 //!   if it would drop Overflow Cells.
 //!
 //! Either way it is one undo step, and every byte outside the edit stays as
-//! it was (ADR-0002). Plain paste (Ctrl+Shift+V, Cmd+Shift+V on macOS)
-//! inserts the text as it is, as does any paste in Source Mode or into a
-//! code, HTML or math block, where text is text.
+//! it was (ADR-0002). Plain paste (Ctrl+Shift+V, Cmd+Shift+V on macOS, and
+//! the palette's Paste as Plain Text) inserts the text as it is, as does
+//! any paste in Source Mode or into a code, HTML or math block, where text
+//! is text.
+//!
+//! HTML-to-Markdown paste (PRD 4.6): when the clipboard also holds HTML
+//! (`clipboard_html.rs`), a paste in Live Preview inserts it as Markdown
+//! (`markaround_html`) in the Document's line endings, unless
+//!
+//! * the paste is plain, or the Document is in Source Mode;
+//! * the selection starts or ends in a code block, an inline code span, an
+//!   HTML or math block, or a table (grid or raw), where Markdown would be
+//!   literal text or break the row: the plain text goes in, smart pasted
+//!   into cells as above;
+//! * the plain text is tabular: a spreadsheet's HTML table and its TSV say
+//!   the same, and smart paste makes the table;
+//! * the HTML is over `markaround_html::MAX_HTML`, or shows nothing.
+//!
+//! Then the text pastes as it would without HTML. Markdown of one
+//! paragraph goes in at the caret; blocks go on lines of their own, with a
+//! line break and blank line added where text shares the line, and nothing
+//! outside the selection removed. One undo step either way.
 
 use crate::live::ViewMode;
 use crate::structure::Outcome;
 use crate::Editor;
+use gpui_kit::{ClipboardEntry, ClipboardItem, Context, Window};
+use markaround_syntax::format::ActiveFormatFlags as Flags;
 use markaround_syntax::BlockKind;
 use markaround_table::tabular::{self, Grid, Mode};
 use markaround_table::{EditError, Structural, Table};
@@ -56,6 +77,127 @@ impl Editor {
         self.insert(text, true);
         self.buffer.commit_group();
         Outcome::Done
+    }
+
+    /// Paste the clipboard: its image files as images (`attach.rs`), else
+    /// its HTML as Markdown where that applies, else its text (smart
+    /// pasted); only the text when `plain`. The one paste entry point, for
+    /// the keys and the palette. Asks before a paste that would drop
+    /// Overflow Cells.
+    pub(crate) fn paste(&mut self, plain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let item = cx.read_from_clipboard();
+        // Image files copied in the file manager win over any HTML or
+        // text with them: images, unless the paste is plain (`attach.rs`).
+        if !plain {
+            if let Some(files) = item.as_ref().and_then(image_files) {
+                let spot = self.selection_spot();
+                self.insert_image_files(&files, spot, cx);
+                return;
+            }
+        }
+        let Some(text) = item.and_then(|i| i.text()) else {
+            return;
+        };
+        let html = if !plain && self.wants_html(&text) {
+            crate::clipboard_html::read()
+        } else {
+            None
+        };
+        let outcome = match html {
+            Some(html) => self.paste_html(&html, &text),
+            None => self.paste_text(&text, plain),
+        };
+        if let Outcome::Confirm(n) = outcome {
+            self.ask_drop_overflow(n, window, cx);
+        }
+    }
+
+    /// Whether a paste here takes the clipboard's HTML, as Markdown, over
+    /// `text` (its plain text): see the module's rules. Asked before the
+    /// HTML is read, which costs a trip to the platform clipboard.
+    pub(crate) fn wants_html(&mut self, text: &str) -> bool {
+        if self.locked()
+            || self.live.mode != ViewMode::Live
+            || self.cell_cursor().is_some()
+            || self.cell_selection().is_some()
+        {
+            return false;
+        }
+        let sel = self.sel();
+        let literal = |e: &mut Self, p: usize| {
+            e.table_span_around(p).is_some()
+                || matches!(
+                    e.block_around(p).and_then(|b| b.1),
+                    Some(BlockKind::CodeBlock | BlockKind::Html | BlockKind::MathBlock)
+                )
+        };
+        if literal(self, sel.start) || literal(self, sel.end) {
+            return false;
+        }
+        let flags = self.format_flags();
+        if flags.contains(Flags::CODE) || flags.contains(Flags::CODE_BLOCK) {
+            return false;
+        }
+        tabular::detect(text, Mode::Paste).is_none()
+    }
+
+    /// Paste `html` as Markdown at the selection, or `text` as
+    /// `paste_text` would when the HTML gives nothing.
+    pub(crate) fn paste_html(&mut self, html: &str, text: &str) -> Outcome {
+        if self.locked() {
+            return Outcome::Refused;
+        }
+        self.end_composition();
+        let eol = self.buffer.line_ending().as_str();
+        let Some(md) = markaround_html::to_markdown(html, eol) else {
+            return self.paste_text(text, false);
+        };
+        if md.inline {
+            self.insert(&md.markdown, true);
+        } else {
+            let sel = self.sel();
+            let Some(end) = self.insert_as_block(sel, &md.markdown) else {
+                return Outcome::Refused;
+            };
+            self.caret = end;
+            self.anchor = end;
+        }
+        self.buffer.commit_group();
+        Outcome::Done
+    }
+
+    /// Replace `range` with `block` (blocks' text, without a final line
+    /// break) on lines of its own: a line break and a blank line before it
+    /// when text (or whitespace) precedes it on its line, a blank line when
+    /// the line above has text, and the same after it. Unlike
+    /// `replace_with_block`, nothing outside `range` is removed. Returns
+    /// where the block ends; the undo group is left open.
+    fn insert_as_block(&mut self, range: Range<usize>, block: &str) -> Option<usize> {
+        let eol = self.buffer.line_ending().as_str();
+        let (first, last) = (
+            self.buffer.line_of(range.start),
+            self.buffer.line_of(range.end),
+        );
+        let before = self
+            .buffer
+            .slice(self.buffer.line_start(first)..range.start)?;
+        let after = self.buffer.slice(range.end..self.buffer.line_end(last))?;
+        let blank = |e: &Self, l: usize| e.buffer.line_text(l).trim().is_empty();
+        let lead = if !before.is_empty() {
+            2
+        } else {
+            usize::from(first > 0 && !blank(self, first - 1))
+        };
+        let trail = if !after.is_empty() {
+            2
+        } else {
+            usize::from(last + 1 < self.buffer.len_lines() && !blank(self, last + 1))
+        };
+        let lead = eol.repeat(lead);
+        let with = format!("{lead}{block}{}", eol.repeat(trail));
+        let start = range.start + lead.len();
+        self.replace_raw(range, &with, true)?;
+        Some(start + block.len())
     }
 
     /// `range` starts or ends strictly inside a table (grid or raw) that
@@ -267,6 +409,18 @@ impl Editor {
 }
 
 /// The bottom-right cell of a table made from `grid`.
+/// The files on the clipboard, when any is an image (`attach::is_image`),
+/// as a file manager copies them.
+fn image_files(item: &ClipboardItem) -> Option<Vec<std::path::PathBuf>> {
+    item.entries()
+        .iter()
+        .find_map(|e| match e {
+            ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()),
+            _ => None,
+        })
+        .filter(|f| f.iter().any(|p| crate::attach::is_image(p)))
+}
+
 fn last_cell(grid: &Grid) -> (usize, usize) {
     let w = grid.iter().map(Vec::len).max().unwrap_or(1);
     (grid.len().saturating_sub(1), w.saturating_sub(1))
@@ -675,6 +829,216 @@ mod tests {
         cx.simulate_keystrokes(&format!("{m}-shift-v"));
         let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
         assert_eq!(text, "para\n\na\tb\n");
+    }
+
+    const HTML: &str = "<meta charset='utf-8'><h2>Title</h2><p>Some <b>bold</b> text</p>";
+    const HTML_MD: &str = "## Title\n\nSome **bold** text";
+
+    #[gpui_kit::test]
+    fn html_pastes_as_markdown_blocks_on_their_own_lines(cx: &mut TestAppContext) {
+        for (doc, at, want) in [
+            // Mid-line: the line is split around the blocks, nothing removed.
+            (
+                "one two\n",
+                "one ",
+                "one \n\n## Title\n\nSome **bold** text\n\ntwo\n",
+            ),
+            // On a blank line between paragraphs: blank lines kept around.
+            (
+                "a\n\nb\n",
+                "a\n",
+                "a\n\n## Title\n\nSome **bold** text\n\nb\n",
+            ),
+            // At the end of a line with a line after it.
+            ("a\nb\n", "a", "a\n\n## Title\n\nSome **bold** text\n\nb\n"),
+            // At the end of the Document.
+            ("a\n", "a\n", "a\n\n## Title\n\nSome **bold** text"),
+            ("", "", "## Title\n\nSome **bold** text"),
+            // CRLF: the Document's line endings, the rest byte for byte.
+            (
+                "x\r\ny\r\n",
+                "x",
+                "x\r\n\r\n## Title\r\n\r\nSome **bold** text\r\n\r\ny\r\n",
+            ),
+        ] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                after(e, at);
+                assert!(e.wants_html("Title Some bold text"), "{doc:?}");
+                assert_eq!(e.paste_html(HTML, "Title\nSome bold text"), Outcome::Done);
+                assert_eq!(e.buffer.text(), want, "{doc:?}");
+                // The caret ends the pasted blocks.
+                let end = want.find("text").unwrap() + 4;
+                assert_eq!((e.anchor, e.caret), (end, end), "{doc:?}");
+                e.undo();
+                assert_eq!(e.buffer.text(), doc, "one undo step");
+                assert!(!e.buffer.is_dirty());
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn inline_html_goes_in_at_the_caret(cx: &mut TestAppContext) {
+        let w = editor(cx, "one two\n");
+        w.update(cx, |e, _, _| {
+            after(e, "one ");
+            e.move_to(e.caret + 3, true, false);
+            let html = "<span style=\"font-weight:700\">big</span> <a href=\"https://x.org\">x</a>";
+            assert_eq!(e.paste_html(html, "big x"), Outcome::Done);
+            assert_eq!(e.buffer.text(), "one **big** [x](https://x.org)\n");
+            e.undo();
+            assert_eq!(e.buffer.text(), "one two\n");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn html_with_nothing_to_show_pastes_the_text(cx: &mut TestAppContext) {
+        let w = editor(cx, "para\n");
+        w.update(cx, |e, _, _| {
+            after(e, "para");
+            assert_eq!(
+                e.paste_html("<style>p{}</style><script>x()</script>", " plain"),
+                Outcome::Done
+            );
+            assert_eq!(e.buffer.text(), "para plain\n");
+            // Too much HTML to convert: the text too.
+            let big = format!("<p>{}</p>", "x".repeat(markaround_html::MAX_HTML));
+            assert_eq!(e.paste_html(&big, "!"), Outcome::Done);
+            assert_eq!(e.buffer.text(), "para plain!\n");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn html_is_not_wanted_where_markdown_is_literal(cx: &mut TestAppContext) {
+        for (doc, at) in [
+            ("```\ncode\n```\n", "co"),
+            ("see `code` here\n", "`co"),
+            ("| a | b |\n|---|---|\n| 1 | 2 |\n", "| 1"),
+            ("<div>\nhtml\n</div>\n", "ht"),
+            ("$$\nx^2\n$$\n", "x^"),
+        ] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                after(e, at);
+                assert!(!e.wants_html("text"), "{doc:?} at {at:?}");
+            })
+            .unwrap();
+        }
+        let w = editor(cx, "para\n\nnext\n");
+        w.update(cx, |e, _, _| {
+            after(e, "par");
+            assert!(e.wants_html("text"));
+            // Tabular text: smart paste makes the table.
+            assert!(!e.wants_html("a\tb\n1\t2\n"));
+            // A selection ending in a table.
+            e.move_to(0, false, false);
+            assert!(e.wants_html("text"));
+            // Source Mode and Reading Mode.
+            e.toggle_view_mode();
+            assert!(!e.wants_html("text"));
+            e.toggle_view_mode();
+            e.toggle_reading_mode();
+            assert!(!e.wants_html("text"));
+            assert_eq!(e.paste_html(HTML, "x"), Outcome::Refused);
+        })
+        .unwrap();
+        let w = editor(cx, "para\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+        w.update(cx, |e, _, _| {
+            e.move_to(1, false, false);
+            let in_table = e.buffer.text().find("| 1").unwrap() + 2;
+            e.move_to(in_table, true, false);
+            assert!(!e.wants_html("text"), "a selection ending in a table");
+        })
+        .unwrap();
+    }
+
+    /// Pasting HTML anywhere in a Document changes only the selection:
+    /// the text before and after it is byte for byte what it was, the
+    /// pasted text uses the Document's line endings, and one undo restores
+    /// the Document (ADR-0002).
+    #[gpui_kit::test]
+    fn html_paste_keeps_every_other_byte(cx: &mut TestAppContext) {
+        let docs = [
+            "# Head\n\npara one\nline two\n\n- item\n- item 2\n\n> quote\n",
+            "a\r\n\r\nb  \r\n\tc\r\n",
+            "\u{feff}no newline at end",
+            "  \n\n   x\n",
+        ];
+        let htmls = [
+            HTML,
+            "<b>inline</b>",
+            "<ul><li>one<ul><li>two</li></ul></li></ul><pre>a\nb</pre>",
+            "<table><tr><th>h</th></tr><tr><td>c</td></tr></table>",
+        ];
+        for doc in docs {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                let text = e.buffer.text();
+                let crlf = text.contains("\r\n");
+                let bounds: Vec<usize> = (0..=text.len())
+                    .filter(|&i| e.buffer.is_caret_boundary(i))
+                    .collect();
+                for &start in &bounds {
+                    for &end in bounds.iter().filter(|&&b| b >= start).step_by(3) {
+                        for html in htmls {
+                            e.move_to(start, false, false);
+                            e.move_to(end, true, false);
+                            if !e.wants_html("x") {
+                                continue;
+                            }
+                            assert_eq!(
+                                e.paste_html(html, "x"),
+                                Outcome::Done,
+                                "{doc:?} {start}..{end} {html}"
+                            );
+                            let now = e.buffer.text();
+                            let tail = &text[end..];
+                            assert!(now.starts_with(&text[..start]), "{doc:?} {start}..{end}");
+                            assert!(now.ends_with(tail), "{doc:?} {start}..{end}");
+                            let new = &now[start..now.len() - tail.len()];
+                            if crlf {
+                                assert!(!new.replace("\r\n", "").contains('\n'), "{new:?}");
+                            } else {
+                                assert!(!new.contains('\r'), "{new:?}");
+                            }
+                            e.undo();
+                            assert_eq!(e.buffer.text(), text, "{doc:?} {start}..{end} {html}");
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_v_pastes_html_and_ctrl_shift_v_its_text(cx: &mut TestAppContext) {
+        cx.update(crate::bind_editor_keys);
+        let w = editor(cx, "para\n\n");
+        let cx = &mut VisualTestContext::from_window(w.into(), cx);
+        w.update(cx, |e, window, cx| {
+            e.move_to(e.buffer.len_bytes(), false, false);
+            window.focus(&e.focus, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("Title\nSome bold text".into()));
+        })
+        .unwrap();
+        crate::clipboard_html::set_for_test(Some(HTML));
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        cx.simulate_keystrokes(&format!("{m}-v"));
+        let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, format!("para\n\n{HTML_MD}"));
+        w.update(cx, |e, _, _| e.undo()).unwrap();
+        cx.simulate_keystrokes(&format!("{m}-shift-v"));
+        let text = w.update(cx, |e, _, _| e.buffer.text()).unwrap();
+        assert_eq!(text, "para\n\nTitle\nSome bold text");
+        crate::clipboard_html::set_for_test(None);
     }
 
     #[gpui_kit::test]

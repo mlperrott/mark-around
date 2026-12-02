@@ -731,6 +731,16 @@ impl Table {
     /// lines joined by `eol` and none after the last. Short rows get empty
     /// cells. None without a row or a column.
     pub fn from_cells(cells: &[Vec<String>], eol: &str) -> Option<String> {
+        Self::from_cells_aligned(cells, &[], eol)
+    }
+
+    /// `from_cells`, with each column aligned as `aligns` says (columns
+    /// past its end are unaligned). HTML paste writes its tables so.
+    pub fn from_cells_aligned(
+        cells: &[Vec<String>],
+        aligns: &[Align],
+        eol: &str,
+    ) -> Option<String> {
         let cols = cells.iter().map(Vec::len).max().unwrap_or(0);
         if cols == 0 {
             return None;
@@ -743,7 +753,9 @@ impl Table {
                 r
             })
             .collect();
-        Some(Self::pad_all(&grid, &vec![Align::None; cols], "", eol))
+        let mut aligns = aligns.to_vec();
+        aligns.resize(cols, Align::None);
+        Some(Self::pad_all(&grid, &aligns, "", eol))
     }
 
     /// Fill the block of cells from `at` (row, column) with `cells` (raw
