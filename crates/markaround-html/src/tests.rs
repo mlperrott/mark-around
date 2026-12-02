@@ -245,6 +245,20 @@ fn table_spans_keep_columns_in_place() {
 }
 
 #[test]
+fn row_spans_end_after_short_rows() {
+    // `b` spans rows 1 and 2; row 2 ends before it. Row 3's third cell
+    // is its own, not under `b`.
+    let t = md("<table><tr><th>1</th><th>2</th><th>3</th></tr>\
+                <tr><td>a</td><td>x</td><td rowspan=\"2\">b</td></tr>\
+                <tr><td>c</td></tr>\
+                <tr><td>d</td><td>e</td><td>f</td></tr></table>");
+    assert_eq!(
+        t,
+        "| 1   | 2   | 3   |\n| --- | --- | --- |\n| a   | x   | b   |\n| c   |     |     |\n| d   | e   | f   |"
+    );
+}
+
+#[test]
 fn layout_tables_are_unwrapped() {
     assert_eq!(
         md("<table><tr><td><p>Just text</p></td></tr></table>"),
