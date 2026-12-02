@@ -109,6 +109,10 @@ pub(crate) struct EditorImages {
     store: Option<Rc<ImageStore>>,
     /// Remote images allowed for this Document until it closes.
     pub once: bool,
+    /// Remote images blocked in this Document until it closes, whatever
+    /// the kept answers say: Block Remote Images could not save their
+    /// taking back. Checked before them; an answer from the banner clears it.
+    pub blocked: bool,
     /// The Folder open in this Document's window (canonical).
     pub folder: Option<PathBuf>,
     /// The text column's width and the display's scale, from the last
@@ -124,6 +128,7 @@ impl Default for EditorImages {
         Self {
             store: None,
             once: false,
+            blocked: false,
             folder: None,
             metrics: (600.0, 1.0),
             canon: None,
@@ -159,6 +164,9 @@ impl Editor {
 
     /// The user allowed remote images in this Document.
     pub(crate) fn remote_allowed(&mut self) -> bool {
+        if self.images.blocked {
+            return false;
+        }
         if self.images.once {
             return true;
         }
@@ -227,6 +235,7 @@ impl Editor {
     /// (`None`), or always for `scope`. An answer that cannot be saved
     /// still holds until the Document closes, and says so.
     pub(crate) fn allow_remote(&mut self, scope: Option<Scope>, cx: &mut App) {
+        self.images.blocked = false;
         self.images.once = true;
         if let Some(scope) = scope {
             self.attach_images(cx);
@@ -243,7 +252,8 @@ impl Editor {
 
     /// Block remote images in this Document again: forget its "once"
     /// answer and take back every kept answer that covers it
-    /// (`ConsentStore::revoke`), saying what was taken back. Returns
+    /// (`ConsentStore::revoke`), saying what was taken back. If that cannot
+    /// be saved, they are blocked in this Document until it closes. Returns
     /// whether anything had allowed them.
     pub(crate) fn block_remote(&mut self, cx: &mut App) -> bool {
         self.attach_images(cx);
@@ -261,6 +271,9 @@ impl Editor {
         let gone = match revoked {
             Ok(gone) => gone,
             Err(e) => {
+                // The kept answers still stand: block them here, as the
+                // message promises.
+                self.images.blocked = true;
                 self.status = Some(format!(
                     "Remote images are blocked until this Document closes; the setting could not be saved: {e}"
                 ));

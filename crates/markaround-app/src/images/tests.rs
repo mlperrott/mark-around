@@ -335,6 +335,49 @@ fn blocking_again_takes_back_the_answers(cx: &mut TestAppContext) {
     assert!(blocked(w, &mut vcx));
 }
 
+/// When taking the answers back cannot be saved, the status bar says
+/// remote images are blocked until the Document closes: so they are, in
+/// that Document, though the kept answer stands.
+#[gpui_kit::test]
+fn a_block_that_cannot_be_saved_still_blocks_the_document(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    let blocked = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+        w.update(vcx, |e, _, _| matches!(look(e, 2), Look::Blocked))
+            .unwrap()
+    };
+    let (w, mut vcx) = open(cx, &s, "a.md", REMOTE, None);
+    w.update(&mut vcx, |e, _, cx| e.allow_remote(Some(Scope::Global), cx))
+        .unwrap();
+    settle(w, &mut vcx);
+    assert!(!blocked(w, &mut vcx));
+    // The file's place is taken by a directory that is not empty.
+    let path = s.consent_path();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("x"), "").unwrap();
+    w.update(&mut vcx, |e, _, cx| {
+        assert!(e.block_remote(cx));
+        let status = e.status.clone().unwrap();
+        assert!(
+            status.contains("blocked until this Document closes"),
+            "{status}"
+        );
+        assert!(!e.remote_consented(cx));
+        assert!(e.remote_banner(cx).is_some());
+    })
+    .unwrap();
+    settle(w, &mut vcx);
+    assert!(blocked(w, &mut vcx), "blocked, as the status bar says");
+    // Another Document still follows the kept answer.
+    let (w2, mut vcx2) = open(cx, &s, "b.md", REMOTE, None);
+    assert!(!blocked(w2, &mut vcx2));
+    // An answer from the banner lifts the block.
+    w.update(&mut vcx, |e, _, cx| e.allow_remote(None, cx))
+        .unwrap();
+    settle(w, &mut vcx);
+    assert!(!blocked(w, &mut vcx));
+}
+
 #[gpui_kit::test]
 fn an_image_is_an_image_node_named_by_its_alt_text(cx: &mut TestAppContext) {
     use markaround_syntax::tree::NodeKind;
