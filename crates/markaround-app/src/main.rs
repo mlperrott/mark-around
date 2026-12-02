@@ -555,6 +555,8 @@ impl Editor {
         self.end_composition();
         self.buffer.commit_group();
         self.follow_caret = true;
+        // Any other move only brings the caret into view.
+        self.reveal_top = false;
         self.caret = to;
         self.live.cell_hint = None;
         self.cell_sel = None;

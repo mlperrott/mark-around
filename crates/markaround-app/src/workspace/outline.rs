@@ -566,6 +566,21 @@ mod tests {
         assert!(w.items()[1].1);
     }
 
+    /// A jump whose scroll was called off before the view was drawn does
+    /// not scroll a later caret move to the top.
+    #[gpui_kit::test]
+    fn a_jump_called_off_is_not_kept(cx: &mut TestAppContext) {
+        let mut w = window(cx, DOC);
+        w.editor.update(&mut w.cx, |e, cx| {
+            let four = e.outline_view().rows[3].id;
+            assert!(e.go_to_heading(four));
+            e.follow_caret = false;
+            cx.notify();
+        });
+        w.cx.run_until_parked();
+        assert!(!w.editor.read_with(&w.cx, |e, _| e.reveal_top));
+    }
+
     #[gpui_kit::test]
     fn the_panel_follows_edits_and_tabs(cx: &mut TestAppContext) {
         let mut w = window(cx, DOC);
