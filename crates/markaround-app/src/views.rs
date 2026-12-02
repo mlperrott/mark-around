@@ -193,7 +193,10 @@ impl Editor {
     }
 
     /// Run `f` on view `id`, resident for the call only; on the resident
-    /// view if this Document has no such view (it was just closed).
+    /// view if this Document has no such view. Only for drawing a view
+    /// this frame's render found (`with_view`): an event handler kept from
+    /// an earlier frame uses `with_view`, so a view closed since does not
+    /// act on another.
     pub(crate) fn in_view<R>(&mut self, id: ViewId, f: impl FnOnce(&mut Self) -> R) -> R {
         let Some(i) = self.parked.iter().position(|s| s.id == id) else {
             return f(self);
