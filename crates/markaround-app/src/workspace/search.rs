@@ -5,7 +5,8 @@
 //! `markaround_search::fulltext` searches the Folder's Markdown files on a
 //! background thread, and each file's matching lines are listed as they
 //! come, under the file's heading, up to `MAX_RESULTS` in all (the footer
-//! says when there were more). Closing the overlay cancels the search.
+//! says when there were more). Closing the overlay, or switching to another,
+//! cancels the search; results only ever go to a Folder search overlay.
 //!
 //! The open Documents in the Folder, in every window, are searched as they
 //! are now, unsaved edits and all: their text is taken once, when search
@@ -17,7 +18,7 @@
 //! Without a Folder there is nothing to search, and the overlay says so.
 
 use super::*;
-use crate::overlay::{Entry, Kind, Spot, Target};
+use crate::overlay::{Entry, Kind, Overlay, Spot, Target};
 use markaround_search::fulltext::{self, FileHits, Query, Summary, MAX_RESULTS};
 use markaround_search::fuzzy::Candidate;
 use std::collections::HashMap;
@@ -81,12 +82,18 @@ impl Workspace {
         self.search.docs = Arc::new(docs);
     }
 
+    /// The overlay, if it is Folder search: results never go to another.
+    fn search_view(&self, cx: &App) -> Option<Entity<Overlay>> {
+        self.overlay_view()
+            .filter(|o| o.read(cx).kind() == Kind::Search)
+    }
+
     /// The query changed: cancel the search in flight and start another
     /// after a pause.
     pub(super) fn search_for(&mut self, text: String, cx: &mut Context<Self>) {
         self.search.running = None;
         self.search.lines = 0;
-        let Some(view) = self.overlay_view() else {
+        let Some(view) = self.search_view(cx) else {
             return;
         };
         let Some(root) = self.folder_root().map(Path::to_path_buf) else {
@@ -142,7 +149,7 @@ impl Workspace {
     /// Files with matches came in: list them, the first replacing the
     /// last query's results.
     fn search_found(&mut self, batch: Vec<FileHits>, first: bool, cx: &mut Context<Self>) {
-        let Some(view) = self.overlay_view() else {
+        let Some(view) = self.search_view(cx) else {
             return;
         };
         let entries: Vec<Entry> = batch.iter().flat_map(result_entries).collect();
@@ -160,7 +167,7 @@ impl Workspace {
 
     fn search_done(&mut self, s: Summary, none_yet: bool, cx: &mut Context<Self>) {
         self.search.running = None;
-        let Some(view) = self.overlay_view() else {
+        let Some(view) = self.search_view(cx) else {
             return;
         };
         view.update(cx, |o, cx| {
@@ -567,6 +574,52 @@ mod tests {
         settle(&mut cx);
         assert_eq!(open_kind(&ws, &mut cx), None);
         assert_eq!(active(&ws, &mut cx).0, "a.md");
+    }
+
+    /// Switching to the Command Palette mid-search stops the search and
+    /// drops its copy of the open Documents; results that come late never
+    /// touch the palette's list or footer.
+    #[gpui_kit::test]
+    fn another_overlay_stops_the_search(cx: &mut TestAppContext) {
+        let d = folder(&[("a.md", "needle\n")]);
+        let a = d.path().join("a.md");
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![a.clone()]);
+        cx.simulate_keystrokes(&format!("{M}-shift-f"));
+        cx.simulate_input("needle");
+        cx.run_until_parked();
+        let cancel = ws.read_with(&cx, |ws, _| {
+            assert!(!ws.search.docs.is_empty());
+            ws.search.running.as_ref().map(|r| r.cancel.clone())
+        });
+        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.run_until_parked();
+        assert_eq!(open_kind(&ws, &mut cx), Some(Kind::Palette));
+        assert!(cancel.unwrap().load(std::sync::atomic::Ordering::Relaxed));
+        ws.read_with(&cx, |ws, _| {
+            assert!(ws.search.running.is_none());
+            assert!(ws.search.docs.is_empty());
+        });
+        let palette = rows(&ws, &mut cx);
+        let footer = hint(&ws, &mut cx);
+        assert!(!palette.is_empty());
+        settle(&mut cx);
+        assert_eq!(rows(&ws, &mut cx), palette);
+        // Even a batch already on its way is not listed in the palette.
+        let hits = markaround_search::fulltext::FileHits {
+            path: a,
+            rel: "a.md".into(),
+            lines: markaround_search::fulltext::search_text(
+                &markaround_search::fulltext::Query::new("needle").unwrap(),
+                "needle\n",
+                10,
+            ),
+        };
+        ws.update(&mut cx, |ws, cx| {
+            ws.search_found(vec![hits], true, cx);
+            ws.search_done(Default::default(), true, cx);
+        });
+        assert_eq!(rows(&ws, &mut cx), palette);
+        assert_eq!(hint(&ws, &mut cx), footer);
     }
 
     #[gpui_kit::test]

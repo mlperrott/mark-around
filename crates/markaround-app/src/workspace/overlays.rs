@@ -127,6 +127,9 @@ impl Workspace {
             self.close_overlay(window, cx);
             return;
         }
+        // Replacing Folder search stops it: its late results would land in
+        // the new overlay, and its copy of the open Documents goes.
+        self.search = Default::default();
         let (source, hint) = match kind {
             Kind::Switcher => self.switcher_source(cx),
             Kind::Palette => (Source::entries(self.palette_entries(window, cx)), None),
