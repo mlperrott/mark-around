@@ -1836,6 +1836,35 @@ mod tests {
         .unwrap();
     }
 
+    /// A parked view's caret that the other view's edit leaves on a grid
+    /// table's delimiter row settles into a cell when the view comes back,
+    /// so typing there edits a cell rather than breaking the table.
+    #[gpui_kit::test]
+    fn a_parked_caret_moved_onto_a_delimiter_row_settles_in_a_cell(cx: &mut TestAppContext) {
+        let doc = "| a | b |\n|---|---|\n| 1 | 2 |\n\npara\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            let in_body = doc.find("| 1").unwrap() + 2;
+            e.with_view(other, |e| e.move_to(in_body, false, false));
+            // The other view, in Source Mode, rewrites the delimiter and
+            // body rows as just a delimiter row: the parked caret maps to
+            // the rewrite's start.
+            e.set_view_mode(ViewMode::Source);
+            let delim = doc.find("|---").unwrap();
+            let end = doc.find("\n\npara").unwrap() + 1;
+            e.move_to(delim, false, false);
+            e.move_to(end, true, false);
+            e.insert("|---|---|\n", true);
+            assert_eq!(e.buffer.text(), "| a | b |\n|---|---|\n\npara\n");
+            let caret = e.with_view(other, |e| {
+                (e.caret, e.cell_cursor().map(|c| (c.row, c.col)))
+            });
+            assert_eq!(caret, Some((3, Some((0, 0)))), "in the header's first cell");
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn reading_mode_and_back_parse_nothing_again(cx: &mut TestAppContext) {
         let doc = "# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
