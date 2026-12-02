@@ -44,6 +44,9 @@ impl Workspace {
     /// keyboard; hidden, the keyboard goes back to the Editor if the panel
     /// had it. The choice is the default for new windows.
     pub(crate) fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An overlay left open would keep its focus trap with the
+        // keyboard elsewhere.
+        self.close_overlay(window, cx);
         let has_doc = self.active_editor().is_some();
         let p = &mut self.outline;
         p.shown = !p.shown;
@@ -471,6 +474,23 @@ mod tests {
         w.keys("w o");
         assert!(!w.shown());
         assert!(w.in_document());
+    }
+
+    /// The shortcut with the Command Palette open closes it, and the panel
+    /// takes the keyboard.
+    #[gpui_kit::test]
+    fn the_shortcut_closes_an_open_overlay(cx: &mut TestAppContext) {
+        let mut w = window(cx, DOC);
+        w.ws.update_in(&mut w.cx, |ws, window, cx| {
+            ws.toggle_overlay(crate::overlay::Kind::Palette, window, cx)
+        });
+        w.cx.run_until_parked();
+        let open = |w: &mut Win| w.ws.read_with(&w.cx, |ws, _| ws.overlay_view().is_some());
+        assert!(open(&mut w));
+        w.keys(SHORTCUT);
+        assert!(w.shown());
+        assert!(!open(&mut w));
+        assert!(w.panel_has_keyboard());
     }
 
     #[gpui_kit::test]
