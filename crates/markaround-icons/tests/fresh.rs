@@ -4,7 +4,9 @@
 //! Pixels are compared with a small tolerance, not bytes: tiny-skia's SIMD
 //! paths differ by a unit or two between x86_64 and aarch64.
 
-use markaround_icons::{icns_images, ico_images, Icon, ICNS_ENTRIES, ICO_SIZES, MACOS_BODY};
+use markaround_icons::{
+    icns_images, ico_images, Icon, OsType, ICNS_ENTRIES, ICO_SIZES, MACOS_BODY,
+};
 use resvg::tiny_skia::Pixmap;
 
 const SVG: &[u8] = include_bytes!("../../../assets/icon.svg");
@@ -13,7 +15,9 @@ const ICNS: &[u8] = include_bytes!("../../../packaging/icons/markaround.icns");
 const TOLERANCE: u8 = 4;
 
 fn assert_close(what: &str, committed: &[u8], fresh: &Pixmap) {
-    let committed = Pixmap::decode_png(committed).unwrap();
+    let Ok(committed) = Pixmap::decode_png(committed) else {
+        panic!("{what}: not a PNG; run scripts/make-icons");
+    };
     assert_eq!(
         (committed.width(), committed.height()),
         (fresh.width(), fresh.height()),
@@ -51,8 +55,8 @@ fn committed_ico_matches_the_svg() {
 fn committed_icns_matches_the_svg() {
     let icon = Icon::parse(SVG).unwrap();
     let entries = icns_images(ICNS).unwrap();
-    let kinds: Vec<[u8; 4]> = entries.iter().map(|(k, _)| *k).collect();
-    let want: Vec<[u8; 4]> = ICNS_ENTRIES.iter().map(|(k, _)| **k).collect();
+    let kinds: Vec<OsType> = entries.iter().map(|(k, _)| *k).collect();
+    let want: Vec<OsType> = ICNS_ENTRIES.iter().map(|(k, _)| **k).collect();
     assert_eq!(kinds, want, "run scripts/make-icons");
     for ((kind, png), (_, size)) in entries.iter().zip(ICNS_ENTRIES) {
         assert_close(

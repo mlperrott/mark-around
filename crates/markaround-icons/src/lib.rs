@@ -16,7 +16,7 @@ pub const ICO_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 
 /// The `.icns` entries: each OSType with its pixel size. `ic11` to `ic14` and
 /// `ic10` are the @2x images of the 16, 32, 128, 256 and 512 point icons.
-pub const ICNS_ENTRIES: [(&[u8; 4], u32); 10] = [
+pub const ICNS_ENTRIES: [(&OsType, u32); 10] = [
     (b"icp4", 16),
     (b"icp5", 32),
     (b"ic11", 32),
@@ -28,6 +28,9 @@ pub const ICNS_ENTRIES: [(&[u8; 4], u32); 10] = [
     (b"ic09", 512),
     (b"ic10", 1024),
 ];
+
+/// An `.icns` entry's four-character type code, such as `ic10`.
+pub type OsType = [u8; 4];
 
 /// The part of the canvas a macOS icon's artwork fills (Apple's 824 of 1024).
 pub const MACOS_BODY: f32 = 824.0 / 1024.0;
@@ -176,7 +179,7 @@ pub fn ico_images(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, Error> {
 }
 
 /// Reads an `.icns` back: each entry's OSType and PNG data.
-pub fn icns_images(bytes: &[u8]) -> Result<Vec<([u8; 4], Vec<u8>)>, Error> {
+pub fn icns_images(bytes: &[u8]) -> Result<Vec<(OsType, Vec<u8>)>, Error> {
     if &read::<4>(bytes, 0)? != b"icns" {
         return Err(err("not an .icns file"));
     }
