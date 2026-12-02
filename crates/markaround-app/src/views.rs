@@ -180,6 +180,9 @@ impl Editor {
         self.drop_table_ui();
         self.live.cell_hint = None;
         self.a11y_notice = None;
+        // The text may have moved a lone caret onto a grid table's delimiter
+        // row or a pipe, where typing would break the table.
+        self.settle_in_cell();
     }
 
     /// Run `f` on view `id`, resident for the call only. None if this
