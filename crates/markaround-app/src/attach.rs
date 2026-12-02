@@ -571,9 +571,13 @@ impl Editor {
         let work = cx
             .background_executor()
             .spawn(async move { place_all(&images, &plan) });
+        // A Markdown file dropped with them must not replace this tab
+        // before they land in it.
+        self.images_pending += 1;
         cx.spawn(async move |this, cx| {
             let placed = work.await;
             let _ = this.update(cx, |e, cx| {
+                e.images_pending -= 1;
                 e.finish_image_files(placed, spot, revision, path);
                 cx.notify();
             });
@@ -1237,6 +1241,42 @@ mod tests {
             "beside the Document: linked in place"
         );
         assert_eq!(active_text(cx, w).2, "other.md");
+    }
+
+    /// Images and a Markdown file dropped together on an Untitled tab
+    /// nobody typed in: the Markdown file opens in a new tab, as the
+    /// images are still on their way to this one.
+    #[gpui_kit::test]
+    fn a_mixed_drop_keeps_a_pristine_tab_for_its_images(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent, VisualTestContext};
+        let d = tempfile::tempdir().unwrap();
+        let other = d.path().join("other.md");
+        fs::write(&other, "# other\n").unwrap();
+        let img = d.path().join("pic.png");
+        fs::write(&img, crate::images::tests_png(2, 2)).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        let w =
+            cx.add_window(|window, cx| crate::workspace::Workspace::new(None, vec![], window, cx));
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        assert!(w.update(cx, |ws, _, cx| ws.is_pristine(cx)).unwrap());
+        let at = point_at(cx, w, 0, 4.0);
+        vcx.simulate_event(FileDropEvent::Entered {
+            position: at,
+            paths: ExternalPaths([img.clone(), other.clone()].into_iter().collect()),
+        });
+        vcx.simulate_event(FileDropEvent::Submit { position: at });
+        vcx.run_until_parked();
+        let texts = w
+            .update(cx, |ws, _, cx| {
+                ws.editors()
+                    .map(|e| (e.read(cx).file_name(), e.read(cx).buffer.text()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].1.starts_with("![pic]("), "{texts:?}");
+        assert_eq!(texts[1].0, "other.md");
     }
 
     /// No drop caret under an overlay over the canvas, where a drop would
