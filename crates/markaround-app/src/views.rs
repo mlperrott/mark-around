@@ -162,8 +162,14 @@ impl Editor {
             return;
         }
         let mut o = [self.caret, self.anchor];
-        self.buffer.map_offsets(since, &mut o);
-        [self.caret, self.anchor] = o;
+        if self.buffer.map_offsets(since, &mut o) {
+            [self.caret, self.anchor] = o;
+        } else {
+            // The changes are no longer known (too many, or the Buffer was
+            // replaced): the clamped caret is only near where it was, and
+            // a selection from it would name text the user never chose.
+            [self.caret, self.anchor] = [o[0], o[0]];
+        }
         self.goal_col = None;
         self.marked = None;
         self.ime_line = None;

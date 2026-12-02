@@ -1814,6 +1814,28 @@ mod tests {
         .unwrap();
     }
 
+    /// A parked view whose changes since are no longer known (more than
+    /// the Buffer's change log holds) keeps only a caret near where it was,
+    /// not a selection of text the user never chose.
+    #[gpui_kit::test]
+    fn a_parked_view_too_far_behind_loses_its_selection(cx: &mut TestAppContext) {
+        let w = editor(cx, "one two\nthree\n");
+        w.update(cx, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            e.with_view(other, |e| {
+                e.move_to(4, false, false);
+                e.move_to(7, true, false);
+            });
+            e.move_to(0, false, false);
+            for _ in 0..1000 {
+                e.insert("x", true);
+            }
+            let sel = e.with_view(other, |e| (e.anchor, e.caret));
+            assert_eq!(sel, Some((7, 7)));
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn reading_mode_and_back_parse_nothing_again(cx: &mut TestAppContext) {
         let doc = "# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
