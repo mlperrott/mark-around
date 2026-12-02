@@ -112,6 +112,39 @@ impl ConsentStore {
         Ok(())
     }
 
+    /// Take back every "always" answer that lets remote images load in
+    /// the Document at `doc`, in the window of the Folder at `folder` (as
+    /// `allows` takes them): its file's, any Folder's it is inside, and the
+    /// global one. Returns what was taken back, and writes the file if
+    /// anything was. If it cannot be written, nothing changes.
+    pub(crate) fn revoke(
+        &mut self,
+        doc: Option<&Path>,
+        folder: Option<&Path>,
+    ) -> io::Result<Vec<Scope>> {
+        let mut next = self.clone();
+        let mut gone = vec![];
+        if next.global {
+            next.global = false;
+            gone.push(Scope::Global);
+        }
+        let covers = |f: &PathBuf| match doc {
+            Some(d) => d.starts_with(f),
+            None => Some(f.as_path()) == folder,
+        };
+        let (out, keep): (BTreeSet<PathBuf>, _) = next.folders.into_iter().partition(covers);
+        next.folders = keep;
+        gone.extend(out.into_iter().map(Scope::Folder));
+        if let Some(d) = doc.filter(|d| next.files.remove(*d)) {
+            gone.push(Scope::File(d.to_path_buf()));
+        }
+        if !gone.is_empty() {
+            next.save()?;
+            *self = next;
+        }
+        Ok(gone)
+    }
+
     fn save(&self) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -173,6 +206,62 @@ mod tests {
         s.allow(Scope::Global).unwrap();
         assert!(s.allows(None, None));
         assert!(s.allows(Some(Path::new("/elsewhere/x.md")), None));
+    }
+
+    #[test]
+    fn revoking_takes_back_every_answer_that_covers_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-images");
+        let (mut s, _) = ConsentStore::load(path.clone());
+        let doc = Path::new("/n/f/deep/a.md");
+        s.allow(Scope::File(doc.into())).unwrap();
+        s.allow(Scope::File("/n/f/b.md".into())).unwrap();
+        s.allow(Scope::Folder("/n/f".into())).unwrap();
+        s.allow(Scope::Folder("/n/f/deep".into())).unwrap();
+        s.allow(Scope::Folder("/n/g".into())).unwrap();
+        s.allow(Scope::Global).unwrap();
+        let gone = s.revoke(Some(doc), Some(Path::new("/n/f"))).unwrap();
+        assert_eq!(
+            gone,
+            [
+                Scope::Global,
+                Scope::Folder("/n/f".into()),
+                Scope::Folder("/n/f/deep".into()),
+                Scope::File(doc.into()),
+            ]
+        );
+        assert!(!s.allows(Some(doc), Some(Path::new("/n/f"))));
+        // Answers for other files and Folders stay, on disk too.
+        let (kept, _) = ConsentStore::load(path.clone());
+        assert!(!kept.allows(Some(doc), None));
+        assert!(kept.allows(Some(Path::new("/n/f/b.md")), None));
+        assert!(kept.allows(Some(Path::new("/n/g/c.md")), None));
+        // Nothing left to take back: nothing is written.
+        std::fs::remove_file(&path).unwrap();
+        assert!(s.revoke(Some(doc), None).unwrap().is_empty());
+        assert!(!path.exists());
+        // An untitled Document: its window's Folder.
+        s.allow(Scope::Folder("/n/h".into())).unwrap();
+        assert_eq!(
+            s.revoke(None, Some(Path::new("/n/h"))).unwrap(),
+            [Scope::Folder("/n/h".into())]
+        );
+        assert!(!s.allows(None, Some(Path::new("/n/h"))));
+        assert!(s.allows(Some(Path::new("/n/g/c.md")), None));
+    }
+
+    #[test]
+    fn a_revoke_that_cannot_be_saved_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-images");
+        let (mut s, _) = ConsentStore::load(path.clone());
+        s.allow(Scope::Global).unwrap();
+        // The file's place is taken by a directory that is not empty.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("x"), "").unwrap();
+        assert!(s.revoke(None, None).is_err());
+        assert!(s.allows(None, None));
     }
 
     #[test]
