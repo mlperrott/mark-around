@@ -12,7 +12,8 @@
 //! Closing a tab whose Document is also open in the other pane closes only
 //! that view, without asking: the Document stays open. Closing the last
 //! view of a Dirty Document asks "Save changes?" as before. A pane left
-//! without tabs closes, and the window returns to one pane.
+//! without tabs closes, and the window returns to one pane. While a tab
+//! asks, the panes are not split, joined or rearranged.
 
 use super::{Tab, Workspace};
 use crate::views::ViewId;
@@ -159,6 +160,9 @@ impl Workspace {
     /// new pane, which gets focus. Already split: the panes turn to `axis`.
     pub(crate) fn split(&mut self, axis: SplitAxis, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
+        if self.prompting.is_some() {
+            return;
+        }
         self.split_axis = axis;
         if self.is_split() {
             cx.notify();
@@ -184,6 +188,9 @@ impl Workspace {
     /// after them. A Document open in both keeps the focused pane's view.
     pub(crate) fn close_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
+        if self.prompting.is_some() {
+            return;
+        }
         let Some(other) = self.other.take() else {
             return;
         };
@@ -205,6 +212,9 @@ impl Workspace {
     /// split, the tab moves to a new pane on the right; a lone tab stays.
     pub(crate) fn move_tab_to_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
+        if self.prompting.is_some() {
+            return;
+        }
         if self.active >= self.tabs.len() || (!self.is_split() && self.tabs.len() < 2) {
             return;
         }

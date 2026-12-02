@@ -630,6 +630,23 @@ impl Workspace {
         self.close_document(id, window, cx);
     }
 
+    /// A tab's close button in the first or `second` pane was clicked:
+    /// focus that pane and close the tab. Ignored while a tab is asking
+    /// "Save changes?", so the panes stay as they are until it is answered.
+    fn close_from_strip(
+        &mut self,
+        second: bool,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prompting.is_some() {
+            return;
+        }
+        self.focus_pane(second, window, cx);
+        self.close_tab_id(id, window, cx);
+    }
+
     /// Close Editor `id`'s Document, asking first if it is Dirty; every
     /// tab showing it goes once it closes. Ignored while another tab is
     /// asking "Save changes?".
@@ -681,13 +698,18 @@ impl Workspace {
                         p.active = p.active.min(p.tabs.len().saturating_sub(1));
                     }
                 }
-                let Some(i) = self.index_of(id) else {
-                    self.drop_empty_pane();
-                    cx.notify();
-                    return;
-                };
-                self.tabs.remove(i);
-                self.after_tab_removed(i, window, cx);
+                match self.index_of(id) {
+                    Some(i) => {
+                        self.tabs.remove(i);
+                        self.after_tab_removed(i, window, cx);
+                    }
+                    // Its only tab was in the other pane (the panes were
+                    // swapped while it asked).
+                    None => {
+                        self.drop_empty_pane();
+                        cx.notify();
+                    }
+                }
                 if self.closing_window && was_asking && !self.tabs.is_empty() {
                     self.close_next_dirty(window, cx);
                 }
@@ -849,10 +871,8 @@ impl Workspace {
                         .role(Role::Button)
                         .aria_label(format!("Close {name}"))
                         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                            let _ = me2.update(cx, |ws, cx| {
-                                ws.focus_pane(second, window, cx);
-                                ws.close_tab_id(id, window, cx)
-                            });
+                            let _ = me2
+                                .update(cx, |ws, cx| ws.close_from_strip(second, id, window, cx));
                         })
                         .w(px(14.))
                         .text_color(rgb(0x57606a))
@@ -862,8 +882,7 @@ impl Workspace {
                         .child(if dirty { "●" } else { "×" })
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             cx.stop_propagation();
-                            ws.focus_pane(second, window, cx);
-                            ws.close_tab_id(id, window, cx)
+                            ws.close_from_strip(second, id, window, cx)
                         })),
                 )
         });
@@ -1956,6 +1975,49 @@ mod tests {
         cx.simulate_prompt_answer("Don't Save");
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt(), "asked once");
+        assert!(w.update(cx, |_, _, _| ()).is_err(), "the window closed");
+    }
+
+    /// Closing the window carries on to the next Dirty Document when the
+    /// one asking was moved to the other pane meanwhile, and the panes
+    /// cannot be split, joined or rearranged while it asks.
+    #[gpui_kit::test]
+    fn closing_the_window_goes_on_after_the_asking_tab_changes_pane(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b")]);
+        let w = workspace(cx, p);
+        w.update(cx, |ws, window, cx| {
+            ws.activate(1, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+        })
+        .unwrap();
+        // a.md alone in the first pane, b.md in the second, focused.
+        type_in(cx, w, 0, "x");
+        type_in(cx, w, 1, "y");
+        w.update(cx, |ws, window, cx| assert!(!ws.should_close(window, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().unwrap().0.contains("b.md"));
+        let names = |cx: &mut TestAppContext| pane_names(cx, w);
+        let before = names(cx);
+        w.update(cx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Down, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+            ws.close_split(window, cx);
+            ws.close_from_strip(false, ws.tabs[0].id, window, cx);
+            // Focusing the other pane is allowed: the asking tab is there now.
+            ws.focus_pane(false, window, cx);
+            assert_eq!(ws.split_axis, super::SplitAxis::Right);
+        })
+        .unwrap();
+        assert_eq!(names(cx), before, "nothing moved while it asked");
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(
+            cx.pending_prompt().unwrap().0.contains("a.md"),
+            "a.md is asked next"
+        );
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
         assert!(w.update(cx, |_, _, _| ()).is_err(), "the window closed");
     }
 
