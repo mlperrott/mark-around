@@ -36,8 +36,10 @@ pub struct Heading {
     pub depth: usize,
     /// Identity across updates, for state kept per heading (a collapsed
     /// section, the keyboard's row). Kept while the heading's first byte
-    /// survives the edits (typing in its text keeps it); after
-    /// [`Changes::All`] it is matched by level and title instead.
+    /// survives the edits (typing in its text keeps it), and by a heading
+    /// the edits touched when they did not (its level changed, its marker
+    /// typed over); after [`Changes::All`] it is matched by level and
+    /// title instead.
     pub id: u64,
 }
 
@@ -186,10 +188,12 @@ impl Outline {
             .collect();
         let mut j = 0;
         let mut fresh = Vec::with_capacity(old.len());
-        // Every new heading kept an old one's id, level and title. The
-        // matches are in order and one to one (the new starts increase), so
-        // with as many headings as before, nothing a reader sees changed.
-        let mut same = true;
+        // For each new heading: whether its level and title are those of
+        // the old heading whose id it took.
+        let mut kept = Vec::with_capacity(old.len());
+        let mut used = vec![false; old.len()];
+        // New headings with no old one at their start, by index in `fresh`.
+        let mut unmatched = Vec::new();
         for b in index.blocks() {
             let BlockKind::Heading(level) = b.kind else {
                 continue;
@@ -201,27 +205,28 @@ impl Outline {
                 .get_mut(j)
                 .filter(|_| mapped[j].0 == Some(b.range.start))
             else {
-                same = false;
-                let id = self.new_id();
+                unmatched.push(fresh.len());
+                kept.push(false);
                 fresh.push(Heading {
                     level,
                     range: b.range.clone(),
                     title: read_title(slice, b.range.clone()),
                     depth: 0,
-                    id,
+                    id: 0,
                 });
                 continue;
             };
-            let title = if mapped[j].1.as_ref() == Some(&b.range) {
+            used[j] = true;
+            let (title, same) = if mapped[j].1.as_ref() == Some(&b.range) {
                 // Its bytes are as they were: so is its title. Each old
                 // heading is matched once, so it can be moved.
-                std::mem::take(&mut h.title)
+                (std::mem::take(&mut h.title), true)
             } else {
                 let t = read_title(slice, b.range.clone());
-                same &= t == h.title;
-                t
+                let same = t == h.title;
+                (t, same)
             };
-            same &= level == h.level;
+            kept.push(same && level == h.level);
             fresh.push(Heading {
                 level,
                 range: b.range.clone(),
@@ -230,7 +235,34 @@ impl Outline {
                 id: h.id,
             });
         }
-        let changed = !same || fresh.len() != old.len();
+        // A heading edited at its first byte (its level changed, its
+        // marker typed over) has no old heading at its start. The old
+        // headings the edits touched that kept no id pass theirs, in order,
+        // to the new headings the edits touched, so a collapsed section
+        // stays collapsed.
+        let mut touched_old = old
+            .iter()
+            .enumerate()
+            .filter(|(k, h)| !used[*k] && h.range.start <= old_end && h.range.end >= start);
+        for i in unmatched {
+            let r = &fresh[i].range;
+            let touched = r.start <= new_end && r.end >= start;
+            fresh[i].id = match touched.then(|| touched_old.next()).flatten() {
+                Some((_, h)) => {
+                    kept[i] = fresh[i].level == h.level && fresh[i].title == h.title;
+                    h.id
+                }
+                None => self.new_id(),
+            };
+        }
+        // What a reader sees is as it was if every heading kept the id, level
+        // and title of the old heading at its place.
+        let changed = fresh.len() != old.len()
+            || fresh
+                .iter()
+                .zip(&old)
+                .zip(&kept)
+                .any(|((n, o), &k)| n.id != o.id || !k);
         self.headings = fresh;
         self.set_depths();
         changed
@@ -565,6 +597,50 @@ mod tests {
         assert_eq!(summary(&o), summary(&outline(&text)));
     }
 
+    /// Edit `text` at `at` (replacing `len` bytes by `ins`) and patch `o`.
+    fn edit(o: &mut Outline, text: &mut String, at: usize, len: usize, ins: &str) -> bool {
+        let mut index = BlockIndex::parse(text);
+        let removed = text[at..at + len].to_string();
+        text.replace_range(at..at + len, ins);
+        index.reparse(text, at, &removed, ins.len());
+        let mut c = Changes::None;
+        c.edit(at, len, ins.len());
+        o.update(&index, |r| text.get(r).map(str::to_owned), &c, text.len())
+    }
+
+    /// An edit at a heading's first byte (the Ribbon changing its level,
+    /// its marker typed over) keeps its id.
+    #[test]
+    fn an_edit_at_a_headings_first_byte_keeps_its_id() {
+        let mut text = String::from("# One\n\n# Two\n\ntext\n\n# Three\n");
+        let mut o = outline(&text);
+        let ids: Vec<u64> = o.headings().iter().map(|h| h.id).collect();
+        let two = text.find("# Two").unwrap();
+        // `#` to `##`, by inserting and by replacing the marker.
+        assert!(edit(&mut o, &mut text, two, 0, "#"));
+        assert_eq!(o.headings()[1].level, 2);
+        assert_eq!(o.headings().iter().map(|h| h.id).collect::<Vec<_>>(), ids);
+        assert!(edit(&mut o, &mut text, two, 2, "###"));
+        assert_eq!(o.headings()[1].level, 3);
+        assert_eq!(o.headings().iter().map(|h| h.id).collect::<Vec<_>>(), ids);
+        // The whole line typed over.
+        assert!(edit(&mut o, &mut text, two, "### Two".len(), "# Deux"));
+        assert_eq!(o.headings()[1].title, "Deux");
+        assert_eq!(o.headings().iter().map(|h| h.id).collect::<Vec<_>>(), ids);
+        // Back as it was, through the same path: nothing a reader sees
+        // changed.
+        assert!(edit(&mut o, &mut text, two, "# Deux".len(), "# Two"));
+        let before = shown(&o);
+        assert!(!edit(&mut o, &mut text, two, 1, "#"));
+        assert_eq!(shown(&o), before);
+        // A heading typed before another, at its first byte, is new.
+        assert!(edit(&mut o, &mut text, two, 0, "# New\n\n"));
+        let now: Vec<u64> = o.headings().iter().map(|h| h.id).collect();
+        assert_eq!(now.len(), 4);
+        assert!(!ids.contains(&now[1]));
+        assert_eq!([now[0], now[2], now[3]], [ids[0], ids[1], ids[2]]);
+    }
+
     #[test]
     fn a_rebuild_keeps_ids_by_level_and_title() {
         let text = "# A\n\n## B\n\n## B\n";
@@ -656,6 +732,10 @@ mod tests {
             let changed = o.update(&index, |r| text.get(r).map(str::to_owned), &changes, text.len());
             prop_assert_eq!(summary(&o), summary(&outline(&text)), "{:?}", text);
             prop_assert_eq!(changed, shown(&o) != before, "{:?}", text);
+            let mut ids: Vec<u64> = o.headings().iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            prop_assert_eq!(ids.len(), o.headings().len(), "ids are unique");
             let ranges: Vec<_> = o.headings().iter().map(|h| h.range.clone()).collect();
             let want: Vec<_> = outline(&text).headings().iter().map(|h| h.range.clone()).collect();
             prop_assert_eq!(ranges, want);

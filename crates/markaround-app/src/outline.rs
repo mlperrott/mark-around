@@ -308,6 +308,17 @@ mod tests {
             assert_eq!(titles(e), [(0, "One".into()), (0, "Four".into())]);
             assert!(e.set_outline_expanded(one, None));
             assert_eq!(titles(e).len(), 4);
+            // A change of a heading's level, at its first byte, keeps its
+            // section collapsed.
+            let two = row_id(e, "Two");
+            e.set_outline_expanded(two, Some(false));
+            let at = e.buffer.text().find("## [Two]").unwrap();
+            e.replace_range(at..at + 1, "", true);
+            assert_eq!(
+                titles(e),
+                [(0, "One".into()), (0, "Two".into()), (0, "Four".into())]
+            );
+            assert_eq!(row_id(e, "Two"), two);
         })
         .unwrap();
     }
