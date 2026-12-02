@@ -35,7 +35,8 @@
 //!
 //! Files are read and copied off the UI thread. If the Document is edited
 //! before that ends, the images go at the caret instead of the drop point,
-//! which may no longer name the same place; if it is saved elsewhere
+//! which may no longer name the same place, or of the pasted-over selection
+//! (also if the selection changed meanwhile); if it is saved elsewhere
 //! meanwhile, they are not inserted (their links would be wrong).
 //!
 //! Raw image data on the clipboard (a screenshot) is not pasted: it would
@@ -443,11 +444,19 @@ pub(crate) fn absolute_dest(target: &Path) -> Result<String, String> {
 pub(crate) enum Spot {
     /// At this offset (a drop), the selection left alone.
     At(usize),
-    /// In place of the selection (a paste).
-    Selection,
+    /// In place of the selection (a paste), which was this when pasted.
+    Selection { anchor: usize, caret: usize },
 }
 
 impl Editor {
+    /// The selection as it is now, for a paste.
+    pub(crate) fn selection_spot(&self) -> Spot {
+        Spot::Selection {
+            anchor: self.anchor,
+            caret: self.caret,
+        }
+    }
+
     /// Why images can't be inserted now, if they can't.
     fn image_lock(&self) -> Option<&'static str> {
         if self.read_only.is_some() {
@@ -590,15 +599,17 @@ impl Editor {
             self.status = Some(format!("Images not inserted: {why}."));
             return;
         }
-        // An edit since may have moved what the drop point named.
+        // An edit since may have moved what the drop point named, and a
+        // selection made since is not the one pasted over: the caret then.
+        let unchanged = self.buffer.revision() == revision;
         let spot = match spot {
-            Spot::At(o)
-                if self.buffer.revision() == revision && self.buffer.is_caret_boundary(o) =>
+            Spot::At(o) if unchanged && self.buffer.is_caret_boundary(o) => spot,
+            Spot::Selection { anchor, caret }
+                if unchanged && (anchor, caret) == (self.anchor, self.caret) =>
             {
-                Spot::At(o)
+                spot
             }
-            Spot::At(_) => Spot::At(self.caret),
-            Spot::Selection => Spot::Selection,
+            _ => Spot::At(self.caret),
         };
         if !images.is_empty() && !self.insert_images(&images, spot) {
             failed.push("images can't go there".into());
@@ -651,9 +662,7 @@ impl Editor {
 #[cfg(test)]
 #[allow(clippy::string_slice)]
 mod tests {
-    use super::{
-        absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot,
-    };
+    use super::{absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot};
     use crate::Editor;
     use gpui_kit::{TestAppContext, WindowHandle};
     use markaround_text::Buffer;
@@ -1025,7 +1034,7 @@ mod tests {
             assert_eq!(e.buffer.text(), doc);
             // A paste replaces the selection.
             e.select_range(0..5);
-            assert!(e.insert_images(&[A.into()], Spot::Selection));
+            assert!(e.insert_images(&[A.into()], e.selection_spot()));
             assert_eq!(e.buffer.text(), format!("{A} world\n"));
         })
         .unwrap();
@@ -1079,6 +1088,33 @@ mod tests {
                 e.status.as_deref(),
                 Some("Not inserted: gone.png: not found.")
             );
+        })
+        .unwrap();
+    }
+
+    /// A paste replaces the selection it was made over; if the selection
+    /// changed before the copy ended, the images go at the caret instead.
+    #[gpui_kit::test]
+    fn a_selection_changed_before_the_copy_ends_is_not_replaced(cx: &mut TestAppContext) {
+        let a = || {
+            vec![Ok(Placed {
+                alt: "a".into(),
+                dest: "a.png".into(),
+            })]
+        };
+        let w = editor(cx, "say hi\n");
+        w.update(cx, |e, _, _| {
+            let rev = e.buffer.revision();
+            e.select_range(4..6);
+            let spot = e.selection_spot();
+            e.finish_image_files(a(), spot, rev, None);
+            assert_eq!(e.buffer.text(), format!("say {A}\n"));
+            e.undo();
+            e.select_range(4..6);
+            let (rev, spot) = (e.buffer.revision(), e.selection_spot());
+            e.select_range(0..3);
+            e.finish_image_files(a(), spot, rev, None);
+            assert_eq!(e.buffer.text(), format!("say{A} hi\n"));
         })
         .unwrap();
     }
@@ -1335,7 +1371,7 @@ mod round_trip {
                     }
                     let spot = if paste {
                         e.move_to(o, false, false);
-                        Spot::Selection
+                        e.selection_spot()
                     } else {
                         Spot::At(o)
                     };
