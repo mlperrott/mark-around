@@ -61,6 +61,17 @@ pub enum OpenError {
     NotUtf8,
 }
 
+/// A Buffer's text at one moment: later edits to the Buffer do not reach
+/// it.
+#[derive(Debug, Clone)]
+pub struct Snapshot(Rope);
+
+impl Snapshot {
+    pub fn text(&self) -> String {
+        self.0.to_string()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Buffer {
     rope: Rope,
@@ -173,6 +184,12 @@ impl Buffer {
 
     pub fn text(&self) -> String {
         self.rope.to_string()
+    }
+
+    /// The text as it is now, taken in O(1) (the rope's nodes are shared,
+    /// not copied), to read later or on another thread.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot(self.rope.clone())
     }
 
     fn check_range(&self, range: &Range<usize>) -> Result<(), RangeError> {
@@ -591,6 +608,15 @@ impl Default for Buffer {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_snapshot_keeps_the_text_it_was_taken_with() {
+        let mut b = Buffer::open("\u{FEFF}one\r\n".as_bytes()).unwrap();
+        let s = b.snapshot();
+        b.replace(0..3, "two").unwrap();
+        assert_eq!(s.text(), "one\r\n", "after the BOM, as text() gives");
+        assert_eq!(b.snapshot().text(), b.text());
+    }
 
     #[test]
     fn bytes_from_reads_in_place_to_the_end() {

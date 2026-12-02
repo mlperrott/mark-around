@@ -11,10 +11,11 @@
 //! The open Documents the Folder reaches (through a link too), in every
 //! window, are searched as they are now, unsaved edits and all: their text
 //! is taken once, when search opens (nothing can be edited while it is
-//! up). So a match's offsets are
-//! valid in the buffer it names. Choosing one opens its file (or shows its
-//! tab) and selects the match, once `Editor::go_to_match` has checked the
-//! text is still there; if not, the caret goes to the start of its line.
+//! up), in O(1), and made a string on the background thread. So a
+//! match's offsets are valid in the buffer it names. Choosing one opens its
+//! file (or shows its tab) and selects the match, once
+//! `Editor::go_to_match` has checked the text is still there; if not, the
+//! caret goes to the start of its line.
 //!
 //! Without a Folder there is nothing to search, and the overlay says so.
 
@@ -22,9 +23,10 @@ use super::*;
 use crate::overlay::{Entry, Kind, Overlay, Spot, Target};
 use markaround_search::fulltext::{self, FileHits, Query, Summary, MAX_RESULTS};
 use markaround_search::fuzzy::Candidate;
+use markaround_text::Snapshot;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// How long typing must pause before the Folder is searched.
 pub(super) const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -34,11 +36,27 @@ pub(super) const DEBOUNCE: Duration = Duration::from_millis(150);
 pub(super) struct FolderSearch {
     /// The open Documents' text, by canonical path, taken when search
     /// opened.
-    docs: Arc<HashMap<PathBuf, Arc<str>>>,
+    docs: Arc<HashMap<PathBuf, OpenText>>,
     /// The search in flight; dropping it cancels it.
     running: Option<Running>,
     /// Matching lines listed so far, for the footer.
     lines: usize,
+}
+
+/// An open Document's text: taken on the UI thread in O(1), made a
+/// string on the background thread when first searched, then kept for the
+/// next query.
+struct OpenText {
+    snapshot: Snapshot,
+    text: OnceLock<Arc<str>>,
+}
+
+impl OpenText {
+    fn text(&self) -> Arc<str> {
+        self.text
+            .get_or_init(|| self.snapshot.text().into())
+            .clone()
+    }
 }
 
 struct Running {
@@ -77,7 +95,13 @@ impl Workspace {
             .chain(others)
             // Every open Document, not only those under the Folder's path:
             // a link in the Folder may reach one outside it.
-            .filter_map(|(key, editor)| Some((key?, Arc::from(editor.read(cx).buffer.text()))))
+            .filter_map(|(key, editor)| {
+                let text = OpenText {
+                    snapshot: editor.read(cx).buffer.snapshot(),
+                    text: OnceLock::new(),
+                };
+                Some((key?, text))
+            })
             .collect();
         self.search.docs = Arc::new(docs);
     }
@@ -117,7 +141,8 @@ impl Workspace {
             cx.background_executor().timer(DEBOUNCE).await;
             let (tx, rx) = async_channel::unbounded::<FileHits>();
             let job = cx.background_executor().spawn(async move {
-                fulltext::search_folder(&root, &query, &docs, MAX_RESULTS, &stop, |hits| {
+                let open = |k: &Path| docs.get(k).map(OpenText::text);
+                fulltext::search_folder(&root, &query, open, MAX_RESULTS, &stop, |hits| {
                     // Fails only once the receiving task is gone.
                     let _ = tx.send_blocking(hits);
                 })
