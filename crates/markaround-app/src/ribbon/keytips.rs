@@ -533,31 +533,38 @@ pub(crate) fn tab_name(tab: RibbonTab) -> &'static str {
     }
 }
 
-/// A key badge: dark, under its button; dimmed when the button is off.
+/// A key badge's height, and how much of it overlaps the bottom of its
+/// element: the rest hangs below, so it leaves the element's label and
+/// icon clear.
+const BADGE_H: f32 = 12.0;
+const BADGE_OVERLAP: f32 = 3.0;
+
+/// A key badge: dark, hanging under its button or tab; dimmed when the
+/// button is off. Deferred, so it draws over whatever is below (the
+/// Ribbon's edge, the Document) instead of being clipped by the Ribbon.
 fn badge(keys: &str, enabled: bool) -> AnyElement {
+    let pill = div()
+        .debug_selector({
+            let keys = keys.to_string();
+            move || format!("keytip-{keys}")
+        })
+        .px(px(3.))
+        .rounded(px(3.))
+        .bg(rgb(0x24292f))
+        .text_color(rgb(0xffffff))
+        .text_size(px(10.))
+        .line_height(px(BADGE_H))
+        .when(!enabled, |d| d.opacity(0.4))
+        .child(keys.to_string());
     div()
         .absolute()
         .left_0()
         .right_0()
-        // Inside the Ribbon's height, which clips anything below it.
-        .bottom(px(-3.))
+        .bottom(px(BADGE_OVERLAP - BADGE_H))
         .flex()
         .justify_center()
-        .child(
-            div()
-                .debug_selector({
-                    let keys = keys.to_string();
-                    move || format!("keytip-{keys}")
-                })
-                .px(px(3.))
-                .rounded(px(3.))
-                .bg(rgb(0x24292f))
-                .text_color(rgb(0xffffff))
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .when(!enabled, |d| d.opacity(0.4))
-                .child(keys.to_string()),
-        )
+        // Above the Collapsed overlay (priority 1) it may sit in.
+        .child(deferred(pill).with_priority(2))
         .into_any_element()
 }
 
