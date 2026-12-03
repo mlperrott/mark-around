@@ -20,6 +20,8 @@ pub(crate) const FONT_SIZE: f32 = 14.0;
 pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
 mod a11y;
+mod about;
+mod app_menu;
 mod attach;
 mod canvas;
 mod cells;
@@ -1100,6 +1102,7 @@ fn main() {
         // Before the bindings: the KeyTips shortcut is the user's.
         cx.set_global(settings::UserSettings::load(settings::settings_path()));
         bind_all_keys(cx);
+        app_menu::init(cx);
         // Documents macOS sent with the launch count as named: no
         // untitled window for them to leave behind.
         let mut sent = vec![];

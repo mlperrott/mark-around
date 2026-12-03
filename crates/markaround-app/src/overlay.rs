@@ -917,8 +917,12 @@ impl Render for Overlay {
                 div()
                     .py_4()
                     .w_full()
-                    .text_center()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
                     .text_color(rgb(0x57606a))
+                    .child(crate::about::critter(px(40.), rgb(0x8c959f)))
                     .child(empty)
             });
         let options = (self.kind == Kind::Search).then(|| self.option_bar(cx));

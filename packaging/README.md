@@ -36,11 +36,41 @@ without an extra step. After changing the SVG, run `scripts/make-icons` and
 commit both files; `crates/markaround-icons/tests/fresh.rs` (part of
 `scripts/check`) fails while they are stale.
 
+The artwork is the Bouncy Hash Critter (PRD 4.8). `assets/icon-mono.svg`
+is the same drawing in `currentColor` without the tile, for the app's empty
+states and About dialog; `crates/markaround-icons/tests/mono.rs` keeps the
+two drawings in step.
+
 The Windows executable embeds the `.ico` as icon resource 1, which the
 taskbar and window use, plus version information whose FileDescription
 ("MarkAround") names the app in Open with and Task Manager. The app's
 `build.rs` does this with `winresource` (MIT), only when the target is
 Windows.
+
+## Third-party licences
+
+The About dialog lists the third-party crates MarkAround ships and their
+licence texts, as their licences ask. `scripts/make-licenses` generates the
+list with [cargo-about](https://github.com/EmbarkStudios/cargo-about)
+(MIT/Apache-2.0; `cargo install cargo-about --locked --features cli
+--version 0.9.3`) from [`licenses/about.toml`](licenses/about.toml) and the
+template [`licenses/about.hbs`](licenses/about.hbs): the release platforms'
+and Linux's normal dependencies, each licence text once after the crates
+that use it. It writes two files, both **committed**, like the icons, so a
+build needs neither cargo-about nor the network:
+
+- `licenses/third-party-licenses.txt`, the list. `build.rs` deflates it
+  into the binary (about 500 KB of text, about 40 KB deflated: the 20 MB
+  budget has little room) and the dialog inflates it when first shown.
+- `licenses/not-shipped.txt`, every other package in `Cargo.lock`: test and
+  build tools, and crates for other platforms.
+
+After a change to `Cargo.lock`, run `scripts/make-licenses` and commit both
+files. A test in `crates/markaround-app/src/about.rs` (part of
+`scripts/check`) fails while any `Cargo.lock` package is in neither file,
+or either names a package `Cargo.lock` no longer has. cargo-about fetches
+the licence files a few crates leave out of their packages, so the script
+needs the network.
 
 ## macOS
 

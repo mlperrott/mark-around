@@ -16,12 +16,14 @@ use std::time::Duration;
 mod outline;
 mod overlays;
 mod panes;
+mod quit;
 mod search;
 
 pub(crate) use panes::{
     CloseSplit, FocusOtherPane, MoveTabToOtherPane, SplitAxis, SplitDown, SplitRight,
 };
 use panes::{Pane, PaneView};
+pub(crate) use quit::{init as init_quit, quit, Quit};
 
 actions!(
     markaround,
@@ -94,7 +96,7 @@ struct Tab {
 }
 
 /// Every window's Workspace, so a file open in one window is shown there
-/// rather than opened twice.
+/// rather than opened twice, and Quit can close each.
 #[derive(Default)]
 struct Workspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
 
@@ -192,6 +194,29 @@ pub(crate) fn open_window(
         ws
     })?;
     Ok(())
+}
+
+/// About MarkAround when no Workspace took it (the app menu with no window
+/// open, or none active): in the active window, else any window, else a
+/// new untitled one.
+pub(crate) fn about_anywhere(cx: &mut App) {
+    let open = |handle: AnyWindowHandle, cx: &mut App| {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            crate::about::open(window, cx);
+        });
+    };
+    if let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        open(handle, cx);
+        return;
+    }
+    if let Err(e) = open_window(None, vec![], cx) {
+        eprintln!("markaround: could not open a window: {e}");
+        return;
+    }
+    if let Some(handle) = cx.windows().last().copied() {
+        open(handle, cx);
+    }
 }
 
 /// Open `path` as a tab in the Workspace of window `handle` (a followed
@@ -730,6 +755,9 @@ impl Workspace {
         match ev {
             CloseEvent::Kept => {
                 if was_asking {
+                    if self.closing_window {
+                        quit::cancel(cx);
+                    }
                     self.closing_window = false;
                 }
             }
@@ -794,7 +822,7 @@ impl Workspace {
     /// The window wants to close. With Dirty tabs, ask each in turn and close
     /// the window once none are left; until then it stays open.
     pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.all_tabs().any(|t| t.editor.read(cx).buffer.is_dirty()) {
+        if !self.is_dirty(cx) {
             return true;
         }
         if self.prompting.is_some() {
@@ -806,6 +834,11 @@ impl Workspace {
             self.close_next_dirty(window, cx);
         }
         false
+    }
+
+    /// Whether any tab is Dirty.
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.all_tabs().any(|t| t.editor.read(cx).buffer.is_dirty())
     }
 
     fn close_next_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -947,6 +980,33 @@ impl Workspace {
 }
 
 impl Workspace {
+    /// What a pane shows with no Document open (only a Folder's window
+    /// has none): the Critter and the ways to open one.
+    fn empty_pane(&self, second: bool, window: &Window) -> Stateful<Div> {
+        let empty = self.folder.as_ref().is_some_and(FolderTree::is_empty);
+        let (title, hint) = if empty {
+            (
+                "This Folder is empty",
+                "It has no files yet. Start a new Document, or open another Folder.",
+            )
+        } else {
+            (
+                "No Document is open",
+                "Choose a Markdown file in the Folder, or:",
+            )
+        };
+        let mut actions: Vec<(&'static str, Box<dyn Action>)> = vec![
+            ("New File", Box::new(NewFile)),
+            ("Open File…", Box::new(OpenFile)),
+            ("Open Folder…", Box::new(OpenFolder)),
+        ];
+        if !empty {
+            actions.insert(0, ("Go to File", Box::new(crate::overlay::QuickSwitcher)));
+        }
+        let id = if second { "empty-pane-2" } else { "empty-pane" };
+        crate::about::empty_state(id, title, hint, actions, window)
+    }
+
     fn sidebar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let f = self.folder.as_ref().filter(|_| !self.tree_hidden)?;
         let rows = f.rows();
@@ -1021,6 +1081,10 @@ impl Workspace {
                     f.root_error()
                         .map(|e| div().px_2().text_color(rgb(0xb91c1c)).child(e.to_string())),
                 )
+                .children(
+                    f.is_empty()
+                        .then(|| div().px_2().text_color(rgb(0x57606a)).child("No files yet")),
+                )
                 .child(
                     div()
                         .id("folder-tree")
@@ -1039,20 +1103,14 @@ impl Workspace {
 impl Workspace {
     /// The editor area of the first or the `second` pane: its active tab's
     /// view, or a hint when it has none.
-    fn pane_body(&self, second: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn pane_body(&self, second: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (tabs, active) = self.pane_tabs(second);
         let Some(t) = tabs.get(active) else {
             return div()
                 .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(0x57606a))
-                .child(if cfg!(target_os = "macos") {
-                    "Choose a Markdown file in the Folder, or press Cmd+O."
-                } else {
-                    "Choose a Markdown file in the Folder, or press Ctrl+O."
-                })
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .child(self.empty_pane(second, window))
                 .into_any_element();
         };
         let ribbon = self.ribbon.clone();
@@ -1081,7 +1139,7 @@ impl Workspace {
 
     /// Both panes, with a divider to drag between them. Each is a region
     /// named by where it is, for assistive technology.
-    fn split_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn split_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
         let names = match self.split_axis {
             SplitAxis::Right => ["Left pane", "Right pane"],
@@ -1113,7 +1171,7 @@ impl Workspace {
                     },
                 ))
                 .child(self.tab_strip(second, cx))
-                .child(self.pane_body(second, cx));
+                .child(self.pane_body(second, window, cx));
             panels.push(resizable_panel().child(region));
         }
         let group = match self.split_axis {
@@ -1190,9 +1248,9 @@ impl Render for Workspace {
             .children(notice)
             .children(remote);
         let main = if split {
-            main.child(self.split_view(cx))
+            main.child(self.split_view(window, cx))
         } else {
-            main.child(self.pane_body(false, cx))
+            main.child(self.pane_body(false, window, cx))
         };
         let root = div()
             .key_context("Workspace")
@@ -1218,6 +1276,7 @@ impl Render for Workspace {
             .on_action(Self::act(cx, |ws, _: &NewFile, window, cx| {
                 ws.add_tab(None, window, cx)
             }))
+            .on_action(|_: &crate::about::About, window, cx| crate::about::open(window, cx))
             .on_action(Self::act(cx, |ws, _: &CloseTab, window, cx| {
                 ws.close_tab(ws.active, window, cx)
             }))
@@ -1287,7 +1346,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    fn files(names: &[(&str, &str)]) -> (tempfile::TempDir, Vec<PathBuf>) {
+    pub(super) fn files(names: &[(&str, &str)]) -> (tempfile::TempDir, Vec<PathBuf>) {
         let dir = tempfile::tempdir().unwrap();
         let paths = names
             .iter()
@@ -1300,7 +1359,10 @@ mod tests {
         (dir, paths)
     }
 
-    fn workspace(cx: &mut TestAppContext, paths: Vec<PathBuf>) -> WindowHandle<Workspace> {
+    pub(super) fn workspace(
+        cx: &mut TestAppContext,
+        paths: Vec<PathBuf>,
+    ) -> WindowHandle<Workspace> {
         crate::ribbon::init_for_tests(cx);
         cx.add_window(move |window, cx| Workspace::new(None, paths, window, cx))
     }
@@ -1312,7 +1374,7 @@ mod tests {
         .unwrap()
     }
 
-    fn type_in(cx: &mut TestAppContext, w: WindowHandle<Workspace>, i: usize, s: &str) {
+    pub(super) fn type_in(cx: &mut TestAppContext, w: WindowHandle<Workspace>, i: usize, s: &str) {
         w.update(cx, |ws, _, cx| {
             let e = ws.editors().nth(i).unwrap().clone();
             e.update(cx, |e, cx| {
@@ -1853,6 +1915,129 @@ mod tests {
             r.refresh(None, cx);
             assert!(!r.picker_open);
         });
+    }
+
+    /// A Root window around a Workspace, as the app opens one.
+    fn root_window(
+        cx: &mut TestAppContext,
+        folder: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+    ) -> (gpui_kit::Entity<Workspace>, gpui_kit::VisualTestContext) {
+        use gpui_kit::AppContext as _;
+        crate::ribbon::init_for_tests(cx);
+        crate::ribbon::bind_keys_for_tests(cx);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(folder, paths, window, cx));
+            *keep.borrow_mut() = Some(ws.clone());
+            gpui_kit::base::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        let vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        (ws, vcx)
+    }
+
+    /// An empty Folder's window says so, with the Critter, and its buttons
+    /// run what their shortcuts run.
+    #[gpui_kit::test]
+    fn an_empty_folder_shows_its_empty_state(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::Modifiers;
+        let d = tempfile::tempdir().unwrap();
+        let (ws, mut vcx) = root_window(cx, Some(d.path().to_path_buf()), vec![]);
+        ws.read_with(&vcx, |ws, _| {
+            assert!(ws.tabs.is_empty());
+            assert!(ws.folder.as_ref().unwrap().is_empty());
+        });
+        // Nothing to go to in an empty Folder.
+        assert!(vcx
+            .update(|w, _| w.try_find_by_label("Go to File"))
+            .is_none());
+        let new = vcx.update(|w, _| w.find_by_label("New File"));
+        vcx.simulate_click(new.bounds().center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(ws.read_with(&vcx, |ws, _| ws.tabs.len()), 1);
+
+        // A Folder with files, and no tab open, offers the Quick Switcher.
+        fs::write(d.path().join("a.md"), "a").unwrap();
+        let (ws, mut vcx) = root_window(cx, Some(d.path().to_path_buf()), vec![]);
+        assert!(!ws.read_with(&vcx, |ws, _| ws.folder.as_ref().unwrap().is_empty()));
+        let go = vcx.update(|w, _| w.find_by_label("Go to File"));
+        vcx.simulate_click(go.bounds().center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(ws.read_with(&vcx, |ws, _| ws.overlay.is_some()));
+    }
+
+    /// With no Document the Outline panel has nothing to show: shown or
+    /// hidden, the empty state is the same and no outline appears.
+    #[gpui_kit::test]
+    fn the_empty_state_is_the_same_with_the_outline_shown(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.md"), "# A\n").unwrap();
+        let (ws, mut vcx) = root_window(cx, Some(d.path().to_path_buf()), vec![]);
+        let place = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.update(|w, _| {
+                assert!(w.try_find_by_label("Outline").is_none());
+                w.find_by_label("Go to File").bounds()
+            })
+        };
+        let hidden = place(&mut vcx);
+        vcx.dispatch_action(crate::ribbon::ToggleOutline);
+        vcx.run_until_parked();
+        assert!(ws.read_with(&vcx, |ws, _| ws.outline.shown));
+        assert_eq!(place(&mut vcx), hidden);
+        vcx.dispatch_action(crate::ribbon::ToggleOutline);
+        vcx.run_until_parked();
+        assert!(!ws.read_with(&vcx, |ws, _| ws.outline.shown));
+        assert_eq!(place(&mut vcx), hidden);
+    }
+
+    /// The Critter beside the Ribbon opens About MarkAround, whose pages
+    /// show the licences; a second About while it is up opens nothing.
+    #[gpui_kit::test]
+    fn the_about_dialog_opens_and_shows_the_licences(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::Modifiers;
+        let (_d, p) = files(&[("a.md", "a")]);
+        let (_ws, mut vcx) = root_window(cx, None, p);
+        let about = vcx.update(|w, _| w.find_by_label("About MarkAround"));
+        vcx.simulate_click(about.bounds().center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx.update(|w, cx| w.has_active_dialog(cx)));
+        vcx.dispatch_action(crate::about::About);
+        vcx.run_until_parked();
+        let third = vcx.update(|w, _| w.find_by_label("Third-Party Licences"));
+        vcx.simulate_click(third.bounds().center(), Modifiers::none());
+        vcx.run_until_parked();
+        let back = vcx.update(|w, _| w.find_by_label("Back"));
+        assert!(vcx
+            .update(|w, _| w.try_find_by_label("Third-Party Licences"))
+            .is_none());
+        vcx.simulate_click(back.bounds().center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx
+            .update(|w, _| w.try_find_by_label("Apache License 2.0"))
+            .is_some());
+    }
+
+    /// About from the app menu with no window open opens one to show it.
+    #[gpui_kit::test]
+    fn about_with_no_window_opens_one(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::app_menu::init);
+        cx.update(|cx| cx.dispatch_action(&crate::about::About));
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1);
+        let shown = windows[0]
+            .update(cx, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap();
+        assert!(shown);
     }
 
     /// The Insert tab's pickers open nothing while editing is locked, and

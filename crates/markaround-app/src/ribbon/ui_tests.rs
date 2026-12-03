@@ -488,6 +488,32 @@ fn clicking_a_tab_header_ends_keytips(cx: &mut TestAppContext) {
     assert!(w.text().contains('x'));
 }
 
+/// The Critter's About runs as the Ribbon's commands do: it ends KeyTips
+/// and closes the Collapsed overlay behind the dialog.
+#[gpui_kit::test]
+fn about_ends_keytips_and_closes_the_overlay(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::test::TestQueryExt as _;
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Collapsed);
+    w.keys(shortcut());
+    w.keys("h");
+    assert!(w.overlay_open());
+    assert_eq!(w.keytips(), KeyTips::Commands(String::new()));
+    let about = w
+        .vcx
+        .update(|window, _| window.find_by_label("About MarkAround"));
+    w.vcx
+        .simulate_click(about.bounds().center(), Modifiers::none());
+    w.vcx.run_until_parked();
+    assert!(w.vcx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(!w.overlay_open());
+    assert!(w.keytips().is_off());
+    // The Editor did not take the keyboard back from the dialog.
+    w.keys("escape");
+    assert!(!w.vcx.update(|window, cx| window.has_active_dialog(cx)));
+}
+
 /// A Display Mode change ends KeyTips (their badges may not be shown in
 /// the new mode) and gives the keyboard back.
 #[gpui_kit::test]
