@@ -73,7 +73,14 @@ jobs:
       - name: Linux system libraries (GPUI)
         run: scripts/setup-linux-dev.sh
       - uses: dtolnay/rust-toolchain@stable
-      # Release binary under 20 MB uncompressed: a hard gate.
+      # The same dist cache as size.yml's budget-size job: saving it here
+      # keeps it warm for PRs between dependency changes. Saved from main
+      # only, so a hand run on another branch does not replace it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dist
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Release binary under 30 MB uncompressed: a hard gate.
       - run: scripts/budget-size
         shell: bash
       # Process start to a mapped window, software rendering: a trend, not a
