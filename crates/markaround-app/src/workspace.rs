@@ -1970,6 +1970,31 @@ mod tests {
         assert!(ws.read_with(&vcx, |ws, _| ws.overlay.is_some()));
     }
 
+    /// With no Document the Outline panel has nothing to show: shown or
+    /// hidden, the empty state is the same and no outline appears.
+    #[gpui_kit::test]
+    fn the_empty_state_is_the_same_with_the_outline_shown(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.md"), "# A\n").unwrap();
+        let (ws, mut vcx) = root_window(cx, Some(d.path().to_path_buf()), vec![]);
+        let place = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.update(|w, _| {
+                assert!(w.try_find_by_label("Outline").is_none());
+                w.find_by_label("Go to File").bounds()
+            })
+        };
+        let hidden = place(&mut vcx);
+        vcx.dispatch_action(crate::ribbon::ToggleOutline);
+        vcx.run_until_parked();
+        assert!(ws.read_with(&vcx, |ws, _| ws.outline.shown));
+        assert_eq!(place(&mut vcx), hidden);
+        vcx.dispatch_action(crate::ribbon::ToggleOutline);
+        vcx.run_until_parked();
+        assert!(!ws.read_with(&vcx, |ws, _| ws.outline.shown));
+        assert_eq!(place(&mut vcx), hidden);
+    }
+
     /// The Critter beside the Ribbon opens About MarkAround, whose pages
     /// show the licences; a second About while it is up opens nothing.
     #[gpui_kit::test]
