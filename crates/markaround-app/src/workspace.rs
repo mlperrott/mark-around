@@ -553,6 +553,17 @@ impl Workspace {
         });
     }
 
+    /// What the menu bar's View menu checks while this window is active.
+    pub(crate) fn menu_state(&self, cx: &App) -> crate::app_menu::MenuState {
+        let editor = self.active_editor().map(|e| e.read(cx));
+        crate::app_menu::MenuState {
+            mode: editor.map(|e| e.live.mode),
+            focus_mode: editor.is_some_and(|e| e.focus_mode),
+            tree: self.folder.is_some() && !self.tree.hidden,
+            outline: self.outline.shown,
+        }
+    }
+
     pub(crate) fn active_editor(&self) -> Option<&Entity<Editor>> {
         self.tabs.get(self.active).map(|t| &t.editor)
     }
@@ -1211,6 +1222,10 @@ impl Render for Workspace {
         self.follow_focus(window, cx);
         self.title_panes(cx);
         crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), window, cx);
+        if window.is_window_active() {
+            let state = self.menu_state(cx);
+            crate::app_menu::sync(state, cx);
+        }
         let split = self.is_split();
         self.ribbon.update(cx, |r, cx| r.set_split(split, cx));
         let notice = self.notice.clone().map(|n| {
