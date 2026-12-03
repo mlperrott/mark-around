@@ -20,29 +20,38 @@
 
 use gpui_kit::{px, Pixels, ShapedLine};
 use markaround_text::Buffer;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Where rows after the first start, in display offsets: break before a
 /// glyph whose right edge would pass the row's width. `glyphs` are
 /// (display offset, x) in display order; `total` is the line's width.
 /// The first row is `first` wide, the rest `rest`. Empty when the line
 /// fits, or when its glyphs are not in byte order (bidirectional text is
-/// left unwrapped). Glyphs of one cluster (a base and its combining marks)
-/// share an offset and stay together.
+/// left unwrapped).
+///
+/// Rows only start at extended grapheme cluster boundaries: glyphs inside
+/// one cluster (a base and its combining marks, an emoji ZWJ sequence)
+/// stay together however the shaper numbers them. The first row never
+/// breaks at or before `lead`, where its text starts (past indentation or
+/// a list marker), so no row holds only those.
 pub(crate) fn break_points(
     text: &str,
     glyphs: &[(usize, f32)],
     total: f32,
     first: f32,
     rest: f32,
+    lead: usize,
 ) -> Vec<usize> {
     let mut out = vec![];
     if total <= first || glyphs.windows(2).any(|w| w[0].0 > w[1].0) {
         return out;
     }
-    // One entry per cluster: its first glyph's x.
+    // One entry per place a row may start: the first glyph of each run of
+    // glyphs that starts on a grapheme boundary.
+    let bounds: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
     let mut clusters: Vec<(usize, f32)> = Vec::with_capacity(glyphs.len());
     for &g in glyphs {
-        if clusters.last().is_none_or(|c| c.0 != g.0) {
+        if clusters.last().is_none_or(|c| c.0 != g.0) && bounds.binary_search(&g.0).is_ok() {
             clusters.push(g);
         }
     }
@@ -59,29 +68,44 @@ pub(crate) fn break_points(
     };
     let (mut start, mut x0, mut limit) = (0usize, 0f32, first);
     // The last place this row may break: after whitespace, before a word.
-    let mut opening: Option<(usize, f32)> = None;
-    for (k, &(i, x)) in glyphs.iter().enumerate() {
-        if i > start && space_before(i) && !space(i) {
-            opening = Some((i, x));
+    let mut opening: Option<usize> = None;
+    let mut k = 0;
+    while let Some(&(i, _)) = glyphs.get(k) {
+        if i > start && (start > 0 || i > lead) && space_before(i) && !space(i) {
+            opening = Some(k);
         }
         let right = glyphs.get(k + 1).map_or(total, |g| g.1);
         // Whitespace may hang past the edge; the first glyph of a row
         // always stays on it.
         if right - x0 <= limit || i <= start || space(i) {
+            k += 1;
             continue;
         }
-        let (at, at_x) = opening.filter(|o| o.0 > start).unwrap_or((i, x));
-        out.push(at);
-        (start, x0, limit) = (at, at_x, rest);
+        // Break at the opening when the word gains room on the next row;
+        // else here, inside the word. Either way the row from the break is
+        // scanned again against its own width.
+        let at = opening
+            .filter(|&o| glyphs[o].1 - x0 > limit - rest)
+            .unwrap_or(k);
+        out.push(glyphs[at].0);
+        (start, x0, limit) = (glyphs[at].0, glyphs[at].1, rest);
         opening = None;
-        // The glyphs from the break to this one start the new row; this
-        // one may already pass it (a column narrower than one word).
-        if right - x0 > limit && i > start {
-            out.push(i);
-            (start, x0) = (i, x);
-        }
+        k = at;
     }
     out
+}
+
+/// Where the last extended grapheme cluster of `text` starts: a caret
+/// backed up from the end by one character as the user sees it.
+fn last_grapheme(text: &str) -> usize {
+    text.grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(i, _)| i)
+}
+
+/// The bytes of leading spaces and tabs in `text`.
+fn indent(text: &str) -> usize {
+    text.len() - text.trim_start_matches([' ', '\t']).len()
 }
 
 /// A line's text as drawn: its rows. Offsets are display offsets
@@ -131,6 +155,7 @@ impl Rows {
             f32::from(shaped.width),
             f32::from(wrap),
             f32::from(wrap - hang),
+            hang_at.max(indent(&shaped.text)),
         );
         if breaks.is_empty() {
             return Self::single(shaped);
@@ -232,9 +257,7 @@ impl Rows {
 
     fn last_char(&self, row: usize) -> usize {
         let r = self.range(row);
-        let text = &self.rows[row].text;
-        let last = text.chars().next_back().map_or(0, char::len_utf8);
-        (r.end - last).max(r.start)
+        r.start + last_grapheme(&self.rows[row].text)
     }
 }
 
@@ -306,13 +329,19 @@ impl Column {
 }
 
 /// Where a list item's text starts in display text `text`: past leading
-/// spaces, a marker (bullet, `-`, `*`, `+`, `1.` or `1)`), the spaces after
-/// it, and a task checkbox. 0 for a line that is not a list item.
+/// spaces, a marker (bullet, `-`, `*`, `+`, `1.`, `1)` or a rendered task
+/// checkbox), the spaces after it, and a task checkbox (`[ ]`, `[x]`,
+/// `[X]` or rendered) followed by a space. 0 for a line that is not a list
+/// item. Only ASCII spaces and tabs count as spaces here: the rendered
+/// checkbox is itself a space character.
 pub(crate) fn hang_at(text: &str) -> usize {
-    let after_spaces = |i: usize| i + text.get(i..).map_or(0, |s| s.len() - s.trim_start().len());
+    use crate::preview::CHECKBOX_TEXT;
+    let after_spaces = |i: usize| i + text.get(i..).map_or(0, indent);
     let i = after_spaces(0);
     let rest = text.get(i..).unwrap_or("");
-    let marker = if let Some(c) = rest
+    let marker = if rest.starts_with(CHECKBOX_TEXT) {
+        CHECKBOX_TEXT.len()
+    } else if let Some(c) = rest
         .chars()
         .next()
         .filter(|c| matches!(c, '•' | '-' | '*' | '+'))
@@ -330,15 +359,17 @@ pub(crate) fn hang_at(text: &str) -> usize {
         // A marker is followed by a space (`-x` is no list item).
         return 0;
     }
+    if rest.starts_with(CHECKBOX_TEXT) {
+        return j;
+    }
     let rest = text.get(j..).unwrap_or("");
-    let check = [crate::preview::CHECKBOX_TEXT, "[ ]", "[x]", "[X]"]
+    let check = [CHECKBOX_TEXT, "[ ]", "[x]", "[X]"]
         .iter()
         .find(|c| rest.starts_with(**c))
         .map_or(0, |c| c.len());
-    if check > 0 {
-        after_spaces(j + check)
-    } else {
-        j
+    match after_spaces(j + check) {
+        k if check > 0 && k > j + check => k,
+        _ => j,
     }
 }
 
@@ -439,7 +470,7 @@ mod tests {
 
     fn rows_of(text: &str, cols: usize) -> Vec<&str> {
         let (g, total) = mono(text, 1.0);
-        let b = break_points(text, &g, total, cols as f32, cols as f32);
+        let b = break_points(text, &g, total, cols as f32, cols as f32, 0);
         let mut out = vec![];
         let mut at = 0;
         for x in b.into_iter().chain([text.len()]) {
@@ -471,7 +502,7 @@ mod tests {
     fn rows_after_the_first_may_be_narrower() {
         let text = "aa bb cc dd";
         let (g, total) = mono(text, 1.0);
-        let b = break_points(text, &g, total, 6.0, 3.0);
+        let b = break_points(text, &g, total, 6.0, 3.0, 0);
         assert_eq!(b, vec![6, 9]);
     }
 
@@ -488,14 +519,122 @@ mod tests {
                 x += 1.0;
             }
         }
-        let b = break_points(text, &g, x, 4.0, 4.0);
+        let b = break_points(text, &g, x, 4.0, 4.0, 0);
         assert_eq!(
             b,
             vec![text.find(" e").unwrap() + 1, text.rfind(" e").unwrap() + 1]
         );
         // Glyphs out of byte order (right-to-left text) are left whole.
         let rtl = [(3, 0.0), (2, 1.0), (1, 2.0), (0, 3.0)];
-        assert!(break_points("abcd", &rtl, 4.0, 2.0, 2.0).is_empty());
+        assert!(break_points("abcd", &rtl, 4.0, 2.0, 2.0, 0).is_empty());
+    }
+
+    /// Rows of `text`, one unit per char, `first` then `rest` wide.
+    fn rows_with(text: &str, first: f32, rest: f32, lead: usize) -> Vec<&str> {
+        let (g, total) = mono(text, 1.0);
+        let mut out = vec![];
+        let mut at = 0;
+        for x in break_points(text, &g, total, first, rest, lead)
+            .into_iter()
+            .chain([text.len()])
+        {
+            out.push(text.get(at..x).expect("a char boundary"));
+            at = x;
+        }
+        out
+    }
+
+    #[test]
+    fn a_grapheme_cluster_stays_whole_when_each_char_has_a_glyph() {
+        // As CoreText numbers them: every char its own glyph and offset.
+        for text in [
+            "e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{1F468}\u{200D}\u{1F469}",
+            "\u{2764}\u{FE0F}\u{2764}\u{FE0F}\u{2764}\u{FE0F}",
+        ] {
+            let bounds: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+            for cols in 0..6 {
+                let (g, total) = mono(text, 1.0);
+                for b in break_points(text, &g, total, cols as f32, cols as f32, 0) {
+                    assert!(bounds.contains(&b), "{text:?} broke at {b} ({cols} cols)");
+                }
+            }
+        }
+        // A caret backed up from a row's end steps over the whole cluster.
+        assert_eq!(last_grapheme("ae\u{301}"), 1);
+        assert_eq!(last_grapheme("a\u{2764}\u{FE0F}"), 1);
+        assert_eq!(last_grapheme("ab "), 2);
+        assert_eq!(last_grapheme(""), 0);
+    }
+
+    #[test]
+    fn narrower_rows_are_scanned_again_from_their_start() {
+        // The word gains nothing by moving down: broken here instead.
+        assert_eq!(
+            rows_with("a bbbbbbbbb", 10.0, 3.0, 0),
+            vec!["a bbbbbbbb", "b"]
+        );
+        assert_eq!(
+            rows_with("a bbbbbbbbbb", 10.0, 6.0, 0),
+            vec!["a bbbbbbbb", "bb"]
+        );
+        // A word moved to a narrower row is broken to that row's width.
+        assert_eq!(
+            rows_with("aaaaa bbbbbbbbbb", 8.0, 4.0, 0),
+            vec!["aaaaa ", "bbbb", "bbbb", "bb"]
+        );
+        for r in rows_with("- [x]abcdefghijklm", 6.0, 3.0, 2).iter().skip(1) {
+            assert!(r.chars().count() <= 3, "{r:?} is wider than its row");
+        }
+    }
+
+    #[test]
+    fn the_first_row_never_holds_only_indentation_or_a_marker() {
+        // Source Mode: indentation, no hang.
+        let rows = rows_with("    verylongidentifier", 10.0, 10.0, 4);
+        assert_eq!(rows[0], "    verylo");
+        // A list item hanging under its text.
+        let text = "\u{2022} superlongword";
+        let lead = hang_at(text);
+        let rows = rows_with(text, 8.0, 6.0, lead);
+        assert_eq!(rows[0], "\u{2022} superl");
+        assert!(rows.iter().skip(1).all(|r| r.chars().count() <= 6));
+    }
+
+    proptest::proptest! {
+        /// Every row fits its width, but for its trailing whitespace or a
+        /// lone cluster; rows start on grapheme boundaries, in order.
+        #[test]
+        fn rows_fit_their_width(
+            text in "[a b\u{301}\u{200D}\u{1F600}]{0,40}",
+            first in 0usize..12,
+            hang in 0usize..6,
+        ) {
+            let rest = first.saturating_sub(hang);
+            let (g, total) = mono(&text, 1.0);
+            let breaks = break_points(&text, &g, total, first as f32, rest as f32, 0);
+            let bounds: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+            let mut at = 0;
+            for (n, end) in breaks.iter().copied().chain([text.len()]).enumerate() {
+                proptest::prop_assert!(end > at || (n == 0 && breaks.is_empty()));
+                proptest::prop_assert!(bounds.contains(&end) || end == text.len());
+                let row = text.get(at..end).unwrap_or_default();
+                // Trailing clusters that start with whitespace may hang.
+                let mut body = row;
+                while let Some((i, g)) = body.grapheme_indices(true).next_back() {
+                    if !g.starts_with(char::is_whitespace) {
+                        break;
+                    }
+                    body = body.get(..i).unwrap_or_default();
+                }
+                let width = if n == 0 { first } else { rest };
+                proptest::prop_assert!(
+                    body.chars().count() <= width || body.graphemes(true).count() == 1,
+                    "row {n} {row:?} of {text:?} is wider than {width}"
+                );
+                at = end;
+            }
+        }
     }
 
     #[test]
@@ -519,6 +658,17 @@ mod tests {
             "\u{2022} ".len() + crate::preview::CHECKBOX_TEXT.len() + 1
         );
         assert_eq!(hang_at("-x"), 0);
+        // A rendered task item: the checkbox is the marker.
+        let check = crate::preview::CHECKBOX_TEXT.len();
+        assert_eq!(
+            hang_at(&format!("{} todo", crate::preview::CHECKBOX_TEXT)),
+            check + 1
+        );
+        assert_eq!(hang_at(crate::preview::CHECKBOX_TEXT), 0);
+        // A checkbox needs a space after it.
+        assert_eq!(hang_at("- [x]abc"), 2);
+        assert_eq!(hang_at("- [x] abc"), 6);
+        assert_eq!(hang_at("\t- item"), 3);
         assert_eq!(hang_at("2024 was"), 0);
     }
 

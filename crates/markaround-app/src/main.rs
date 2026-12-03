@@ -625,6 +625,8 @@ impl Editor {
         let mut line = self.buffer.line_of(self.caret);
         let (mut row, x) = self.point_at(line, self.caret, window);
         let goal = *self.goal_x.get_or_insert(x);
+        // `line`'s row count, asked once per line (a page is many steps).
+        let mut rows = None;
         for _ in 0..dir.unsigned_abs() {
             if dir < 0 {
                 if row > 0 {
@@ -636,11 +638,12 @@ impl Editor {
                     self.move_to(0, extend, false);
                     return;
                 }
-            } else if row + 1 < self.row_count(line, window) {
+            } else if row + 1 < *rows.get_or_insert_with(|| self.row_count(line, window)) {
                 row += 1;
             } else if line + 1 < n {
                 line += 1;
                 row = 0;
+                rows = None;
             } else {
                 self.move_to(self.buffer.len_bytes(), extend, false);
                 return;

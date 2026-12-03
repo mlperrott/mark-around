@@ -267,6 +267,17 @@ impl Buffer {
     /// Buffer's revision): the offsets are then only clamped into the text,
     /// and the caller should treat them as approximate.
     pub fn map_offsets(&self, revision: u64, offsets: &mut [usize]) -> bool {
+        self.map_offsets_biased(revision, offsets, false)
+    }
+
+    /// `map_offsets`, except that text inserted at an offset goes after
+    /// it: the offset stays at the start of the insertion (a scroll anchor
+    /// at the top line's start keeps text typed or pasted there in view).
+    pub fn map_offsets_before(&self, revision: u64, offsets: &mut [usize]) -> bool {
+        self.map_offsets_biased(revision, offsets, true)
+    }
+
+    fn map_offsets_biased(&self, revision: u64, offsets: &mut [usize], before: bool) -> bool {
         // Revisions come from one counter shared by every Buffer, so only a
         // revision this Buffer made is known: the base, or one in the log.
         let since = if revision == self.changes_base {
@@ -284,6 +295,9 @@ impl Buffer {
         {
             let end = c.start.saturating_add(c.removed);
             for o in offsets.iter_mut() {
+                if before && c.removed == 0 && *o == c.start {
+                    continue;
+                }
                 if *o >= end {
                     *o = (*o - c.removed).saturating_add(c.inserted);
                 } else if *o > c.start {
@@ -817,6 +831,26 @@ mod tests {
         let mut o = [3];
         assert!(b.map_offsets(b.revision(), &mut o));
         assert_eq!(o, [3]);
+    }
+
+    #[test]
+    fn offsets_can_stay_before_text_inserted_at_them() {
+        let mut b = Buffer::open(b"one\ntwo\n").unwrap();
+        let r0 = b.revision();
+        b.replace(0..0, "new\n").unwrap();
+        b.replace(8..8, "!").unwrap();
+        let mut o = [0, 4, 8];
+        assert!(b.map_offsets_before(r0, &mut o));
+        assert_eq!(o, [0, 8, 13], "text inserted at an offset goes after it");
+        let mut o = [0, 4];
+        assert!(b.map_offsets(r0, &mut o));
+        assert_eq!(o, [4, 9]);
+        // A replacement starting at the offset still moves nothing past it.
+        let r1 = b.revision();
+        b.replace(0..3, "NEW!").unwrap();
+        let mut o = [0, 3];
+        assert!(b.map_offsets_before(r1, &mut o));
+        assert_eq!(o, [0, 4]);
     }
 
     #[test]
