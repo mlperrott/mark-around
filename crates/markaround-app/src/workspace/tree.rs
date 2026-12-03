@@ -250,6 +250,7 @@ impl Workspace {
                 .child(
                     div()
                         .id("folder-tree")
+                        .debug_selector(|| "folder-tree".into())
                         .role(Role::Tree)
                         .aria_label(name)
                         .track_focus(&self.tree.focus)

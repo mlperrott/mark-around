@@ -230,6 +230,31 @@ pub(crate) fn about_anywhere(cx: &mut App) {
     }
 }
 
+/// New File with no window open: a new window on an untitled Document.
+pub(crate) fn new_window(cx: &mut App) {
+    if let Err(e) = open_window(None, vec![], cx) {
+        eprintln!("markaround: could not open a window: {e}");
+    }
+}
+
+/// Open File (`folder` false) or Open Folder with no window open: ask,
+/// then open what was chosen as the OS's open would.
+pub(crate) fn open_anywhere(folder: bool, cx: &mut App) {
+    let chosen = cx.prompt_for_paths(PathPromptOptions {
+        files: !folder,
+        directories: folder,
+        multiple: !folder,
+        prompt: None,
+    });
+    cx.spawn(async move |cx| match chosen.await {
+        Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open(paths, cx)),
+        Ok(Ok(None)) => {} // cancelled
+        Ok(Err(e)) => eprintln!("markaround: cannot show the Open dialog: {e}"),
+        Err(_) => eprintln!("markaround: the Open dialog closed unexpectedly"),
+    })
+    .detach();
+}
+
 /// Open `path` as a tab in the Workspace of window `handle` (a followed
 /// link). Call it outside any update of that window.
 pub(crate) fn open_in_window(handle: AnyWindowHandle, path: PathBuf, cx: &mut App) {
@@ -496,6 +521,47 @@ impl Workspace {
     #[cfg(test)]
     pub(crate) fn editors(&self) -> impl Iterator<Item = &Entity<Editor>> {
         self.all_tabs().map(|t| &t.editor)
+    }
+
+    /// The window's own focus, which has the keyboard with no Document
+    /// (for the Ribbon's File menu tests, which macOS does not run).
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(crate) fn focus_for_tests(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// Save the active Document (`as_new`: Save As), as its own Save
+    /// would; not while an overlay, a dialog or a "Save changes?" is up.
+    fn save_active(&mut self, as_new: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        if self.overlay.is_some() || self.prompting.is_some() || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let view = tab.view;
+        tab.editor.update(cx, |e, cx| {
+            if e.make_resident(view) {
+                if as_new {
+                    e.save_as(false, window, cx);
+                } else {
+                    e.save_or_ask(window, cx);
+                }
+                cx.notify();
+            }
+        });
+    }
+
+    /// What the menu bar's View menu checks while this window is active.
+    pub(crate) fn menu_state(&self, cx: &App) -> crate::app_menu::MenuState {
+        let editor = self.active_editor().map(|e| e.read(cx));
+        crate::app_menu::MenuState {
+            mode: editor.map(|e| e.live.mode),
+            focus_mode: editor.is_some_and(|e| e.focus_mode),
+            tree: self.folder.is_some() && !self.tree.hidden,
+            outline: self.outline.shown,
+        }
     }
 
     pub(crate) fn active_editor(&self) -> Option<&Entity<Editor>> {
@@ -979,17 +1045,35 @@ impl Workspace {
                         })),
                 )
         });
+        // After the tabs: a new Untitled Document in this pane, as New
+        // File (Cmd/Ctrl+N) does in the focused one.
+        let new_tab = {
+            use gpui_kit::component::button::{Button, ButtonVariants as _};
+            use gpui_kit::component::Sizable as _;
+            Button::new(if second { "new-tab-2" } else { "new-tab" })
+                .ghost()
+                .xsmall()
+                .icon(gpui_kit::component::Icon::new(assets::IconName::Plus))
+                .accessibility_label("New Tab")
+                .tooltip_with_action("New Tab", &NewFile, Some("Workspace"))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.focus_pane(second, window, cx);
+                    ws.add_tab(None, window, cx);
+                }))
+        };
         div()
             .id(if second { "tabs-2" } else { "tabs" })
             .role(Role::TabList)
             .aria_label("Open Documents")
             .flex()
+            .items_center()
             .overflow_x_scroll()
             .bg(rgb(0xeaeef2))
             .text_size(px(12.0))
             .border_b_1()
             .border_color(rgb(0xd0d7de))
             .children(tabs)
+            .child(div().px_1().flex_shrink_0().child(new_tab))
     }
 }
 
@@ -1138,6 +1222,10 @@ impl Render for Workspace {
         self.follow_focus(window, cx);
         self.title_panes(cx);
         crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), window, cx);
+        if window.is_window_active() {
+            let state = self.menu_state(cx);
+            crate::app_menu::sync(state, cx);
+        }
         let split = self.is_split();
         self.ribbon.update(cx, |r, cx| r.set_split(split, cx));
         let notice = self.notice.clone().map(|n| {
@@ -1159,14 +1247,14 @@ impl Render for Workspace {
             })
         });
         let outline = self.outline_panel(window, cx);
+        // The editor area: one pane's tabs (each pane has its own when
+        // split), the notices, then the panes.
         let main = div()
             .flex_1()
             .min_w(px(0.))
             .flex()
             .flex_col()
-            // One pane: its tabs head the window, as they always have.
             .when(!split, |d| d.child(self.tab_strip(false, cx)))
-            .child(crate::ribbon::Ribbon::view(&self.ribbon, window, cx))
             .children(notice)
             .children(remote);
         let main = if split {
@@ -1180,6 +1268,7 @@ impl Render for Workspace {
             .size_full()
             .relative()
             .flex()
+            .flex_col()
             .bg(rgb(0xffffff))
             // A click anywhere acts on the pane keyboard focus is in,
             // even before the frame that reports a focus change.
@@ -1199,6 +1288,17 @@ impl Render for Workspace {
                 ws.add_tab(None, window, cx)
             }))
             .on_action(|_: &crate::about::About, window, cx| crate::about::open(window, cx))
+            .on_action(|_: &crate::app_menu::Minimize, window, _| window.minimize_window())
+            .on_action(|_: &crate::app_menu::Zoom, window, _| window.zoom_window())
+            // The Document handles these itself; from elsewhere in the
+            // window (the file tree, the Outline) they act on the active
+            // one, unless something modal is up.
+            .on_action(Self::act(cx, |ws, _: &crate::edit::Save, window, cx| {
+                ws.save_active(false, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &crate::edit::SaveAs, window, cx| {
+                ws.save_active(true, window, cx)
+            }))
             .on_action(Self::act(cx, |ws, _: &CloseTab, window, cx| {
                 ws.close_tab(ws.active, window, cx)
             }))
@@ -1256,10 +1356,18 @@ impl Render for Workspace {
         let root = crate::ribbon::on_workspace_actions(root, &self.ribbon, move |cx| {
             ws.upgrade().is_some_and(|ws| ws.read(cx).overlay.is_some())
         });
-        crate::ribbon::watch_alt(root, &self.ribbon)
+        // The Ribbon spans the window, over the file tree, the editor
+        // area and the Outline.
+        let body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
             .children(self.sidebar(window, cx))
             .child(main)
-            .children(outline)
+            .children(outline);
+        crate::ribbon::watch_alt(root, &self.ribbon)
+            .child(crate::ribbon::Ribbon::view(&self.ribbon, window, cx))
+            .child(body)
             .children(self.overlay_view())
     }
 }
@@ -1893,6 +2001,222 @@ mod tests {
         vcx.simulate_click(go.bounds().center(), Modifiers::none());
         vcx.run_until_parked();
         assert!(ws.read_with(&vcx, |ws, _| ws.overlay.is_some()));
+    }
+
+    /// The Ribbon spans the window over the file tree and the Outline,
+    /// and with no table at the caret nothing is kept for Table Tools.
+    #[gpui_kit::test]
+    fn the_ribbon_spans_the_window_over_both_sidebars(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.md"), "# A\n").unwrap();
+        let (ws, mut vcx) = root_window(
+            cx,
+            Some(d.path().to_path_buf()),
+            vec![d.path().join("a.md")],
+        );
+        vcx.dispatch_action(crate::ribbon::ToggleOutline);
+        vcx.run_until_parked();
+        assert!(ws.read_with(&vcx, |ws, _| ws.outline.shown && !ws.tree.hidden));
+        let width = vcx.update(|w, _| w.viewport_size().width);
+        let home = vcx.debug_bounds("ribbon-tab-Home").unwrap();
+        let view = vcx.debug_bounds("ribbon-tab-View").unwrap();
+        let bold = vcx.debug_bounds("face-Bold").unwrap();
+        let about = vcx.update(|w, _| w.find_by_label("About MarkAround").bounds());
+        let tree = vcx.debug_bounds("folder-tree").unwrap();
+        // Over the tree on the left, and the Outline on the right.
+        assert!(home.left() < tree.right(), "{home:?} {tree:?}");
+        assert!(tree.top() >= home.bottom());
+        assert!(about.right() > width - gpui_kit::px(60.));
+        // The Home tab's commands follow the View tab with only the
+        // separator between.
+        assert!(bold.left() - view.right() < gpui_kit::px(30.));
+    }
+
+    /// Save and Save As from elsewhere in the window (the menu bar with the
+    /// file tree focused) act on the active Document; not while an
+    /// overlay is up. Minimize and Zoom are the window's.
+    #[gpui_kit::test]
+    fn save_from_outside_the_document_saves_the_active_one(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let path = p[0].clone();
+        let (ws, mut vcx) = root_window(cx, None, p);
+        vcx.update(|window, _| window.activate_window());
+        let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        e.update(&mut vcx, |e, _| {
+            e.move_to(5, false, false);
+            e.insert("!", true);
+        });
+        let away = ws.read_with(&vcx, |ws, _| ws.focus.clone());
+        vcx.update(|window, cx| window.focus(&away, cx));
+        vcx.run_until_parked();
+        for a in [
+            Box::new(crate::app_menu::Minimize) as Box<dyn gpui_kit::Action>,
+            Box::new(crate::app_menu::Zoom),
+            Box::new(crate::edit::Save),
+            Box::new(crate::edit::SaveAs),
+        ] {
+            assert!(
+                vcx.update(|window, cx| window.is_action_available(a.as_ref(), cx)),
+                "{}",
+                a.name()
+            );
+        }
+        // An overlay up: nothing.
+        vcx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::overlay::CommandPalette), cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.dispatch_action(Box::new(crate::edit::Save), cx));
+        vcx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|window, cx| window.focus(&away, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.dispatch_action(Box::new(crate::edit::Save), cx));
+        vcx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello!");
+        assert!(!e.read_with(&vcx, |e, _| e.buffer.is_dirty()));
+    }
+
+    /// With no window open (macOS), New File opens one; Minimize and Zoom
+    /// have no window to act on, so the menu greys them out.
+    #[gpui_kit::test]
+    fn new_file_with_no_window_opens_one(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::app_menu::init);
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+        for a in [
+            Box::new(crate::app_menu::Minimize) as Box<dyn gpui_kit::Action>,
+            Box::new(crate::app_menu::Zoom),
+        ] {
+            assert!(!cx.update(|cx| cx.is_action_available(a.as_ref())));
+        }
+        for a in [
+            Box::new(super::NewFile) as Box<dyn gpui_kit::Action>,
+            Box::new(super::OpenFile),
+            Box::new(super::OpenFolder),
+        ] {
+            assert!(cx.update(|cx| cx.is_action_available(a.as_ref())));
+        }
+        cx.update(|cx| cx.dispatch_action(&super::NewFile));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    }
+
+    /// Each pane has its own status bar, slim, under its Document.
+    #[gpui_kit::test]
+    fn each_pane_has_a_status_bar_under_its_document(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Right, window, cx)
+        });
+        vcx.run_until_parked();
+        let views = ws.read_with(&vcx, |ws, _| {
+            [ws.tabs[0].view, ws.other.as_ref().unwrap().tabs[0].view]
+        });
+        let mut lefts = vec![];
+        for v in views {
+            let doc = vcx.debug_bounds(format!("document-{v:?}").leak()).unwrap();
+            let bar = vcx
+                .debug_bounds(format!("status-bar-{v:?}").leak())
+                .unwrap();
+            assert!(bar.top() >= doc.bottom());
+            assert_eq!(bar.left(), doc.left());
+            assert!(bar.size.height < gpui_kit::px(24.), "slim: {bar:?}");
+            lefts.push(bar.left());
+        }
+        assert_ne!(lefts[0], lefts[1], "one in each pane");
+    }
+
+    /// The remote images bar is one row, and its × hides it for that
+    /// Document, which keeps its images blocked; opened again, it shows
+    /// the bar again.
+    #[gpui_kit::test]
+    fn the_remote_images_bar_closes_until_the_document_reopens(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::Modifiers;
+        let (_d, p) = files(&[("a.md", "![far](https://example.com/far.png)\n")]);
+        let (ws, mut vcx) = root_window(cx, None, p.clone());
+        let bar = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.update(|w, _| {
+                w.try_find_by_label("Load remote images")
+                    .map(|b| b.bounds())
+            })
+        };
+        let load = bar(&mut vcx).expect("the bar");
+        let close = vcx.update(|w, _| w.find_by_label("Close the remote images bar").bounds());
+        assert_eq!(load.center().y, close.center().y, "one row");
+        vcx.simulate_click(close.center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(bar(&mut vcx).is_none());
+        let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        assert!(
+            e.update(&mut vcx, |e, _| e.blocks_remote()),
+            "still blocked"
+        );
+        // Closed and opened again: the bar is back.
+        ws.update_in(&mut vcx, |ws, window, cx| ws.close_tab(0, window, cx));
+        vcx.run_until_parked();
+        let (_ws, mut vcx) = root_window(cx, None, p);
+        assert!(bar(&mut vcx).is_some());
+    }
+
+    /// In a narrow window the remote images bar stays one row: the
+    /// answers at its end are cut off, never its ×.
+    #[gpui_kit::test]
+    fn a_narrow_remote_images_bar_keeps_its_close_button(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let (_d, p) = files(&[("a.md", "![far](https://example.com/far.png)\n")]);
+        let (_ws, mut vcx) = root_window(cx, None, p);
+        vcx.simulate_resize(gpui_kit::size(gpui_kit::px(360.), gpui_kit::px(500.)));
+        vcx.run_until_parked();
+        let width = vcx.update(|w, _| w.viewport_size().width);
+        assert_eq!(width, gpui_kit::px(360.));
+        let load = vcx.update(|w, _| w.find_by_label("Load remote images").bounds());
+        let close = vcx.update(|w, _| w.find_by_label("Close the remote images bar").bounds());
+        assert_eq!(load.center().y, close.center().y, "one row");
+        assert!(close.right() <= width, "{close:?}");
+        assert!(load.right() <= close.left(), "{load:?} {close:?}");
+    }
+
+    /// The + after a pane's tabs opens an Untitled Document there, as
+    /// New File does in the focused pane.
+    #[gpui_kit::test]
+    fn the_plus_after_the_tabs_opens_an_untitled_document(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::Modifiers;
+        let (_d, p) = files(&[("a.md", "a")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        let plus = vcx.update(|w, _| w.find_by_label("New Tab").bounds());
+        vcx.simulate_click(plus.center(), Modifiers::none());
+        vcx.run_until_parked();
+        let names = ws.read_with(&vcx, |ws, _| {
+            ws.tabs
+                .iter()
+                .map(|t| t.header.0.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(names, ["a.md", "Untitled.md"]);
+        // Split: the left pane's + opens one in the left pane.
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Right, window, cx)
+        });
+        vcx.run_until_parked();
+        let pluses = vcx.update(|w, _| w.find_all_by_label("New Tab"));
+        assert_eq!(pluses.len(), 2);
+        let left = pluses
+            .iter()
+            .min_by_key(|b| b.bounds().left())
+            .unwrap()
+            .bounds();
+        vcx.simulate_click(left.center(), Modifiers::none());
+        vcx.run_until_parked();
+        ws.read_with(&vcx, |ws, _| {
+            assert!(!ws.second_focused, "the left pane");
+            assert_eq!(ws.tabs.len(), 3);
+        });
     }
 
     /// With no Document the Outline panel has nothing to show: shown or

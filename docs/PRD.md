@@ -92,7 +92,8 @@ Most files these users open belong to other tools and people, often under Git. U
 - **Command Palette** (`Cmd/Ctrl+P`): fuzzy search over commands.
 - **Full-text search** (`Cmd/Ctrl+Shift+F`): across the Folder's `.md` files, with match previews.
 - **OS file open:** if the file is inside a Folder already open in a window, it opens as a tab there. Otherwise it opens as a **Loose Document** in its own window.
-- Documents open in tabs.
+- Documents open in tabs. A **+** after each Pane's tabs opens an Untitled Document in that Pane, as *New File* (`Cmd/Ctrl+N`) does in the focused one.
+- **Status bar:** each Pane has a slim bar under its Document, in the shell's font, on one line: the Document's name and Dirty state, the caret's line and column, the Pane's View Mode, the line count and the line endings. A narrow Pane cuts the name short first, then the items at the end. A problem (a read-only Document, a failed save) takes a line of its own above, never cut short, and is a status for assistive technology.
 - **Split panes:** the editor area splits into two Panes, side by side (*Split Right*, `Cmd/Ctrl+Alt+Shift+S`) or one above the other (*Split Down*, `Cmd/Ctrl+Alt+Shift+U`), from the View tab, the Command Palette or the shortcut; *Close Split* (`Cmd/Ctrl+Alt+Shift+Q`) returns to one Pane, keeping every tab. A divider between them resizes them.
   - Each Pane has its own tabs and active tab. Splitting opens the active Document in the new Pane, which gets focus.
   - A Document can be open in both Panes: one text, undo history and Dirty state, with edits shown live in both, and a View of its own in each (caret, selection, scroll position, View Mode, Focus mode). It is parsed once, whatever the Views (section 3).
@@ -125,6 +126,7 @@ Most files these users open belong to other tools and people, often under Git. U
 - **Images:**
   - Local relative images render automatically.
   - **Remote images stay blocked** behind a "Load remote images" placeholder until the user allows them, once or always for that file or Folder. There is also a global setting.
+  - While any are blocked, a one-row bar above the Document offers the same answers: *Load*, *Always for this file*, *Always for this Folder* and *Always*. In a narrow Pane the answers at its end are cut off, never its **×**, which hides the bar for that Document until it is opened again; the images stay blocked and the placeholders still load them. *Block Remote Images* shows the bar again.
   - Images are cached on disk with a size cap.
 - **View Modes:** Live Preview (default), Source Mode (`Cmd/Ctrl+E`) and Reading Mode.
 - **Soft wrapping:** wrapping is visual only; the file's lines are never changed.
@@ -154,14 +156,16 @@ Most files these users open belong to other tools and people, often under Git. U
 
 ### 4.5 Ribbon
 
+- The Ribbon spans the window, above the file tree, the Outline and every Pane's tabs.
+- **File menu (Windows, Linux):** with no menu bar, the tab strip starts with a *File* button opening a menu of New File, Open File, Open Folder, Save, Save As, Close Tab, About and Quit, each running the same Action as its shortcut. It works from the keyboard (Up, Down, Enter, Escape) and KeyTips open it with `F`.
 - **Tabs:**
   - **Home:** Bold, Italic, Strikethrough, Inline Code and Clear Formatting; a heading dropdown; Blockquote; Alert; bulleted, numbered and task lists; Indent and Outdent.
   - **Insert:** a table grid picker; CSV/TSV to table (it acts on text that is not yet a table, so it cannot live on Table Tools); Link; Image; Horizontal Rule; Footnote; Code Block (with a language picker); inline and block Math.
   - **View:** View Modes; file tree; Outline; Focus mode; Split pane.
-  - **Table Tools (Contextual Tab):** insert or delete rows and columns, delete the table, alignment and sorting. It sits in a reserved slot, so other tabs never shift.
-- **Ribbon Display Modes:** **Compact (default)**, Classic and Collapsed. The choice is remembered per user.
+  - **Table Tools (Contextual Tab):** insert or delete rows and columns, delete the table, alignment and sorting. It is the last tab, so the tabs before it never move, and no space is kept for it while no table is at the cursor.
+- **Ribbon Display Modes:** **Compact (default)**, Classic, Collapsed and Hidden. Hidden takes no height: KeyTips show the tab strip as Collapsed does, a tab's KeyTip opens its commands as an overlay, and the Ribbon hides again when they end (it stays shown while the File menu is open). The mode is chosen from the switcher, the cycling shortcut or a Command Palette entry per mode, and remembered per user.
 - **Live state:** buttons show the formatting at the cursor in the same frame. The Ribbon re-renders only when that state changes.
-- **Parity:** every Ribbon button dispatches the same GPUI Action as its shortcut and Command Palette entry. Tooltips show the shortcut.
+- **Parity:** every Ribbon button dispatches the same GPUI Action as its shortcut, Command Palette entry and menu item. Tooltips show the shortcut. The core commands (Save, Save As, Undo, Redo, the clipboard and Select All) are Actions too, so the Command Palette lists them with their shortcuts and the menus run them.
 - **KeyTips:** `Alt` on Windows, or a configurable shortcut, shows key badges for mouse-free use.
 
 ### 4.6 OS integration
@@ -171,6 +175,7 @@ Most files these users open belong to other tools and people, often under Git. U
 - Dropping an image copies it to a configurable attachments folder and inserts a link.
 - The app follows the system's light and dark appearance, and supports themes.
 - MarkAround registers as a handler for `.md` files.
+- **macOS menu bar:** the app menu, File, Edit, Format, Insert, View, Window and Help. Every item dispatches the Action its shortcut, Ribbon button and Command Palette entry run, so the menus hold no command logic; the Edit menu's items also work in text fields. Window has Minimize (`Cmd+M`) and Zoom.
 
 ### 4.7 Accessibility
 
