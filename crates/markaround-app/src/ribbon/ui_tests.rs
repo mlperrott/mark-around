@@ -750,3 +750,32 @@ fn the_code_block_button_has_room_for_its_caret(cx: &mut TestAppContext) {
         "no room for the caret: {b:?}"
     );
 }
+
+/// Classic's buttons and captions sit inside its body, below the border
+/// under the tab strip, with room above them, on every tab, the pressed
+/// View Mode button included.
+#[gpui_kit::test]
+fn classic_buttons_stay_inside_the_body(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Classic);
+    for tab in ["ribbon-tab-Home", "ribbon-tab-Insert", "ribbon-tab-View"] {
+        w.click(tab);
+        let body = w.vcx.debug_bounds("classic-body").expect("the body");
+        let buttons = w.vcx.update(|window, _| {
+            window
+                .within("ribbon-tab")
+                .find_all_by_role(Role::Button)
+                .into_iter()
+                .map(|b| (b.label().unwrap_or_default().to_string(), b.bounds()))
+                .collect::<Vec<_>>()
+        });
+        assert!(!buttons.is_empty());
+        for (label, b) in buttons {
+            assert!(
+                b.top() >= body.top() + gpui_kit::px(4.),
+                "{tab}: {label} reaches the border: {b:?} in {body:?}"
+            );
+            assert!(b.bottom() <= body.bottom(), "{tab}: {label}: {b:?}");
+        }
+    }
+}
