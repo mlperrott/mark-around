@@ -7,7 +7,8 @@
 //! size, so it follows the surrounding colour and costs one rasterization
 //! per size per window. It has no accessible node: it is decoration, and
 //! the text beside it says what it means. Nothing here runs at startup;
-//! the licence texts are only split into lines when first shown.
+//! the licence texts are inflated and split into lines when shown, and
+//! freed when the dialog leaves their page or closes.
 
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,7 +16,9 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::ops::Range;
+use std::rc::Rc;
 
 actions!(markaround, [About]);
 
@@ -121,6 +124,8 @@ enum Page {
 /// The About dialog's body: the app, or one of its licence texts.
 struct AboutView {
     page: Page,
+    /// The shown licence text, if a licence page is up.
+    text: Option<Rc<PageText>>,
     scroll: UniformListScrollHandle,
     /// Focus moves with the page, so it never rests on a control that is
     /// gone and Escape always reaches the dialog: the licence text, or on
@@ -143,6 +148,7 @@ fn open_view(window: &mut Window, cx: &mut App) -> Option<Entity<AboutView>> {
     }
     let view = cx.new(|cx| AboutView {
         page: Page::Main,
+        text: None,
         scroll: UniformListScrollHandle::new(),
         text_focus: cx.focus_handle(),
         license_focus: cx.focus_handle(),
@@ -159,46 +165,59 @@ fn open_view(window: &mut Window, cx: &mut App) -> Option<Entity<AboutView>> {
     Some(view)
 }
 
-/// `text` as display lines: each line of it, with long ones broken
-/// between words at [`WRAP`] columns.
-fn wrap(text: &'static str) -> Vec<SharedString> {
+/// `text` as display lines, as byte ranges of it: each line of it, with
+/// long ones broken between words at [`WRAP`] columns.
+fn wrap(text: &str) -> Vec<Range<usize>> {
     let mut out = vec![];
+    let base = text.as_ptr() as usize;
+    let at = |s: &str| s.as_ptr() as usize - base;
     for line in text.lines() {
         let mut rest = line.trim_end();
         loop {
             let Some((cut, _)) = rest.char_indices().nth(WRAP) else {
-                out.push(SharedString::new_static(rest));
+                out.push(at(rest)..at(rest) + rest.len());
                 break;
             };
             // The last space before the limit, or the limit itself.
             let head = rest.get(..cut).unwrap_or(rest);
-            let at = head.rfind(' ').filter(|&i| i > 0).unwrap_or(cut);
-            out.push(SharedString::new_static(rest.get(..at).unwrap_or(rest)));
-            rest = rest.get(at..).unwrap_or("").trim_start();
+            let end = head.rfind(' ').filter(|&i| i > 0).unwrap_or(cut);
+            out.push(at(rest)..at(rest) + end);
+            rest = rest.get(end..).unwrap_or("").trim_start();
         }
     }
     out
 }
 
-/// The third-party licence list, inflated on first use. If it cannot be,
-/// the list says so instead.
-fn third_party() -> &'static str {
-    static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| {
-        miniz_oxide::inflate::decompress_to_vec(THIRD_PARTY_DEFLATED)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_else(|| "The third-party licence list could not be read.".into())
-    })
+/// The third-party licence list, inflated. If it cannot be, the list
+/// says so instead.
+fn third_party() -> String {
+    miniz_oxide::inflate::decompress_to_vec(THIRD_PARTY_DEFLATED)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_else(|| "The third-party licence list could not be read.".into())
 }
 
-fn lines(page: Page) -> &'static [SharedString] {
-    static LICENSE_LINES: OnceLock<Vec<SharedString>> = OnceLock::new();
-    static THIRD_PARTY_LINES: OnceLock<Vec<SharedString>> = OnceLock::new();
-    match page {
-        Page::Main => &[],
-        Page::License => LICENSE_LINES.get_or_init(|| wrap(LICENSE)),
-        Page::ThirdParty => THIRD_PARTY_LINES.get_or_init(|| wrap(third_party())),
+/// A licence page's text and its display lines. The dialog holds it
+/// while the page is up, so the inflated list does not outlive it.
+struct PageText {
+    body: Cow<'static, str>,
+    lines: Vec<Range<usize>>,
+}
+
+impl PageText {
+    fn new(page: Page) -> Self {
+        let body = match page {
+            Page::Main => Cow::Borrowed(""),
+            Page::License => Cow::Borrowed(LICENSE),
+            Page::ThirdParty => Cow::Owned(third_party()),
+        };
+        let lines = wrap(&body);
+        PageText { body, lines }
+    }
+
+    fn line(&self, i: usize) -> Option<SharedString> {
+        let range = self.lines.get(i)?.clone();
+        Some(SharedString::from(self.body.get(range)?.to_string()))
     }
 }
 
@@ -211,6 +230,7 @@ impl AboutView {
         };
         focus.focus(window, cx);
         self.page = page;
+        self.text = (page != Page::Main).then(|| Rc::new(PageText::new(page)));
         self.scroll = UniformListScrollHandle::new();
         cx.notify();
     }
@@ -288,11 +308,11 @@ impl AboutView {
                 "Licence",
             ),
         };
-        let count = lines(page).len();
+        let text = self.text.clone();
+        let count = text.as_ref().map_or(0, |t| t.lines.len());
         let list = uniform_list("about-text", count, move |range, _, _| {
-            let all = lines(page);
             range
-                .filter_map(|i| all.get(i).cloned())
+                .filter_map(|i| text.as_ref()?.line(i))
                 .map(|l| div().h(px(LINE_H)).whitespace_nowrap().child(l))
                 .collect()
         })
@@ -397,37 +417,44 @@ impl Render for AboutView {
 mod tests {
     // Not `super::*`: gpui_kit's `test` attribute would shadow the plain one.
     use super::{
-        lines, open_view, third_party, wrap, AboutView, Page, CRITTER_PATH, CRITTER_SVG, LICENSE,
-        LINE_H, NOTICE, THIRD_PARTY_DEFLATED, WRAP,
+        open_view, third_party, wrap, AboutView, Page, PageText, CRITTER_PATH, CRITTER_SVG,
+        LICENSE, LINE_H, NOTICE, THIRD_PARTY_DEFLATED, WRAP,
     };
     use gpui_kit::AssetSource as _;
 
     #[test]
     fn long_lines_wrap_between_words_and_keep_every_word() {
-        let long: &'static str =
-            Box::leak("word ".repeat(40).trim_end().to_string().into_boxed_str());
-        let out = wrap(long);
+        let lines = |text: &str| -> Vec<String> {
+            wrap(text)
+                .into_iter()
+                .map(|r| text.get(r).unwrap().to_string())
+                .collect()
+        };
+        let long = "word ".repeat(40);
+        let out = lines(long.trim_end());
         assert!(out.len() > 1);
         assert!(out.iter().all(|l| l.chars().count() <= WRAP));
         let joined: Vec<&str> = out.iter().flat_map(|l| l.split(' ')).collect();
         assert_eq!(joined.len(), 40);
         // A word longer than a line is cut at the limit.
-        let one: &'static str = Box::leak("x".repeat(WRAP * 2 + 3).into_boxed_str());
-        let out = wrap(one);
+        let out = lines(&"x".repeat(WRAP * 2 + 3));
         assert_eq!(
             out.iter().map(|l| l.len()).collect::<Vec<_>>(),
             [WRAP, WRAP, 3]
         );
         // Blank lines stay, as paragraph breaks.
-        assert_eq!(wrap("a\n\nb").len(), 3);
+        assert_eq!(lines("a\n\nb"), ["a", "", "b"]);
+        assert_eq!(lines("  indented  \nnext"), ["  indented", "next"]);
     }
 
     #[test]
     fn the_dialog_shows_the_notice_and_every_licence() {
         assert!(NOTICE.contains("Mark Perrott"));
         assert!(LICENSE.contains("Apache License"));
-        assert!(!lines(Page::License).is_empty());
-        assert!(lines(Page::ThirdParty).len() > 100);
+        assert!(!PageText::new(Page::License).lines.is_empty());
+        let list = PageText::new(Page::ThirdParty);
+        assert!(list.lines.len() > 100);
+        assert!(list.line(0).is_some_and(|l| !l.is_empty()));
         assert!(third_party().contains("MIT License"));
     }
 
@@ -592,9 +619,12 @@ mod tests {
         focus(&mut vcx, &view, |v| &v.license_focus);
         press(&mut vcx, "space");
         assert_eq!(page(&mut vcx, &view), Page::License);
+        assert!(view.read_with(&vcx, |v, _| v.text.is_some()));
         focus(&mut vcx, &view, |v| &v.back_focus);
         press(&mut vcx, "space");
         assert_eq!(page(&mut vcx, &view), Page::Main);
+        // Back frees the licence text.
+        assert!(view.read_with(&vcx, |v, _| v.text.is_none()));
         assert!(dialog_open(&mut vcx));
         press(&mut vcx, "escape");
         assert!(!dialog_open(&mut vcx));
