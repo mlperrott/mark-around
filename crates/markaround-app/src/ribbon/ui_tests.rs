@@ -779,3 +779,26 @@ fn classic_buttons_stay_inside_the_body(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// KeyTip badges hang below their tab or button, overlapping only its
+/// bottom edge, so they do not hide its name or icon.
+#[gpui_kit::test]
+fn keytip_badges_leave_labels_clear(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    let clear = |w: &mut Win, owner: &'static str, keys: &'static str| {
+        let el = w.vcx.debug_bounds(owner).expect(owner);
+        let badge = w
+            .vcx
+            .debug_bounds(format!("keytip-{keys}").leak())
+            .expect(keys);
+        assert!(
+            badge.top() >= el.bottom() - gpui_kit::px(4.),
+            "{keys} covers {owner}: {badge:?} on {el:?}"
+        );
+    };
+    w.press(shortcut());
+    clear(&mut w, "ribbon-tab-Home", "H");
+    clear(&mut w, "ribbon-tab-Insert", "N");
+    w.keys("h");
+    clear(&mut w, "face-Bold", "B");
+}
