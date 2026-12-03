@@ -1236,9 +1236,10 @@ mod tests {
     ) -> gpui_kit::Point<gpui_kit::Pixels> {
         w.update(cx, |ws, _, cx| {
             let e = ws.active_editor().unwrap().read(cx);
-            let b = e.layout.as_ref().expect("painted").bounds;
+            let l = e.layout.as_ref().expect("painted");
+            let b = l.bounds;
             gpui_kit::point(
-                b.left() + gpui_kit::px(crate::PAD + dx),
+                l.text_left + gpui_kit::px(dx),
                 b.top() + gpui_kit::px(crate::PAD + crate::LINE_H * (line as f32 + 0.5)),
             )
         })
@@ -1378,10 +1379,13 @@ mod tests {
         let at = w
             .update(cx, |ws, _, cx| {
                 ws.active_editor().unwrap().update(cx, |e, _| {
-                    let b = e.layout.as_ref().expect("painted").bounds;
+                    let (b, left) = {
+                        let l = e.layout.as_ref().expect("painted");
+                        (l.bounds, l.text_left)
+                    };
                     let g = e.geometry_rc();
                     gpui_kit::point(
-                        b.left() + gpui_kit::px(crate::PAD + 60.),
+                        left + gpui_kit::px(60.),
                         b.top() + gpui_kit::px(crate::PAD + g.y_of(3) + g.height(3) / 2.),
                     )
                 })

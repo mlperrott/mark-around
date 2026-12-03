@@ -1,0 +1,531 @@
+//! Soft wrapping: a line of text cut into rows to fit the text column.
+//!
+//! A line is shaped once, unwrapped, as before; `break_points` chooses where
+//! its rows start from the glyph positions, and the shaped line is cut
+//! there (`ShapedLine::cursor`), so each row is a `ShapedLine` of its own
+//! and every x lookup works on it unchanged. Wrapping is visual only: no
+//! byte of the Document changes (ADR-0002).
+//!
+//! Rows break after whitespace, which stays at the end of its row; a word
+//! wider than the column is broken between characters. Rows after the first
+//! of a list item start under its text, past the marker (`hang_at`).
+//!
+//! A display offset at a row boundary belongs to the next row: a caret
+//! there is drawn at that row's start. Placing a caret by x on a row that
+//! is not the last stops before the row's last character (its trailing
+//! space), so a click past a row's end stays on that row.
+//!
+//! `LineLens` keeps every line's byte length, for estimating the rows of
+//! lines that have not been shaped (`Geometry`).
+
+use gpui_kit::{px, Pixels, ShapedLine};
+use markaround_text::Buffer;
+
+/// Where rows after the first start, in display offsets: break before a
+/// glyph whose right edge would pass the row's width. `glyphs` are
+/// (display offset, x) in display order; `total` is the line's width.
+/// The first row is `first` wide, the rest `rest`. Empty when the line
+/// fits, or when its glyphs are not in byte order (bidirectional text is
+/// left unwrapped).
+pub(crate) fn break_points(
+    text: &str,
+    glyphs: &[(usize, f32)],
+    total: f32,
+    first: f32,
+    rest: f32,
+) -> Vec<usize> {
+    let mut out = vec![];
+    if total <= first || glyphs.windows(2).any(|w| w[0].0 >= w[1].0) {
+        return out;
+    }
+    let space = |i: usize| text.get(i..).and_then(|s| s.chars().next()).is_some_and(char::is_whitespace);
+    let space_before =
+        |i: usize| text.get(..i).and_then(|s| s.chars().next_back()).is_some_and(char::is_whitespace);
+    let (mut start, mut x0, mut limit) = (0usize, 0f32, first);
+    // The last place this row may break: after whitespace, before a word.
+    let mut opening: Option<(usize, f32)> = None;
+    for (k, &(i, x)) in glyphs.iter().enumerate() {
+        if i > start && space_before(i) && !space(i) {
+            opening = Some((i, x));
+        }
+        let right = glyphs.get(k + 1).map_or(total, |g| g.1);
+        // Whitespace may hang past the edge; the first glyph of a row
+        // always stays on it.
+        if right - x0 <= limit || i <= start || space(i) {
+            continue;
+        }
+        let (at, at_x) = opening.filter(|o| o.0 > start).unwrap_or((i, x));
+        out.push(at);
+        (start, x0, limit) = (at, at_x, rest);
+        opening = None;
+        // The glyphs from the break to this one start the new row; this
+        // one may already pass it (a column narrower than one word).
+        if right - x0 > limit && i > start {
+            out.push(i);
+            (start, x0) = (i, x);
+        }
+    }
+    out
+}
+
+/// A line's text as drawn: its rows. Offsets are display offsets
+/// (`LineView::display`); x is from the left of the line's text.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Rows {
+    /// The display offset each row starts at; the first is 0.
+    starts: Vec<usize>,
+    rows: Vec<ShapedLine>,
+    /// Where rows after the first start: under a list item's text.
+    hang: Pixels,
+    /// The line's display length.
+    len: usize,
+}
+
+impl Rows {
+    /// One row: a line that is not wrapped.
+    pub(crate) fn single(shaped: ShapedLine) -> Self {
+        let len = shaped.len();
+        Self {
+            starts: vec![0],
+            rows: vec![shaped],
+            hang: px(0.),
+            len,
+        }
+    }
+
+    /// `shaped` cut into rows `wrap` wide. Rows after the first start at
+    /// the x of display offset `hang_at` (a list item's text), when that is
+    /// well inside the column.
+    pub(crate) fn wrap(shaped: ShapedLine, wrap: Pixels, hang_at: usize) -> Self {
+        if shaped.width <= wrap || shaped.len() != shaped.text.len() {
+            return Self::single(shaped);
+        }
+        let mut hang = shaped.x_for_index(hang_at.min(shaped.len()));
+        if hang > wrap / 2. {
+            hang = px(0.);
+        }
+        let glyphs: Vec<(usize, f32)> = shaped
+            .runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter().map(|g| (g.index, f32::from(g.position.x))))
+            .collect();
+        let breaks = break_points(
+            &shaped.text,
+            &glyphs,
+            f32::from(shaped.width),
+            f32::from(wrap),
+            f32::from(wrap - hang),
+        );
+        if breaks.is_empty() {
+            return Self::single(shaped);
+        }
+        let len = shaped.len();
+        let mut cursor = shaped.cursor();
+        let mut rows = Vec::with_capacity(breaks.len() + 1);
+        let mut starts = Vec::with_capacity(breaks.len() + 1);
+        starts.push(0);
+        for &b in &breaks {
+            rows.push(cursor.take_until(b));
+            starts.push(b);
+        }
+        rows.push(cursor.take_until(len));
+        Self {
+            starts,
+            rows,
+            hang,
+            len,
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, Pixels, &ShapedLine)> + '_ {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, self.row_x(i), r))
+    }
+
+    /// Where row `row` starts, from the left of the line's text.
+    pub(crate) fn row_x(&self, row: usize) -> Pixels {
+        if row == 0 {
+            px(0.)
+        } else {
+            self.hang
+        }
+    }
+
+    /// Row `row`'s display range; the last ends at the line's end.
+    pub(crate) fn range(&self, row: usize) -> std::ops::Range<usize> {
+        let start = self.starts.get(row).copied().unwrap_or(self.len);
+        let end = self.starts.get(row + 1).copied().unwrap_or(self.len);
+        start..end
+    }
+
+    /// The row display offset `d` is drawn on: at a boundary, the later.
+    pub(crate) fn row_of(&self, d: usize) -> usize {
+        self.starts.partition_point(|&s| s <= d).saturating_sub(1)
+    }
+
+    /// The (row, x) of display offset `d`.
+    pub(crate) fn position(&self, d: usize) -> (usize, Pixels) {
+        let row = self.row_of(d);
+        let r = self.range(row);
+        let x = self.rows[row].x_for_index(d.clamp(r.start, r.end) - r.start);
+        (row, self.row_x(row) + x)
+    }
+
+    /// The widest row's right edge.
+    pub(crate) fn width(&self) -> Pixels {
+        self.iter()
+            .map(|(_, x, r)| x + r.width)
+            .fold(px(0.), Pixels::max)
+    }
+
+    /// The display offset nearest `x` on `row`, for a caret. On a row that
+    /// is not the last, never its end, which is drawn on the next row.
+    pub(crate) fn closest_index(&self, row: usize, x: Pixels) -> usize {
+        let row = row.min(self.count() - 1);
+        let r = self.range(row);
+        let i = r.start + self.rows[row].closest_index_for_x(x - self.row_x(row));
+        if row + 1 < self.count() && i >= r.end {
+            return self.last_char(row);
+        }
+        i.min(r.end)
+    }
+
+    /// The display offset of the character drawn at `x` on `row`.
+    pub(crate) fn index_for_x(&self, row: usize, x: Pixels) -> Option<usize> {
+        let shaped = self.rows.get(row)?;
+        let start = self.range(row).start;
+        shaped.index_for_x(x - self.row_x(row)).map(|i| start + i)
+    }
+
+    /// Where a caret goes for the end of `row`: the line's end on the last
+    /// row, else before the row's last character (the space it broke at),
+    /// which keeps it on the row.
+    pub(crate) fn row_end(&self, row: usize) -> usize {
+        if row + 1 >= self.count() {
+            self.len
+        } else {
+            self.last_char(row)
+        }
+    }
+
+    fn last_char(&self, row: usize) -> usize {
+        let r = self.range(row);
+        let text = &self.rows[row].text;
+        let last = text.chars().next_back().map_or(0, char::len_utf8);
+        (r.end - last).max(r.start)
+    }
+}
+
+impl Rows {
+    /// The parts of rows display range `a..b` covers, for a selection or a
+    /// composition: (row, left x, right x). A range running on past a
+    /// row's end covers it to the row's end.
+    pub(crate) fn spans(&self, a: usize, b: usize) -> Vec<(usize, Pixels, Pixels)> {
+        let mut out = vec![];
+        for r in 0..self.count() {
+            let range = self.range(r);
+            let last = r + 1 == self.count();
+            if (r > 0 && b <= range.start) || (!last && a >= range.end) || a > range.end {
+                continue;
+            }
+            let x = |d: usize| {
+                self.row_x(r) + self.rows[r].x_for_index(d.clamp(range.start, range.end) - range.start)
+            };
+            let x1 = if b > range.end && !last {
+                self.row_x(r) + self.rows[r].width
+            } else {
+                x(b.min(range.end))
+            };
+            out.push((r, x(a.max(range.start)), x1));
+        }
+        out
+    }
+}
+
+/// Prose's readable measure in Live Preview and Reading Mode: about 80
+/// characters of the prose font.
+pub(crate) const MEASURE: f32 = 640.0;
+
+/// A view's text column: where its text starts, from the canvas's left
+/// edge, and how wide it is (the wrap width).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Column {
+    pub left: f32,
+    pub width: f32,
+}
+
+impl Default for Column {
+    fn default() -> Self {
+        Self {
+            left: crate::PAD,
+            width: 600.0,
+        }
+    }
+}
+
+impl Column {
+    /// The column of a canvas `canvas_w` wide. Rendered views keep prose to
+    /// the readable measure, centred; Source Mode uses the whole width.
+    pub(crate) fn for_canvas(canvas_w: f32, rendered: bool) -> Self {
+        let full = (canvas_w - 2.0 * crate::PAD).max(0.0);
+        if rendered && full > MEASURE {
+            Self {
+                left: crate::PAD + ((full - MEASURE) / 2.0).floor(),
+                width: MEASURE,
+            }
+        } else {
+            Self {
+                left: crate::PAD,
+                width: full,
+            }
+        }
+    }
+}
+
+/// Where a list item's text starts in display text `text`: past leading
+/// spaces, a marker (bullet, `-`, `*`, `+`, `1.` or `1)`), the spaces after
+/// it, and a task checkbox. 0 for a line that is not a list item.
+pub(crate) fn hang_at(text: &str) -> usize {
+    let after_spaces = |i: usize| i + text.get(i..).map_or(0, |s| s.len() - s.trim_start().len());
+    let i = after_spaces(0);
+    let rest = text.get(i..).unwrap_or("");
+    let marker = if let Some(c) = rest.chars().next().filter(|c| matches!(c, '•' | '-' | '*' | '+')) {
+        c.len_utf8()
+    } else {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        match rest.as_bytes().get(digits) {
+            Some(b'.' | b')') if digits > 0 && digits < 10 => digits + 1,
+            _ => return 0,
+        }
+    };
+    let j = after_spaces(i + marker);
+    if j == i + marker {
+        // A marker is followed by a space (`-x` is no list item).
+        return 0;
+    }
+    let rest = text.get(j..).unwrap_or("");
+    let check = [crate::preview::CHECKBOX_TEXT, "[ ]", "[x]", "[X]"]
+        .iter()
+        .find(|c| rest.starts_with(**c))
+        .map_or(0, |c| c.len());
+    if check > 0 {
+        after_spaces(j + check)
+    } else {
+        j
+    }
+}
+
+/// Every line's byte length (terminator included), kept current through
+/// edits, for estimating rows of lines not yet shaped.
+#[derive(Debug, Default)]
+pub(crate) struct LineLens {
+    lens: Vec<u32>,
+    /// Bumped whenever lines come or go (or all are read again), not when
+    /// one line's length changes: what the estimated geometry is keyed by.
+    revision: u64,
+    stale: bool,
+}
+
+impl LineLens {
+    /// The lengths, read again if they may not match `buffer`.
+    pub(crate) fn get(&mut self, buffer: &Buffer) -> &[u32] {
+        if self.stale || self.lens.len() != buffer.len_lines() {
+            self.lens = buffer
+                .line_lens(0..buffer.len_lines())
+                .map(|n| n as u32)
+                .collect();
+            self.stale = false;
+            self.revision += 1;
+        }
+        &self.lens
+    }
+
+    pub(crate) fn revision(&mut self, buffer: &Buffer) -> u64 {
+        self.get(buffer);
+        self.revision
+    }
+
+    /// Everything must be read again (undo, a reload, a new Buffer).
+    pub(crate) fn invalidate(&mut self) {
+        self.stale = true;
+    }
+
+    /// `buffer` just had `removed` at `start` replaced by `inserted` bytes.
+    /// Only the lines the edit touched (and their neighbours, for a split
+    /// `\r\n`) are read again; any doubt reads everything.
+    pub(crate) fn edited(&mut self, buffer: &Buffer, start: usize, removed: &str, inserted: usize) {
+        if self.stale || self.lens.is_empty() {
+            self.stale = true;
+            return;
+        }
+        let breaks = |s: &str| {
+            let b = s.as_bytes();
+            (0..b.len())
+                .filter(|&i| b[i] == b'\n' || (b[i] == b'\r' && b.get(i + 1) != Some(&b'\n')))
+                .count()
+        };
+        let added = buffer
+            .slice(start..start + inserted)
+            .map(|s| breaks(&s));
+        let (Some(added), first) = (added, buffer.line_of(start)) else {
+            self.stale = true;
+            return;
+        };
+        let gone = breaks(removed);
+        // Old lines `first..=first + gone` are now `first..=first + added`;
+        // one more line on each side is read again too. The lines after
+        // must then be as many as before, or the count was wrong.
+        let (n_old, n_new) = (self.lens.len(), buffer.len_lines());
+        let from = first.saturating_sub(1);
+        let old_to = (first + gone + 2).min(n_old);
+        let new_to = (first + added + 2).min(n_new);
+        if from > old_to || from > new_to || n_old - old_to != n_new - new_to {
+            self.stale = true;
+            return;
+        }
+        let fresh: Vec<u32> = buffer.line_lens(from..new_to).map(|n| n as u32).collect();
+        self.lens.splice(from..old_to, fresh);
+        if n_old != n_new {
+            self.revision += 1;
+        }
+    }
+
+    /// The lengths as kept, without reading anything (for tests).
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> &[u32] {
+        &self.lens
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Monospace glyphs, `w` wide.
+    fn mono(text: &str, w: f32) -> (Vec<(usize, f32)>, f32) {
+        let g: Vec<_> = text
+            .char_indices()
+            .enumerate()
+            .map(|(k, (i, _))| (i, k as f32 * w))
+            .collect();
+        let total = g.len() as f32 * w;
+        (g, total)
+    }
+
+    fn rows_of(text: &str, cols: usize) -> Vec<&str> {
+        let (g, total) = mono(text, 1.0);
+        let b = break_points(text, &g, total, cols as f32, cols as f32);
+        let mut out = vec![];
+        let mut at = 0;
+        for x in b.into_iter().chain([text.len()]) {
+            out.push(&text[at..x]);
+            at = x;
+        }
+        out
+    }
+
+    #[test]
+    fn breaks_after_spaces_and_keeps_words_whole() {
+        assert_eq!(rows_of("one two three", 20), vec!["one two three"]);
+        assert_eq!(rows_of("one two three", 9), vec!["one two ", "three"]);
+        assert_eq!(rows_of("one two three", 7), vec!["one ", "two ", "three"]);
+        // Spaces hang past the edge rather than start a row.
+        assert_eq!(rows_of("one   two", 4), vec!["one   ", "two"]);
+    }
+
+    #[test]
+    fn a_word_wider_than_the_column_breaks_between_characters() {
+        assert_eq!(rows_of("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(rows_of("a abcdefghij", 4), vec!["a ", "abcd", "efgh", "ij"]);
+        // Narrower than one character: one per row, never none.
+        assert_eq!(rows_of("abc", 0), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn rows_after_the_first_may_be_narrower() {
+        let text = "aa bb cc dd";
+        let (g, total) = mono(text, 1.0);
+        let b = break_points(text, &g, total, 6.0, 3.0);
+        assert_eq!(b, vec![6, 9]);
+    }
+
+    #[test]
+    fn multibyte_text_breaks_on_char_boundaries() {
+        let text = "ééé ééé";
+        for (i, r) in rows_of(text, 4).iter().enumerate() {
+            assert!(!r.is_empty(), "row {i}");
+        }
+        assert_eq!(rows_of(text, 4), vec!["ééé ", "ééé"]);
+    }
+
+    #[test]
+    fn list_items_hang_under_their_text() {
+        assert_eq!(hang_at("plain text"), 0);
+        assert_eq!(hang_at("\u{2022} item"), "\u{2022} ".len());
+        assert_eq!(hang_at("  - item"), 4);
+        assert_eq!(hang_at("12. item"), 4);
+        assert_eq!(hang_at("- [ ] task"), 6);
+        assert_eq!(
+            hang_at(&format!("\u{2022} {} task", crate::preview::CHECKBOX_TEXT)),
+            "\u{2022} ".len() + crate::preview::CHECKBOX_TEXT.len() + 1
+        );
+        assert_eq!(hang_at("-x"), 0);
+        assert_eq!(hang_at("2024 was"), 0);
+    }
+
+    mod lens {
+        use super::super::LineLens;
+        use markaround_text::Buffer;
+        use proptest::prelude::*;
+
+        fn full(b: &Buffer) -> Vec<u32> {
+            b.line_lens(0..b.len_lines()).map(|n| n as u32).collect()
+        }
+
+        proptest! {
+            /// Kept through edits, the lengths are those read afresh.
+            #[test]
+            fn edits_keep_line_lengths_current(
+                text in "[ab\r\n]{0,40}",
+                edits in prop::collection::vec((0usize..60, 0usize..6, "[xy\r\n]{0,5}"), 1..12),
+            ) {
+                let mut b = Buffer::open(text.as_bytes()).unwrap();
+                let mut lens = LineLens::default();
+                lens.get(&b);
+                for (at, n, ins) in edits {
+                    let len = b.len_bytes();
+                    let start = b.caret_floor(at.min(len));
+                    let end = b.caret_floor((start + n).min(len)).max(start);
+                    let removed = b.slice(start..end).unwrap();
+                    if b.replace(start..end, &ins).is_err() {
+                        continue;
+                    }
+                    lens.edited(&b, start, &removed, ins.len());
+                    let kept = lens.get(&b).to_vec();
+                    prop_assert_eq!(kept, full(&b));
+                }
+            }
+        }
+
+        #[test]
+        fn typing_in_a_line_keeps_the_revision() {
+            let mut b = Buffer::open(b"one\ntwo\n").unwrap();
+            let mut lens = LineLens::default();
+            let rev = lens.revision(&b);
+            b.replace(1..1, "x").unwrap();
+            lens.edited(&b, 1, "", 1);
+            assert_eq!(lens.kept(), &[5, 4, 0]);
+            assert_eq!(lens.revision(&b), rev);
+            b.replace(1..1, "\n").unwrap();
+            lens.edited(&b, 1, "", 1);
+            assert_ne!(lens.revision(&b), rev);
+            assert_eq!(lens.kept(), full(&b).as_slice());
+        }
+    }
+}

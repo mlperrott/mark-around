@@ -40,14 +40,14 @@ pub(crate) struct ViewSlot {
     cell_hint: Option<(usize, usize)>,
     /// This view's line geometry and what it was built for (`live.rs`).
     geometry: std::rc::Rc<crate::geometry::Geometry>,
-    geometry_raw: Option<std::ops::Range<usize>>,
-    geometry_images: Vec<(usize, f32)>,
-    geometry_gen: u64,
+    geometry_key: Option<crate::live::GeometryKey>,
+    column: crate::wrap::Column,
+    scroll_anchor: Option<crate::canvas::ScrollAnchor>,
     /// This view's text column width and display scale.
     metrics: (f32, f32),
     caret: usize,
     anchor: usize,
-    goal_col: Option<usize>,
+    goal_x: Option<Pixels>,
     focus: FocusHandle,
     scroll_y: Pixels,
     follow_caret: bool,
@@ -55,7 +55,7 @@ pub(crate) struct ViewSlot {
     drag_unit: Option<(usize, std::ops::Range<usize>)>,
     layout: Option<crate::canvas::CanvasLayout>,
     marked: Option<std::ops::Range<usize>>,
-    ime_line: Option<(crate::preview::LineView, gpui_kit::ShapedLine)>,
+    ime_line: Option<(crate::preview::LineView, Option<Pixels>, crate::wrap::Rows)>,
     format_cache: crate::ribbon::FormatCache,
     a11y_runs: Option<((u64, usize), std::rc::Rc<crate::a11y::DocumentTree>)>,
     a11y_ids: crate::a11y::RunIds,
@@ -123,7 +123,9 @@ impl Editor {
             [
                 caret,
                 anchor,
-                goal_col,
+                goal_x,
+                column,
+                scroll_anchor,
                 focus,
                 scroll_y,
                 follow_caret,
@@ -154,9 +156,7 @@ impl Editor {
         std::mem::swap(&mut self.live.mode, &mut s.mode);
         std::mem::swap(&mut self.live.cell_hint, &mut s.cell_hint);
         std::mem::swap(&mut self.live.geometry, &mut s.geometry);
-        std::mem::swap(&mut self.live.geometry_raw, &mut s.geometry_raw);
-        std::mem::swap(&mut self.live.geometry_images, &mut s.geometry_images);
-        std::mem::swap(&mut self.live.geometry_gen, &mut s.geometry_gen);
+        std::mem::swap(&mut self.live.geometry_key, &mut s.geometry_key);
         std::mem::swap(&mut self.images.metrics, &mut s.metrics);
     }
 
@@ -193,7 +193,7 @@ impl Editor {
             // a selection from it would name text the user never chose.
             [self.caret, self.anchor] = [o[0], o[0]];
         }
-        self.goal_col = None;
+        self.goal_x = None;
         self.marked = None;
         self.ime_line = None;
         self.layout = None;
@@ -268,13 +268,13 @@ impl Editor {
             mode: self.live.mode,
             cell_hint: None,
             geometry: self.live.geometry.clone(),
-            geometry_raw: None,
-            geometry_images: vec![],
-            geometry_gen: 0,
+            geometry_key: None,
+            column: self.column,
+            scroll_anchor: None,
             metrics: self.images.metrics,
             caret: self.caret,
             anchor: self.anchor,
-            goal_col: None,
+            goal_x: None,
             focus,
             scroll_y: self.scroll_y,
             follow_caret: false,

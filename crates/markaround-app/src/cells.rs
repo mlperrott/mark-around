@@ -212,7 +212,7 @@ impl Editor {
         let landed = line.start + patch.inserted.start..line.start + patch.inserted.end;
         self.caret = landed.end;
         self.anchor = landed.end;
-        self.goal_col = None;
+        self.goal_x = None;
         self.follow_caret = true;
         if self.marked.is_none() {
             self.settle_in_cell();
