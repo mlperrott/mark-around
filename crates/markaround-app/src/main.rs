@@ -866,15 +866,12 @@ impl Editor {
             window.set_window_title(&title);
         }
         let view = self.view;
-        let (line, col) = (
-            self.buffer.line_of(self.caret) + 1,
-            self.buffer.column_of(self.caret) + 1,
-        );
         let canvas = canvas::EditorCanvas::new(cx.entity(), view);
         // The document node for assistive technology (`a11y.rs`). Focus
         // stays on the Editor element; this node claims it.
         let mut document = div()
             .id("document")
+            .debug_selector(move || format!("document-{view:?}"))
             .role(Role::MultilineTextInput)
             .aria_label(format!("Document {name}"))
             .aria_active_descendant()
@@ -972,42 +969,99 @@ impl Editor {
             .text_color(rgb(0x1f2328))
             .font_family("DejaVu Sans Mono")
             .text_size(px(14.0))
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0xf3f4f6))
-                    .text_size(px(12.0))
-                    .child(format!(
-                        "{}{}   Ln {line}, Col {col}   {}",
-                        name,
-                        if self.buffer.is_dirty() {
-                            " (modified)"
-                        } else {
-                            ""
-                        },
-                        self.live.mode.label()
-                    ))
-                    .children(self.read_only.clone().map(|n| {
-                        div()
-                            .id("read-only")
-                            .role(Role::Status)
-                            .aria_label(n.clone())
-                            .text_color(rgb(0xb91c1c))
-                            .child(n)
-                    }))
-                    .children(self.status.clone().map(|n| {
-                        div()
-                            .id("status")
-                            .role(Role::Status)
-                            .aria_label(n.clone())
-                            .text_color(rgb(0x92400e))
-                            .child(n)
-                    })),
-            )
             .children(self.banner(cx))
             .child(document)
+            .child(self.status_bar(&name, cx))
             .into_any_element()
+    }
+}
+
+impl Editor {
+    /// The View's status bar, a slim line under its canvas: the Document's
+    /// name and Dirty state, any problem (a read-only Document, a failed
+    /// save) as a status for assistive technology, then the caret's line
+    /// and column, the line count, the line endings and the View Mode.
+    fn status_bar(&self, name: &str, cx: &App) -> impl IntoElement {
+        use gpui_kit::prelude::FluentBuilder as _;
+        let (line, col) = (
+            self.buffer.line_of(self.caret) + 1,
+            self.buffer.column_of(self.caret) + 1,
+        );
+        let lines = self.buffer.len_lines();
+        let ending = match self.buffer.line_ending() {
+            markaround_text::LineEnding::Lf => "LF",
+            markaround_text::LineEnding::CrLf => "CRLF",
+        };
+        // A problem is never cut short: it takes a line of its own.
+        let message = |id: &'static str, text: String, color: u32| {
+            div()
+                .id(id)
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .text_color(rgb(color))
+                .child(text)
+        };
+        let dirty = if self.buffer.is_dirty() {
+            " (modified)"
+        } else {
+            ""
+        };
+        // One line, which a narrow pane cuts short: the name first gives
+        // way, then the items at the end.
+        let stats = div()
+            .flex()
+            .items_center()
+            .gap_x(px(14.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(40.))
+                    .truncate()
+                    .child(format!("{name}{dirty}")),
+            )
+            .child(format!("Ln {line}, Col {col}"))
+            .child(self.live.mode.label())
+            .child(if lines == 1 {
+                "1 line".to_string()
+            } else {
+                format!("{lines} lines")
+            })
+            .child(ending);
+        div()
+            .id("status-bar")
+            .debug_selector({
+                let view = self.view;
+                move || format!("status-bar-{view:?}")
+            })
+            .role(Role::Group)
+            .aria_label("Status bar")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .px_3()
+            .py(px(2.))
+            .border_t_1()
+            .border_color(rgb(0xe5e7eb))
+            .bg(rgb(0xf6f8fa))
+            .text_color(rgb(0x57606a))
+            // The shell's font, not the Document's; a bare Editor (in
+            // tests) has no theme and keeps its own.
+            .when_some(
+                cx.try_global::<gpui_kit::component::Theme>()
+                    .map(|t| t.font_family.clone()),
+                |d, font| d.font_family(font),
+            )
+            .text_size(px(11.0))
+            .line_height(px(16.))
+            .children(
+                self.read_only
+                    .clone()
+                    .map(|n| message("read-only", n, 0xb91c1c)),
+            )
+            .children(self.status.clone().map(|n| message("status", n, 0x92400e)))
+            .child(stats)
     }
 }
 
