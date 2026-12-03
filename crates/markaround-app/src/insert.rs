@@ -9,7 +9,8 @@
 //! every app window has.
 
 use crate::Editor;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
@@ -516,10 +517,23 @@ impl Editor {
                 .title(title)
                 .w(px(420.))
                 .child(div().flex().flex_col().gap_3().child(row(&a)).child(second))
-                .button_props(
-                    gpui_kit::component::dialog::DialogButtonProps::default()
-                        .ok_text("Insert")
-                        .show_cancel(true),
+                // A plain Dialog draws no buttons of its own: Insert
+                // confirms (runs `on_ok`), Cancel closes.
+                .footer(
+                    DialogFooter::new()
+                        // Both fill their box: a fixed one keeps them
+                        // button-sized at the end of the row.
+                        .child(
+                            div()
+                                .w(px(88.))
+                                .child(DialogClose::new().trigger(|b| b.label("Cancel"))),
+                        )
+                        .child(
+                            div().w(px(88.)).child(
+                                DialogAction::new()
+                                    .child(Button::new("insert").label("Insert").primary()),
+                            ),
+                        ),
                 )
                 .on_ok(move |_, window, cx| {
                     let (x, y) = (a2.read(cx).value(), b2.read(cx).value());
@@ -1049,6 +1063,52 @@ mod tests {
             assert_eq!(e.buffer.text(), "a\n");
         })
         .unwrap();
+    }
+
+    /// The Insert Link dialog has Insert and Cancel buttons: Insert puts
+    /// the link in, Cancel closes and changes nothing. A plain gpui-kit
+    /// Dialog draws no buttons unless given a footer.
+    #[gpui_kit::test]
+    fn the_link_dialog_has_insert_and_cancel(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+        cx.update(gpui_kit::init);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let e = cx.new(|cx| {
+                let mut e = Editor::open(None, cx.focus_handle());
+                e.buffer = Buffer::open(b"see\n").unwrap();
+                e.live.reset();
+                e
+            });
+            *keep.borrow_mut() = Some(e.clone());
+            gpui_kit::base::Root::new(e, window, cx)
+        });
+        let e = slot.borrow().clone().unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let open = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| e.update(cx, |e, cx| e.open_link_dialog(window, cx)));
+            vcx.run_until_parked();
+            assert!(vcx.update(|w, cx| w.has_active_dialog(cx)));
+        };
+        open(&mut vcx);
+        let cancel = vcx.update(|w, _| w.find_by_label("Cancel"));
+        vcx.simulate_click(cancel.bounds().center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|w, cx| w.has_active_dialog(cx)));
+        assert_eq!(e.read_with(&vcx, |e, _| e.buffer.text()), "see\n");
+
+        open(&mut vcx);
+        // The URL field has the keyboard.
+        vcx.simulate_input("https://e.com");
+        let insert = vcx.update(|w, _| w.find_by_label("Insert"));
+        vcx.simulate_click(insert.bounds().center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|w, cx| w.has_active_dialog(cx)));
+        let text = e.read_with(&vcx, |e, _| e.buffer.text());
+        assert!(text.contains("](https://e.com)"), "{text:?}");
     }
 
     #[gpui_kit::test]
