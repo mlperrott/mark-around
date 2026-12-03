@@ -834,11 +834,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name = self
-            .path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Untitled".into());
+        let name = self.display_name();
         let title = format!(
             "{}{} — MarkAround",
             name,

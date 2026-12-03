@@ -20,6 +20,10 @@ _Avoid_: Modified, unsaved (as a state name)
 A directory the user has opened in a window, so its Markdown files can be browsed and switched between. A Folder holds no settings or metadata of its own.
 _Avoid_: Vault, workspace, project
 
+**Untitled Document**:
+A Document with no file yet, made by New File. It is called `Untitled.md` wherever it is named (its tab, the window title, the status bar), the name Save suggests.
+_Avoid_: New document, unsaved file, "Untitled" without the extension
+
 **Loose Document**:
 A Document opened on its own, outside any open Folder, in its own window.
 _Avoid_: Standalone file, single-file mode
