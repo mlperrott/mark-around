@@ -53,7 +53,7 @@ pub(crate) use source::ImageSource;
 pub(crate) use store::{ImageStore, Size, Status, MAX_FILE};
 
 use crate::Editor;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
@@ -124,6 +124,10 @@ pub(crate) struct EditorImages {
     /// The Document's path, and its canonical form; dropped when the
     /// Document takes a new path (`adopt_path`).
     pub(crate) canon: Option<(PathBuf, PathBuf)>,
+    /// The remote images bar was closed with its × button: not shown
+    /// again until the Document is opened again (or Block Remote Images
+    /// blocks them anew). The images stay blocked.
+    pub(crate) banner_dismissed: bool,
 }
 
 impl Default for EditorImages {
@@ -135,6 +139,7 @@ impl Default for EditorImages {
             folder: None,
             metrics: (600.0, 1.0),
             canon: None,
+            banner_dismissed: false,
         }
     }
 }
@@ -223,7 +228,7 @@ impl Editor {
     }
 
     /// Some block image is remote and blocked.
-    fn blocks_remote(&mut self) -> bool {
+    pub(crate) fn blocks_remote(&mut self) -> bool {
         if !self
             .block_images()
             .iter()
@@ -268,6 +273,7 @@ impl Editor {
     /// whether anything had allowed them.
     pub(crate) fn block_remote(&mut self, cx: &mut App) -> bool {
         self.attach_images(cx);
+        self.images.banner_dismissed = false;
         let once = std::mem::take(&mut self.images.once);
         self.drop_layouts();
         let Some(store) = self.images.store.clone() else {
@@ -316,10 +322,10 @@ impl Editor {
     /// reaches them.
     pub(crate) fn remote_banner(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         self.attach_images(cx);
-        if !self.blocks_remote() {
+        if !self.blocks_remote() || self.images.banner_dismissed {
             return None;
         }
-        let text = "This Document has remote images. Loading them contacts their servers.";
+        let text = "Remote images blocked";
         let doc = self.canonical_path();
         // A Folder's answer covers only the files inside it (`allows`).
         let folder = self
@@ -327,47 +333,86 @@ impl Editor {
             .folder
             .clone()
             .filter(|f| doc.as_ref().is_none_or(|d| d.starts_with(f)));
-        let button = |id: &'static str, label: &'static str, scope: Option<Scope>| {
-            Button::new(id)
-                .label(label)
-                .small()
-                .outline()
-                .on_click(cx.listener(move |e, _, _, cx| {
-                    e.allow_remote(scope.clone(), cx);
-                    cx.notify();
-                    // The bar is drawn by the Workspace, and a kept answer
-                    // covers Documents in other windows: draw them all.
-                    cx.refresh_windows();
-                }))
-        };
+        // Short labels keep the bar to one row; assistive technology
+        // hears what each one does.
+        let button =
+            |id: &'static str, label: &'static str, name: &'static str, scope: Option<Scope>| {
+                Button::new(id)
+                    .label(label)
+                    .accessibility_label(name)
+                    .small()
+                    .outline()
+                    .flex_shrink_0()
+                    .on_click(cx.listener(move |e, _, _, cx| {
+                        e.allow_remote(scope.clone(), cx);
+                        cx.notify();
+                        // The bar is drawn by the Workspace, and a kept answer
+                        // covers Documents in other windows: draw them all.
+                        cx.refresh_windows();
+                    }))
+            };
+        // One row, with the close button always at its end.
         Some(
             div()
                 .id("remote-images")
                 .role(Role::Group)
                 .aria_label("Remote images")
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .px_3()
-                .py_1()
+                .py(px(2.))
                 .bg(rgb(0xeef4ff))
                 .text_size(px(12.0))
-                .child(text)
-                .child(button("remote-once", "Load remote images", None))
-                .children(
-                    doc.map(|d| {
-                        button("remote-file", "Always for this file", Some(Scope::File(d)))
-                    }),
+                .child(div().flex_shrink_0().child(text))
+                // The answers: in a narrow pane the last are cut off,
+                // never the close button.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(button("remote-once", "Load", "Load remote images", None))
+                        .children(doc.map(|d| {
+                            button(
+                                "remote-file",
+                                "Always for this file",
+                                "Always load remote images for this file",
+                                Some(Scope::File(d)),
+                            )
+                        }))
+                        .children(folder.map(|f| {
+                            button(
+                                "remote-folder",
+                                "Always for this Folder",
+                                "Always load remote images for this Folder",
+                                Some(Scope::Folder(f)),
+                            )
+                        }))
+                        .child(button(
+                            "remote-all",
+                            "Always",
+                            "Always load remote images",
+                            Some(Scope::Global),
+                        )),
                 )
-                .children(folder.map(|f| {
-                    button(
-                        "remote-folder",
-                        "Always for this Folder",
-                        Some(Scope::Folder(f)),
-                    )
-                }))
-                .child(button("remote-all", "Always", Some(Scope::Global))),
+                .child(
+                    Button::new("remote-dismiss")
+                        .ghost()
+                        .small()
+                        .label("×")
+                        .accessibility_label("Close the remote images bar")
+                        .tooltip("Close (images stay blocked)")
+                        .on_click(cx.listener(|e, _, _, cx| {
+                            e.images.banner_dismissed = true;
+                            cx.notify();
+                            // The bar is drawn by the Workspace.
+                            cx.refresh_windows();
+                        })),
+                ),
         )
     }
 }
