@@ -330,7 +330,7 @@ impl Ribbon {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .child(about_button())
+            .child(about_button(cx))
             .child(self.display_switcher());
         let root = div()
             .size_full()
@@ -449,14 +449,15 @@ pub(crate) fn caption_lines(caption: &'static str) -> (&'static str, Option<&'st
 }
 
 /// The Critter at the Ribbon's right edge: About MarkAround, on every
-/// platform (macOS also has it in the app menu).
-fn about_button() -> Button {
+/// platform (macOS also has it in the app menu). It runs as the Ribbon's
+/// other commands do, so it closes KeyTips and the Collapsed overlay.
+fn about_button(cx: &mut Context<Ribbon>) -> Button {
     Button::new("about")
         .ghost()
         .icon(Icon::empty().path(crate::about::CRITTER_PATH))
         .accessibility_label("About MarkAround")
         .tooltip_with_action("About MarkAround", &crate::about::About, Some("Workspace"))
-        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::about::About), cx))
+        .on_click(cx.listener(|r, _, window, cx| r.dispatch(&crate::about::About, window, cx)))
 }
 
 #[cfg(test)]
