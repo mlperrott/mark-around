@@ -22,7 +22,8 @@ pub(crate) struct TreePanel {
     pub hidden: bool,
     pub focus: FocusHandle,
     pub scroll: UniformListScrollHandle,
-    /// The keyboard's row, by its entry's key.
+    /// The keyboard's row, by its entry's path: a symlink and its target
+    /// share a key, and are two rows.
     cursor: Option<PathBuf>,
     /// Its index when last seen, to find it again without a search.
     cursor_row: usize,
@@ -57,18 +58,19 @@ impl Workspace {
     }
 
     /// The keyboard's row: kept while it is listed, else the active
-    /// Document's, else the first.
+    /// Document's (by key: a Document is matched through symlinks), else
+    /// the first.
     fn tree_cursor(&self, rows: &[Row]) -> Option<usize> {
         let active = self.tabs.get(self.active).and_then(|t| t.key.as_ref());
-        let find = |key: &PathBuf, hint: usize| match rows.get(hint) {
-            Some(r) if &r.entry.key == key => Some(hint),
-            _ => rows.iter().position(|r| &r.entry.key == key),
-        };
+        let hint = self.tree.cursor_row;
         self.tree
             .cursor
             .as_ref()
-            .and_then(|k| find(k, self.tree.cursor_row))
-            .or_else(|| active.and_then(|k| find(k, 0)))
+            .and_then(|p| match rows.get(hint) {
+                Some(r) if &r.entry.path == p => Some(hint),
+                _ => rows.iter().position(|r| &r.entry.path == p),
+            })
+            .or_else(|| active.and_then(|k| rows.iter().position(|r| &r.entry.key == k)))
             .or((!rows.is_empty()).then_some(0))
     }
 
@@ -114,7 +116,8 @@ impl Workspace {
             "enter" => {
                 // A folder toggles, and keeps the keyboard; a Markdown file
                 // opens and takes it. Other files do not open.
-                self.tree.cursor = Some(row.entry.key.clone());
+                self.tree.cursor = Some(row.entry.path.clone());
+                self.tree.cursor_row = at;
                 self.open_entry(&row.entry.clone(), window, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -122,7 +125,7 @@ impl Workspace {
             }
             _ => return,
         }
-        self.tree.cursor = rows.get(to).map(|r| r.entry.key.clone());
+        self.tree.cursor = rows.get(to).map(|r| r.entry.path.clone());
         self.tree.cursor_row = to;
         self.tree.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
         cx.stop_propagation();
@@ -140,9 +143,18 @@ impl Workspace {
         let (name, root_error, empty) =
             (f.name(), f.root_error().map(str::to_string), f.is_empty());
         let cursor_row = self.tree_cursor(&rows);
-        self.tree.cursor = cursor_row
+        let cursor = cursor_row
             .and_then(|i| rows.get(i))
-            .map(|r| r.entry.key.clone());
+            .map(|r| r.entry.path.clone());
+        // A new keyboard row (the tree just took the keyboard, or its row
+        // went from the disk) is brought into view, so its focus ring and
+        // active descendant are drawn.
+        if cursor != self.tree.cursor {
+            if let Some(i) = cursor_row {
+                self.tree.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            }
+        }
+        self.tree.cursor = cursor;
         self.tree.cursor_row = cursor_row.unwrap_or(0);
         let focused = self.tree.focus.contains_focused(window, cx);
         let active = self.tabs.get(self.active).and_then(|t| t.key.clone());
@@ -200,9 +212,12 @@ impl Workspace {
                             .child(label)
                             .on_click(move |_, window, cx| {
                                 let _ = ws.update(cx, |ws, cx| {
-                                    ws.tree.cursor = Some(row.entry.key.clone());
+                                    ws.tree.cursor = Some(row.entry.path.clone());
                                     ws.tree.cursor_row = ix;
-                                    ws.open_entry(&row.entry, window, cx)
+                                    ws.open_entry(&row.entry, window, cx);
+                                    // A file that does not open still
+                                    // moves the ring.
+                                    cx.notify();
                                 });
                             }),
                     )
@@ -254,6 +269,7 @@ mod tests {
     use super::Workspace;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::fs;
+    use std::path::PathBuf;
 
     const SHORTCUT: &str = if cfg!(target_os = "macos") {
         "cmd-alt-shift-x"
@@ -275,22 +291,30 @@ mod tests {
         fs::write(d.path().join("b.txt"), "b\n").unwrap();
         fs::create_dir(d.path().join("sub")).unwrap();
         fs::write(d.path().join("sub/c.md"), "c\n").unwrap();
+        let a = d.path().join("a.md");
+        let mut w = folder_window(cx, d, vec![a]);
+        let editor =
+            w.ws.read_with(&w.cx, |ws, _| ws.active_editor().cloned().unwrap());
+        let focus = editor.read_with(&w.cx, |e, _| e.focus.clone());
+        w.cx.update(|window, cx| window.focus(&focus, cx));
+        w.cx.run_until_parked();
+        w
+    }
+
+    /// A window on Folder `d` with `open` open.
+    fn folder_window(cx: &mut TestAppContext, d: tempfile::TempDir, open: Vec<PathBuf>) -> Win {
         crate::ribbon::init_for_tests(cx);
         cx.update(crate::bind_all_keys);
-        let (dir, a) = (d.path().to_path_buf(), d.path().join("a.md"));
+        let dir = d.path().to_path_buf();
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = slot.clone();
         let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(Some(dir), vec![a], window, cx));
+            let ws = cx.new(|cx| Workspace::new(Some(dir), open, window, cx));
             *keep.borrow_mut() = Some(ws.clone());
             gpui_kit::base::Root::new(ws, window, cx)
         });
         let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let mut cx = VisualTestContext::from_window(w.into(), cx);
-        cx.run_until_parked();
-        let editor = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = editor.read_with(&cx, |e, _| e.focus.clone());
-        cx.update(|window, cx| window.focus(&focus, cx));
+        let cx = VisualTestContext::from_window(w.into(), cx);
         cx.run_until_parked();
         Win { ws, cx, _dir: d }
     }
@@ -393,5 +417,92 @@ mod tests {
         w.keys(SHORTCUT);
         assert!(!w.ws.read_with(&w.cx, |ws, _| ws.tree.hidden));
         assert!(w.tree_has_keyboard());
+    }
+
+    /// With no Document open, hiding the tree that has the keyboard by
+    /// KeyTips leaves the keyboard on the Workspace, not on the tree that
+    /// is gone: the Workspace's shortcuts still work.
+    #[gpui_kit::test]
+    fn hiding_the_tree_by_keytips_with_no_document_keeps_the_shortcuts(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.md"), "a\n").unwrap();
+        let mut w = folder_window(cx, d, vec![]);
+        assert!(w.ws.read_with(&w.cx, |ws, _| ws.tabs.is_empty()));
+        w.keys(SHORTCUT);
+        assert!(w.tree_has_keyboard());
+        w.keys(crate::ribbon::default_keytips_shortcut());
+        w.keys("w");
+        w.keys("t");
+        assert!(w.ws.read_with(&w.cx, |ws, _| ws.tree.hidden));
+        assert!(!w.tree_has_keyboard());
+        let f = w.ws.read_with(&w.cx, |ws, _| ws.focus.clone());
+        assert!(w.cx.update(|window, _| f.is_focused(window)));
+        w.keys(SHORTCUT);
+        assert!(!w.ws.read_with(&w.cx, |ws, _| ws.tree.hidden));
+        assert!(w.tree_has_keyboard());
+    }
+
+    /// The keyboard's row is scrolled into view when the tree takes the
+    /// keyboard, so its focus ring shows.
+    #[gpui_kit::test]
+    fn the_keyboard_row_is_scrolled_into_view(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..80 {
+            fs::write(d.path().join(format!("f{i:02}.md")), "x\n").unwrap();
+        }
+        let last = d.path().join("f79.md");
+        let mut w = folder_window(cx, d, vec![last]);
+        w.keys(SHORTCUT);
+        assert_eq!(w.cursor(), "f79.md");
+        assert!(w.items().contains(&"f79.md".to_string()), "{:?}", w.items());
+    }
+
+    /// The cursor follows a row by its path, not the file it reaches: a
+    /// symlink to a file lists that file twice, and when rows move the
+    /// cursor stays on its own.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn the_cursor_keeps_its_row_among_symlinked_twins(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.md"), "a\n").unwrap();
+        std::os::unix::fs::symlink(d.path().join("a.md"), d.path().join("b.md")).unwrap();
+        fs::write(d.path().join("c.md"), "c\n").unwrap();
+        let root = d.path().to_path_buf();
+        let mut w = folder_window(cx, d, vec![]);
+        w.keys(SHORTCUT);
+        assert_eq!(w.cursor(), "a.md");
+        w.keys("down");
+        assert_eq!(w.cursor(), "b.md");
+        // A file appears above: b.md moves down a row, onto where its
+        // twin was.
+        fs::write(root.join("0.md"), "0\n").unwrap();
+        w.cx.executor().advance_clock(crate::workspace::FOLDER_POLL);
+        w.cx.run_until_parked();
+        assert_eq!(w.items(), ["0.md", "a.md", "b.md", "c.md"]);
+        assert_eq!(w.cursor(), "b.md");
+        w.keys("down");
+        assert_eq!(w.cursor(), "c.md");
+    }
+
+    /// A click on a file that does not open still moves the focused
+    /// tree's ring to it: the tree is drawn again.
+    #[gpui_kit::test]
+    fn a_click_on_a_file_that_does_not_open_moves_the_ring(cx: &mut TestAppContext) {
+        let mut w = window(cx);
+        w.keys(SHORTCUT);
+        assert_eq!(w.cursor(), "a.md");
+        let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = drawn.clone();
+        let ws = w.ws.clone();
+        w.cx.update(|_, cx| {
+            cx.observe(&ws, move |_, _| count.set(count.get() + 1))
+                .detach()
+        });
+        let b = w.cx.debug_bounds("tree-row-b.txt").unwrap();
+        w.cx.simulate_click(b.center(), gpui_kit::Modifiers::none());
+        w.cx.run_until_parked();
+        assert_eq!(w.cursor(), "b.txt");
+        assert!(w.tree_has_keyboard());
+        assert!(drawn.get() > 0, "the tree was not drawn again");
     }
 }
