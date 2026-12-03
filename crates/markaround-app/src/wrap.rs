@@ -434,7 +434,8 @@ mod tests {
     fn breaks_after_spaces_and_keeps_words_whole() {
         assert_eq!(rows_of("one two three", 20), vec!["one two three"]);
         assert_eq!(rows_of("one two three", 9), vec!["one two ", "three"]);
-        assert_eq!(rows_of("one two three", 7), vec!["one ", "two ", "three"]);
+        assert_eq!(rows_of("one two three", 7), vec!["one two ", "three"]);
+        assert_eq!(rows_of("one two three", 6), vec!["one ", "two ", "three"]);
         // Spaces hang past the edge rather than start a row.
         assert_eq!(rows_of("one   two", 4), vec!["one   ", "two"]);
     }
