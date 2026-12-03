@@ -73,15 +73,35 @@ impl Editor {
         if !self.sel().is_empty() && !self.locked() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
             self.insert("", true);
+            // Its own undo step, which typing after it does not join.
+            self.buffer.commit_group();
         }
     }
 
-    /// Select the whole Document.
+    /// Select the whole Document, as any other selection is made: the
+    /// typing run, a cell selection and a grip drag end.
     pub(crate) fn select_all(&mut self) {
-        self.end_composition();
-        self.anchor = 0;
-        self.caret = self.buffer.len_bytes();
+        self.select_range(0..self.buffer.len_bytes());
     }
+}
+
+/// The Edit menu's Actions (Undo, Redo, Cut, Copy, Paste, Paste as Plain
+/// Text, Select All) inside `el`, a container of gpui-kit text fields (a
+/// dialog's, the palette's query): each is passed on as the text field's
+/// own Action, to the focused field. Only the Editor handles ours, so
+/// without this macOS would grey the Edit menu out in every text field.
+pub(crate) fn forward_to_text_fields<E: InteractiveElement>(el: E) -> E {
+    use gpui_kit::component::input as field;
+    fn fwd<A: Action, E: InteractiveElement>(el: E, to: fn() -> Box<dyn Action>) -> E {
+        el.on_action(move |_: &A, window, cx| window.dispatch_action(to(), cx))
+    }
+    let el = fwd::<Undo, _>(el, || Box::new(field::Undo));
+    let el = fwd::<Redo, _>(el, || Box::new(field::Redo));
+    let el = fwd::<Cut, _>(el, || Box::new(field::Cut));
+    let el = fwd::<Copy, _>(el, || Box::new(field::Copy));
+    let el = fwd::<crate::Paste, _>(el, || Box::new(field::Paste));
+    let el = fwd::<crate::PasteAsPlainText, _>(el, || Box::new(field::Paste));
+    fwd::<SelectAll, _>(el, || Box::new(field::SelectAll))
 }
 
 /// The commands as the Command Palette and the menus name them: (label,
@@ -199,6 +219,130 @@ mod tests {
         cx.simulate_keystrokes(&format!("{M}-s"));
         assert_eq!(std::fs::read(&p).unwrap(), b"two\r\n");
         assert!(!e.read_with(&cx, |e, _| e.buffer.is_dirty()));
+    }
+
+    /// Cut, then typing at once: the Cut is an undo step of its own.
+    #[gpui_kit::test]
+    fn typing_after_a_cut_is_another_undo_step(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "one two\n").unwrap();
+        let (ws, mut cx) = window(cx, p);
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        e.update(&mut cx, |e, _| e.select_range(0..4));
+        cx.simulate_keystrokes(&format!("{M}-x"));
+        cx.simulate_input("x");
+        assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "xtwo\n");
+        cx.simulate_keystrokes(&format!("{M}-z"));
+        assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "two\n");
+    }
+
+    /// Select All is a selection like any other: it ends a cell selection
+    /// and the typing run, so typing over it is an undo step of its own.
+    #[gpui_kit::test]
+    fn select_all_ends_the_cell_selection_and_the_typing_run(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "| a | b |\n|---|---|\n| c | d |\n\nab").unwrap();
+        let (ws, mut cx) = window(cx, p);
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        let end = e.update(&mut cx, |e, _| {
+            let end = e.buffer.len_bytes();
+            e.move_to(end, false, false);
+            end
+        });
+        cx.simulate_input("cd");
+        e.update(&mut cx, |e, _| {
+            e.cell_sel = Some(crate::structure::CellSel {
+                span_start: 0,
+                lines_start: 0,
+                anchor: (0, 0),
+                head: (1, 1),
+            })
+        });
+        cx.simulate_keystrokes(&format!("{M}-a"));
+        e.read_with(&cx, |e, _| {
+            assert_eq!((e.anchor, e.caret), (0, end + 2));
+            assert!(e.cell_sel.is_none());
+        });
+        cx.simulate_input("x");
+        assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "x");
+        cx.simulate_keystrokes(&format!("{M}-z"));
+        assert!(e.read_with(&cx, |e, _| e.buffer.text()).ends_with("\nabcd"));
+    }
+
+    /// The Edit menu's Actions reach a gpui-kit text field: macOS enables
+    /// its items there, and they edit the field (the Command Palette's
+    /// query, a dialog's fields).
+    #[gpui_kit::test]
+    fn the_edit_actions_work_in_text_fields(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "word\n").unwrap();
+        let (ws, mut cx) = window(cx, p);
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        let ours = || -> [Box<dyn gpui_kit::Action>; 7] {
+            [
+                Box::new(super::Undo),
+                Box::new(super::Redo),
+                Box::new(super::Cut),
+                Box::new(super::Copy),
+                Box::new(crate::Paste),
+                Box::new(crate::PasteAsPlainText),
+                Box::new(super::SelectAll),
+            ]
+        };
+        let available = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                ours()
+                    .iter()
+                    .all(|a| window.is_action_available(a.as_ref(), cx))
+            })
+        };
+        let run = |cx: &mut VisualTestContext, a: Box<dyn gpui_kit::Action>| {
+            cx.update(|window, cx| window.dispatch_action(a, cx));
+            cx.run_until_parked();
+        };
+        let copied = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|c| c.text())
+                .unwrap_or_default()
+        };
+        // The Command Palette's query.
+        run(&mut cx, Box::new(crate::overlay::CommandPalette));
+        assert!(!cx.update(|window, _| focus.is_focused(window)));
+        assert!(available(&mut cx), "the Edit menu in the palette");
+        cx.simulate_input("bol");
+        run(&mut cx, Box::new(super::SelectAll));
+        run(&mut cx, Box::new(super::Copy));
+        assert_eq!(copied(&mut cx), "bol");
+        run(&mut cx, Box::new(super::Cut));
+        run(&mut cx, Box::new(crate::Paste));
+        run(&mut cx, Box::new(crate::Paste));
+        run(&mut cx, Box::new(super::SelectAll));
+        run(&mut cx, Box::new(super::Copy));
+        assert_eq!(copied(&mut cx), "bolbol");
+        assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "word\n");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        // A dialog's fields: Insert Link.
+        cx.update(|window, cx| window.focus(&focus, cx));
+        run(&mut cx, Box::new(crate::ribbon::InsertLink));
+        assert!(cx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.has_active_dialog(cx)
+        }));
+        assert!(available(&mut cx), "the Edit menu in a dialog");
+        cx.simulate_input("http://x");
+        run(&mut cx, Box::new(super::SelectAll));
+        run(&mut cx, Box::new(super::Copy));
+        assert_eq!(copied(&mut cx), "http://x");
     }
 
     /// Reading Mode refuses Cut and Undo, as it refused their keys; Copy
