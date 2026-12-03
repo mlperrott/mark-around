@@ -179,6 +179,13 @@ impl FolderTree {
             .map(String::as_str)
     }
 
+    /// The root was read and holds nothing at all.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reads
+            .get(&self.root)
+            .is_some_and(|r| r.listing.as_ref().is_ok_and(|l| l.is_empty()))
+    }
+
     pub(crate) fn rows(&self) -> Rc<Vec<Row>> {
         self.rows.clone()
     }

@@ -1,7 +1,11 @@
-//! On Windows targets, embeds the app icon as icon resource 1 (the taskbar,
-//! the window and Explorer read it from there) and the version information
-//! whose FileDescription names the app in "Open with" and Task Manager.
-//! Other targets need nothing from here.
+//! Compresses the third-party licence list into the binary (the About
+//! dialog; `about.rs`): as text it is half a megabyte, over the room left
+//! in the 20 MB budget (PRD 3); deflated it is about 40 KB.
+//!
+//! On Windows targets, also embeds the app icon as icon resource 1 (the
+//! taskbar, the window and Explorer read it from there) and the version
+//! information whose FileDescription names the app in "Open with" and Task
+//! Manager.
 
 use std::env;
 use std::io;
@@ -13,12 +17,19 @@ fn main() -> io::Result<()> {
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::other("CARGO_MANIFEST_DIR is not set"))?;
-    let icon = manifest_dir
-        .join("..")
-        .join("..")
-        .join("packaging")
-        .join("icons")
-        .join("markaround.ico");
+    let packaging = manifest_dir.join("..").join("..").join("packaging");
+    let licenses = packaging.join("licenses").join("third-party-licenses.txt");
+    println!("cargo:rerun-if-changed={}", licenses.display());
+    let out_dir = env::var_os("OUT_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("OUT_DIR is not set"))?;
+    let text = std::fs::read(&licenses)?;
+    std::fs::write(
+        out_dir.join("third-party-licenses.deflate"),
+        miniz_oxide::deflate::compress_to_vec(&text, 10),
+    )?;
+
+    let icon = packaging.join("icons").join("markaround.ico");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", icon.display());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

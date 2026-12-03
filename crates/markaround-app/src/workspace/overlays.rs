@@ -479,6 +479,7 @@ impl Workspace {
                 Box::new(super::MoveTabToOtherPane),
                 tabs > 1 || (split && tabs > 0),
             ),
+            ("About MarkAround", Box::new(crate::about::About), true),
         ]
     }
 
@@ -986,8 +987,12 @@ mod tests {
                 .map(|e| e.title.to_string())
                 .collect::<Vec<_>>()
         });
-        // Block Remote Images, a rare undo of a setting, has none either.
-        assert_eq!(missing, ["Live Preview", "Block Remote Images"]);
+        // Block Remote Images, a rare undo of a setting, and About
+        // MarkAround have none either.
+        assert_eq!(
+            missing,
+            ["Live Preview", "About MarkAround", "Block Remote Images"]
+        );
         type_query(&mut cx, "bold");
         let first = ws.read_with(&cx, |ws, cx| {
             let o = ws.overlay_view().unwrap();

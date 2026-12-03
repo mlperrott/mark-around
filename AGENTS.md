@@ -14,7 +14,7 @@ MarkAround: a native Markdown editor in Rust on GPUI.
 - **Lossless save (ADR-0002).** Untouched Text is saved byte for byte. Never re-serialize a document from a parsed tree; tables are the one exception.
 - **Crate boundaries.** `markaround-text`, `-syntax` and `-table` never depend on GPUI or gpui-kit. Only `markaround-app` does, and its canvas uses core GPUI only (ADR-0001).
 - **Structure comes from pulldown-cmark** (ADR-0003). tree-sitter only highlights code.
-- **Licensing.** MarkAround is Apache-2.0 with attribution to Mark Perrott in `NOTICE`: keep both files intact. Dependencies must be permissive or MPL-2.0; never GPL or AGPL. `deny.toml` is the list cargo-deny enforces.
+- **Licensing.** MarkAround is Apache-2.0 with attribution to Mark Perrott in `NOTICE`: keep both files intact. Dependencies must be permissive or MPL-2.0; never GPL or AGPL. `deny.toml` is the list cargo-deny enforces; `packaging/licenses/about.toml` repeats it.
 
 ## Commands
 
@@ -22,6 +22,7 @@ MarkAround: a native Markdown editor in Rust on GPUI.
 - `scripts/setup-linux-dev.sh`: system libraries GPUI needs on Debian/Ubuntu.
 - `scripts/ui-drive`: run the app under Xvfb, send input, screenshot (see its header).
 - `scripts/make-icons`: regenerate the committed `packaging/icons` after changing `assets/icon.svg`; a test fails while they are stale.
+- `scripts/make-licenses`: regenerate the committed third-party licence list (`packaging/licenses`) after changing `Cargo.lock`; a test fails while it is stale. Needs cargo-about (see `packaging/README.md`).
 - `scripts/package-macos`, `scripts/package-windows.ps1`: build the signed installers (see `packaging/README.md`). CI runs them only in the `release` workflow, by hand or on a `v*` tag.
 - `PROPTEST_CASES=3000000 cargo test --release -p markaround-syntax`: soak the reparse property test after changing `BlockIndex::reparse`.
 
