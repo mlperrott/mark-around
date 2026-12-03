@@ -89,6 +89,7 @@ actions!(
         ToggleReadingMode,
         ToggleFocusMode,
         ToggleFileTree,
+        ToggleOutline,
         // Ribbon Display Modes (`display.rs`).
         RibbonCompact,
         RibbonClassic,
@@ -158,6 +159,7 @@ assets::icon_assets!(
         BookOpen,
         PanelLeft,
         PanelRightClose,
+        TableOfContents,
         Focus
     ]
 );
@@ -277,6 +279,12 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(
             k("cmd-alt-shift-t", "ctrl-alt-shift-t"),
             ToggleFileTree,
+            Some("Workspace"),
+        ),
+        // The Outline (Cmd/Ctrl+Alt+Shift+O is Open Folder).
+        KeyBinding::new(
+            k("cmd-alt-shift-g", "ctrl-alt-shift-g"),
+            ToggleOutline,
             Some("Workspace"),
         ),
         // Ribbon Display Modes and KeyTips: the Workspace's too.
@@ -729,6 +737,8 @@ pub(crate) struct Ribbon {
     tree: Option<bool>,
     /// The editor area is split into two panes. Set by the Workspace.
     split: bool,
+    /// The Outline panel is shown. Set by the Workspace.
+    outline: bool,
     /// The code block button's language list is open.
     pub(crate) lang_open: bool,
     /// Its free-text language field, made on first render (it needs the
@@ -788,6 +798,7 @@ impl Ribbon {
             focus_mode: false,
             tree: None,
             split: false,
+            outline: false,
             lang_open: false,
             lang_input: None,
             table: None,
@@ -940,6 +951,19 @@ impl Ribbon {
         }
     }
 
+    /// Show whether the window's Outline panel is shown.
+    pub(crate) fn set_outline(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.outline != shown {
+            self.outline = shown;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outline_shown(&self) -> bool {
+        self.outline
+    }
+
     #[cfg(test)]
     pub(crate) fn view_state(&self) -> (bool, ViewMode, bool, Option<bool>) {
         (self.has_editor, self.mode, self.focus_mode, self.tree)
@@ -1051,8 +1075,8 @@ impl Ribbon {
 
     /// Run `action` on the active Editor and give it the keyboard back,
     /// unless the action put focus somewhere itself (Split Right focuses
-    /// the new pane). A command run closes KeyTips and the Collapsed
-    /// overlay.
+    /// the new pane; the Outline, shown, takes the keyboard). A command run
+    /// closes KeyTips and the Collapsed overlay.
     fn dispatch(&mut self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
         self.keytips = keytips::KeyTips::Off;
         self.close_overlay(false, window, cx);
@@ -1269,7 +1293,8 @@ impl Ribbon {
         g
     }
 
-    /// The View tab's other buttons: the file tree and Focus mode.
+    /// The View tab's other buttons: the file tree, the Outline and Focus
+    /// mode.
     fn view_toggles(&self, cx: &mut Context<Self>) -> ToolbarGroup {
         let tree_label = if self.tree.is_some() {
             "File Tree"
@@ -1288,6 +1313,18 @@ impl Ribbon {
             .toggled(self.tree == Some(true))
             .disabled(self.tree.is_none())
             .on_click(cx.listener(|r, _, window, cx| r.dispatch(&ToggleFileTree, window, cx)));
+        let outline = self
+            .face(
+                Button::new("outline").ghost(),
+                assets::IconName::TableOfContents,
+                "Outline",
+            )
+            .accessibility_label("Outline")
+            .tooltip_with_action("Outline", &ToggleOutline, Some("Workspace"))
+            .selected(self.outline && self.has_editor)
+            .toggled(self.outline && self.has_editor)
+            .disabled(!self.has_editor)
+            .on_click(cx.listener(|r, _, window, cx| r.dispatch(&ToggleOutline, window, cx)));
         let focus = self
             .face(
                 Button::new("focus-mode").ghost(),
@@ -1302,6 +1339,7 @@ impl Ribbon {
             .on_click(cx.listener(|r, _, window, cx| r.dispatch(&ToggleFocusMode, window, cx)));
         let g = ToolbarGroup::new("view-show").label("Show");
         let g = self.put(g, tree, "file-tree");
+        let g = self.put(g, outline, "outline");
         self.put(g, focus, "focus-mode")
     }
 
@@ -2439,6 +2477,7 @@ mod tests {
                 ("Code Block", Box::new(super::InsertCodeBlock)),
                 ("Focus Mode", Box::new(super::ToggleFocusMode)),
                 ("File Tree", Box::new(super::ToggleFileTree)),
+                ("Outline", Box::new(super::ToggleOutline)),
             ]);
         let mut n = 0;
         for (label, action) in actions {
@@ -2465,10 +2504,10 @@ mod tests {
         }
         assert_eq!(
             n,
-            11 + 7 + 12 + 6 + 2 + 5,
+            11 + 7 + 12 + 6 + 2 + 6,
             "the Font and Paragraph buttons, 7 heading levels, Table Tools, Insert, \
-             two View Modes, and Insert Table, CSV/TSV to Table, Code Block, Focus Mode \
-             and File Tree"
+             two View Modes, and Insert Table, CSV/TSV to Table, Code Block, Focus Mode, \
+             File Tree and Outline"
         );
     }
 

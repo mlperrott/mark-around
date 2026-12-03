@@ -24,6 +24,10 @@ _Avoid_: Vault, workspace, project
 A Document opened on its own, outside any open Folder, in its own window.
 _Avoid_: Standalone file, single-file mode
 
+**Outline**:
+A Document's headings, as the Outline panel shows them: a collapsible tree beside the Document, for finding and jumping to a section.
+_Avoid_: Table of contents, TOC, navigator
+
 **Untouched Text**:
 Every part of a Document the user has not edited since it was opened. Saving must reproduce Untouched Text byte for byte.
 _Avoid_: Unchanged region, original text

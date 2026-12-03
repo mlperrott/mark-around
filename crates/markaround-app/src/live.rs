@@ -219,6 +219,10 @@ pub(crate) struct LiveState {
     /// Keep the block index current in Source Mode too: assistive
     /// technology is connected and reads block roles from it.
     keep_index: bool,
+    /// Keep it for the Outline panel too, which is showing this Document.
+    pub(crate) outline_index: bool,
+    /// The edits the Outline has not seen yet (`Editor::outline`).
+    pub(crate) outline_changes: markaround_syntax::outline::Changes,
     fresh: bool,
     /// The last refresh built what rendered views draw from (sized lines,
     /// tables, block images): some view of the Document is rendered. A
@@ -251,15 +255,30 @@ impl LiveState {
             rows_measured: 0,
             cell_hint: None,
             keep_index: false,
+            outline_index: false,
+            outline_changes: Default::default(),
             fresh: false,
             drawing: false,
             uniform: Rc::new(Geometry::uniform(LINE_H)),
         }
     }
 
+    /// The block index as last refreshed (`Editor::refresh_live`).
+    pub(crate) fn blocks(&self) -> &BlockIndex {
+        &self.blocks
+    }
+
+    /// The block index is kept in Source Mode: for assistive technology or
+    /// the Outline.
+    fn wants_index(&self) -> bool {
+        self.keep_index || self.outline_index
+    }
+
     /// Record a replacement so the block index can be patched rather than
     /// rebuilt.
     pub(crate) fn note_edit(&mut self, start: usize, removed: String, inserted_len: usize) {
+        self.outline_changes
+            .edit(start, removed.len(), inserted_len);
         self.pending = match self.pending {
             Pending::Clean => Pending::One(start, removed, inserted_len),
             _ => Pending::Full,
@@ -295,6 +314,7 @@ impl LiveState {
     /// cancelled composition, a mode switch).
     pub(crate) fn reset(&mut self) {
         self.pending = Pending::Full;
+        self.outline_changes = markaround_syntax::outline::Changes::All;
         self.decos.clear();
         self.cell_hint = None;
         self.fresh = false;
@@ -469,6 +489,11 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn refresh_live_for_tests(&mut self) {
+        self.refresh_live();
+    }
+
     /// Bring the block index, tables and line sizes up to date with the
     /// buffer.
     fn refresh_live(&mut self) {
@@ -497,12 +522,13 @@ impl Editor {
             self.live.images.clear();
             self.live.geometry_raw = None;
             self.live.generation += 1;
-            if !self.live.keep_index {
+            if !self.live.wants_index() {
                 self.live.pending = Pending::Full;
                 self.live.blocks = BlockIndex::default();
                 return;
             }
-            // Only the block index, for assistive technology.
+            // Only the block index, for assistive technology or the
+            // Outline.
             let buffer = &self.buffer;
             match std::mem::replace(&mut self.live.pending, Pending::Clean) {
                 Pending::Clean => {}
@@ -892,6 +918,31 @@ impl Editor {
         }
     }
 
+    /// The block index, current with the buffer, in any View Mode: kept in
+    /// Source Mode too until [`drop_outline_index`](Self::drop_outline_index).
+    /// For the Outline panel.
+    pub(crate) fn outline_index(&mut self) -> &BlockIndex {
+        if !self.live.outline_index {
+            let had = self.live.wants_index();
+            self.live.outline_index = true;
+            if !had && !self.any_view_rendered() {
+                // The Source Mode index was dropped: build it again.
+                self.live.pending = Pending::Full;
+                self.live.fresh = false;
+            }
+        }
+        self.refresh_live();
+        &self.live.blocks
+    }
+
+    /// The Outline panel no longer shows this Document.
+    pub(crate) fn drop_outline_index(&mut self) {
+        if self.live.outline_index {
+            self.live.outline_index = false;
+            self.live.fresh = false;
+        }
+    }
+
     /// The block index, current with the buffer; `None` in Source Mode,
     /// which keeps none.
     pub(crate) fn block_index(&mut self) -> Option<&BlockIndex> {
@@ -916,8 +967,9 @@ impl Editor {
     /// [`drop_a11y_index`](Self::drop_a11y_index).
     pub(crate) fn a11y_tree(&mut self) -> crate::a11y::DocumentTree {
         if !self.live.keep_index {
+            let had = self.live.wants_index();
             self.live.keep_index = true;
-            if !self.any_view_rendered() {
+            if !had && !self.any_view_rendered() {
                 // The Source Mode index was dropped: build it again.
                 self.live.pending = Pending::Full;
                 self.live.fresh = false;
@@ -1007,12 +1059,15 @@ impl Editor {
             // checks that on every use.
             self.live.cell_hint = None;
         } else {
-            // Source Mode keeps the block index for assistive technology:
-            // the rendered modes' one is as good, with the edits not yet
-            // applied.
-            let keep = (self.live.keep_index && self.live.mode == ViewMode::Source)
+            // Source Mode keeps the block index for assistive technology
+            // and the Outline: the rendered modes' one is as good, with
+            // the edits not yet applied.
+            let keep = (self.live.wants_index() && self.live.mode == ViewMode::Source)
                 .then(|| std::mem::replace(&mut self.live.pending, Pending::Clean));
+            // The text did not change: the Outline's edits stand.
+            let outline = std::mem::take(&mut self.live.outline_changes);
             self.live.reset();
+            self.live.outline_changes = outline;
             if let Some(pending) = keep {
                 self.live.pending = pending;
             }
