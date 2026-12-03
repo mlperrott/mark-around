@@ -734,3 +734,19 @@ fn the_file_tree_from_keytips_hides_and_shows_the_tree(cx: &mut TestAppContext) 
     w.keys("w t");
     assert_eq!(tree(&w), Some(true));
 }
+
+/// Compact's Code Block button is icon-only with a caret: it is wide
+/// enough for both, so the caret does not spill over the next button.
+#[gpui_kit::test]
+fn the_code_block_button_has_room_for_its_caret(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.click("ribbon-tab-Insert");
+    let b = w
+        .vcx
+        .debug_bounds("insert-code-block")
+        .expect("the Code Block button");
+    assert!(
+        b.size.width >= b.size.height + gpui_kit::px(10.),
+        "no room for the caret: {b:?}"
+    );
+}

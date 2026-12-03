@@ -1202,12 +1202,16 @@ impl Ribbon {
                 Some(i)
             }
         };
-        let trigger = self
-            .face(
-                Button::new("insert-code-block").ghost(),
-                assets::IconName::SquareCode,
-                "Code Block",
-            )
+        let b = Button::new("insert-code-block").ghost();
+        let b = if self.display == DisplayMode::Classic {
+            self.face(b, assets::IconName::SquareCode, "Code Block")
+        } else {
+            // The icon as a child, not `.icon()`: an icon-only Button is a
+            // fixed square with no room for the caret, which spilled over
+            // the next button.
+            b.child(Icon::new(assets::IconName::SquareCode))
+        };
+        let trigger = b
             .dropdown_caret(true)
             .accessibility_label("Insert Code Block")
             .tooltip_with_action("Code Block", &InsertCodeBlock, Some("Editor"))
