@@ -520,6 +520,34 @@ pub(crate) fn cell_x(
     None
 }
 
+/// The display offset nearest `x` (from the left of the text area) on a
+/// table row drawn as a grid, in the column under it: as
+/// `PaintedLine::table_index_for_x`, but shaped and measured now, for a
+/// row that is not painted (Page Down to a row off screen). None off a
+/// grid row and on the delimiter row.
+pub(crate) fn cell_index_for_x(
+    e: &mut Editor,
+    line: usize,
+    x: Pixels,
+    window: &Window,
+) -> Option<usize> {
+    let view = e.line_view(line);
+    let t = view.table.clone()?;
+    let cols = table_columns(e, &t, window);
+    let mut left = px(0.);
+    let last = t.cells.len().checked_sub(1)?;
+    for (i, (c, &w)) in t.cells.iter().zip(cols.iter()).enumerate() {
+        let w = px(w);
+        if x < left + w || i == last {
+            let shaped = shape_cell(&view, c, t.kind == RowKind::Header, window);
+            let i = shaped.closest_index_for_x(x - left - cell_text_x(c, w, &shaped));
+            return Some(c.disp.start + i.min(c.disp.len()));
+        }
+        left += w;
+    }
+    None
+}
+
 /// Shape `text` with style `runs` (covering it) at font `size`.
 fn shape_runs(
     text: &str,
@@ -1878,14 +1906,21 @@ impl Editor {
         window: &Window,
     ) -> usize {
         if self.line_view(line).table.is_some() {
-            // A grid row: in the cell under x, as painted; or its start,
-            // which settles into its first cell.
+            // A grid row: in the cell under x, as painted, or shaped now
+            // when it is not; else (the delimiter row) its start, which
+            // settles into its first cell.
             let painted = self
                 .layout
                 .as_ref()
                 .and_then(|l| l.lines.iter().find(|pl| pl.line == line))
-                .and_then(|pl| pl.table_index_for_x(x).map(|d| pl.view.buf_of(d)));
-            return self.line_offset(line, painted.unwrap_or(0));
+                .map(|pl| pl.table_index_for_x(x).map(|d| pl.view.buf_of(d)));
+            let buf = match painted {
+                Some(b) => b,
+                None => {
+                    cell_index_for_x(self, line, x, window).map(|d| self.line_view(line).buf_of(d))
+                }
+            };
+            return self.line_offset(line, buf.unwrap_or(0));
         }
         let (view, rows) = self.visual_line(line, window);
         let d = rows.closest_index(row, (x - indent(&view)).max(px(0.)));
@@ -2442,6 +2477,29 @@ mod tests {
             let row = l.lines.iter().find(|pl| pl.line == 4).unwrap();
             assert_eq!(row.cells.len(), 2);
             assert!(row.cells.iter().all(|c| c.w > px(0.)));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn paging_to_a_table_row_off_screen_keeps_the_column(cx: &mut TestAppContext) {
+        // Greptile: a grid row that was not painted sent the caret to its
+        // first cell, whatever column it came from.
+        let doc = format!("{DOC}{}", "line\n".repeat(200));
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, window, _| {
+            assert!(e
+                .layout
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .all(|pl| pl.line != 4));
+            for s in ["1 |", "2 |"] {
+                let o = doc.find(s).unwrap();
+                let x = super::cell_x(e, 4, o, window).unwrap();
+                assert_eq!(e.offset_in_row(4, 0, x, window), o, "{s:?}");
+            }
         })
         .unwrap();
     }

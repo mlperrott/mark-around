@@ -33,7 +33,8 @@ use unicode_segmentation::UnicodeSegmentation;
 /// one cluster (a base and its combining marks, an emoji ZWJ sequence)
 /// stay together however the shaper numbers them. The first row never
 /// breaks at or before `lead`, where its text starts (past indentation or
-/// a list marker), so no row holds only those.
+/// a list marker), so no row holds only those: it keeps at least one
+/// cluster of text, overflowing when the column is narrower than that.
 pub(crate) fn break_points(
     text: &str,
     glyphs: &[(usize, f32)],
@@ -76,8 +77,9 @@ pub(crate) fn break_points(
         }
         let right = glyphs.get(k + 1).map_or(total, |g| g.1);
         // Whitespace may hang past the edge; the first glyph of a row
-        // always stays on it.
-        if right - x0 <= limit || i <= start || space(i) {
+        // always stays on it, and so does the first row's lead with the
+        // first cluster of its text.
+        if right - x0 <= limit || i <= start || space(i) || (start == 0 && i <= lead) {
             k += 1;
             continue;
         }
@@ -599,21 +601,37 @@ mod tests {
         let rows = rows_with(text, 8.0, 6.0, lead);
         assert_eq!(rows[0], "\u{2022} superl");
         assert!(rows.iter().skip(1).all(|r| r.chars().count() <= 6));
+        // Narrower than the marker and its first letter: the row overflows
+        // rather than hold the marker alone.
+        assert_eq!(rows_with("- text", 2.0, 2.0, 2), vec!["- t", "ex", "t"]);
+        assert_eq!(rows_with("- text", 0.0, 0.0, 2), vec!["- t", "e", "x", "t"]);
+        assert_eq!(rows_with("    code", 3.0, 3.0, 4)[0], "    c");
+        // Nothing past the lead: nothing to break.
+        assert_eq!(rows_with("-   ", 1.0, 1.0, 4), vec!["-   "]);
     }
 
     proptest::proptest! {
-        /// Every row fits its width, but for its trailing whitespace or a
-        /// lone cluster; rows start on grapheme boundaries, in order.
+        /// Every row fits its width, but for its trailing whitespace, a
+        /// lone cluster, or a first row of the lead and one cluster past
+        /// it; rows start on grapheme boundaries, in order, the first row
+        /// past the lead.
         #[test]
         fn rows_fit_their_width(
             text in "[a b\u{301}\u{200D}\u{1F600}]{0,40}",
             first in 0usize..12,
             hang in 0usize..6,
+            lead_at in 0usize..8,
         ) {
             let rest = first.saturating_sub(hang);
             let (g, total) = mono(&text, 1.0);
-            let breaks = break_points(&text, &g, total, first as f32, rest as f32, 0);
             let bounds: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+            let lead = bounds.get(lead_at).copied().unwrap_or(text.len());
+            // Where the first cluster past the lead ends.
+            let past_lead = bounds.iter().copied().find(|&b| b > lead).unwrap_or(text.len());
+            let breaks = break_points(&text, &g, total, first as f32, rest as f32, lead);
+            if let Some(&b) = breaks.first() {
+                proptest::prop_assert!(b > lead, "{text:?} broke at {b}, inside the lead {lead}");
+            }
             let mut at = 0;
             for (n, end) in breaks.iter().copied().chain([text.len()]).enumerate() {
                 proptest::prop_assert!(end > at || (n == 0 && breaks.is_empty()));
@@ -629,7 +647,9 @@ mod tests {
                 }
                 let width = if n == 0 { first } else { rest };
                 proptest::prop_assert!(
-                    body.chars().count() <= width || body.graphemes(true).count() == 1,
+                    body.chars().count() <= width
+                        || body.graphemes(true).count() == 1
+                        || (n == 0 && body.len() <= past_lead),
                     "row {n} {row:?} of {text:?} is wider than {width}"
                 );
                 at = end;
