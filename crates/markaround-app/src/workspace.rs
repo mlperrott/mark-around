@@ -1159,14 +1159,14 @@ impl Render for Workspace {
             })
         });
         let outline = self.outline_panel(window, cx);
+        // The editor area: one pane's tabs (each pane has its own when
+        // split), the notices, then the panes.
         let main = div()
             .flex_1()
             .min_w(px(0.))
             .flex()
             .flex_col()
-            // One pane: its tabs head the window, as they always have.
             .when(!split, |d| d.child(self.tab_strip(false, cx)))
-            .child(crate::ribbon::Ribbon::view(&self.ribbon, window, cx))
             .children(notice)
             .children(remote);
         let main = if split {
@@ -1180,6 +1180,7 @@ impl Render for Workspace {
             .size_full()
             .relative()
             .flex()
+            .flex_col()
             .bg(rgb(0xffffff))
             // A click anywhere acts on the pane keyboard focus is in,
             // even before the frame that reports a focus change.
@@ -1256,10 +1257,18 @@ impl Render for Workspace {
         let root = crate::ribbon::on_workspace_actions(root, &self.ribbon, move |cx| {
             ws.upgrade().is_some_and(|ws| ws.read(cx).overlay.is_some())
         });
-        crate::ribbon::watch_alt(root, &self.ribbon)
+        // The Ribbon spans the window, over the file tree, the editor
+        // area and the Outline.
+        let body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
             .children(self.sidebar(window, cx))
             .child(main)
-            .children(outline)
+            .children(outline);
+        crate::ribbon::watch_alt(root, &self.ribbon)
+            .child(crate::ribbon::Ribbon::view(&self.ribbon, window, cx))
+            .child(body)
             .children(self.overlay_view())
     }
 }
@@ -1893,6 +1902,36 @@ mod tests {
         vcx.simulate_click(go.bounds().center(), Modifiers::none());
         vcx.run_until_parked();
         assert!(ws.read_with(&vcx, |ws, _| ws.overlay.is_some()));
+    }
+
+    /// The Ribbon spans the window over the file tree and the Outline,
+    /// and with no table at the caret nothing is kept for Table Tools.
+    #[gpui_kit::test]
+    fn the_ribbon_spans_the_window_over_both_sidebars(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.md"), "# A\n").unwrap();
+        let (ws, mut vcx) = root_window(
+            cx,
+            Some(d.path().to_path_buf()),
+            vec![d.path().join("a.md")],
+        );
+        vcx.dispatch_action(crate::ribbon::ToggleOutline);
+        vcx.run_until_parked();
+        assert!(ws.read_with(&vcx, |ws, _| ws.outline.shown && !ws.tree.hidden));
+        let width = vcx.update(|w, _| w.viewport_size().width);
+        let home = vcx.debug_bounds("ribbon-tab-Home").unwrap();
+        let view = vcx.debug_bounds("ribbon-tab-View").unwrap();
+        let bold = vcx.debug_bounds("face-Bold").unwrap();
+        let about = vcx.update(|w, _| w.find_by_label("About MarkAround").bounds());
+        let tree = vcx.debug_bounds("folder-tree").unwrap();
+        // Over the tree on the left, and the Outline on the right.
+        assert!(home.left() < tree.right(), "{home:?} {tree:?}");
+        assert!(tree.top() >= home.bottom());
+        assert!(about.right() > width - gpui_kit::px(60.));
+        // The Home tab's commands follow the View tab with only the
+        // separator between.
+        assert!(bold.left() - view.right() < gpui_kit::px(30.));
     }
 
     /// With no Document the Outline panel has nothing to show: shown or

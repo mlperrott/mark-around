@@ -1,8 +1,8 @@
 //! The Ribbon (PRD 4.5), and the GPUI Actions
 //! behind it: the Home tab, the Insert tab (`insert.rs`), the View tab
 //! (View Modes, the file tree, Focus mode, split panes), and the Table
-//! Tools Contextual Tab, shown only while the caret is in a table, in a
-//! slot kept for it so the other tabs never shift. Each button dispatches
+//! Tools Contextual Tab, shown last, only while the caret is in a table,
+//! so the other tabs never shift. Each button dispatches
 //! the same Action as its shortcut, to the active Editor (the file tree's
 //! and the panes' go on up to the Workspace); the Editor runs the command
 //! as one undo step of minimal text edits (`markaround_syntax::commands`, ADR-0002), or for Table
@@ -114,9 +114,6 @@ pub(crate) const PICKER_COLS: usize = 10;
 /// The table the Insert Table shortcut makes: rows (with the header) and
 /// columns.
 pub(crate) const DEFAULT_TABLE: (usize, usize) = (3, 3);
-/// The width kept for the Table Tools tab, shown or not.
-const CONTEXT_TAB_W: f32 = 96.0;
-
 /// The Ribbon's height in Compact mode: one row.
 const RIBBON_H: f32 = 34.0;
 
@@ -2072,8 +2069,9 @@ impl Render for Ribbon {
                 r.activation_changed(window);
             }));
         }
-        // The tab strip. Table Tools has a slot of its own, kept when it is
-        // not shown, so nothing after it moves.
+        // The tab strip: the File menu (not on macOS), the tabs, and Table
+        // Tools last, only while the caret is in a table, so the tabs
+        // before it never move.
         let tabs = div()
             .flex()
             .items_center()
@@ -2082,14 +2080,9 @@ impl Render for Ribbon {
             .child(self.tab_header("tab-home", "Home", RibbonTab::Home, cx))
             .child(self.tab_header("tab-insert", "Insert", RibbonTab::Insert, cx))
             .child(self.tab_header("tab-view", "View", RibbonTab::View, cx))
-            .child(
-                div()
-                    .w(px(CONTEXT_TAB_W))
-                    .flex_shrink_0()
-                    .when(self.table.is_some(), |d| {
-                        d.child(self.tab_header("tab-table", "Table Tools", RibbonTab::Table, cx))
-                    }),
-            )
+            .when(self.table.is_some(), |d| {
+                d.child(self.tab_header("tab-table", "Table Tools", RibbonTab::Table, cx))
+            })
             .into_any_element();
         let bar = self.command_bar(window, cx);
         let label = self.keytips_label();
