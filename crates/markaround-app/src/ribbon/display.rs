@@ -144,11 +144,35 @@ impl DisplayMode {
 }
 
 impl Ribbon {
-    /// The Hidden Ribbon shows its tab strip now: KeyTips are on, or a
-    /// tab's overlay or the File menu is open.
+    /// The Hidden Ribbon shows its tab strip now: KeyTips are on, a tab's
+    /// overlay or the File menu is open, or a menu inside it has the
+    /// keyboard.
     pub(crate) fn revealed(&self) -> bool {
         self.display == DisplayMode::Hidden
-            && (!self.keytips.is_off() || self.overlay || self.file_menu_open())
+            && (!self.keytips.is_off() || self.overlay || self.file_menu_open() || self.inner_focus)
+    }
+
+    /// The keyboard went from the Ribbon to a menu or field inside it:
+    /// KeyTips end, as a click on a button ends them, but the overlay
+    /// stays open and the Hidden Ribbon shown, or the menu would close
+    /// with them.
+    pub(crate) fn focus_inside(&mut self, cx: &mut Context<Self>) {
+        self.inner_focus = true;
+        if !self.keytips.is_off() {
+            self.keytips = keytips::KeyTips::Off;
+            self.announce("KeyTips off", cx);
+        }
+        cx.notify();
+    }
+
+    /// The keyboard left the menu inside the Ribbon. Whether it had been
+    /// there.
+    pub(crate) fn inner_focus_done(&mut self, cx: &mut Context<Self>) -> bool {
+        let was = std::mem::take(&mut self.inner_focus);
+        if was {
+            cx.notify();
+        }
+        was
     }
 
     /// The Ribbon's height now: its mode's, or the tab strip's while the
@@ -193,6 +217,7 @@ impl Ribbon {
         if self.display != mode {
             self.keytips_off(true, window, cx);
             self.close_overlay(true, window, cx);
+            self.close_file_menu(window, cx);
             self.display = mode;
             cx.notify();
         }
@@ -298,6 +323,7 @@ impl Ribbon {
         let current = self.display;
         Button::new("ribbon-display")
             .ghost()
+            .debug_selector(|| "ribbon-display".into())
             .icon(Icon::new(assets::IconName::ChevronDown))
             .accessibility_label("Ribbon Display Options")
             .tooltip_with_action(

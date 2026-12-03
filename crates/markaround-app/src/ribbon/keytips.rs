@@ -228,14 +228,15 @@ impl Ribbon {
 
     /// Show KeyTips, or hide them if they show (Alt again, or the
     /// shortcut). Not while an IME is composing in the Document, nor while
-    /// the code block's language list or the grid picker is open: the
-    /// keyboard is theirs (the language field takes IME input too).
+    /// the code block's language list, the grid picker or the File menu is
+    /// open: the keyboard is theirs (the language field takes IME input
+    /// too).
     pub(crate) fn toggle_keytips(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.keytips.is_off() {
             self.keytips_off(true, window, cx);
             return;
         }
-        if self.lang_open || self.picker_open {
+        if self.lang_open || self.picker_open || self.file_menu_open() {
             return;
         }
         let composing = self
@@ -445,7 +446,7 @@ impl Ribbon {
 
     /// Say `what` through the active Document's polite live region: the
     /// badges themselves are only seen.
-    fn announce(&self, what: &str, cx: &mut Context<Self>) {
+    pub(crate) fn announce(&self, what: &str, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_ref().and_then(WeakEntity::upgrade) {
             e.update(cx, |e, cx| {
                 e.a11y_notice = Some((e.caret, what.to_string()));

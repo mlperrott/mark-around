@@ -794,6 +794,12 @@ pub(crate) struct Ribbon {
     focus: Option<FocusHandle>,
     prev_focus: Option<FocusHandle>,
     blur_sub: Option<Subscription>,
+    /// The keyboard went from the Ribbon to a menu or field inside it (a
+    /// dropdown, the Display Options): the Hidden Ribbon stays revealed
+    /// while it is there. Cleared, with the subscriptions that watch it,
+    /// when focus leaves the Ribbon or comes back to it.
+    inner_focus: bool,
+    inner_subs: Vec<Subscription>,
     activation_sub: Option<Subscription>,
     /// Alt is held, and a click was made while it was, so its release is
     /// not a lone Alt (`keytips::watch_alt`).
@@ -801,9 +807,8 @@ pub(crate) struct Ribbon {
     alt_spoiled: bool,
     /// The active Document's `Buffer::revision` as last seen.
     revision: Option<u64>,
-    /// The File menu, while it is open (`file_menu.rs`), and the
-    /// subscription to its closing.
-    file_menu: Option<(Entity<gpui_kit::component::menu::PopupMenu>, Subscription)>,
+    /// The File menu, while it is open (`file_menu.rs`).
+    file_menu: Option<file_menu::FileMenu>,
 }
 
 impl Ribbon {
@@ -835,6 +840,8 @@ impl Ribbon {
             focus: None,
             prev_focus: None,
             blur_sub: None,
+            inner_focus: false,
+            inner_subs: vec![],
             activation_sub: None,
             alt_down: false,
             alt_spoiled: false,
@@ -860,10 +867,13 @@ impl Ribbon {
         }
         let editor = editor.cloned();
         this.update(cx, |r, cx| {
-            // Another Document: the overlay and KeyTips were for the last.
-            if r.overlay || !r.keytips.is_off() {
+            // Another Document: the overlay, KeyTips and the File menu
+            // (its Save, Close Tab) were for the last. The keyboard is
+            // already on the new one.
+            if r.overlay || !r.keytips.is_off() || r.file_menu.is_some() {
                 r.overlay = false;
                 r.keytips = keytips::KeyTips::Off;
+                r.file_menu = None;
                 cx.notify();
             }
             r.watching = editor.as_ref().map(|e| {
@@ -2009,6 +2019,7 @@ impl Ribbon {
                     .dropdown_caret(true)
                     .accessibility_label(format!("Heading level: {}", heading_label(level)))
                     .tooltip("Heading level")
+                    .debug_selector(|| "ribbon-heading".into())
                     // Headings are block commands: not in a table cell.
                     .disabled(!self.heading_enabled())
                     .dropdown_menu(move |mut menu, _, cx| {
@@ -2060,10 +2071,33 @@ impl Render for Ribbon {
         let focus = self.focus_handle(cx);
         if self.blur_sub.is_none() {
             // Focus leaving the Ribbon (a click anywhere, a dialog) ends
-            // KeyTips; the keyboard is already where it went.
+            // KeyTips; the keyboard is already where it went. Focus going
+            // to a menu inside it ends them too, but leaves what is open,
+            // the menu's Ribbon still shown (`inner_focus`).
             self.blur_sub = Some(cx.on_blur(&focus, window, |r, window, cx| {
-                r.keytips_off(false, window, cx);
+                let inside = r
+                    .focus
+                    .as_ref()
+                    .is_some_and(|f| f.contains_focused(window, cx));
+                if inside {
+                    r.focus_inside(cx);
+                } else {
+                    r.keytips_off(false, window, cx);
+                }
             }));
+            self.inner_subs = vec![
+                cx.on_focus_out(&focus, window, |r, _, _, cx| {
+                    r.inner_focus_done(cx);
+                }),
+                // Back from the menu, closed without a command: with nothing
+                // else keeping the Hidden Ribbon shown, the keyboard goes
+                // back where it was before KeyTips.
+                cx.on_focus(&focus, window, |r, window, cx| {
+                    if r.inner_focus_done(cx) && r.display == DisplayMode::Hidden && !r.revealed() {
+                        r.restore_focus(window, cx);
+                    }
+                }),
+            ];
             // Alt held across a change of window focus is Alt+Tab, not a
             // lone Alt.
             self.activation_sub = Some(cx.observe_window_activation(window, |r, window, _| {

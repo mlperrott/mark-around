@@ -498,6 +498,13 @@ impl Workspace {
         self.all_tabs().map(|t| &t.editor)
     }
 
+    /// The window's own focus, which has the keyboard with no Document
+    /// (for the Ribbon's File menu tests, which macOS does not run).
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(crate) fn focus_for_tests(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     pub(crate) fn active_editor(&self) -> Option<&Entity<Editor>> {
         self.tabs.get(self.active).map(|t| &t.editor)
     }
