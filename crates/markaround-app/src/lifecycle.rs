@@ -372,6 +372,9 @@ impl Editor {
         };
         self.caret = map(self.caret);
         self.anchor = map(self.anchor);
+        self.live
+            .lens
+            .edited(&self.buffer, r.start, &r.removed, r.inserted_len);
         self.live.note_edit(r.start, r.removed, r.inserted_len);
         self.caret = self.clamp_caret(self.caret);
         self.anchor = self.clamp_caret(self.anchor);

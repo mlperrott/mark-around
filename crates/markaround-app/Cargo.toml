@@ -8,6 +8,9 @@ authors.workspace = true
 
 [dependencies]
 gpui-kit = "=0.11.0"
+# Where soft wrap may break a line: grapheme clusters (wrap.rs). Already in
+# GPUI's tree, at this version.
+unicode-segmentation = "1.13"
 markaround-text = { path = "../markaround-text" }
 markaround-syntax = { path = "../markaround-syntax" }
 markaround-table = { path = "../markaround-table" }
