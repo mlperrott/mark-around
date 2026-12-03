@@ -495,14 +495,15 @@ mod tests {
             }
         }
         with(cx, w, |e, win, cx| {
-            // AltGr+A on a Polish layout: Ctrl+Alt with character input.
-            e.on_key(&key("ctrl-alt-a", true), win, cx);
-            assert!(e.sel().is_empty());
+            e.move_to(3, false, false);
+            // AltGr+Home: Ctrl+Alt with character input.
+            e.on_key(&key("ctrl-alt-home", true), win, cx);
+            assert_eq!(e.caret, 3);
             // Ctrl+Alt is never Ctrl, even without the platform's hint.
             e.on_key(&key("ctrl-alt-a", false), win, cx);
-            assert!(e.sel().is_empty());
-            e.on_key(&key("ctrl-a", false), win, cx);
-            assert_eq!(e.sel(), 0..3);
+            assert_eq!((e.anchor, e.caret), (3, 3));
+            e.on_key(&key("ctrl-home", false), win, cx);
+            assert_eq!(e.caret, 0);
         });
     }
 

@@ -27,6 +27,7 @@ mod attach;
 mod canvas;
 mod cells;
 mod clipboard_html;
+mod edit;
 mod geometry;
 mod images;
 mod insert;
@@ -789,28 +790,8 @@ impl Editor {
             cx.notify();
             return;
         }
+        // Save, Undo, the clipboard and Select All are Actions (`edit.rs`).
         match (cmd, k.key.as_str()) {
-            (true, "s") if shift => self.save_as(false, window, cx),
-            (true, "s") => self.save_or_ask(window, cx),
-            (true, "z") if shift => self.redo(),
-            (true, "z") => self.undo(),
-            (true, "y") => self.redo(),
-            (true, "a") => {
-                self.end_composition();
-                self.anchor = 0;
-                self.caret = self.buffer.len_bytes();
-            }
-            (true, "c") => {
-                if !self.sel().is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
-                }
-            }
-            (true, "x") => {
-                if !self.sel().is_empty() && !self.locked() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
-                    self.insert("", true);
-                }
-            }
             (true, "home") => self.move_to(0, shift, false),
             (true, "end") => self.move_to(self.buffer.len_bytes(), shift, false),
             (true, _) => return,
@@ -941,7 +922,8 @@ impl Editor {
             self.a11y_cell = None;
             self.drop_a11y_index();
         }
-        ribbon::on_actions(div().id("editor"), cx)
+        let el = edit::on_actions(div().id("editor"), view, cx);
+        ribbon::on_actions(el, cx)
             .role(Role::Group)
             .aria_label("Editor")
             .key_context("Editor")
@@ -1087,10 +1069,12 @@ fn route(args: Vec<PathBuf>) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<PathBuf>) {
     (folders, files)
 }
 
-/// The Editor's own bindings (the Ribbon's are in `ribbon::bind_keys`).
+/// The Editor's own bindings (`edit.rs` has the core commands', the
+/// Ribbon's are in `ribbon::bind_keys`).
 fn bind_editor_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere.
     let k = |m: &'static str, o: &'static str| if cfg!(target_os = "macos") { m } else { o };
+    edit::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("tab", InsertTab, Some("Editor")),
         KeyBinding::new("shift-tab", CellBack, Some("Editor")),
@@ -1237,15 +1221,13 @@ mod key_tests {
         cx.update(super::bind_all_keys);
         let mac = cfg!(target_os = "macos");
         let m = if mac { "cmd" } else { "ctrl" };
-        let editor_own: Vec<String> = [
-            "s", "shift-s", "z", "shift-z", "y", "a", "c", "x", "home", "end",
-        ]
-        .iter()
-        .map(|k| {
-            let k: &'static str = format!("{m}-{k}").leak();
-            norm(&Keystroke::parse(k).unwrap())
-        })
-        .collect();
+        let editor_own: Vec<String> = ["home", "end"]
+            .iter()
+            .map(|k| {
+                let k: &'static str = format!("{m}-{k}").leak();
+                norm(&Keystroke::parse(k).unwrap())
+            })
+            .collect();
         let stacks = [
             vec!["Workspace", "Editor"],
             vec!["Workspace", "Overlay"],
