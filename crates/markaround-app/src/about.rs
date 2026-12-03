@@ -194,7 +194,7 @@ fn third_party() -> String {
     miniz_oxide::inflate::decompress_to_vec(THIRD_PARTY_DEFLATED)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_else(|| "The third-party licence list could not be read.".into())
+        .unwrap_or_else(|| "The third-party license list could not be read.".into())
 }
 
 /// A licence page's text and its display lines. The dialog holds it
@@ -288,7 +288,7 @@ impl AboutView {
                     )
                     .child(
                         Button::new("about-third-party")
-                            .label("Third-Party Licences")
+                            .label("Third-Party Licenses")
                             .outline()
                             .track_focus(&self.third_party_focus)
                             .on_click(cx.listener(|v, _, w, cx| v.show(Page::ThirdParty, w, cx))),
@@ -300,12 +300,12 @@ impl AboutView {
         let page = self.page;
         let (title, label) = match page {
             Page::ThirdParty => (
-                "Third-party software MarkAround is built with, and its licences.",
-                "Third-party licences",
+                "Third-party software MarkAround is built with, and its licenses.",
+                "Third-party licenses",
             ),
             _ => (
                 "MarkAround is licensed under the Apache License 2.0.",
-                "Licence",
+                "License",
             ),
         };
         let text = self.text.clone();

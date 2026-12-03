@@ -1935,12 +1935,12 @@ mod tests {
         assert!(vcx.update(|w, cx| w.has_active_dialog(cx)));
         vcx.dispatch_action(crate::about::About);
         vcx.run_until_parked();
-        let third = vcx.update(|w, _| w.find_by_label("Third-Party Licences"));
+        let third = vcx.update(|w, _| w.find_by_label("Third-Party Licenses"));
         vcx.simulate_click(third.bounds().center(), Modifiers::none());
         vcx.run_until_parked();
         let back = vcx.update(|w, _| w.find_by_label("Back"));
         assert!(vcx
-            .update(|w, _| w.try_find_by_label("Third-Party Licences"))
+            .update(|w, _| w.try_find_by_label("Third-Party Licenses"))
             .is_none());
         vcx.simulate_click(back.bounds().center(), Modifiers::none());
         vcx.run_until_parked();
