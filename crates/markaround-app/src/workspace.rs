@@ -979,17 +979,35 @@ impl Workspace {
                         })),
                 )
         });
+        // After the tabs: a new Untitled Document in this pane, as New
+        // File (Cmd/Ctrl+N) does in the focused one.
+        let new_tab = {
+            use gpui_kit::component::button::{Button, ButtonVariants as _};
+            use gpui_kit::component::Sizable as _;
+            Button::new(if second { "new-tab-2" } else { "new-tab" })
+                .ghost()
+                .xsmall()
+                .icon(gpui_kit::component::Icon::new(assets::IconName::Plus))
+                .accessibility_label("New Tab")
+                .tooltip_with_action("New Tab", &NewFile, Some("Workspace"))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.focus_pane(second, window, cx);
+                    ws.add_tab(None, window, cx);
+                }))
+        };
         div()
             .id(if second { "tabs-2" } else { "tabs" })
             .role(Role::TabList)
             .aria_label("Open Documents")
             .flex()
+            .items_center()
             .overflow_x_scroll()
             .bg(rgb(0xeaeef2))
             .text_size(px(12.0))
             .border_b_1()
             .border_color(rgb(0xd0d7de))
             .children(tabs)
+            .child(div().px_1().flex_shrink_0().child(new_tab))
     }
 }
 
@@ -2009,6 +2027,44 @@ mod tests {
         assert_eq!(load.center().y, close.center().y, "one row");
         assert!(close.right() <= width, "{close:?}");
         assert!(load.right() <= close.left(), "{load:?} {close:?}");
+    }
+
+    /// The + after a pane's tabs opens an Untitled Document there, as
+    /// New File does in the focused pane.
+    #[gpui_kit::test]
+    fn the_plus_after_the_tabs_opens_an_untitled_document(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::Modifiers;
+        let (_d, p) = files(&[("a.md", "a")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        let plus = vcx.update(|w, _| w.find_by_label("New Tab").bounds());
+        vcx.simulate_click(plus.center(), Modifiers::none());
+        vcx.run_until_parked();
+        let names = ws.read_with(&vcx, |ws, _| {
+            ws.tabs
+                .iter()
+                .map(|t| t.header.0.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(names, ["a.md", "Untitled.md"]);
+        // Split: the left pane's + opens one in the left pane.
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Right, window, cx)
+        });
+        vcx.run_until_parked();
+        let pluses = vcx.update(|w, _| w.find_all_by_label("New Tab"));
+        assert_eq!(pluses.len(), 2);
+        let left = pluses
+            .iter()
+            .min_by_key(|b| b.bounds().left())
+            .unwrap()
+            .bounds();
+        vcx.simulate_click(left.center(), Modifiers::none());
+        vcx.run_until_parked();
+        ws.read_with(&vcx, |ws, _| {
+            assert!(!ws.second_focused, "the left pane");
+            assert_eq!(ws.tabs.len(), 3);
+        });
     }
 
     /// With no Document the Outline panel has nothing to show: shown or
