@@ -3036,7 +3036,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(selected, "1 | 2 |\n| 3 | ");
-        vcx.simulate_keystrokes("ctrl-c");
+        vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
         let copied = vcx.read_from_clipboard().and_then(|c| c.text());
         assert_eq!(copied.as_deref(), Some(selected.as_str()));
         // Shift+arrows from a cell extend the text selection too.
@@ -3051,7 +3055,11 @@ mod tests {
             assert_eq!(e.selected_text(), "1 | 2 |\n| 3");
         })
         .unwrap();
-        vcx.simulate_keystrokes("ctrl-a ctrl-c");
+        vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a cmd-c"
+        } else {
+            "ctrl-a ctrl-c"
+        });
         let copied = vcx.read_from_clipboard().and_then(|c| c.text());
         assert_eq!(copied.as_deref(), Some(GRID));
         w.update(&mut vcx, |e, _, _| assert_eq!(e.buffer.text(), GRID))
