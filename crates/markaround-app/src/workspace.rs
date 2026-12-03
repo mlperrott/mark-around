@@ -1934,6 +1934,32 @@ mod tests {
         assert!(bold.left() - view.right() < gpui_kit::px(30.));
     }
 
+    /// Each pane has its own status bar, slim, under its Document.
+    #[gpui_kit::test]
+    fn each_pane_has_a_status_bar_under_its_document(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.split(super::SplitAxis::Right, window, cx)
+        });
+        vcx.run_until_parked();
+        let views = ws.read_with(&vcx, |ws, _| {
+            [ws.tabs[0].view, ws.other.as_ref().unwrap().tabs[0].view]
+        });
+        let mut lefts = vec![];
+        for v in views {
+            let doc = vcx.debug_bounds(format!("document-{v:?}").leak()).unwrap();
+            let bar = vcx
+                .debug_bounds(format!("status-bar-{v:?}").leak())
+                .unwrap();
+            assert!(bar.top() >= doc.bottom());
+            assert_eq!(bar.left(), doc.left());
+            assert!(bar.size.height < gpui_kit::px(24.), "slim: {bar:?}");
+            lefts.push(bar.left());
+        }
+        assert_ne!(lefts[0], lefts[1], "one in each pane");
+    }
+
     /// With no Document the Outline panel has nothing to show: shown or
     /// hidden, the empty state is the same and no outline appears.
     #[gpui_kit::test]
