@@ -37,6 +37,7 @@ use markaround_table::Align;
 use std::borrow::Cow;
 
 mod display;
+mod file_menu;
 mod keytips;
 mod palette;
 
@@ -803,6 +804,9 @@ pub(crate) struct Ribbon {
     alt_spoiled: bool,
     /// The active Document's `Buffer::revision` as last seen.
     revision: Option<u64>,
+    /// The File menu, while it is open (`file_menu.rs`), and the
+    /// subscription to its closing.
+    file_menu: Option<(Entity<gpui_kit::component::menu::PopupMenu>, Subscription)>,
 }
 
 impl Ribbon {
@@ -838,6 +842,7 @@ impl Ribbon {
             alt_down: false,
             alt_spoiled: false,
             revision: None,
+            file_menu: None,
         }
     }
 
@@ -2073,6 +2078,7 @@ impl Render for Ribbon {
             .flex()
             .items_center()
             .flex_shrink_0()
+            .when(file_menu::shown(), |d| d.child(self.file_button(cx)))
             .child(self.tab_header("tab-home", "Home", RibbonTab::Home, cx))
             .child(self.tab_header("tab-insert", "Insert", RibbonTab::Insert, cx))
             .child(self.tab_header("tab-view", "View", RibbonTab::View, cx))
