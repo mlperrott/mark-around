@@ -47,29 +47,6 @@ impl Editor {
         self.settle_in_cell();
         self.after_edit();
     }
-
-    /// Window-space x of byte `offset` on `line`, as drawn in the current
-    /// View Mode. Reuses the last shaped line, because the IME asks for many
-    /// offsets on one line in a burst and the painted layout is dropped on
-    /// every edit.
-    fn x_at(&mut self, line: usize, offset: usize, window: &Window) -> Pixels {
-        // A table row drawn as a grid: in its cell.
-        if let Some(x) = crate::canvas::cell_x(self, line, offset, window) {
-            return x;
-        }
-        let view = self.line_view(line);
-        let col = offset
-            .saturating_sub(self.buffer.line_start(line))
-            .min(self.buffer.line_end(line) - self.buffer.line_start(line));
-        let disp = view.disp_of(col);
-        if self.ime_line.as_ref().is_none_or(|(v, _)| *v != view) {
-            let shaped = crate::canvas::shape(&view, window);
-            self.ime_line = Some((view, shaped));
-        }
-        self.ime_line.as_ref().map_or(px(0.), |(v, s)| {
-            crate::canvas::indent(v) + s.x_for_index(disp)
-        })
-    }
 }
 
 /// Where byte `at` of `typed` is in `written`, the same text as a Cell
@@ -275,17 +252,18 @@ impl EntityInputHandler for Editor {
         let a = self.buffer.utf16_to_byte(range_utf16.start);
         let b = self.buffer.utf16_to_byte(range_utf16.end);
         let line = self.buffer.line_of(a);
-        let x0 = self.x_at(line, a, window);
-        // The range's width on its first line (at least a caret's width).
-        let x1 = self.x_at(line, b.min(self.buffer.line_end(line)), window);
+        // Where the range starts, as drawn (on its row of a wrapped line),
+        // and its width on that row (at least a caret's width).
+        let (row, x0) = self.point_at(line, a, window);
+        let (row_b, x1) = self.point_at(line, b.min(self.buffer.line_end(line)), window);
+        let x1 = if row_b == row { x1 } else { x0 };
         let o = element_bounds.origin;
         let g = self.geometry_rc();
-        // On a block image's line, its row of text, not the image.
-        let (top, h) = (g.y_of(line), self.text_row_h(line, &g));
-        let y = px(PAD + top) - self.scroll_y;
+        let row_h = g.row_h(line);
+        let y = px(PAD + g.y_of(line) + row_h * row as f32) - self.scroll_y;
         Some(Bounds::new(
-            point(o.x + px(PAD) + x0, o.y + y),
-            size((x1 - x0).max(px(2.0)), px(h)),
+            point(o.x + px(self.column.left) + x0, o.y + y),
+            size((x1 - x0).max(px(2.0)), px(row_h)),
         ))
     }
 

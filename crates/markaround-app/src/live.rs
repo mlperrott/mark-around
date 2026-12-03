@@ -8,7 +8,7 @@
 //! (`Editor::locked`); selection and copy still work, and a click on a
 //! link follows it.
 
-use crate::geometry::Geometry;
+use crate::geometry::{Geometry, LineBox};
 use crate::images::BlockImage;
 use crate::preview::{Cursor, LineView};
 use crate::tables::{CellView, TableModel, TableRow};
@@ -185,16 +185,16 @@ pub(crate) struct LiveState {
     sized: Vec<(usize, f32)>,
     /// Top-level tables, in order.
     tables: Vec<TableSpan>,
-    /// The tables (indices into `tables`) shown as raw text when the
-    /// geometry was built; None when it must be rebuilt.
-    pub(crate) geometry_raw: Option<Range<usize>>,
-    /// The block image line heights the geometry was built with.
-    pub(crate) geometry_images: Vec<(usize, f32)>,
+    /// What the resident view's geometry was built from; None when it
+    /// must be rebuilt. The geometry and its key are the resident view's
+    /// own (`views.rs`): panes of different widths or selections each keep
+    /// theirs.
+    pub(crate) geometry_key: Option<GeometryKey>,
     pub(crate) geometry: Rc<Geometry>,
-    /// The `generation` the geometry was built from. The geometry and its
-    /// keys are the resident view's own (`views.rs`): panes of different
-    /// widths or selections each keep theirs.
-    pub(crate) geometry_gen: u64,
+    /// Every line's length, for estimating the rows of lines not shaped.
+    pub(crate) lens: crate::wrap::LineLens,
+    /// The lines of top-level code blocks, which don't wrap.
+    code_lines: Vec<Range<usize>>,
     /// Counts rebuilds of the line sizes and tables, so a view's geometry
     /// knows it is stale even if it was parked when they changed.
     generation: u64,
@@ -229,8 +229,37 @@ pub(crate) struct LiveState {
     /// Source Mode view beside a Live Preview one keeps it all current
     /// rather than dropping it, so the index is parsed once for both.
     drawing: bool,
-    /// The geometry Source Mode draws with: every line the same height.
-    uniform: Rc<Geometry>,
+}
+
+/// What a view's geometry is built from: it is built again when any of
+/// this changes. Not the text itself: typing in a line changes no key, and
+/// painting measures the line again (`Geometry::set_rows`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GeometryKey {
+    rendered: bool,
+    /// The tables (indices into `tables`) shown as raw text.
+    raw: Range<usize>,
+    /// The block image line heights.
+    images: Vec<(usize, f32)>,
+    /// `LiveState::generation`, in rendered views.
+    generation: u64,
+    /// `LineLens::revision`: lines came or went.
+    lines: u64,
+    /// The wrap width's bits.
+    wrap: u32,
+}
+
+/// Average character widths, in ems, for estimating rows.
+const PROSE_EM: f32 = 0.5;
+const MONO_EM: f32 = 0.6;
+
+/// Rows a line of `len` bytes is estimated to wrap to.
+fn estimate_rows(len: u32, em: f32, size: f32, wrap: f32) -> u32 {
+    if wrap <= 0.0 || len <= 1 {
+        return 1;
+    }
+    let w = (len - 1) as f32 * em * size;
+    ((w / wrap).ceil() as u32).max(1)
 }
 
 impl LiveState {
@@ -242,10 +271,10 @@ impl LiveState {
             decos: HashMap::new(),
             sized: vec![],
             tables: vec![],
-            geometry_raw: None,
-            geometry_images: vec![],
+            geometry_key: None,
             geometry: Rc::new(Geometry::uniform(LINE_H)),
-            geometry_gen: 0,
+            lens: Default::default(),
+            code_lines: vec![],
             generation: 0,
             images: vec![],
             images_doc: None,
@@ -259,7 +288,6 @@ impl LiveState {
             outline_changes: Default::default(),
             fresh: false,
             drawing: false,
-            uniform: Rc::new(Geometry::uniform(LINE_H)),
         }
     }
 
@@ -313,6 +341,7 @@ impl LiveState {
     /// The text changed in a way not described by one edit (undo, redo, a
     /// cancelled composition, a mode switch).
     pub(crate) fn reset(&mut self) {
+        self.lens.invalidate();
         self.pending = Pending::Full;
         self.outline_changes = markaround_syntax::outline::Changes::All;
         self.decos.clear();
@@ -326,40 +355,95 @@ impl Editor {
     #[cfg(test)]
     pub(crate) fn geometry(&mut self) -> &Geometry {
         self.geometry_rc();
-        if !self.live.mode.rendered() {
-            return &self.live.uniform;
-        }
         &self.live.geometry
     }
 
     /// The current geometry, shared so a painted layout can keep the one
-    /// it was painted with.
+    /// it was painted with. Built again, with estimated rows, when what it
+    /// is built from changed (`GeometryKey`); rows measured since are kept
+    /// until then.
     pub(crate) fn geometry_rc(&mut self) -> Rc<Geometry> {
         self.refresh_live();
-        if !self.live.mode.rendered() {
-            // Another view may keep the rendered line sizes current.
-            return self.live.uniform.clone();
-        }
-        let raw = self.raw_tables();
-        let images = self.image_line_heights();
-        if self.live.geometry_raw.as_ref() != Some(&raw)
-            || self.live.geometry_images != images
-            || self.live.geometry_gen != self.live.generation
-        {
-            let mut sized = self.live.sized.clone();
-            sized.extend(images.iter().copied());
-            self.live.geometry_images = images;
-            for (i, t) in self.live.tables.iter().enumerate() {
-                if t.model.is_some() && !raw.contains(&i) {
-                    // Line 1 of a table is its delimiter row.
-                    sized.push((t.lines.start + 1, TABLE_RULE_H));
-                }
-            }
-            self.live.geometry = Rc::new(Geometry::new(LINE_H, sized));
-            self.live.geometry_raw = Some(raw);
-            self.live.geometry_gen = self.live.generation;
+        let rendered = self.live.mode.rendered();
+        let (raw, images, generation) = if rendered {
+            (
+                self.raw_tables(),
+                self.image_line_heights(),
+                self.live.generation,
+            )
+        } else {
+            (0..0, vec![], 0)
+        };
+        let key = GeometryKey {
+            rendered,
+            raw,
+            images,
+            generation,
+            lines: self.live.lens.revision(&self.buffer),
+            wrap: self.column.width.to_bits(),
+        };
+        if self.live.geometry_key.as_ref() != Some(&key) {
+            self.live.geometry = Rc::new(self.estimate(&key));
+            self.live.geometry_key = Some(key);
         }
         self.live.geometry.clone()
+    }
+
+    /// A geometry for `key` with every line's rows estimated from its
+    /// length: O(lines), with no shaping.
+    fn estimate(&mut self, key: &GeometryKey) -> Geometry {
+        let wrap = f32::from_bits(key.wrap);
+        let lens = self.live.lens.get(&self.buffer);
+        if !key.rendered {
+            return Geometry::new(LINE_H, lens.len(), |l| LineBox {
+                row_h: LINE_H,
+                rows: estimate_rows(lens[l], MONO_EM, crate::FONT_SIZE, wrap),
+                extra: 0.0,
+            });
+        }
+        // Lines of their own: one row each, of these heights.
+        let mut fixed: Vec<(usize, LineBox)> = vec![];
+        for (i, t) in self.live.tables.iter().enumerate() {
+            let grid = t.model.is_some() && !key.raw.contains(&i);
+            for l in t.lines.clone() {
+                let rule = grid && l == t.lines.start + 1;
+                fixed.push((l, LineBox::plain(if rule { TABLE_RULE_H } else { LINE_H })));
+            }
+        }
+        for r in &self.live.code_lines {
+            fixed.extend(r.clone().map(|l| (l, LineBox::plain(LINE_H))));
+        }
+        for &(l, h) in &key.images {
+            fixed.push((
+                l,
+                LineBox {
+                    row_h: LINE_H,
+                    rows: 1,
+                    extra: (h - LINE_H).max(0.0),
+                },
+            ));
+        }
+        fixed.sort_by_key(|f| f.0);
+        let sized = &self.live.sized;
+        let (mut fi, mut si) = (0, 0);
+        Geometry::new(LINE_H, lens.len(), |l| {
+            while fi < fixed.len() && fixed[fi].0 < l {
+                fi += 1;
+            }
+            if let Some(&(_, b)) = fixed.get(fi).filter(|f| f.0 == l) {
+                return b;
+            }
+            while si < sized.len() && sized[si].0 < l {
+                si += 1;
+            }
+            let row_h = sized.get(si).filter(|s| s.0 == l).map_or(LINE_H, |s| s.1);
+            let size = crate::FONT_SIZE * row_h / LINE_H;
+            LineBox {
+                row_h,
+                rows: estimate_rows(lens[l], PROSE_EM, size, wrap),
+                extra: 0.0,
+            }
+        })
     }
 
     /// The block images, by line, current with the buffer; none in Source
@@ -440,6 +524,17 @@ impl Editor {
         })
     }
 
+    /// `line` is in a table, grid or raw. False in Source Mode.
+    pub(crate) fn in_table(&mut self, line: usize) -> bool {
+        if !self.live.mode.rendered() {
+            return false;
+        }
+        self.refresh_live();
+        let t = &self.live.tables;
+        let i = t.partition_point(|t| t.lines.end <= line);
+        t.get(i).is_some_and(|t| t.lines.start <= line)
+    }
+
     /// Byte `offset` is on the delimiter row of a table, grid or raw,
     /// which holds no cell: text put there would break the table. False in
     /// Source Mode, which keeps no tables.
@@ -518,9 +613,10 @@ impl Editor {
         if !drawing {
             // Nothing to draw from; parse from scratch on switching back.
             self.live.sized.clear();
+            self.live.code_lines.clear();
             self.live.tables.clear();
             self.live.images.clear();
-            self.live.geometry_raw = None;
+            self.live.geometry_key = None;
             self.live.generation += 1;
             if !self.live.wants_index() {
                 self.live.pending = Pending::Full;
@@ -592,7 +688,16 @@ impl Editor {
             Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
         }
         let mut sized = vec![];
+        let mut code_lines = vec![];
         for b in self.live.blocks.blocks() {
+            if b.kind == BlockKind::CodeBlock {
+                let first = self.buffer.line_of(b.range.start);
+                let last = self
+                    .buffer
+                    .line_of(b.range.end.saturating_sub(1).max(b.range.start));
+                code_lines.push(first..last + 1);
+                continue;
+            }
             let BlockKind::Heading(level) = b.kind else {
                 continue;
             };
@@ -608,6 +713,7 @@ impl Editor {
             sized.extend((first..=last).map(|l| (l, h)));
         }
         self.live.sized = sized;
+        self.live.code_lines = code_lines;
         self.rebuild_tables_after(edit);
         // Only a paragraph of one line that starts `![` or `[![` may be one:
         // looked at in place, without copying each paragraph's text.
@@ -736,7 +842,7 @@ impl Editor {
                 }
             })
             .collect();
-        self.live.geometry_raw = None;
+        self.live.geometry_key = None;
         self.live.generation += 1;
     }
 

@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 const PAGE_LINES: isize = 30;
 const GROUP_PAUSE: Duration = Duration::from_millis(300);
 pub(crate) const LINE_H: f32 = 22.0;
-pub(crate) const PAD: f32 = 12.0;
+/// The margin around the text: room for table grips at the left.
+pub(crate) const PAD: f32 = 24.0;
 pub(crate) const FONT_SIZE: f32 = 14.0;
 pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
@@ -36,6 +37,7 @@ mod settings;
 mod structure;
 mod tables;
 mod views;
+mod wrap;
 
 // gpui-kit's Root binds Tab to focus navigation, and bindings run before
 // key-down listeners, so Tab must be an action bound in the Editor context.
@@ -59,8 +61,8 @@ struct Editor {
     /// Caret byte offset, and selection anchor (== caret when no selection).
     caret: usize,
     anchor: usize,
-    /// Preferred column for vertical movement.
-    goal_col: Option<usize>,
+    /// Preferred x, from the text column's left, for vertical movement.
+    goal_x: Option<Pixels>,
     /// Hash of the file's bytes as last read or saved; ties a journal to its base.
     base_hash: u64,
     status: Option<String>,
@@ -77,8 +79,15 @@ struct Editor {
     layout: Option<canvas::CanvasLayout>,
     /// IME composition text (byte range), drawn underlined until committed.
     marked: Option<std::ops::Range<usize>>,
-    /// The last line shaped for IME bounds queries, which come in bursts.
-    ime_line: Option<(preview::LineView, ShapedLine)>,
+    /// The last line shaped off the painted layout (IME bounds queries,
+    /// which come in bursts; caret movement by rows), with its wrap width.
+    ime_line: Option<(preview::LineView, Option<Pixels>, wrap::Rows)>,
+    /// This view's text column, as last painted (`wrap::Column`).
+    column: wrap::Column,
+    /// Where this view's scroll position is held (`canvas::ScrollAnchor`).
+    scroll_anchor: Option<canvas::ScrollAnchor>,
+    /// A scrollbar thumb being dragged, in any view of the Document.
+    scrollbar_drag: Option<canvas::ScrollDrag>,
     live: live::LiveState,
     /// Image state not derived from the text (`images.rs`).
     images: images::EditorImages,
@@ -248,7 +257,7 @@ impl Editor {
             buffer,
             caret: 0,
             anchor: 0,
-            goal_col: None,
+            goal_x: None,
             base_hash,
             status,
             read_only,
@@ -262,6 +271,9 @@ impl Editor {
             layout: None,
             marked: None,
             ime_line: None,
+            column: Default::default(),
+            scroll_anchor: None,
+            scrollbar_drag: None,
             live: live::LiveState::new(mode),
             images: Default::default(),
             disk,
@@ -521,10 +533,13 @@ impl Editor {
         if self.buffer.replace(r.clone(), text).is_err() {
             return None;
         }
+        self.live
+            .lens
+            .edited(&self.buffer, r.start, &removed, text.len());
         self.live.note_edit(r.start, removed, text.len());
         self.caret = r.start + text.len();
         self.anchor = self.caret;
-        self.goal_col = None;
+        self.goal_x = None;
         self.follow_caret = true;
         self.after_edit();
         Some(r.start..self.caret)
@@ -570,7 +585,7 @@ impl Editor {
             self.settle_in_cell();
         }
         if !keep_goal {
-            self.goal_col = None;
+            self.goal_x = None;
         }
     }
 
@@ -601,17 +616,40 @@ impl Editor {
         self.anchor = r.start;
     }
 
-    fn vertical(&mut self, dir: isize, extend: bool) {
-        let line = self.buffer.line_of(self.caret) as isize + dir;
-        if line < 0 || line as usize >= self.buffer.len_lines() {
-            let to = if dir < 0 { 0 } else { self.buffer.len_bytes() };
-            self.move_to(to, extend, false);
-            return;
+    /// Move the caret `dir` rows down (up if negative), as drawn: a
+    /// wrapped line is several rows (`wrap.rs`). The caret keeps to the x
+    /// it started at; past the first or last row it goes to the start or
+    /// end of the Document.
+    fn vertical(&mut self, dir: isize, extend: bool, window: &Window) {
+        let n = self.buffer.len_lines();
+        let mut line = self.buffer.line_of(self.caret);
+        let (mut row, x) = self.point_at(line, self.caret, window);
+        let goal = *self.goal_x.get_or_insert(x);
+        // `line`'s row count, asked once per line (a page is many steps).
+        let mut rows = None;
+        for _ in 0..dir.unsigned_abs() {
+            if dir < 0 {
+                if row > 0 {
+                    row -= 1;
+                } else if line > 0 {
+                    line -= 1;
+                    row = self.row_count(line, window) - 1;
+                } else {
+                    self.move_to(0, extend, false);
+                    return;
+                }
+            } else if row + 1 < *rows.get_or_insert_with(|| self.row_count(line, window)) {
+                row += 1;
+            } else if line + 1 < n {
+                line += 1;
+                row = 0;
+                rows = None;
+            } else {
+                self.move_to(self.buffer.len_bytes(), extend, false);
+                return;
+            }
         }
-        let col = *self
-            .goal_col
-            .get_or_insert_with(|| self.buffer.column_of(self.caret));
-        let to = self.buffer.offset_at(line as usize, col);
+        let to = self.offset_in_row(line, row, goal, window);
         self.move_to(to, extend, true);
     }
 
@@ -776,8 +814,8 @@ impl Editor {
             (true, "home") => self.move_to(0, shift, false),
             (true, "end") => self.move_to(self.buffer.len_bytes(), shift, false),
             (true, _) => return,
-            (false, "pageup") => self.vertical(-self.page_lines(), shift),
-            (false, "pagedown") => self.vertical(self.page_lines(), shift),
+            (false, "pageup") => self.vertical(-self.page_lines(), shift, window),
+            (false, "pagedown") => self.vertical(self.page_lines(), shift, window),
             (false, "left") => {
                 let to = if !self.sel().is_empty() && !shift {
                     self.sel().start
@@ -794,15 +832,18 @@ impl Editor {
                 };
                 self.move_to(to, shift, false);
             }
-            (false, "up") => self.vertical(-1, shift),
-            (false, "down") => self.vertical(1, shift),
+            (false, "up") => self.vertical(-1, shift, window),
+            (false, "down") => self.vertical(1, shift, window),
+            // Home and End go to the caret's row's start and end: a wrapped
+            // line's row, as most editors do. Ctrl/Cmd with them goes to
+            // the Document's.
             (false, "home") => {
-                let l = self.buffer.line_of(self.caret);
-                self.move_to(self.buffer.line_start(l), shift, false);
+                let to = self.row_edge(false, window);
+                self.move_to(to, shift, false);
             }
             (false, "end") => {
-                let l = self.buffer.line_of(self.caret);
-                self.move_to(self.buffer.line_end(l), shift, false);
+                let to = self.row_edge(true, window);
+                self.move_to(to, shift, false);
             }
             (false, "backspace") => self.delete(false),
             (false, "delete") => self.delete(true),

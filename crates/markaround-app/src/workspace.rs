@@ -2294,9 +2294,10 @@ mod tests {
         editor
             .update(cx, |e, _| {
                 e.with_view(view, |e| {
-                    let b = e.layout.as_ref().expect("painted").bounds;
+                    let l = e.layout.as_ref().expect("painted");
+                    let b = l.bounds;
                     gpui_kit::point(
-                        b.left() + gpui_kit::px(crate::PAD + 4.0),
+                        l.text_left + gpui_kit::px(4.0),
                         b.top() + gpui_kit::px(crate::PAD + crate::LINE_H * (line as f32 + 0.5)),
                     )
                 })
