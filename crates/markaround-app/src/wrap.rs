@@ -26,7 +26,8 @@ use markaround_text::Buffer;
 /// (display offset, x) in display order; `total` is the line's width.
 /// The first row is `first` wide, the rest `rest`. Empty when the line
 /// fits, or when its glyphs are not in byte order (bidirectional text is
-/// left unwrapped).
+/// left unwrapped). Glyphs of one cluster (a base and its combining marks)
+/// share an offset and stay together.
 pub(crate) fn break_points(
     text: &str,
     glyphs: &[(usize, f32)],
@@ -35,9 +36,17 @@ pub(crate) fn break_points(
     rest: f32,
 ) -> Vec<usize> {
     let mut out = vec![];
-    if total <= first || glyphs.windows(2).any(|w| w[0].0 >= w[1].0) {
+    if total <= first || glyphs.windows(2).any(|w| w[0].0 > w[1].0) {
         return out;
     }
+    // One entry per cluster: its first glyph's x.
+    let mut clusters: Vec<(usize, f32)> = Vec::with_capacity(glyphs.len());
+    for &g in glyphs {
+        if clusters.last().is_none_or(|c| c.0 != g.0) {
+            clusters.push(g);
+        }
+    }
+    let glyphs = clusters.as_slice();
     let space = |i: usize| {
         text.get(i..)
             .and_then(|s| s.chars().next())
@@ -464,6 +473,29 @@ mod tests {
         let (g, total) = mono(text, 1.0);
         let b = break_points(text, &g, total, 6.0, 3.0);
         assert_eq!(b, vec![6, 9]);
+    }
+
+    #[test]
+    fn a_cluster_of_glyphs_wraps_as_one() {
+        // "e" with a combining acute (two glyphs at one offset) in each word.
+        let text = "e\u{301}e e\u{301}e e\u{301}e";
+        let mut g = vec![];
+        let mut x = 0.0;
+        for (i, c) in text.char_indices() {
+            let at = if c == '\u{301}' { i - 1 } else { i };
+            g.push((at, x));
+            if c != '\u{301}' {
+                x += 1.0;
+            }
+        }
+        let b = break_points(text, &g, x, 4.0, 4.0);
+        assert_eq!(
+            b,
+            vec![text.find(" e").unwrap() + 1, text.rfind(" e").unwrap() + 1]
+        );
+        // Glyphs out of byte order (right-to-left text) are left whole.
+        let rtl = [(3, 0.0), (2, 1.0), (1, 2.0), (0, 3.0)];
+        assert!(break_points("abcd", &rtl, 4.0, 2.0, 2.0).is_empty());
     }
 
     #[test]
