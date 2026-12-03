@@ -127,6 +127,12 @@ Most files these users open belong to other tools and people, often under Git. U
   - **Remote images stay blocked** behind a "Load remote images" placeholder until the user allows them, once or always for that file or Folder. There is also a global setting.
   - Images are cached on disk with a size cap.
 - **View Modes:** Live Preview (default), Source Mode (`Cmd/Ctrl+E`) and Reading Mode.
+- **Soft wrapping:** wrapping is visual only; the file's lines are never changed.
+  - Prose (paragraphs, headings, list items, blockquotes, alerts, footnotes) wraps to the text column in every View Mode and Pane. A list item's later visual lines start under its text, not its marker.
+  - Live Preview and Reading Mode keep prose to a readable measure (about 80 characters), centred in a wide window. Source Mode uses the full width.
+  - Tables and fenced code blocks don't wrap in Live Preview and Reading Mode: a line wider than the room is cut off with a fade at its edge (code at the column's edge, tables at the window's). Source Mode wraps every line, code included.
+  - Up and Down move by visual line, keeping the caret's x. Home and End go to the start and end of the caret's visual line (a wrapped visual line ends before the space it broke at); `Cmd/Ctrl+Home/End` go to the Document's start and end.
+- **Scrollbar:** a slim vertical scrollbar at the canvas's right edge. Drag the thumb to scroll; click the track to scroll a page.
 
 ### 4.4 Table editor
 
@@ -197,7 +203,7 @@ Most files these users open belong to other tools and people, often under Git. U
   - It reparses from the edited top-level block to the next stable boundary, and a full reparse runs in the background as a safety net.
   - tree-sitter highlights code blocks only, with grammars loaded lazily.
 - **Layout:**
-  - Block layout is virtualized over a sum tree of block heights. Off-screen blocks use estimated heights and are shaped lazily inside the overscan window.
+  - Block layout is virtualized over a sum tree of line heights (a Fenwick tree). A line's height is its visual lines (soft wrapping) times its text's height. Off-screen lines use rows estimated from their length; only the lines in view are shaped and measured, so a resize costs the same in a long Document as in a short one. The line at the top of the view holds its place while lines above it change height.
   - A two-way `byte offset ↔ visual point` mapping accounts for hidden syntax, for caret movement and hit-testing.
 - **Tables:**
   - The text stays the single source of truth.

@@ -38,9 +38,16 @@ pub(crate) fn break_points(
     if total <= first || glyphs.windows(2).any(|w| w[0].0 >= w[1].0) {
         return out;
     }
-    let space = |i: usize| text.get(i..).and_then(|s| s.chars().next()).is_some_and(char::is_whitespace);
-    let space_before =
-        |i: usize| text.get(..i).and_then(|s| s.chars().next_back()).is_some_and(char::is_whitespace);
+    let space = |i: usize| {
+        text.get(i..)
+            .and_then(|s| s.chars().next())
+            .is_some_and(char::is_whitespace)
+    };
+    let space_before = |i: usize| {
+        text.get(..i)
+            .and_then(|s| s.chars().next_back())
+            .is_some_and(char::is_whitespace)
+    };
     let (mut start, mut x0, mut limit) = (0usize, 0f32, first);
     // The last place this row may break: after whitespace, before a word.
     let mut opening: Option<(usize, f32)> = None;
@@ -235,7 +242,8 @@ impl Rows {
                 continue;
             }
             let x = |d: usize| {
-                self.row_x(r) + self.rows[r].x_for_index(d.clamp(range.start, range.end) - range.start)
+                self.row_x(r)
+                    + self.rows[r].x_for_index(d.clamp(range.start, range.end) - range.start)
             };
             let x1 = if b > range.end && !last {
                 self.row_x(r) + self.rows[r].width
@@ -295,7 +303,11 @@ pub(crate) fn hang_at(text: &str) -> usize {
     let after_spaces = |i: usize| i + text.get(i..).map_or(0, |s| s.len() - s.trim_start().len());
     let i = after_spaces(0);
     let rest = text.get(i..).unwrap_or("");
-    let marker = if let Some(c) = rest.chars().next().filter(|c| matches!(c, '•' | '-' | '*' | '+')) {
+    let marker = if let Some(c) = rest
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '•' | '-' | '*' | '+'))
+    {
         c.len_utf8()
     } else {
         let digits = rest.chars().take_while(char::is_ascii_digit).count();
@@ -370,9 +382,7 @@ impl LineLens {
                 .filter(|&i| b[i] == b'\n' || (b[i] == b'\r' && b.get(i + 1) != Some(&b'\n')))
                 .count()
         };
-        let added = buffer
-            .slice(start..start + inserted)
-            .map(|s| breaks(&s));
+        let added = buffer.slice(start..start + inserted).map(|s| breaks(&s));
         let (Some(added), first) = (added, buffer.line_of(start)) else {
             self.stale = true;
             return;
@@ -424,7 +434,7 @@ mod tests {
         let mut out = vec![];
         let mut at = 0;
         for x in b.into_iter().chain([text.len()]) {
-            out.push(&text[at..x]);
+            out.push(text.get(at..x).expect("a char boundary"));
             at = x;
         }
         out

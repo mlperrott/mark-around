@@ -61,7 +61,7 @@ impl Geometry {
         let mut tree = vec![0.0f64; n + 1];
         for (i, b) in boxes.iter().enumerate() {
             tree[i + 1] += f64::from(b.height());
-            let parent = (i + 1) + ((i + 1) & (i + 1).wrapping_neg());
+            let parent = (i + 1) + (i + 1).isolate_lowest_one();
             if parent <= n {
                 tree[parent] += tree[i + 1];
             }
@@ -125,7 +125,7 @@ impl Geometry {
         let mut i = line + 1;
         while i < self.tree.len() {
             self.tree[i] += delta;
-            i += i & i.wrapping_neg();
+            i += i.isolate_lowest_one();
         }
         true
     }
@@ -188,7 +188,11 @@ mod tests {
 
     #[test]
     fn tall_lines_shift_what_follows() {
-        let g = tall(20.0, 10, &[(5, 50.0), (1, 30.0), (3, 10.0), (7, 0.0), (8, -4.0)]);
+        let g = tall(
+            20.0,
+            10,
+            &[(5, 50.0), (1, 30.0), (3, 10.0), (7, 0.0), (8, -4.0)],
+        );
         assert_eq!(g.y_of(1), 20.0);
         assert_eq!(g.y_of(2), 50.0);
         assert_eq!(g.y_of(4), 80.0);
