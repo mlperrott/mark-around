@@ -18,6 +18,7 @@ mod overlays;
 mod panes;
 mod quit;
 mod search;
+mod tree;
 
 pub(crate) use panes::{
     CloseSplit, FocusOtherPane, MoveTabToOtherPane, SplitAxis, SplitDown, SplitRight,
@@ -27,12 +28,19 @@ pub(crate) use quit::{init as init_quit, quit, Quit};
 
 actions!(
     markaround,
-    [OpenFile, OpenFolder, NewFile, CloseTab, NextTab, PrevTab]
+    [
+        OpenFile,
+        OpenFolder,
+        NewFile,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        FocusFileTree
+    ]
 );
 
 /// How often an open Folder's visible directories are re-read.
 const FOLDER_POLL: Duration = Duration::from_secs(2);
-const TREE_ROW_H: f32 = 22.0;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere. (GPUI's `secondary-` needs the OS passed
@@ -40,8 +48,9 @@ pub(crate) fn bind_keys(cx: &mut App) {
     // Switcher, Cmd/Ctrl+P the Command Palette and Cmd/Ctrl+Shift+F Folder
     // search (PRD 4.2), so Open File takes Shift, and Open Folder
     // Alt+Shift, as the table commands do (a bare Ctrl+Alt is AltGr on
-    // Windows).
-    let (o, p, sf, so, aso, n, w) = if cfg!(target_os = "macos") {
+    // Windows). Focus File Tree is Alt+Shift+X, for eXplorer (E is
+    // taken).
+    let (o, p, sf, so, aso, n, w, tree) = if cfg!(target_os = "macos") {
         (
             "cmd-o",
             "cmd-p",
@@ -50,6 +59,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
             "cmd-alt-shift-o",
             "cmd-n",
             "cmd-w",
+            "cmd-alt-shift-x",
         )
     } else {
         (
@@ -60,6 +70,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
             "ctrl-alt-shift-o",
             "ctrl-n",
             "ctrl-w",
+            "ctrl-alt-shift-x",
         )
     };
     crate::overlay::bind_keys(cx);
@@ -72,6 +83,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(aso, OpenFolder, Some("Workspace")),
         KeyBinding::new(n, NewFile, Some("Workspace")),
         KeyBinding::new(w, CloseTab, Some("Workspace")),
+        KeyBinding::new(tree, FocusFileTree, Some("Workspace")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Workspace")),
         KeyBinding::new("ctrl-pagedown", NextTab, Some("Workspace")),
@@ -123,9 +135,8 @@ pub(crate) struct Workspace {
     folder: Option<FolderTree>,
     /// Re-reads the Folder; dropping it stops.
     folder_poll: Option<Task<()>>,
-    /// The Folder tree panel is hidden (the View tab's File Tree).
-    tree_hidden: bool,
-    tree_scroll: UniformListScrollHandle,
+    /// The Folder tree panel.
+    tree: tree::TreePanel,
     /// Holds keyboard focus when no tab is open.
     focus: FocusHandle,
     /// A background read of never-read Folder directories is in flight.
@@ -285,8 +296,7 @@ impl Workspace {
             notice: None,
             folder: None,
             folder_poll: None,
-            tree_hidden: false,
-            tree_scroll: UniformListScrollHandle::new(),
+            tree: tree::TreePanel::new(cx),
             focus: cx.focus_handle(),
             loading: false,
             ribbon: cx.new(|_| crate::ribbon::Ribbon::new()),
@@ -362,10 +372,14 @@ impl Workspace {
     }
 
     /// Show or hide the Folder tree. A window without a Folder (a Loose
-    /// Document's) has none to show.
-    pub(crate) fn toggle_tree(&mut self, cx: &mut Context<Self>) {
+    /// Document's) has none to show. Hidden, the keyboard goes back to
+    /// the Editor if the tree had it.
+    pub(crate) fn toggle_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.folder.is_some() {
-            self.tree_hidden = !self.tree_hidden;
+            self.tree.hidden = !self.tree.hidden;
+            if self.tree.hidden && self.tree.focus.contains_focused(window, cx) {
+                self.focus_editor(window, cx);
+            }
             self.sync_tree(cx);
             cx.notify();
         }
@@ -373,7 +387,7 @@ impl Workspace {
 
     /// Tell the Ribbon whether there is a tree, and whether it is shown.
     fn sync_tree(&self, cx: &mut Context<Self>) {
-        let tree = self.folder.as_ref().map(|_| !self.tree_hidden);
+        let tree = self.folder.as_ref().map(|_| !self.tree.hidden);
         self.update_ribbon(cx, move |r, cx| r.set_tree(tree, cx));
     }
 
@@ -1006,98 +1020,6 @@ impl Workspace {
         let id = if second { "empty-pane-2" } else { "empty-pane" };
         crate::about::empty_state(id, title, hint, actions, window)
     }
-
-    fn sidebar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let f = self.folder.as_ref().filter(|_| !self.tree_hidden)?;
-        let rows = f.rows();
-        let active = self.tabs.get(self.active).and_then(|t| t.key.clone());
-        let ws = cx.entity().downgrade();
-        let list = uniform_list("tree", rows.len(), move |range, _, _| {
-            range
-                .filter_map(|ix| {
-                    let row = rows.get(ix)?.clone();
-                    let opens = row.entry.is_dir || row.entry.opens();
-                    let current = active.as_ref() == Some(&row.entry.key);
-                    let marker = match (row.entry.is_dir, row.expanded) {
-                        (true, true) => "▾",
-                        (true, false) => "▸",
-                        _ => "",
-                    };
-                    let label = match &row.error {
-                        Some(e) => format!("{} ({e})", row.entry.name),
-                        None => row.entry.name.clone(),
-                    };
-                    let ws = ws.clone();
-                    Some(
-                        div()
-                            .id(ix)
-                            .role(Role::TreeItem)
-                            .aria_label(label.clone())
-                            .aria_level(row.depth + 1)
-                            .aria_selected(current)
-                            .when(row.entry.is_dir, |d| d.aria_expanded(row.expanded))
-                            .h(px(TREE_ROW_H))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .pl(px(8. + 14. * row.depth as f32))
-                            .pr_2()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .when(current, |d| d.bg(rgb(0xddf4ff)))
-                            // Every file is listed; only Markdown opens.
-                            .text_color(if opens { rgb(0x1f2328) } else { rgb(0x8c959f) })
-                            .when(opens, |d| d.cursor_pointer())
-                            .child(div().w(px(10.)).child(marker))
-                            .child(label)
-                            .on_click(move |_, window, cx| {
-                                let _ =
-                                    ws.update(cx, |ws, cx| ws.open_entry(&row.entry, window, cx));
-                            }),
-                    )
-                })
-                .collect()
-        })
-        .track_scroll(&self.tree_scroll)
-        .flex_1();
-        Some(
-            div()
-                .w(px(240.))
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .border_r_1()
-                .border_color(rgb(0xd0d7de))
-                .bg(rgb(0xf6f8fa))
-                .text_size(px(13.0))
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(f.name()),
-                )
-                .children(
-                    f.root_error()
-                        .map(|e| div().px_2().text_color(rgb(0xb91c1c)).child(e.to_string())),
-                )
-                .children(
-                    f.is_empty()
-                        .then(|| div().px_2().text_color(rgb(0x57606a)).child("No files yet")),
-                )
-                .child(
-                    div()
-                        .id("folder-tree")
-                        .role(Role::Tree)
-                        .aria_label(f.name())
-                        .flex_1()
-                        .min_h(px(0.))
-                        .flex()
-                        .flex_col()
-                        .child(list),
-                ),
-        )
-    }
 }
 
 impl Workspace {
@@ -1303,8 +1225,11 @@ impl Render for Workspace {
             }))
             .on_action(Self::act(
                 cx,
-                |ws, _: &crate::ribbon::ToggleFileTree, _, cx| ws.toggle_tree(cx),
+                |ws, _: &crate::ribbon::ToggleFileTree, window, cx| ws.toggle_tree(window, cx),
             ))
+            .on_action(Self::act(cx, |ws, _: &FocusFileTree, window, cx| {
+                ws.focus_tree(window, cx)
+            }))
             .on_action(Self::act(
                 cx,
                 |ws, _: &crate::ribbon::ToggleOutline, window, cx| ws.toggle_outline(window, cx),
@@ -1332,7 +1257,7 @@ impl Render for Workspace {
             ws.upgrade().is_some_and(|ws| ws.read(cx).overlay.is_some())
         });
         crate::ribbon::watch_alt(root, &self.ribbon)
-            .children(self.sidebar(cx))
+            .children(self.sidebar(window, cx))
             .child(main)
             .children(outline)
             .children(self.overlay_view())
@@ -1711,9 +1636,9 @@ mod tests {
         crate::ribbon::bind_keys_for_tests(cx);
         let w = folder_window(cx, d.path().to_path_buf());
         let tree = |cx: &mut TestAppContext| {
-            w.update(cx, |ws, _, cx| {
+            w.update(cx, |ws, window, cx| {
                 let shown = ws.ribbon.read(cx).view_state().3;
-                assert_eq!(shown == Some(true), ws.sidebar(cx).is_some());
+                assert_eq!(shown == Some(true), ws.sidebar(window, cx).is_some());
                 shown
             })
             .unwrap()
@@ -1739,10 +1664,10 @@ mod tests {
         // A Loose Document's window has no tree to show.
         let loose = workspace(cx, p);
         loose
-            .update(cx, |ws, _, cx| {
-                ws.toggle_tree(cx);
+            .update(cx, |ws, window, cx| {
+                ws.toggle_tree(window, cx);
                 assert_eq!(ws.ribbon.read(cx).view_state().3, None);
-                assert!(ws.sidebar(cx).is_none());
+                assert!(ws.sidebar(window, cx).is_none());
             })
             .unwrap();
     }
@@ -2010,12 +1935,12 @@ mod tests {
         assert!(vcx.update(|w, cx| w.has_active_dialog(cx)));
         vcx.dispatch_action(crate::about::About);
         vcx.run_until_parked();
-        let third = vcx.update(|w, _| w.find_by_label("Third-Party Licences"));
+        let third = vcx.update(|w, _| w.find_by_label("Third-Party Licenses"));
         vcx.simulate_click(third.bounds().center(), Modifiers::none());
         vcx.run_until_parked();
         let back = vcx.update(|w, _| w.find_by_label("Back"));
         assert!(vcx
-            .update(|w, _| w.try_find_by_label("Third-Party Licences"))
+            .update(|w, _| w.try_find_by_label("Third-Party Licenses"))
             .is_none());
         vcx.simulate_click(back.bounds().center(), Modifiers::none());
         vcx.run_until_parked();

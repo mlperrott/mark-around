@@ -32,8 +32,15 @@ pub(crate) enum DisplayMode {
 
 /// The tab strip's height in Classic and Collapsed modes.
 pub(crate) const STRIP_H: f32 = 32.0;
-/// The labelled groups' height in Classic mode, under the tab strip.
-const CLASSIC_BODY_H: f32 = 74.0;
+/// The labelled groups' height in Classic mode, under the tab strip: its
+/// top border, [`CLASSIC_PAD_TOP`], a button, a group caption (about 18
+/// px) and [`CLASSIC_PAD_BOTTOM`], with a little to spare. Any less and
+/// the bar overflows, the buttons crossing the border above them.
+const CLASSIC_BODY_H: f32 = 78.0;
+/// Space between the Classic body's top border and its buttons, and
+/// between the group captions and the Ribbon's bottom edge.
+const CLASSIC_PAD_TOP: f32 = 6.0;
+const CLASSIC_PAD_BOTTOM: f32 = 2.0;
 /// A Classic button: its least width, and its height (an icon over a
 /// caption of up to two lines).
 const CLASSIC_MIN_W: f32 = 44.0;
@@ -274,7 +281,9 @@ impl Ribbon {
             .items_center()
             .h_full()
             .justify_between()
-            .child(g)
+            // As tall as its buttons: left to itself the group is laid out
+            // shorter and they overflow it, up across the border above.
+            .child(g.h(px(CLASSIC_BUTTON_H)).flex_shrink_0())
             .child(
                 div()
                     .debug_selector(move || format!("caption-{caption}"))
@@ -289,7 +298,7 @@ impl Ribbon {
     /// A command button's face: its icon (Compact and the overlay), or in
     /// Classic mode its icon over its caption, in up to two lines broken
     /// between words.
-    pub(crate) fn face(&self, b: Button, icon: assets::IconName, caption: &'static str) -> Button {
+    pub(crate) fn face(&self, b: Button, icon: impl Into<Icon>, caption: &'static str) -> Button {
         let b = b.debug_selector(move || format!("face-{caption}"));
         if self.display != DisplayMode::Classic {
             return b.icon(Icon::new(icon));
@@ -362,13 +371,19 @@ impl Ribbon {
                 )
                 .child(
                     div()
+                        .debug_selector(|| "classic-body".into())
                         .flex_1()
                         .flex()
                         .items_stretch()
                         .px_2()
                         .border_t_1()
                         .border_color(rgb(0xe5e7eb))
-                        .child(bar.h_full().items_stretch()),
+                        .child(
+                            bar.h_full()
+                                .items_stretch()
+                                .pt(px(CLASSIC_PAD_TOP))
+                                .pb(px(CLASSIC_PAD_BOTTOM)),
+                        ),
                 ),
             DisplayMode::Collapsed => {
                 let strip = self.strip_bounds.clone();
