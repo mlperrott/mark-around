@@ -942,8 +942,8 @@ impl Render for Overlay {
                 cx.listener(|_, _, _, cx| cx.emit(OverlayEvent::Dismiss)),
             )
             .child(
-                div()
-                    .id("overlay")
+                // The Edit menu works in the query field (macOS).
+                crate::edit::forward_to_text_fields(div().id("overlay"))
                     .test_support()
                     .role(Role::Dialog)
                     .aria_label(self.kind.title())

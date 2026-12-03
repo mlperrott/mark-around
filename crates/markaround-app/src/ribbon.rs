@@ -1268,7 +1268,8 @@ impl Ribbon {
                         ),
                     );
                 }
-                div()
+                // The Edit menu works in the language field (macOS).
+                crate::edit::forward_to_text_fields(div())
                     .flex()
                     .flex_col()
                     .gap(px(6.))
