@@ -509,14 +509,27 @@ impl Workspace {
             .chain(self.ribbon.read(cx).options())
             .map(|c| (c.label, c.tab, c.action, c.enabled));
         // The Editor's commands that have no Ribbon button.
+        // Undo, the clipboard and Select All (`edit.rs`): those that
+        // change the text are off in a locked Document, as their keys do
+        // nothing there.
         let editable = editor.as_ref().is_some_and(|e| !e.read(cx).locked());
-        let edit: [(&'static str, Box<dyn Action>); 2] = [
-            ("Paste", Box::new(crate::Paste)),
-            ("Paste as Plain Text", Box::new(crate::PasteAsPlainText)),
-        ];
-        let edit = edit
+        let has_editor = editor.is_some();
+        let writable = editor
+            .as_ref()
+            .is_some_and(|e| e.read(cx).read_only.is_none());
+        let edit = crate::edit::edit_commands()
             .into_iter()
-            .map(move |(label, action)| (label, "Edit", action, editable));
+            .map(move |(label, action)| {
+                let on = match label {
+                    "Copy" | "Select All" => has_editor,
+                    _ => editable,
+                };
+                (label, "Edit", action, on)
+            });
+        let file: [(&'static str, &'static str, Box<dyn Action>, bool); 2] = [
+            ("Save", "File", Box::new(crate::edit::Save), writable),
+            ("Save As…", "File", Box::new(crate::edit::SaveAs), writable),
+        ];
         let own = self
             .window_commands()
             .into_iter()
@@ -533,6 +546,7 @@ impl Workspace {
             remote,
         )];
         ribbon
+            .chain(file)
             .chain(edit)
             .chain(own)
             .chain(document)
@@ -1025,6 +1039,60 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(tab_names(&ws, &mut cx).0, ["a.md", "Untitled.md"]);
+    }
+
+    /// The core commands (`edit.rs`) are listed with their shortcuts, and
+    /// choosing one runs it on the Document.
+    #[gpui_kit::test]
+    fn the_palette_lists_the_core_commands_with_their_shortcuts(cx: &mut TestAppContext) {
+        let d = folder(&[]);
+        let p = d.path().join("a.md");
+        fs::write(&p, "word\n").unwrap();
+        let (ws, mut cx) = window(cx, None, vec![p]);
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.run_until_parked();
+        let entries = ws.read_with(&cx, |ws, cx| {
+            let o = ws.overlay_view().unwrap();
+            o.read(cx)
+                .shown()
+                .iter()
+                .map(|e| {
+                    (
+                        e.title.to_string(),
+                        e.shortcut.as_ref().map(|s| s.to_string()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let key = |k: &str| {
+            if cfg!(target_os = "macos") {
+                format!("⌘{k}")
+            } else {
+                format!("Ctrl+{k}")
+            }
+        };
+        for (title, k) in [
+            ("Save", key("S")),
+            ("Undo", key("Z")),
+            ("Cut", key("X")),
+            ("Copy", key("C")),
+            ("Paste", key("V")),
+            ("Select All", key("A")),
+        ] {
+            let found = entries.iter().find(|(t, _)| t == title);
+            assert_eq!(found.and_then(|f| f.1.clone()), Some(k), "{title}");
+        }
+        for title in ["Save As…", "Redo", "Paste as Plain Text"] {
+            assert!(
+                entries.iter().any(|(t, s)| t == title && s.is_some()),
+                "{title}"
+            );
+        }
+        type_query(&mut cx, "select all");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(e.read_with(&cx, |e, _| (e.anchor, e.caret)), (0, 5));
     }
 
     /// Block Remote Images is on only while something allows them, and

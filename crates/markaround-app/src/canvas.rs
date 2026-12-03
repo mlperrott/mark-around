@@ -3014,6 +3014,7 @@ mod tests {
     /// cells, and Copy copies it; so does Select All. Tables stay grids.
     #[gpui_kit::test]
     fn reading_mode_selects_text_across_cells_to_copy(cx: &mut TestAppContext) {
+        cx.update(crate::bind_editor_keys);
         let (w, mut vcx) = painted(cx, GRID);
         w.update(&mut vcx, |e, _, _| e.toggle_reading_mode())
             .unwrap();
