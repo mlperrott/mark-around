@@ -298,7 +298,7 @@ impl Ribbon {
     /// A command button's face: its icon (Compact and the overlay), or in
     /// Classic mode its icon over its caption, in up to two lines broken
     /// between words.
-    pub(crate) fn face(&self, b: Button, icon: assets::IconName, caption: &'static str) -> Button {
+    pub(crate) fn face(&self, b: Button, icon: impl Into<Icon>, caption: &'static str) -> Button {
         let b = b.debug_selector(move || format!("face-{caption}"));
         if self.display != DisplayMode::Classic {
             return b.icon(Icon::new(icon));

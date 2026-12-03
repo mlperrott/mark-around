@@ -140,6 +140,7 @@ assets::icon_assets!(
         BetweenVerticalEnd,
         Rows2,
         Columns2,
+        ListX,
         Trash,
         TextAlignStart,
         TextAlignCenter,
@@ -1123,7 +1124,9 @@ impl Ribbon {
 
     fn table_button(&self, b: &TableButton, t: &TableState, cx: &mut Context<Self>) -> Button {
         let action = (b.action)();
-        self.face(Button::new(b.id).ghost(), b.icon, b.label)
+        let icon =
+            Icon::new(b.icon).when(b.turned, |i| i.rotate(Radians(std::f32::consts::FRAC_PI_2)));
+        self.face(Button::new(b.id).ghost(), icon, b.label)
             .accessibility_label(b.label)
             .tooltip_with_action(b.label, &*action, Some("Editor"))
             .when_some((b.active)(t), |b, on| b.selected(on).toggled(on))
@@ -1361,15 +1364,10 @@ impl Ribbon {
             (
                 "split-right",
                 "Split Right",
-                assets::IconName::Columns2,
+                SPLIT_RIGHT_ICON,
                 self.has_editor,
             ),
-            (
-                "split-down",
-                "Split Down",
-                assets::IconName::Rows2,
-                self.has_editor,
-            ),
+            ("split-down", "Split Down", SPLIT_DOWN_ICON, self.has_editor),
             (
                 "close-split",
                 "Close Split",
@@ -1497,6 +1495,8 @@ impl Ribbon {
 pub(crate) struct TableButton {
     id: &'static str,
     icon: assets::IconName,
+    /// The icon is drawn turned a quarter turn clockwise.
+    turned: bool,
     pub(crate) label: &'static str,
     pub(crate) action: fn() -> Box<dyn Action>,
     enabled: fn(&TableState) -> bool,
@@ -1515,12 +1515,28 @@ const fn tb(
     TableButton {
         id,
         icon,
+        turned: false,
         label,
         action,
         enabled,
         active,
     }
 }
+
+impl TableButton {
+    /// This button with its icon turned a quarter turn.
+    const fn turned(self) -> Self {
+        TableButton {
+            turned: true,
+            ..self
+        }
+    }
+}
+
+/// The View tab's Split Right and Split Down icons, which no Table Tools
+/// command shares.
+const SPLIT_RIGHT_ICON: assets::IconName = assets::IconName::Columns2;
+const SPLIT_DOWN_ICON: assets::IconName = assets::IconName::Rows2;
 
 /// The Insert tab's CSV/TSV to Table button: the selection, or the
 /// paragraph at the caret, as a table. On only when that text is tabular.
@@ -1673,7 +1689,7 @@ pub(crate) const TABLE_GROUPS: &[(&str, &str, &[TableButton])] = &[
             ),
             tb(
                 "row-delete",
-                assets::IconName::Rows2,
+                assets::IconName::ListX,
                 "Delete Row",
                 || Box::new(DeleteRow),
                 |t| t.can_delete_rows,
@@ -1703,12 +1719,14 @@ pub(crate) const TABLE_GROUPS: &[(&str, &str, &[TableButton])] = &[
             ),
             tb(
                 "col-delete",
-                assets::IconName::Columns2,
+                assets::IconName::ListX,
                 "Delete Column",
                 || Box::new(DeleteColumn),
                 |t| t.can_delete_cols,
                 |_| None,
-            ),
+            )
+            // Delete Row's rows turned into columns.
+            .turned(),
         ],
     ),
     (
@@ -2101,6 +2119,33 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowHandle};
     use markaround_syntax::commands::Command;
     use markaround_text::Buffer;
+
+    /// Table Tools' commands each have their own icon: none looks like
+    /// another (the same icon, turned the same way), and none like the
+    /// View tab's Split Right or Split Down.
+    #[test]
+    fn table_tools_icons_are_distinct() {
+        let buttons: Vec<_> = super::TABLE_GROUPS
+            .iter()
+            .flat_map(|g| g.2.iter())
+            .collect();
+        for (i, a) in buttons.iter().enumerate() {
+            for (split, name) in [
+                (super::SPLIT_RIGHT_ICON, "Split Right"),
+                (super::SPLIT_DOWN_ICON, "Split Down"),
+            ] {
+                assert!(a.icon != split, "{} looks like {name}", a.label);
+            }
+            for b in &buttons[i + 1..] {
+                assert!(
+                    (a.icon, a.turned) != (b.icon, b.turned),
+                    "{} and {} look alike",
+                    a.label,
+                    b.label
+                );
+            }
+        }
+    }
 
     fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
         let text = text.to_string();
