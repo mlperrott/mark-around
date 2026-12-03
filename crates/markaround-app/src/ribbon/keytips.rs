@@ -7,7 +7,8 @@
 //! of its commands; typing a command's keys runs it, through the same
 //! Action as its button, shortcut and Command Palette entry. A key that
 //! starts a two-letter KeyTip narrows the badges to those it starts.
-//! Escape steps back one level, and from the tabs closes. A disabled
+//! Escape steps back one level, and from the tabs closes. F opens the
+//! File menu (`file_menu.rs`) where the Ribbon has one. A disabled
 //! command's badge is dimmed and its keys do nothing.
 //!
 //! The keys come from the tables below, so they stay the same from one
@@ -29,7 +30,6 @@
 //! Command Palette is open, or the code block's language list or the grid
 //! picker: the keyboard is theirs.
 
-use super::display::DisplayMode;
 use super::*;
 use gpui_kit::component::Sizable as _;
 
@@ -228,14 +228,15 @@ impl Ribbon {
 
     /// Show KeyTips, or hide them if they show (Alt again, or the
     /// shortcut). Not while an IME is composing in the Document, nor while
-    /// the code block's language list or the grid picker is open: the
-    /// keyboard is theirs (the language field takes IME input too).
+    /// the code block's language list, the grid picker or the File menu is
+    /// open: the keyboard is theirs (the language field takes IME input
+    /// too).
     pub(crate) fn toggle_keytips(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.keytips.is_off() {
             self.keytips_off(true, window, cx);
             return;
         }
-        if self.lang_open || self.picker_open {
+        if self.lang_open || self.picker_open || self.file_menu_open() {
             return;
         }
         let composing = self
@@ -366,10 +367,14 @@ impl Ribbon {
         match self.keytips {
             KeyTips::Off => {}
             KeyTips::Tabs(_) => {
+                if super::file_menu::shown() && typed == super::file_menu::FILE_TIP {
+                    self.open_file_menu(window, cx);
+                    return;
+                }
                 let tips: Vec<_> = self.tab_tips().collect();
                 if let Some((tab, _)) = tips.iter().find(|(_, k)| *k == typed) {
                     self.keytips = KeyTips::Commands(String::new());
-                    if self.display == DisplayMode::Collapsed {
+                    if self.display.overlays() {
                         self.open_overlay(*tab, window, cx);
                     } else {
                         self.show_tab(*tab, cx);
@@ -441,7 +446,7 @@ impl Ribbon {
 
     /// Say `what` through the active Document's polite live region: the
     /// badges themselves are only seen.
-    fn announce(&self, what: &str, cx: &mut Context<Self>) {
+    pub(crate) fn announce(&self, what: &str, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_ref().and_then(WeakEntity::upgrade) {
             e.update(cx, |e, cx| {
                 e.a11y_notice = Some((e.caret, what.to_string()));
@@ -468,6 +473,15 @@ impl Ribbon {
         }
         let on = self.command(id).is_some_and(|t| t.enabled);
         Some(badge(keys, on))
+    }
+
+    /// The File button's badge, while KeyTips show the tabs.
+    pub(crate) fn file_badge(&self) -> Option<AnyElement> {
+        let KeyTips::Tabs(typed) = &self.keytips else {
+            return None;
+        };
+        let keys = super::file_menu::FILE_TIP;
+        keys.starts_with(typed.as_str()).then(|| badge(keys, true))
     }
 
     /// The badge for tab `tab`'s header, while KeyTips show the tabs.
@@ -513,9 +527,11 @@ impl Ribbon {
         match &self.keytips {
             KeyTips::Off => "Ribbon".into(),
             KeyTips::Tabs(_) => {
-                let tabs: Vec<String> = self
-                    .tab_tips()
-                    .map(|(t, k)| format!("{k} {}", tab_name(t)))
+                let file = super::file_menu::shown()
+                    .then(|| format!("{} File", super::file_menu::FILE_TIP));
+                let tabs: Vec<String> = file
+                    .into_iter()
+                    .chain(self.tab_tips().map(|(t, k)| format!("{k} {}", tab_name(t))))
                     .collect();
                 format!("KeyTips: {}", tabs.join(", "))
             }
@@ -602,7 +618,11 @@ mod tests {
     /// tab headers' too.
     #[test]
     fn keytips_are_unique_and_prefix_free_per_tab() {
-        let tabs: Vec<&str> = TAB_TIPS.iter().map(|t| t.1).collect();
+        let tabs: Vec<&str> = TAB_TIPS
+            .iter()
+            .map(|t| t.1)
+            .chain([super::super::file_menu::FILE_TIP])
+            .collect();
         let mut levels = vec![("tabs".to_string(), tabs)];
         for (tab, _) in TAB_TIPS {
             levels.push((format!("{tab:?}"), tips(*tab).iter().map(|t| t.1).collect()));

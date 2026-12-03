@@ -1,8 +1,8 @@
 //! The Ribbon (PRD 4.5), and the GPUI Actions
 //! behind it: the Home tab, the Insert tab (`insert.rs`), the View tab
 //! (View Modes, the file tree, Focus mode, split panes), and the Table
-//! Tools Contextual Tab, shown only while the caret is in a table, in a
-//! slot kept for it so the other tabs never shift. Each button dispatches
+//! Tools Contextual Tab, shown last, only while the caret is in a table,
+//! so the other tabs never shift. Each button dispatches
 //! the same Action as its shortcut, to the active Editor (the file tree's
 //! and the panes' go on up to the Workspace); the Editor runs the command
 //! as one undo step of minimal text edits (`markaround_syntax::commands`, ADR-0002), or for Table
@@ -37,6 +37,7 @@ use markaround_table::Align;
 use std::borrow::Cow;
 
 mod display;
+mod file_menu;
 mod keytips;
 mod palette;
 
@@ -87,6 +88,12 @@ actions!(
         InsertMathBlock,
         ToggleSourceMode,
         ToggleReadingMode,
+        // One View Mode from any other, staying in it if already there:
+        // the View menu's (the toggles lead back to Live Preview, but a
+        // menu item names one mode).
+        ShowLivePreview,
+        ShowSourceMode,
+        ShowReadingMode,
         ToggleFocusMode,
         ToggleFileTree,
         ToggleOutline,
@@ -94,6 +101,7 @@ actions!(
         RibbonCompact,
         RibbonClassic,
         RibbonCollapsed,
+        RibbonHidden,
         CycleRibbonDisplayMode,
         // KeyTips (`keytips.rs`): the shortcut, a lone Alt, and Escape
         // while the Ribbon has the keyboard.
@@ -109,9 +117,6 @@ pub(crate) const PICKER_COLS: usize = 10;
 /// The table the Insert Table shortcut makes: rows (with the header) and
 /// columns.
 pub(crate) const DEFAULT_TABLE: (usize, usize) = (3, 3);
-/// The width kept for the Table Tools tab, shown or not.
-const CONTEXT_TAB_W: f32 = 96.0;
-
 /// The Ribbon's height in Compact mode: one row.
 const RIBBON_H: f32 = 34.0;
 
@@ -368,6 +373,7 @@ pub(crate) fn on_workspace_actions<E: InteractiveElement>(
     el.on_action(|_: &RibbonCompact, _, cx| DisplayMode::Compact.choose(cx))
         .on_action(|_: &RibbonClassic, _, cx| DisplayMode::Classic.choose(cx))
         .on_action(|_: &RibbonCollapsed, _, cx| DisplayMode::Collapsed.choose(cx))
+        .on_action(|_: &RibbonHidden, _, cx| DisplayMode::Hidden.choose(cx))
         .on_action(|_: &CycleRibbonDisplayMode, _, cx| DisplayMode::current(cx).next().choose(cx))
         .on_action(move |_: &ShowKeyTips, window, cx| {
             if modal(cx) {
@@ -467,13 +473,25 @@ pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>)
         e.toggle_reading_mode();
         true
     });
+    let el = edit::<ShowLivePreview, _>(el, cx, |e| {
+        e.set_view_mode(ViewMode::Live);
+        true
+    });
+    let el = edit::<ShowSourceMode, _>(el, cx, |e| {
+        e.set_view_mode(ViewMode::Source);
+        true
+    });
+    let el = edit::<ShowReadingMode, _>(el, cx, |e| {
+        e.set_view_mode(ViewMode::Reading);
+        true
+    });
     edit::<ToggleFocusMode, _>(el, cx, |e| {
         e.toggle_focus_mode();
         true
     })
 }
 
-fn heading_action(level: u8) -> Box<dyn Action> {
+pub(crate) fn heading_action(level: u8) -> Box<dyn Action> {
     match level {
         1 => Box::new(Heading1),
         2 => Box::new(Heading2),
@@ -485,7 +503,7 @@ fn heading_action(level: u8) -> Box<dyn Action> {
     }
 }
 
-fn heading_label(level: u8) -> &'static str {
+pub(crate) fn heading_label(level: u8) -> &'static str {
     match level {
         1 => "Heading 1",
         2 => "Heading 2",
@@ -787,6 +805,12 @@ pub(crate) struct Ribbon {
     focus: Option<FocusHandle>,
     prev_focus: Option<FocusHandle>,
     blur_sub: Option<Subscription>,
+    /// The keyboard went from the Ribbon to a menu or field inside it (a
+    /// dropdown, the Display Options): the Hidden Ribbon stays revealed
+    /// while it is there. Cleared, with the subscriptions that watch it,
+    /// when focus leaves the Ribbon or comes back to it.
+    inner_focus: bool,
+    inner_subs: Vec<Subscription>,
     activation_sub: Option<Subscription>,
     /// Alt is held, and a click was made while it was, so its release is
     /// not a lone Alt (`keytips::watch_alt`).
@@ -794,6 +818,8 @@ pub(crate) struct Ribbon {
     alt_spoiled: bool,
     /// The active Document's `Buffer::revision` as last seen.
     revision: Option<u64>,
+    /// The File menu, while it is open (`file_menu.rs`).
+    file_menu: Option<file_menu::FileMenu>,
 }
 
 impl Ribbon {
@@ -825,10 +851,13 @@ impl Ribbon {
             focus: None,
             prev_focus: None,
             blur_sub: None,
+            inner_focus: false,
+            inner_subs: vec![],
             activation_sub: None,
             alt_down: false,
             alt_spoiled: false,
             revision: None,
+            file_menu: None,
         }
     }
 
@@ -849,10 +878,13 @@ impl Ribbon {
         }
         let editor = editor.cloned();
         this.update(cx, |r, cx| {
-            // Another Document: the overlay and KeyTips were for the last.
-            if r.overlay || !r.keytips.is_off() {
+            // Another Document: the overlay, KeyTips and the File menu
+            // (its Save, Close Tab) were for the last. The keyboard is
+            // already on the new one.
+            if r.overlay || !r.keytips.is_off() || r.file_menu.is_some() {
                 r.overlay = false;
                 r.keytips = keytips::KeyTips::Off;
+                r.file_menu = None;
                 cx.notify();
             }
             r.watching = editor.as_ref().map(|e| {
@@ -1062,7 +1094,7 @@ impl Ribbon {
     /// would drop out of the tree on every frame it was not re-rendered
     /// (found by the Neon review).
     pub(crate) fn view(this: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
-        let h = this.read(cx).display.height();
+        let h = this.read(cx).height();
         if window.is_a11y_active() {
             return div()
                 .w_full()
@@ -1142,7 +1174,7 @@ impl Ribbon {
         cx: &mut Context<Self>,
     ) -> Button {
         // In Collapsed mode only the open overlay's tab shows pressed.
-        let on = self.tab == tab && (self.display != DisplayMode::Collapsed || self.overlay);
+        let on = self.tab == tab && (!self.display.overlays() || self.overlay);
         Button::new(id)
             .ghost()
             .label(label)
@@ -1150,7 +1182,7 @@ impl Ribbon {
             .accessibility_label(format!("{label} tab"))
             .selected(on)
             .toggled(on)
-            .when(self.display == DisplayMode::Collapsed, |b| {
+            .when(self.display.overlays(), |b| {
                 b.aria_expanded(self.overlay && self.tab == tab)
             })
             .on_click(cx.listener(move |r, _, window, cx| r.click_tab(tab, window, cx)))
@@ -1257,7 +1289,8 @@ impl Ribbon {
                         ),
                     );
                 }
-                div()
+                // The Edit menu works in the language field (macOS).
+                crate::edit::forward_to_text_fields(div())
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -1997,6 +2030,7 @@ impl Ribbon {
                     .dropdown_caret(true)
                     .accessibility_label(format!("Heading level: {}", heading_label(level)))
                     .tooltip("Heading level")
+                    .debug_selector(|| "ribbon-heading".into())
                     // Headings are block commands: not in a table cell.
                     .disabled(!self.heading_enabled())
                     .dropdown_menu(move |mut menu, _, cx| {
@@ -2048,33 +2082,53 @@ impl Render for Ribbon {
         let focus = self.focus_handle(cx);
         if self.blur_sub.is_none() {
             // Focus leaving the Ribbon (a click anywhere, a dialog) ends
-            // KeyTips; the keyboard is already where it went.
+            // KeyTips; the keyboard is already where it went. Focus going
+            // to a menu inside it ends them too, but leaves what is open,
+            // the menu's Ribbon still shown (`inner_focus`).
             self.blur_sub = Some(cx.on_blur(&focus, window, |r, window, cx| {
-                r.keytips_off(false, window, cx);
+                let inside = r
+                    .focus
+                    .as_ref()
+                    .is_some_and(|f| f.contains_focused(window, cx));
+                if inside {
+                    r.focus_inside(cx);
+                } else {
+                    r.keytips_off(false, window, cx);
+                }
             }));
+            self.inner_subs = vec![
+                cx.on_focus_out(&focus, window, |r, _, _, cx| {
+                    r.inner_focus_done(cx);
+                }),
+                // Back from the menu, closed without a command: with nothing
+                // else keeping the Hidden Ribbon shown, the keyboard goes
+                // back where it was before KeyTips.
+                cx.on_focus(&focus, window, |r, window, cx| {
+                    if r.inner_focus_done(cx) && r.display == DisplayMode::Hidden && !r.revealed() {
+                        r.restore_focus(window, cx);
+                    }
+                }),
+            ];
             // Alt held across a change of window focus is Alt+Tab, not a
             // lone Alt.
             self.activation_sub = Some(cx.observe_window_activation(window, |r, window, _| {
                 r.activation_changed(window);
             }));
         }
-        // The tab strip. Table Tools has a slot of its own, kept when it is
-        // not shown, so nothing after it moves.
+        // The tab strip: the File menu (not on macOS), the tabs, and Table
+        // Tools last, only while the caret is in a table, so the tabs
+        // before it never move.
         let tabs = div()
             .flex()
             .items_center()
             .flex_shrink_0()
+            .when(file_menu::shown(), |d| d.child(self.file_button(cx)))
             .child(self.tab_header("tab-home", "Home", RibbonTab::Home, cx))
             .child(self.tab_header("tab-insert", "Insert", RibbonTab::Insert, cx))
             .child(self.tab_header("tab-view", "View", RibbonTab::View, cx))
-            .child(
-                div()
-                    .w(px(CONTEXT_TAB_W))
-                    .flex_shrink_0()
-                    .when(self.table.is_some(), |d| {
-                        d.child(self.tab_header("tab-table", "Table Tools", RibbonTab::Table, cx))
-                    }),
-            )
+            .when(self.table.is_some(), |d| {
+                d.child(self.tab_header("tab-table", "Table Tools", RibbonTab::Table, cx))
+            })
             .into_any_element();
         let bar = self.command_bar(window, cx);
         let label = self.keytips_label();

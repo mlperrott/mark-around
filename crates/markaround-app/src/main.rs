@@ -27,6 +27,7 @@ mod attach;
 mod canvas;
 mod cells;
 mod clipboard_html;
+mod edit;
 mod geometry;
 mod images;
 mod insert;
@@ -789,28 +790,8 @@ impl Editor {
             cx.notify();
             return;
         }
+        // Save, Undo, the clipboard and Select All are Actions (`edit.rs`).
         match (cmd, k.key.as_str()) {
-            (true, "s") if shift => self.save_as(false, window, cx),
-            (true, "s") => self.save_or_ask(window, cx),
-            (true, "z") if shift => self.redo(),
-            (true, "z") => self.undo(),
-            (true, "y") => self.redo(),
-            (true, "a") => {
-                self.end_composition();
-                self.anchor = 0;
-                self.caret = self.buffer.len_bytes();
-            }
-            (true, "c") => {
-                if !self.sel().is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
-                }
-            }
-            (true, "x") => {
-                if !self.sel().is_empty() && !self.locked() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text()));
-                    self.insert("", true);
-                }
-            }
             (true, "home") => self.move_to(0, shift, false),
             (true, "end") => self.move_to(self.buffer.len_bytes(), shift, false),
             (true, _) => return,
@@ -885,15 +866,12 @@ impl Editor {
             window.set_window_title(&title);
         }
         let view = self.view;
-        let (line, col) = (
-            self.buffer.line_of(self.caret) + 1,
-            self.buffer.column_of(self.caret) + 1,
-        );
         let canvas = canvas::EditorCanvas::new(cx.entity(), view);
         // The document node for assistive technology (`a11y.rs`). Focus
         // stays on the Editor element; this node claims it.
         let mut document = div()
             .id("document")
+            .debug_selector(move || format!("document-{view:?}"))
             .role(Role::MultilineTextInput)
             .aria_label(format!("Document {name}"))
             .aria_active_descendant()
@@ -941,7 +919,8 @@ impl Editor {
             self.a11y_cell = None;
             self.drop_a11y_index();
         }
-        ribbon::on_actions(div().id("editor"), cx)
+        let el = edit::on_actions(div().id("editor"), view, cx);
+        ribbon::on_actions(el, cx)
             .role(Role::Group)
             .aria_label("Editor")
             .key_context("Editor")
@@ -990,42 +969,99 @@ impl Editor {
             .text_color(rgb(0x1f2328))
             .font_family("DejaVu Sans Mono")
             .text_size(px(14.0))
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0xf3f4f6))
-                    .text_size(px(12.0))
-                    .child(format!(
-                        "{}{}   Ln {line}, Col {col}   {}",
-                        name,
-                        if self.buffer.is_dirty() {
-                            " (modified)"
-                        } else {
-                            ""
-                        },
-                        self.live.mode.label()
-                    ))
-                    .children(self.read_only.clone().map(|n| {
-                        div()
-                            .id("read-only")
-                            .role(Role::Status)
-                            .aria_label(n.clone())
-                            .text_color(rgb(0xb91c1c))
-                            .child(n)
-                    }))
-                    .children(self.status.clone().map(|n| {
-                        div()
-                            .id("status")
-                            .role(Role::Status)
-                            .aria_label(n.clone())
-                            .text_color(rgb(0x92400e))
-                            .child(n)
-                    })),
-            )
             .children(self.banner(cx))
             .child(document)
+            .child(self.status_bar(&name, cx))
             .into_any_element()
+    }
+}
+
+impl Editor {
+    /// The View's status bar, a slim line under its canvas: the Document's
+    /// name and Dirty state, any problem (a read-only Document, a failed
+    /// save) as a status for assistive technology, then the caret's line
+    /// and column, the line count, the line endings and the View Mode.
+    fn status_bar(&self, name: &str, cx: &App) -> impl IntoElement {
+        use gpui_kit::prelude::FluentBuilder as _;
+        let (line, col) = (
+            self.buffer.line_of(self.caret) + 1,
+            self.buffer.column_of(self.caret) + 1,
+        );
+        let lines = self.buffer.len_lines();
+        let ending = match self.buffer.line_ending() {
+            markaround_text::LineEnding::Lf => "LF",
+            markaround_text::LineEnding::CrLf => "CRLF",
+        };
+        // A problem is never cut short: it takes a line of its own.
+        let message = |id: &'static str, text: String, color: u32| {
+            div()
+                .id(id)
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .text_color(rgb(color))
+                .child(text)
+        };
+        let dirty = if self.buffer.is_dirty() {
+            " (modified)"
+        } else {
+            ""
+        };
+        // One line, which a narrow pane cuts short: the name first gives
+        // way, then the items at the end.
+        let stats = div()
+            .flex()
+            .items_center()
+            .gap_x(px(14.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(40.))
+                    .truncate()
+                    .child(format!("{name}{dirty}")),
+            )
+            .child(format!("Ln {line}, Col {col}"))
+            .child(self.live.mode.label())
+            .child(if lines == 1 {
+                "1 line".to_string()
+            } else {
+                format!("{lines} lines")
+            })
+            .child(ending);
+        div()
+            .id("status-bar")
+            .debug_selector({
+                let view = self.view;
+                move || format!("status-bar-{view:?}")
+            })
+            .role(Role::Group)
+            .aria_label("Status bar")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .px_3()
+            .py(px(2.))
+            .border_t_1()
+            .border_color(rgb(0xe5e7eb))
+            .bg(rgb(0xf6f8fa))
+            .text_color(rgb(0x57606a))
+            // The shell's font, not the Document's; a bare Editor (in
+            // tests) has no theme and keeps its own.
+            .when_some(
+                cx.try_global::<gpui_kit::component::Theme>()
+                    .map(|t| t.font_family.clone()),
+                |d, font| d.font_family(font),
+            )
+            .text_size(px(11.0))
+            .line_height(px(16.))
+            .children(
+                self.read_only
+                    .clone()
+                    .map(|n| message("read-only", n, 0xb91c1c)),
+            )
+            .children(self.status.clone().map(|n| message("status", n, 0x92400e)))
+            .child(stats)
     }
 }
 
@@ -1087,10 +1123,12 @@ fn route(args: Vec<PathBuf>) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<PathBuf>) {
     (folders, files)
 }
 
-/// The Editor's own bindings (the Ribbon's are in `ribbon::bind_keys`).
+/// The Editor's own bindings (`edit.rs` has the core commands', the
+/// Ribbon's are in `ribbon::bind_keys`).
 fn bind_editor_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere.
     let k = |m: &'static str, o: &'static str| if cfg!(target_os = "macos") { m } else { o };
+    edit::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("tab", InsertTab, Some("Editor")),
         KeyBinding::new("shift-tab", CellBack, Some("Editor")),
@@ -1237,15 +1275,13 @@ mod key_tests {
         cx.update(super::bind_all_keys);
         let mac = cfg!(target_os = "macos");
         let m = if mac { "cmd" } else { "ctrl" };
-        let editor_own: Vec<String> = [
-            "s", "shift-s", "z", "shift-z", "y", "a", "c", "x", "home", "end",
-        ]
-        .iter()
-        .map(|k| {
-            let k: &'static str = format!("{m}-{k}").leak();
-            norm(&Keystroke::parse(k).unwrap())
-        })
-        .collect();
+        let editor_own: Vec<String> = ["home", "end"]
+            .iter()
+            .map(|k| {
+                let k: &'static str = format!("{m}-{k}").leak();
+                norm(&Keystroke::parse(k).unwrap())
+            })
+            .collect();
         let stacks = [
             vec!["Workspace", "Editor"],
             vec!["Workspace", "Overlay"],

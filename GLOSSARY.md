@@ -81,7 +81,7 @@ The tabbed command bar docked at the top of the window. Every Ribbon command is 
 _Avoid_: Toolbar, menu bar
 
 **Ribbon Display Mode**:
-How much of the Ribbon is shown: Compact (one row, the default), Classic (full labelled groups), or Collapsed (tab strip only, opening as an overlay). Chosen per user.
+How much of the Ribbon is shown: Compact (one row, the default), Classic (full labelled groups), Collapsed (tab strip only, opening as an overlay), or Hidden (nothing until KeyTips show the tab strip). Chosen per user.
 
 **Contextual Tab**:
 A Ribbon tab that appears only while the cursor is in a particular kind of content. Table Tools is the first one.

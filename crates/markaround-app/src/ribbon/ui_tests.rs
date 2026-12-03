@@ -371,6 +371,114 @@ fn collapsed_mode_opens_a_tab_as_an_overlay_that_a_command_closes(cx: &mut TestA
     assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
 }
 
+/// The Hidden Ribbon takes no height; KeyTips show its tab strip (and
+/// a tab's commands as the Collapsed overlay), and it hides again when
+/// they end.
+#[gpui_kit::test]
+fn the_hidden_ribbon_shows_its_tabs_only_for_keytips(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Hidden);
+    let height = |w: &Win| w.ribbon.read_with(&w.vcx, |r, _| r.height());
+    assert_eq!(height(&w), 0.0);
+    assert!(w.vcx.debug_bounds("ribbon-tab-Home").is_none());
+    w.keys(shortcut());
+    assert_eq!(height(&w), DisplayMode::Collapsed.height());
+    assert!(w.vcx.debug_bounds("ribbon-tab-Home").is_some());
+    // A tab's KeyTip opens its overlay; a command's runs it, and the
+    // Ribbon hides again.
+    w.editor
+        .update(&mut w.vcx, |e, _| e.move_to(2, false, false));
+    w.keys("h");
+    assert!(w.overlay_open());
+    assert!(w.bar_buttons().contains(&"Bold".to_string()));
+    w.keys("b");
+    assert_eq!(w.text(), "**word**\n");
+    assert!(!w.overlay_open());
+    assert_eq!(height(&w), 0.0);
+    assert!(w.in_document());
+    // Escape steps back, then hides it.
+    w.keys(shortcut());
+    w.keys("h");
+    w.keys("escape");
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
+    assert_eq!(height(&w), DisplayMode::Collapsed.height());
+    w.keys("escape");
+    assert_eq!(height(&w), 0.0);
+    assert!(w.in_document());
+    // The mode cycles back to Compact.
+    let m = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    w.keys(&format!("{m}-alt-shift-b"));
+    assert_eq!(
+        w.ribbon.read_with(&w.vcx, |r, _| r.display()),
+        DisplayMode::Compact
+    );
+}
+
+/// A menu opened from the Hidden Ribbon while KeyTips show it (the
+/// Display Options, a dropdown in a tab's overlay) keeps it shown: the
+/// keyboard going into the menu ends KeyTips, not the menu. Closed, it
+/// gives the keyboard back.
+#[gpui_kit::test]
+fn a_menu_keeps_the_hidden_ribbon_shown(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    // Focus listeners only run in the active window.
+    w.vcx.update(|window, _| window.activate_window());
+    w.set_display(DisplayMode::Hidden);
+    let menu = |w: &mut Win| {
+        w.vcx.update(|window, _| {
+            if window.find_all("popup-menu").is_empty() {
+                return vec![];
+            }
+            window
+                .within("popup-menu")
+                .find_all_by_role(Role::MenuItem)
+                .into_iter()
+                .map(|b| b.label().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    let height = |w: &Win| w.ribbon.read_with(&w.vcx, |r, _| r.height());
+    // The Display Options.
+    w.keys(shortcut());
+    w.click("ribbon-display");
+    assert!(
+        menu(&mut w)
+            .iter()
+            .any(|l| l.contains(DisplayMode::Classic.label())),
+        "{:?}",
+        menu(&mut w)
+    );
+    assert!(w.keytips().is_off());
+    assert_eq!(height(&w), DisplayMode::Collapsed.height());
+    w.keys("escape");
+    assert!(menu(&mut w).is_empty());
+    assert_eq!(height(&w), 0.0);
+    assert!(w.in_document());
+    // A dropdown in the Home tab's overlay.
+    w.keys(shortcut());
+    w.keys("h");
+    assert!(w.overlay_open());
+    w.click("ribbon-heading");
+    assert!(
+        menu(&mut w).iter().any(|l| l.contains("Heading 1")),
+        "{:?}",
+        menu(&mut w)
+    );
+    assert!(w.overlay_open());
+    assert_eq!(height(&w), DisplayMode::Collapsed.height());
+    // Closed, it gives the keyboard to the Document (its commands' target)
+    // and leaves the overlay open, as in Collapsed mode.
+    w.keys("escape");
+    assert!(menu(&mut w).is_empty());
+    assert!(w.in_document());
+    assert!(w.overlay_open());
+    assert_eq!(height(&w), DisplayMode::Collapsed.height());
+}
+
 #[gpui_kit::test]
 fn the_mode_shortcut_cycles_and_the_mode_survives_a_restart(cx: &mut TestAppContext) {
     let d = tempfile::tempdir().unwrap();

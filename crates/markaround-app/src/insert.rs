@@ -526,7 +526,15 @@ impl Editor {
             dialog
                 .title(title)
                 .w(px(420.))
-                .child(div().flex().flex_col().gap_3().child(row(&a)).child(second))
+                .child(
+                    // The Edit menu works in the fields (macOS).
+                    crate::edit::forward_to_text_fields(div())
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(row(&a))
+                        .child(second),
+                )
                 // A plain Dialog draws no buttons of its own: Insert
                 // confirms (runs `on_ok`), Cancel closes.
                 .footer(

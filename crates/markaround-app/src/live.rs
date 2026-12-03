@@ -1764,6 +1764,7 @@ mod tests {
     #[gpui_kit::test]
     fn reading_mode_refuses_edits_but_copies(cx: &mut TestAppContext) {
         use markaround_syntax::commands::Command;
+        cx.update(crate::bind_editor_keys);
         let doc = "one two\n\n- [ ] task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
         let w = editor(cx, doc);
         w.update(cx, |e, _, _| {
