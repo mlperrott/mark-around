@@ -145,9 +145,10 @@ impl DisplayMode {
 
 impl Ribbon {
     /// The Hidden Ribbon shows its tab strip now: KeyTips are on, or a
-    /// tab's overlay is open.
+    /// tab's overlay or the File menu is open.
     pub(crate) fn revealed(&self) -> bool {
-        self.display == DisplayMode::Hidden && (!self.keytips.is_off() || self.overlay)
+        self.display == DisplayMode::Hidden
+            && (!self.keytips.is_off() || self.overlay || self.file_menu_open())
     }
 
     /// The Ribbon's height now: its mode's, or the tab strip's while the

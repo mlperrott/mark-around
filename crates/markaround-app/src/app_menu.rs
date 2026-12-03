@@ -10,7 +10,9 @@
 //! menu's items are also the OS's Cut, Copy, Paste, Select All, Undo and
 //! Redo, so they work in text fields (dialogs, the palette's query) too.
 //!
-//! Windows and Linux have no menu bar.
+//! Windows and Linux have no menu bar: the Ribbon's File menu
+//! (`file_menu`, `ribbon/file_menu.rs`) holds the file commands, About
+//! and Quit, and the Command Palette the rest.
 
 use crate::about::About;
 use crate::edit::{Copy, Cut, Redo, Save, SaveAs, SelectAll, Undo};
@@ -62,7 +64,8 @@ fn os(name: &str, action: impl Action, os_action: OsAction) -> MenuItem {
     MenuItem::os_action(name.to_string(), action, os_action)
 }
 
-/// The File menu's items.
+/// The File menu's items: on macOS the File menu, elsewhere the start of
+/// the Ribbon's File menu.
 fn file_items() -> Vec<MenuItem> {
     vec![
         item("New File", Box::new(ws::NewFile)),
@@ -74,6 +77,18 @@ fn file_items() -> Vec<MenuItem> {
         MenuItem::separator(),
         item("Close Tab", Box::new(ws::CloseTab)),
     ]
+}
+
+/// The Ribbon's File menu on Windows and Linux: the file commands, then
+/// About and Quit (macOS has these in its app menu).
+pub(crate) fn file_menu() -> Vec<MenuItem> {
+    let mut items = file_items();
+    items.extend([
+        MenuItem::separator(),
+        item("About MarkAround", Box::new(About)),
+        item("Quit", Box::new(Quit)),
+    ]);
+    items
 }
 
 fn edit_menu() -> Menu {
