@@ -371,6 +371,53 @@ fn collapsed_mode_opens_a_tab_as_an_overlay_that_a_command_closes(cx: &mut TestA
     assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
 }
 
+/// The Hidden Ribbon takes no height; KeyTips show its tab strip (and
+/// a tab's commands as the Collapsed overlay), and it hides again when
+/// they end.
+#[gpui_kit::test]
+fn the_hidden_ribbon_shows_its_tabs_only_for_keytips(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Hidden);
+    let height = |w: &Win| w.ribbon.read_with(&w.vcx, |r, _| r.height());
+    assert_eq!(height(&w), 0.0);
+    assert!(w.vcx.debug_bounds("ribbon-tab-Home").is_none());
+    w.keys(shortcut());
+    assert_eq!(height(&w), DisplayMode::Collapsed.height());
+    assert!(w.vcx.debug_bounds("ribbon-tab-Home").is_some());
+    // A tab's KeyTip opens its overlay; a command's runs it, and the
+    // Ribbon hides again.
+    w.editor
+        .update(&mut w.vcx, |e, _| e.move_to(2, false, false));
+    w.keys("h");
+    assert!(w.overlay_open());
+    assert!(w.bar_buttons().contains(&"Bold".to_string()));
+    w.keys("b");
+    assert_eq!(w.text(), "**word**\n");
+    assert!(!w.overlay_open());
+    assert_eq!(height(&w), 0.0);
+    assert!(w.in_document());
+    // Escape steps back, then hides it.
+    w.keys(shortcut());
+    w.keys("h");
+    w.keys("escape");
+    assert_eq!(w.keytips(), KeyTips::Tabs(String::new()));
+    assert_eq!(height(&w), DisplayMode::Collapsed.height());
+    w.keys("escape");
+    assert_eq!(height(&w), 0.0);
+    assert!(w.in_document());
+    // The mode cycles back to Compact.
+    let m = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    w.keys(&format!("{m}-alt-shift-b"));
+    assert_eq!(
+        w.ribbon.read_with(&w.vcx, |r, _| r.display()),
+        DisplayMode::Compact
+    );
+}
+
 #[gpui_kit::test]
 fn the_mode_shortcut_cycles_and_the_mode_survives_a_restart(cx: &mut TestAppContext) {
     let d = tempfile::tempdir().unwrap();

@@ -1,7 +1,9 @@
 //! Ribbon Display Modes (PRD 4.5): Compact (one row, the default),
-//! Classic (a tab strip over full labelled groups) and Collapsed (the tab
+//! Classic (a tab strip over full labelled groups), Collapsed (the tab
 //! strip only; a tab opens its commands as an overlay over the Document,
-//! which does not move).
+//! which does not move) and Hidden (nothing: KeyTips show the tab strip
+//! as in Collapsed mode while they are on, and the View menu, the switcher
+//! and the Command Palette bring it back).
 //!
 //! The mode is the user's, not a window's: it lives in the per-user
 //! settings file (`settings.rs`) under `ribbon_display`, and every
@@ -28,6 +30,7 @@ pub(crate) enum DisplayMode {
     Compact,
     Classic,
     Collapsed,
+    Hidden,
 }
 
 /// The tab strip's height in Classic and Collapsed modes.
@@ -47,10 +50,11 @@ const CLASSIC_MIN_W: f32 = 44.0;
 const CLASSIC_BUTTON_H: f32 = 46.0;
 
 impl DisplayMode {
-    pub(crate) const ALL: [DisplayMode; 3] = [
+    pub(crate) const ALL: [DisplayMode; 4] = [
         DisplayMode::Compact,
         DisplayMode::Classic,
         DisplayMode::Collapsed,
+        DisplayMode::Hidden,
     ];
 
     /// The name in the settings file.
@@ -59,6 +63,7 @@ impl DisplayMode {
             DisplayMode::Compact => "compact",
             DisplayMode::Classic => "classic",
             DisplayMode::Collapsed => "collapsed",
+            DisplayMode::Hidden => "hidden",
         }
     }
 
@@ -67,6 +72,17 @@ impl DisplayMode {
             DisplayMode::Compact => "Compact",
             DisplayMode::Classic => "Classic",
             DisplayMode::Collapsed => "Collapsed",
+            DisplayMode::Hidden => "Hidden",
+        }
+    }
+
+    /// The Command Palette's and the View menu's name for choosing it.
+    pub(crate) fn command_label(self) -> &'static str {
+        match self {
+            DisplayMode::Compact => "Compact Ribbon",
+            DisplayMode::Classic => "Classic Ribbon",
+            DisplayMode::Collapsed => "Collapsed Ribbon",
+            DisplayMode::Hidden => "Hide Ribbon",
         }
     }
 
@@ -83,7 +99,8 @@ impl DisplayMode {
         match self {
             DisplayMode::Compact => DisplayMode::Classic,
             DisplayMode::Classic => DisplayMode::Collapsed,
-            DisplayMode::Collapsed => DisplayMode::Compact,
+            DisplayMode::Collapsed => DisplayMode::Hidden,
+            DisplayMode::Hidden => DisplayMode::Compact,
         }
     }
 
@@ -93,17 +110,26 @@ impl DisplayMode {
             DisplayMode::Compact => Box::new(RibbonCompact),
             DisplayMode::Classic => Box::new(RibbonClassic),
             DisplayMode::Collapsed => Box::new(RibbonCollapsed),
+            DisplayMode::Hidden => Box::new(RibbonHidden),
         }
     }
 
     /// The Ribbon's height in the window: the Collapsed overlay is drawn
-    /// over the Document and adds nothing.
+    /// over the Document and adds nothing. Hidden takes none (but see
+    /// `Ribbon::height`).
     pub(crate) fn height(self) -> f32 {
         match self {
             DisplayMode::Compact => RIBBON_H,
             DisplayMode::Classic => STRIP_H + CLASSIC_BODY_H,
             DisplayMode::Collapsed => STRIP_H,
+            DisplayMode::Hidden => 0.0,
         }
+    }
+
+    /// A tab opens its commands as an overlay: Collapsed, and Hidden while
+    /// KeyTips show its tab strip.
+    pub(crate) fn overlays(self) -> bool {
+        matches!(self, DisplayMode::Collapsed | DisplayMode::Hidden)
     }
 
     /// The user's mode, from their settings.
@@ -118,6 +144,22 @@ impl DisplayMode {
 }
 
 impl Ribbon {
+    /// The Hidden Ribbon shows its tab strip now: KeyTips are on, or a
+    /// tab's overlay is open.
+    pub(crate) fn revealed(&self) -> bool {
+        self.display == DisplayMode::Hidden && (!self.keytips.is_off() || self.overlay)
+    }
+
+    /// The Ribbon's height now: its mode's, or the tab strip's while the
+    /// Hidden Ribbon is revealed.
+    pub(crate) fn height(&self) -> f32 {
+        if self.revealed() {
+            STRIP_H
+        } else {
+            self.display.height()
+        }
+    }
+
     /// Follow the user's Display Mode: called on every Workspace render;
     /// the first call reads it, and observes the settings for changes.
     pub(crate) fn follow_display(this: &Entity<Self>, window: &Window, cx: &mut App) {
@@ -191,7 +233,7 @@ impl Ribbon {
         cx: &mut Context<Self>,
     ) {
         self.show_tab(tab, cx);
-        if self.tab != tab || self.display != DisplayMode::Collapsed {
+        if self.tab != tab || !self.display.overlays() {
             return;
         }
         if !self.overlay {
@@ -238,7 +280,7 @@ impl Ribbon {
     ) {
         let was_open = self.overlay && self.tab == tab;
         self.keytips_off(true, window, cx);
-        if self.display != DisplayMode::Collapsed {
+        if !self.display.overlays() {
             self.show_tab(tab, cx);
             return;
         }
@@ -385,7 +427,8 @@ impl Ribbon {
                                 .pb(px(CLASSIC_PAD_BOTTOM)),
                         ),
                 ),
-            DisplayMode::Collapsed => {
+            DisplayMode::Hidden if !self.revealed() => root.h(px(0.)).border_b_0(),
+            DisplayMode::Collapsed | DisplayMode::Hidden => {
                 let strip = self.strip_bounds.clone();
                 let mut root = root
                     .relative()
@@ -500,7 +543,7 @@ mod tests {
         }
         assert_eq!(DisplayMode::parse("ribbon?"), DisplayMode::Compact);
         let mut m = DisplayMode::Compact;
-        for _ in 0..3 {
+        for _ in 0..DisplayMode::ALL.len() {
             m = m.next();
         }
         assert_eq!(m, DisplayMode::Compact);
