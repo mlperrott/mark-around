@@ -87,6 +87,7 @@ Most files these users open belong to other tools and people, often under Git. U
 ### 4.2 Windows, Folders and opening files
 
 - **Open Folder** gives a live-watched file tree. It shows all files, but only `.md` files open in the editor.
+  - The tree works from the keyboard as the Outline panel does: *Focus File Tree* (`Cmd/Ctrl+Alt+Shift+X`, or the Command Palette) gives it the keyboard, showing it if hidden; Up, Down, Home and End move; Right expands a folder or goes into it, Left collapses it or goes to its parent; `Enter` opens a file or toggles a folder; `Escape` returns to the Document. For assistive technology it is a tree whose active descendant is the keyboard's row.
 - **Quick Switcher** (`Cmd/Ctrl+O`): fuzzy search over filenames in the Folder.
 - **Command Palette** (`Cmd/Ctrl+P`): fuzzy search over commands.
 - **Full-text search** (`Cmd/Ctrl+Shift+F`): across the Folder's `.md` files, with match previews.

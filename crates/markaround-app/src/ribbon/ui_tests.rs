@@ -734,3 +734,71 @@ fn the_file_tree_from_keytips_hides_and_shows_the_tree(cx: &mut TestAppContext) 
     w.keys("w t");
     assert_eq!(tree(&w), Some(true));
 }
+
+/// Compact's Code Block button is icon-only with a caret: it is wide
+/// enough for both, so the caret does not spill over the next button.
+#[gpui_kit::test]
+fn the_code_block_button_has_room_for_its_caret(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.click("ribbon-tab-Insert");
+    let b = w
+        .vcx
+        .debug_bounds("insert-code-block")
+        .expect("the Code Block button");
+    assert!(
+        b.size.width >= b.size.height + gpui_kit::px(10.),
+        "no room for the caret: {b:?}"
+    );
+}
+
+/// Classic's buttons and captions sit inside its body, below the border
+/// under the tab strip, with room above them, on every tab, the pressed
+/// View Mode button included.
+#[gpui_kit::test]
+fn classic_buttons_stay_inside_the_body(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    w.set_display(DisplayMode::Classic);
+    for tab in ["ribbon-tab-Home", "ribbon-tab-Insert", "ribbon-tab-View"] {
+        w.click(tab);
+        let body = w.vcx.debug_bounds("classic-body").expect("the body");
+        let buttons = w.vcx.update(|window, _| {
+            window
+                .within("ribbon-tab")
+                .find_all_by_role(Role::Button)
+                .into_iter()
+                .map(|b| (b.label().unwrap_or_default().to_string(), b.bounds()))
+                .collect::<Vec<_>>()
+        });
+        assert!(!buttons.is_empty());
+        for (label, b) in buttons {
+            assert!(
+                b.top() >= body.top() + gpui_kit::px(4.),
+                "{tab}: {label} reaches the border: {b:?} in {body:?}"
+            );
+            assert!(b.bottom() <= body.bottom(), "{tab}: {label}: {b:?}");
+        }
+    }
+}
+
+/// KeyTip badges hang below their tab or button, overlapping only its
+/// bottom edge, so they do not hide its name or icon.
+#[gpui_kit::test]
+fn keytip_badges_leave_labels_clear(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "word\n");
+    let clear = |w: &mut Win, owner: &'static str, keys: &'static str| {
+        let el = w.vcx.debug_bounds(owner).expect(owner);
+        let badge = w
+            .vcx
+            .debug_bounds(format!("keytip-{keys}").leak())
+            .expect(keys);
+        assert!(
+            badge.top() >= el.bottom() - gpui_kit::px(4.),
+            "{keys} covers {owner}: {badge:?} on {el:?}"
+        );
+    };
+    w.press(shortcut());
+    clear(&mut w, "ribbon-tab-Home", "H");
+    clear(&mut w, "ribbon-tab-Insert", "N");
+    w.keys("h");
+    clear(&mut w, "face-Bold", "B");
+}

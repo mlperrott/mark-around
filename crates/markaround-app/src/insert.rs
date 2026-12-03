@@ -9,7 +9,8 @@
 //! every app window has.
 
 use crate::Editor;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{Cancel, Confirm, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
@@ -484,42 +485,79 @@ impl Editor {
                 .child(div().flex_1().child(row(&b)));
             if browse {
                 let (state, dir) = (b.1.clone(), dir.clone());
-                second = second.child(Button::new("browse").label("Browse…").on_click(
-                    move |_, window, cx| {
-                        let state = state.clone();
-                        let dir = dir.clone();
-                        let chosen = cx.prompt_for_paths(PathPromptOptions {
-                            files: true,
-                            directories: false,
-                            multiple: false,
-                            prompt: Some("Insert".into()),
-                        });
-                        window
-                            .spawn(cx, async move |cx| {
-                                let Ok(Ok(Some(paths))) = chosen.await else {
-                                    return;
-                                };
-                                let Some(p) = paths.first() else { return };
-                                let shown = shown_path(dir.as_deref(), p);
-                                let _ = cx.update(|window, cx| {
-                                    state.update(cx, |s, cx| {
-                                        s.set_value(SharedString::from(shown), window, cx)
-                                    });
+                let pick = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                    let state = state.clone();
+                    let dir = dir.clone();
+                    let chosen = cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some("Insert".into()),
+                    });
+                    window
+                        .spawn(cx, async move |cx| {
+                            let Ok(Ok(Some(paths))) = chosen.await else {
+                                return;
+                            };
+                            let Some(p) = paths.first() else { return };
+                            let shown = shown_path(dir.as_deref(), p);
+                            let _ = cx.update(|window, cx| {
+                                state.update(cx, |s, cx| {
+                                    s.set_value(SharedString::from(shown), window, cx)
                                 });
-                            })
-                            .detach();
-                    },
-                ));
+                            });
+                        })
+                        .detach();
+                });
+                let on_enter = pick.clone();
+                second = second.child(
+                    // Enter is the dialog's Confirm, which would insert: on
+                    // Browse… it opens the picker, as Space does.
+                    div()
+                        .on_action(move |_: &Confirm, window, cx| on_enter(window, cx))
+                        .child(
+                            Button::new("browse")
+                                .label("Browse…")
+                                .on_click(move |_, window, cx| pick(window, cx)),
+                        ),
+                );
             }
             let (a2, b2, me) = (a.1.clone(), b.1.clone(), me.clone());
             dialog
                 .title(title)
                 .w(px(420.))
                 .child(div().flex().flex_col().gap_3().child(row(&a)).child(second))
-                .button_props(
-                    gpui_kit::component::dialog::DialogButtonProps::default()
-                        .ok_text("Insert")
-                        .show_cancel(true),
+                // A plain Dialog draws no buttons of its own: Insert
+                // confirms (runs `on_ok`), Cancel closes.
+                .footer(
+                    DialogFooter::new()
+                        // Both fill their box: a fixed one keeps them
+                        // button-sized at the end of the row.
+                        .child(
+                            div()
+                                .w(px(88.))
+                                // Enter is the dialog's Confirm, bound on
+                                // key down before the button sees it: on
+                                // Cancel it cancels.
+                                .on_action(|_: &Confirm, window, cx| {
+                                    window.dispatch_action(Box::new(Cancel), cx)
+                                })
+                                .child(DialogClose::new().trigger(|b| b.label("Cancel"))),
+                        )
+                        .child(
+                            // The button itself confirms, so Space and
+                            // assistive technology press it too.
+                            div().w(px(88.)).child(
+                                Button::new("insert").label("Insert").primary().on_click(
+                                    |_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(Confirm { secondary: false }),
+                                            cx,
+                                        )
+                                    },
+                                ),
+                            ),
+                        ),
                 )
                 .on_ok(move |_, window, cx| {
                     let (x, y) = (a2.read(cx).value(), b2.read(cx).value());
@@ -1049,6 +1087,155 @@ mod tests {
             assert_eq!(e.buffer.text(), "a\n");
         })
         .unwrap();
+    }
+
+    /// The Insert Link dialog has Insert and Cancel buttons: Insert puts
+    /// the link in, Cancel closes and changes nothing. A plain gpui-kit
+    /// Dialog draws no buttons unless given a footer.
+    #[gpui_kit::test]
+    fn the_link_dialog_has_insert_and_cancel(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+        cx.update(gpui_kit::init);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let e = cx.new(|cx| {
+                let mut e = Editor::open(None, cx.focus_handle());
+                e.buffer = Buffer::open(b"see\n").unwrap();
+                e.live.reset();
+                e
+            });
+            *keep.borrow_mut() = Some(e.clone());
+            gpui_kit::base::Root::new(e, window, cx)
+        });
+        let e = slot.borrow().clone().unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let open = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| e.update(cx, |e, cx| e.open_link_dialog(window, cx)));
+            vcx.run_until_parked();
+            assert!(vcx.update(|w, cx| w.has_active_dialog(cx)));
+        };
+        open(&mut vcx);
+        let cancel = vcx.update(|w, _| w.find_by_label("Cancel"));
+        vcx.simulate_click(cancel.bounds().center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|w, cx| w.has_active_dialog(cx)));
+        assert_eq!(e.read_with(&vcx, |e, _| e.buffer.text()), "see\n");
+
+        open(&mut vcx);
+        // The URL field has the keyboard.
+        vcx.simulate_input("https://e.com");
+        let insert = vcx.update(|w, _| w.find_by_label("Insert"));
+        vcx.simulate_click(insert.bounds().center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|w, cx| w.has_active_dialog(cx)));
+        let text = e.read_with(&vcx, |e, _| e.buffer.text());
+        assert!(text.contains("](https://e.com)"), "{text:?}");
+    }
+
+    /// An Editor on `text` in a window with gpui-kit's Root, as the app's
+    /// windows are, so dialogs can open.
+    fn dialog_window(
+        cx: &mut TestAppContext,
+        text: &'static str,
+    ) -> (gpui_kit::Entity<Editor>, gpui_kit::VisualTestContext) {
+        use gpui_kit::AppContext as _;
+        cx.update(gpui_kit::init);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let e = cx.new(|cx| {
+                let mut e = Editor::open(None, cx.focus_handle());
+                e.buffer = Buffer::open(text.as_bytes()).unwrap();
+                e.live.reset();
+                e
+            });
+            *keep.borrow_mut() = Some(e.clone());
+            gpui_kit::base::Root::new(e, window, cx)
+        });
+        let e = slot.borrow().clone().unwrap();
+        (e, gpui_kit::VisualTestContext::from_window(w.into(), cx))
+    }
+
+    fn dialog_open(vcx: &mut gpui_kit::VisualTestContext) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        vcx.update(|w, cx| w.has_active_dialog(cx))
+    }
+
+    /// Tab until the button labelled `label` has the keyboard.
+    fn tab_to(vcx: &mut gpui_kit::VisualTestContext, label: &str) {
+        use gpui_kit::test::TestQueryExt as _;
+        for _ in 0..12 {
+            if vcx.update(|w, _| w.find_by_label(label).focused()) == Some(true) {
+                return;
+            }
+            vcx.update(|w, cx| w.focus_next(cx));
+            vcx.run_until_parked();
+        }
+        panic!("Tab never reached {label:?}");
+    }
+
+    /// A key pressed and released, as a keyboard would.
+    fn press(vcx: &mut gpui_kit::VisualTestContext, key: &'static str) {
+        use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke};
+        let keystroke = Keystroke::parse(key).unwrap();
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        vcx.simulate_event(KeyUpEvent { keystroke });
+        vcx.run_until_parked();
+    }
+
+    /// Enter on a focused dialog button does what that button does:
+    /// the dialog binds Enter to Confirm on key down, before the button
+    /// sees it, so without care it would insert from Cancel or Browse….
+    #[gpui_kit::test]
+    fn enter_presses_the_focused_dialog_button(cx: &mut TestAppContext) {
+        let (e, mut vcx) = dialog_window(cx, "see\n");
+        vcx.update(|window, cx| e.update(cx, |e, cx| e.open_link_dialog(window, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_input("https://e.com");
+        tab_to(&mut vcx, "Cancel");
+        press(&mut vcx, "enter");
+        assert!(!dialog_open(&mut vcx));
+        assert_eq!(e.read_with(&vcx, |e, _| e.buffer.text()), "see\n");
+
+        vcx.update(|window, cx| e.update(cx, |e, cx| e.open_image_dialog(window, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_input("pic.png");
+        tab_to(&mut vcx, "Browse…");
+        press(&mut vcx, "enter");
+        assert!(vcx.did_prompt_for_paths(), "Enter opens the file picker");
+        assert!(dialog_open(&mut vcx));
+        assert_eq!(e.read_with(&vcx, |e, _| e.buffer.text()), "see\n");
+        vcx.simulate_path_prompt_response(|_| None);
+        vcx.run_until_parked();
+
+        // On Insert, Enter inserts.
+        tab_to(&mut vcx, "Insert");
+        press(&mut vcx, "enter");
+        assert!(!dialog_open(&mut vcx));
+        let text = e.read_with(&vcx, |e, _| e.buffer.text());
+        assert!(text.contains("](pic.png)"), "{text:?}");
+    }
+
+    /// Space on the focused Insert button presses it: the button itself
+    /// confirms, not a wrapper around it no key reaches.
+    #[gpui_kit::test]
+    fn space_presses_insert(cx: &mut TestAppContext) {
+        let (e, mut vcx) = dialog_window(cx, "see\n");
+        vcx.update(|window, cx| e.update(cx, |e, cx| e.open_link_dialog(window, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_input("https://e.com");
+        tab_to(&mut vcx, "Insert");
+        press(&mut vcx, "space");
+        assert!(!dialog_open(&mut vcx));
+        let text = e.read_with(&vcx, |e, _| e.buffer.text());
+        assert!(text.contains("](https://e.com)"), "{text:?}");
     }
 
     #[gpui_kit::test]

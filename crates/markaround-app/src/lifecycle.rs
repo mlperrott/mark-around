@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const POLL: Duration = Duration::from_secs(1);
+/// An Untitled Document's name: on its tab, in the window title and the
+/// status bar, and the name Save As suggests.
+const UNTITLED: &str = "Untitled.md";
 
 /// What a cheap `stat` says about the file, to skip re-reading it unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,7 +472,16 @@ impl Editor {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled.md".into())
+            .unwrap_or_else(|| UNTITLED.into())
+    }
+
+    /// The Document's name in the window title and status bar: its path,
+    /// or for an Untitled Document the name its tab shows.
+    pub(crate) fn display_name(&self) -> String {
+        self.path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| self.file_name())
     }
 
     /// The Document's tab wants to close. A clean Document closes at once; a
@@ -599,6 +611,23 @@ mod tests {
         let p = path.clone();
         let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
         Doc { _dir: dir, path, w }
+    }
+
+    /// An Untitled Document has one name everywhere it is shown: its tab,
+    /// the window title and the status bar.
+    #[gpui_kit::test]
+    fn an_untitled_document_has_one_name(cx: &mut TestAppContext) {
+        let w = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.file_name(), "Untitled.md");
+            assert_eq!(e.display_name(), e.file_name());
+        })
+        .unwrap();
+        let d = open(cx, b"x");
+        with(cx, &d, |e, _, _| {
+            assert_eq!(e.file_name(), "doc.md");
+            assert_eq!(e.display_name(), d.path.display().to_string());
+        });
     }
 
     fn with<R>(

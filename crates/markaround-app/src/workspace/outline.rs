@@ -102,7 +102,7 @@ impl Workspace {
     }
 
     /// The keyboard back to the focused pane's view.
-    fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.is_empty() {
             self.focus.focus(window, cx);
         } else {
