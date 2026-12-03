@@ -25,7 +25,7 @@ opt-level = 3
 [profile.dev.package.markaround-search]
 opt-level = 3
 
-# The shipped binary (PRD 3: under 20 MB uncompressed). `release` stays the
+# The shipped binary (PRD 3: under 30 MB uncompressed). `release` stays the
 # fast-to-build profile the weekly property tests use. Measured on Linux
 # x86_64: plain release 55 MB; "s" + fat LTO + strip 23.4 MB; + abort 20.8 MB;
 # "z" 19.2 MB, with Xvfb startup 103 ms vs 97 ms for "s" (noise-level). If a
