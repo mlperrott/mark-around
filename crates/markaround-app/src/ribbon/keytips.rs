@@ -29,7 +29,6 @@
 //! Command Palette is open, or the code block's language list or the grid
 //! picker: the keyboard is theirs.
 
-use super::display::DisplayMode;
 use super::*;
 use gpui_kit::component::Sizable as _;
 
@@ -369,7 +368,7 @@ impl Ribbon {
                 let tips: Vec<_> = self.tab_tips().collect();
                 if let Some((tab, _)) = tips.iter().find(|(_, k)| *k == typed) {
                     self.keytips = KeyTips::Commands(String::new());
-                    if self.display == DisplayMode::Collapsed {
+                    if self.display.overlays() {
                         self.open_overlay(*tab, window, cx);
                     } else {
                         self.show_tab(*tab, cx);

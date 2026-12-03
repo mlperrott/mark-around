@@ -94,6 +94,7 @@ actions!(
         RibbonCompact,
         RibbonClassic,
         RibbonCollapsed,
+        RibbonHidden,
         CycleRibbonDisplayMode,
         // KeyTips (`keytips.rs`): the shortcut, a lone Alt, and Escape
         // while the Ribbon has the keyboard.
@@ -368,6 +369,7 @@ pub(crate) fn on_workspace_actions<E: InteractiveElement>(
     el.on_action(|_: &RibbonCompact, _, cx| DisplayMode::Compact.choose(cx))
         .on_action(|_: &RibbonClassic, _, cx| DisplayMode::Classic.choose(cx))
         .on_action(|_: &RibbonCollapsed, _, cx| DisplayMode::Collapsed.choose(cx))
+        .on_action(|_: &RibbonHidden, _, cx| DisplayMode::Hidden.choose(cx))
         .on_action(|_: &CycleRibbonDisplayMode, _, cx| DisplayMode::current(cx).next().choose(cx))
         .on_action(move |_: &ShowKeyTips, window, cx| {
             if modal(cx) {
@@ -1062,7 +1064,7 @@ impl Ribbon {
     /// would drop out of the tree on every frame it was not re-rendered
     /// (found by the Neon review).
     pub(crate) fn view(this: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
-        let h = this.read(cx).display.height();
+        let h = this.read(cx).height();
         if window.is_a11y_active() {
             return div()
                 .w_full()
@@ -1142,7 +1144,7 @@ impl Ribbon {
         cx: &mut Context<Self>,
     ) -> Button {
         // In Collapsed mode only the open overlay's tab shows pressed.
-        let on = self.tab == tab && (self.display != DisplayMode::Collapsed || self.overlay);
+        let on = self.tab == tab && (!self.display.overlays() || self.overlay);
         Button::new(id)
             .ghost()
             .label(label)
@@ -1150,7 +1152,7 @@ impl Ribbon {
             .accessibility_label(format!("{label} tab"))
             .selected(on)
             .toggled(on)
-            .when(self.display == DisplayMode::Collapsed, |b| {
+            .when(self.display.overlays(), |b| {
                 b.aria_expanded(self.overlay && self.tab == tab)
             })
             .on_click(cx.listener(move |r, _, window, cx| r.click_tab(tab, window, cx)))

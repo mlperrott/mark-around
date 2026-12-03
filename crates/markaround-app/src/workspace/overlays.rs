@@ -1008,9 +1008,18 @@ mod tests {
         });
         // Block Remote Images, a rare undo of a setting, and About
         // MarkAround have none either.
+        // Nor do the Display Modes by name: a shortcut cycles them.
         assert_eq!(
             missing,
-            ["Live Preview", "About MarkAround", "Block Remote Images"]
+            [
+                "Live Preview",
+                "Compact Ribbon",
+                "Classic Ribbon",
+                "Collapsed Ribbon",
+                "Hide Ribbon",
+                "About MarkAround",
+                "Block Remote Images"
+            ]
         );
         type_query(&mut cx, "bold");
         let first = ws.read_with(&cx, |ws, cx| {
