@@ -87,6 +87,9 @@ actions!(
         InsertMathBlock,
         ToggleSourceMode,
         ToggleReadingMode,
+        // Live Preview from any View Mode: the View menu's (the toggles
+        // lead back to it, but a menu item names one mode).
+        ShowLivePreview,
         ToggleFocusMode,
         ToggleFileTree,
         ToggleOutline,
@@ -469,13 +472,17 @@ pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>)
         e.toggle_reading_mode();
         true
     });
+    let el = edit::<ShowLivePreview, _>(el, cx, |e| {
+        e.set_view_mode(ViewMode::Live);
+        true
+    });
     edit::<ToggleFocusMode, _>(el, cx, |e| {
         e.toggle_focus_mode();
         true
     })
 }
 
-fn heading_action(level: u8) -> Box<dyn Action> {
+pub(crate) fn heading_action(level: u8) -> Box<dyn Action> {
     match level {
         1 => Box::new(Heading1),
         2 => Box::new(Heading2),
@@ -487,7 +494,7 @@ fn heading_action(level: u8) -> Box<dyn Action> {
     }
 }
 
-fn heading_label(level: u8) -> &'static str {
+pub(crate) fn heading_label(level: u8) -> &'static str {
     match level {
         1 => "Heading 1",
         2 => "Heading 2",
