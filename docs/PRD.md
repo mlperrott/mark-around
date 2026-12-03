@@ -131,7 +131,7 @@ Most files these users open belong to other tools and people, often under Git. U
   - Prose (paragraphs, headings, list items, blockquotes, alerts, footnotes) wraps to the text column in every View Mode and Pane. A list item's later visual lines start under its text, not its marker.
   - Live Preview and Reading Mode keep prose to a readable measure (about 80 characters), centred in a wide window. Source Mode uses the full width.
   - Tables and fenced code blocks don't wrap in Live Preview and Reading Mode: a line wider than the room is cut off with a fade at its edge (code at the column's edge, tables at the window's). Source Mode wraps every line, code included.
-  - Up and Down move by visual line, keeping the caret's x. Home and End go to the start and end of the caret's visual line (a wrapped visual line ends before the space it broke at); `Cmd/Ctrl+Home/End` go to the Document's start and end.
+  - Up and Down move by visual line, keeping the caret's x. Home and End go to the start and end of the caret's visual line (a wrapped visual line ends before the space it broke at; one broken inside a word too long for the column ends before its last character, as the offset at the break is drawn at the next visual line's start); `Cmd/Ctrl+Home/End` go to the Document's start and end.
 - **Scrollbar:** a slim vertical scrollbar at the canvas's right edge. Drag the thumb to scroll; click the track to scroll a page.
 
 ### 4.4 Table editor

@@ -93,6 +93,8 @@ struct PaintedLine {
     /// The height of one row.
     row_h: Pixels,
     view: LineView,
+    /// The width its rows were wrapped at (`Editor::wrap_width`).
+    wrap: Option<Pixels>,
     /// Where the text starts, past any quote bars.
     indent: Pixels,
     /// A table row's cells; `rows` is then empty.
@@ -617,6 +619,16 @@ type Frame = HashMap<usize, (LineView, Rows)>;
 
 /// A fade over the last stretch of a line cut off at `right`, so it
 /// shows there is more.
+/// Cut `quads` off at `right`: nothing of them is drawn past it.
+fn clip_right(quads: &mut [PaintQuad], right: Pixels) {
+    for q in quads {
+        let b = &mut q.bounds;
+        if b.right() > right {
+            b.size.width = (right - b.left()).max(px(0.));
+        }
+    }
+}
+
 fn cut_fade(right: Pixels, top: Pixels, h: Pixels, bg: u32) -> PaintQuad {
     let solid: Hsla = rgb(bg).into();
     let clear = Hsla { a: 0., ..solid };
@@ -702,7 +714,7 @@ impl Element for EditorCanvas {
                 if let Some(a) = e.scroll_anchor.take() {
                     let mut o = [a.offset];
                     let known = a.revision == e.buffer.revision()
-                        || e.buffer.map_offsets(a.revision, &mut o);
+                        || e.buffer.map_offsets_before(a.revision, &mut o);
                     if known && o[0] <= e.buffer.len_bytes() {
                         let line = e.buffer.line_of(o[0]);
                         let top = e.live.geometry.y_of(line);
@@ -747,42 +759,43 @@ impl Element for EditorCanvas {
                 // screen: lines above it that change height move the scroll
                 // offset with them. Only these lines are shaped; the rest
                 // keep their estimates, so a resize costs no more in a long
-                // Document than in a short one.
+                // Document than in a short one. Measuring changes heights,
+                // which brings other lines into view: repeat until a pass
+                // measures nothing new, so every line painted below (the
+                // same `first..last`) is measured. Each line is measured at
+                // most once a frame, so this ends.
                 let in_view = |e: &Editor, l: usize| {
                     let g = &e.live.geometry;
                     px(g.y_of(l) + PAD) < e.scroll_y + view_h
                         && px(g.y_of(l) + g.height(l) + PAD) > e.scroll_y
                 };
+                let top_line = |e: &Editor| {
+                    e.live
+                        .geometry
+                        .line_at(f32::from(e.scroll_y - pad), n_lines)
+                };
                 let mut keep = keep
                     .filter(|&l| l < n_lines && in_view(e, l))
-                    .unwrap_or_else(|| {
-                        e.live
-                            .geometry
-                            .line_at(f32::from(e.scroll_y - pad), n_lines)
-                    });
-                for _ in 0..4 {
-                    let at = px(e.live.geometry.y_of(keep)) - e.scroll_y;
-                    let mut l = keep;
-                    while l < n_lines && px(e.live.geometry.y_of(l) + PAD) < e.scroll_y + view_h {
+                    .unwrap_or_else(|| top_line(e));
+                let mut at = px(e.live.geometry.y_of(keep)) - e.scroll_y;
+                loop {
+                    let before = frame.len();
+                    let (first, last) =
+                        painted_range(&e.live.geometry, e.scroll_y, view_h, n_lines);
+                    for l in first..last {
                         e.measure(l, window, &mut frame);
-                        l += 1;
                     }
-                    let mut l = keep;
-                    while l > 0 && px(e.live.geometry.y_of(l) + PAD) > e.scroll_y {
-                        l -= 1;
-                        e.measure(l, window, &mut frame);
-                        e.scroll_y = px(e.live.geometry.y_of(keep)) - at;
-                    }
+                    e.scroll_y = px(e.live.geometry.y_of(keep)) - at;
                     let held = e.scroll_y;
                     e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll(e));
-                    if e.scroll_y == held {
+                    if e.scroll_y != held {
+                        // Clamped at an end: hold what is at the top now.
+                        keep = top_line(e);
+                        at = px(e.live.geometry.y_of(keep)) - e.scroll_y;
+                    }
+                    if frame.len() == before {
                         break;
                     }
-                    // Clamped at an end: more lines came into view.
-                    keep = e
-                        .live
-                        .geometry
-                        .line_at(f32::from(e.scroll_y - pad), n_lines);
                 }
                 // Keep the IME candidate window next to the text when it moves.
                 if e.marked.is_some() && e.scroll_y != scroll_before {
@@ -800,9 +813,7 @@ impl Element for EditorCanvas {
                 let mut dim: Vec<Bounds<Pixels>> = vec![];
                 let scroll_y = e.scroll_y;
 
-                let first = g.line_at(f32::from(scroll_y - pad), n_lines);
-                let last =
-                    (g.line_at(f32::from(scroll_y + view_h - pad), n_lines) + 1).min(n_lines);
+                let (first, last) = painted_range(g, scroll_y, view_h, n_lines);
                 e.scroll_anchor = Some(ScrollAnchor {
                     offset: e.buffer.line_start(first),
                     revision: e.buffer.revision(),
@@ -862,6 +873,7 @@ impl Element for EditorCanvas {
                     if let Some(t) = &view.table {
                         let top = bounds.top() + pad + px(top) - scroll_y;
                         let cols = table_columns(e, t, window);
+                        let (under_from, quads_from) = (under.len(), quads.len());
                         let cells = table_quads(
                             t, &view, &cols, text_left, top, h, window, &mut under, &mut quads,
                         );
@@ -871,7 +883,12 @@ impl Element for EditorCanvas {
                         }
                         let right = text_left + px(cols.iter().sum::<f32>());
                         if right > cut_right && t.kind != RowKind::Delimiter {
-                            over.push(cut_fade(cut_right, top, h, 0xffffff));
+                            // Faded into the row's own fill.
+                            let bg = match t.kind {
+                                RowKind::Body(i) if i % 2 == 0 => 0xffffff,
+                                _ => TABLE_STRIPE,
+                            };
+                            over.push(cut_fade(cut_right, top, h, bg));
                         }
                         let row = match t.kind {
                             RowKind::Header => Some(0),
@@ -1000,11 +1017,16 @@ impl Element for EditorCanvas {
                                 ));
                             }
                         }
+                        // Fills, rules and selections stop where the
+                        // cells' text is cut off, short of the scrollbar.
+                        clip_right(&mut under[under_from..], cut_right);
+                        clip_right(&mut quads[quads_from..], cut_right);
                         painted.push(PaintedLine {
                             line,
                             rows: Rows::default(),
                             row_h: h,
                             view,
+                            wrap: None,
                             indent: px(0.),
                             cells,
                         });
@@ -1044,6 +1066,15 @@ impl Element for EditorCanvas {
                         &mut quads,
                         &mut checks,
                     );
+                    // A line that doesn't wrap is cut off at the column's
+                    // edge (code) or short of the scrollbar, and fades there.
+                    let wrap = e.wrap_width(line, &view);
+                    let cut = (rows.count() == 1 && wrap.is_none()).then_some(if view.code_block {
+                        col_right
+                    } else {
+                        cut_right
+                    });
+                    let marks_from = quads.len();
                     // Selection: the part of each row inside the selection,
                     // plus a stub when the line break itself is selected.
                     if sel.start < sel.end && sel.start <= end && sel.end > start {
@@ -1076,6 +1107,9 @@ impl Element for EditorCanvas {
                             ));
                         }
                     }
+                    if let Some(c) = cut {
+                        clip_right(&mut quads[marks_from..], c);
+                    }
                     if show_caret && e.caret >= start && e.caret <= end {
                         caret = Some(fill(
                             Bounds::new(at(e.caret), size(px(2.0), row_h)),
@@ -1096,15 +1130,6 @@ impl Element for EditorCanvas {
                             point(origin.x + width, origin.y + text_h),
                         ));
                     }
-                    // A line that doesn't wrap is cut off at the column's
-                    // edge (code) or short of the scrollbar, and fades there.
-                    let cut = (rows.count() == 1 && e.wrap_width(line, &view).is_none()).then_some(
-                        if view.code_block {
-                            col_right
-                        } else {
-                            cut_right
-                        },
-                    );
                     if let Some(c) = cut.filter(|&c| origin.x + width > c) {
                         let bg = if view.code_block {
                             CODE_BLOCK_BG
@@ -1127,6 +1152,7 @@ impl Element for EditorCanvas {
                         rows,
                         row_h,
                         view,
+                        wrap,
                         indent,
                         cells: vec![],
                     });
@@ -1709,6 +1735,14 @@ fn block_quads(
     }
 }
 
+/// The lines painted at `scroll_y` in a view `view_h` tall: `first..last`.
+fn painted_range(g: &Geometry, scroll_y: Pixels, view_h: Pixels, n_lines: usize) -> (usize, usize) {
+    let pad = px(PAD);
+    let first = g.line_at(f32::from(scroll_y - pad), n_lines);
+    let last = (g.line_at(f32::from(scroll_y + view_h - pad), n_lines) + 1).min(n_lines);
+    (first, last)
+}
+
 impl Editor {
     /// The width `line`'s text wraps at (`view` is its view), or None if it
     /// doesn't wrap: in rendered views, table rows (grid or raw), code
@@ -1761,28 +1795,43 @@ impl Editor {
         rows.row_of(view.disp_of(col))
     }
 
-    /// Line `line` as this view draws it: its view and rows. From the
-    /// painted layout when it is there; else shaped now, and kept for the
-    /// next ask (IME queries come in bursts, after the layout is dropped).
+    /// Line `line` as this view draws it now: its view and rows. From the
+    /// painted layout when that was drawn from the same view at the same
+    /// wrap width (the caret moving can reveal syntax before the next
+    /// paint); else shaped now, and kept for the next ask (IME queries
+    /// come in bursts, after the layout is dropped).
     pub(crate) fn visual_line(&mut self, line: usize, window: &Window) -> (LineView, Rows) {
-        if let Some(pl) = self
+        let view = self.line_view(line);
+        let rows = self.visual_rows(line, &view, window);
+        (view, rows)
+    }
+
+    /// `line`'s rows, `view` being its current view (`visual_line`).
+    fn visual_rows(&mut self, line: usize, view: &LineView, window: &Window) -> Rows {
+        let wrap = self.wrap_width(line, view);
+        if let Some(r) = self.kept_rows(line, view, wrap) {
+            return r.clone();
+        }
+        let rows = self.rows_for(line, view, window);
+        self.ime_line = Some((view.clone(), wrap, rows.clone()));
+        rows
+    }
+
+    /// `line`'s rows as already shaped from `view` at width `wrap`: in the
+    /// painted layout, or kept by the last `visual_rows`.
+    fn kept_rows(&self, line: usize, view: &LineView, wrap: Option<Pixels>) -> Option<&Rows> {
+        let painted = self
             .layout
             .as_ref()
             .and_then(|l| l.lines.iter().find(|pl| pl.line == line))
-            .filter(|pl| pl.view.table.is_none())
-        {
-            return (pl.view.clone(), pl.rows.clone());
-        }
-        let view = self.line_view(line);
-        let wrap = self.wrap_width(line, &view);
-        if let Some((v, w, r)) = &self.ime_line {
-            if *v == view && *w == wrap {
-                return (view, r.clone());
-            }
-        }
-        let rows = self.rows_for(line, &view, window);
-        self.ime_line = Some((view.clone(), wrap, rows.clone()));
-        (view, rows)
+            .filter(|pl| pl.view.table.is_none() && pl.view == *view && pl.wrap == wrap)
+            .map(|pl| &pl.rows);
+        painted.or_else(|| {
+            self.ime_line
+                .as_ref()
+                .filter(|(v, w, _)| v == view && *w == wrap)
+                .map(|(_, _, r)| r)
+        })
     }
 
     /// Byte `offset` on `line`, as drawn: its row, and its x from the left
@@ -1808,10 +1857,15 @@ impl Editor {
 
     /// How many rows `line` is drawn in.
     pub(crate) fn row_count(&mut self, line: usize, window: &Window) -> usize {
-        if self.line_view(line).table.is_some() {
+        let view = self.line_view(line);
+        if view.table.is_some() {
             return 1;
         }
-        self.visual_line(line, window).1.count().max(1)
+        let wrap = self.wrap_width(line, &view);
+        if let Some(r) = self.kept_rows(line, &view, wrap) {
+            return r.count().max(1);
+        }
+        self.visual_rows(line, &view, window).count().max(1)
     }
 
     /// The caret offset nearest `x` (from the text column's left) on row
@@ -3356,6 +3410,162 @@ mod tests {
         times.sort();
         let median = times[times.len() / 2];
         eprintln!("resize frames: {times:?}");
+        assert!(median < budget, "{median:?} (budget {budget:?})");
+    }
+
+    /// Neon: after the caret moves onto a line whose syntax it reveals,
+    /// keys and IME queries before the next paint use the revealed view,
+    /// not the painted one.
+    #[gpui_kit::test]
+    fn rows_asked_before_the_next_paint_follow_the_revealed_view(cx: &mut TestAppContext) {
+        let doc = format!("{}\n\nend\n", "**bold** ".repeat(70));
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, window, _| {
+            let painted = e.layout.as_ref().unwrap().lines[0].view.clone();
+            e.move_to(0, false, false);
+            e.move_to(e.buffer.line_end(0), true, false);
+            let now = e.line_view(0);
+            assert_ne!(painted, now, "the selection reveals syntax");
+            let (view, rows) = e.visual_line(0, window);
+            assert_eq!(view, now);
+            let fresh = e.rows_for(0, &now, window);
+            let ranges =
+                |r: &crate::wrap::Rows| (0..r.count()).map(|i| r.range(i)).collect::<Vec<_>>();
+            assert_eq!(ranges(&rows), ranges(&fresh));
+            assert_eq!(e.row_count(0, window), fresh.count());
+        })
+        .unwrap();
+    }
+
+    /// Neon: scrolled to the bottom of lines estimated far taller than
+    /// they are drawn (long link targets, hidden), every painted line is
+    /// measured and the lines fill the view.
+    #[gpui_kit::test]
+    fn every_painted_line_is_measured_after_a_jump_to_the_end(cx: &mut TestAppContext) {
+        let line = format!("[a](https://e.com/{})", "x".repeat(900));
+        let doc = format!("{}end", format!("{line}\n").repeat(300));
+        // First painted at the top: nothing near the end is measured.
+        let w = cx.add_window(move |_, cx| {
+            let mut e = Editor::open(None, cx.focus_handle());
+            e.buffer = Buffer::open(doc.as_bytes()).unwrap();
+            e.live.reset();
+            e.follow_caret = false;
+            e
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, cx| {
+            assert_eq!(e.layout.as_ref().unwrap().lines[0].line, 0);
+            e.follow_caret = false;
+            e.scroll_y = px(1e9);
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            let l = e.layout.as_ref().unwrap();
+            let n = e.buffer.len_lines();
+            assert_eq!(l.scroll_y, l.max_scroll);
+            let (first, last) =
+                super::painted_range(&l.geometry, l.scroll_y, l.bounds.size.height, n);
+            assert_eq!(last, n, "the end is in view");
+            for line in first..last {
+                let pl = l.lines.iter().find(|pl| pl.line == line).expect("painted");
+                assert_eq!(l.geometry.rows(line), pl.rows.count().max(1), "line {line}");
+            }
+            // Drawn one row each: the view is full of lines, no gaps.
+            assert!(last - first > 10, "{first}..{last}");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn quads_are_cut_off_at_the_edge() {
+        use gpui_kit::{fill, rgb, size, Bounds};
+        let q = |x: f32, w: f32| {
+            fill(
+                Bounds::new(point(px(x), px(0.)), size(px(w), px(4.))),
+                rgb(0),
+            )
+        };
+        let mut qs = vec![q(0., 50.), q(80., 40.), q(120., 10.), q(10., 20.)];
+        super::clip_right(&mut qs, px(100.));
+        let rights: Vec<_> = qs.iter().map(|q| q.bounds.right()).collect();
+        assert_eq!(rights, [px(50.), px(100.), px(120.), px(30.)]);
+        assert_eq!(qs[2].bounds.size.width, px(0.), "wholly past: nothing");
+    }
+
+    /// Neon: at the top of a Document, text pasted (or a line break typed)
+    /// at its start stays in view: the top line's anchor stays before it.
+    #[gpui_kit::test]
+    fn text_inserted_at_the_top_line_start_stays_in_view(cx: &mut TestAppContext) {
+        let doc = "line\n".repeat(200);
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, cx| {
+            e.move_to(0, false, false);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        assert_eq!(w.update(&mut vcx, |e, _, _| e.scroll_y).unwrap(), px(0.));
+        for text in ["pasted\n".repeat(5), "\n".to_string()] {
+            w.update(&mut vcx, |e, _, cx| {
+                e.move_to(0, false, false);
+                e.insert(&text, true);
+                cx.notify();
+            })
+            .unwrap();
+            redraw(w, &mut vcx);
+            w.update(&mut vcx, |e, _, _| {
+                assert_eq!(e.scroll_y, px(0.), "after inserting {text:?}");
+                assert_eq!(e.layout.as_ref().unwrap().lines[0].line, 0);
+            })
+            .unwrap();
+        }
+    }
+
+    /// PRD 3: Enter in a 50,000-line Document builds the estimated
+    /// geometry again (a line came), in one O(lines) pass that costs a
+    /// small part of a frame. (Parsing the edit is budgeted elsewhere.)
+    #[gpui_kit::test]
+    fn a_new_line_in_a_large_document_rebuilds_geometry_within_budget(cx: &mut TestAppContext) {
+        let mut doc = String::new();
+        for i in 0..5_000 {
+            doc.push_str(&format!("## Section *{i}*\n\n"));
+            for _ in 0..4 {
+                doc.push_str(&"word ".repeat(50));
+                doc.push_str("\n\n");
+            }
+        }
+        assert!(doc.lines().count() >= 50_000);
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, cx| {
+            e.move_to(doc.len() / 2, false, false);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        let budget = std::time::Duration::from_millis(if cfg!(debug_assertions) { 20 } else { 2 });
+        let mut times = vec![];
+        for _ in 0..9 {
+            w.update(&mut vcx, |e, _, cx| {
+                let before = e.geometry_rc();
+                e.insert("\n", true);
+                // The edit parsed (not timed here)...
+                e.line_view(0);
+                // ...then the geometry, as the next paint asks for it.
+                let t = std::time::Instant::now();
+                let after = e.geometry_rc();
+                times.push(t.elapsed());
+                assert!(!std::rc::Rc::ptr_eq(&before, &after), "built again");
+                cx.notify();
+            })
+            .unwrap();
+            vcx.run_until_parked();
+        }
+        times.sort();
+        let median = times[times.len() / 2];
+        eprintln!("geometry rebuilds: {times:?}");
         assert!(median < budget, "{median:?} (budget {budget:?})");
     }
 
