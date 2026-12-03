@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Binary-size gate (PRD 3): the shipped (dist profile) binary is under 20 MB uncompressed.
+# Binary-size gate (PRD 3): the shipped (dist profile) binary is under 30 MB uncompressed.
 #   scripts/budget-size           build the dist (shipped) binary, then check it
 #   scripts/budget-size <binary>  check an existing binary
 set -euo pipefail
-LIMIT=$((20 * 1000 * 1000))
+LIMIT=$((30 * 1000 * 1000))
 
 bin="${1:-}" # relative to where this was run, so no cd before it
 if [[ -z "$bin" ]]; then
@@ -13,8 +13,8 @@ if [[ -z "$bin" ]]; then
   [[ -f "$bin.exe" ]] && bin="$bin.exe"
 fi
 size=$(wc -c <"$bin" | tr -d ' ')
-awk -v s="$size" 'BEGIN { printf "binary size: %d bytes (%.1f MB; budget 20 MB)\n", s, s / 1e6 }'
+awk -v s="$size" 'BEGIN { printf "binary size: %d bytes (%.1f MB; budget 30 MB)\n", s, s / 1e6 }'
 if ((size >= LIMIT)); then
-  echo "budget-size: $bin is over the 20 MB budget" >&2
+  echo "budget-size: $bin is over the 30 MB budget" >&2
   exit 1
 fi

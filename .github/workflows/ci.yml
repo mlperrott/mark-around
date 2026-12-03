@@ -6,6 +6,8 @@ name: ci
 # - A push to main runs Ubuntu only: it checks the merged result and saves
 #   the build cache that PR runs start from.
 # - A newer push cancels the run it supersedes. Docs-only changes skip CI.
+# - The binary-size gate is its own workflow (size.yml), so adding a label
+#   here cannot cancel it.
 on:
   push:
     branches: [main]
