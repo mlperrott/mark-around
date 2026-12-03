@@ -2321,8 +2321,8 @@ mod tests {
             };
             // One char into `aa`; into the link text; the padding before a
             // cell's text is its start; past the table, the last cell's end.
-            assert_eq!(hit(2, Some(0), 8.4), pos("aa") + 1);
-            assert_eq!(hit(2, Some(1), 8.4), pos("bb") + 1);
+            assert_eq!(hit(2, Some(0), 6.0), pos("aa") + 1);
+            assert_eq!(hit(2, Some(1), 6.0), pos("bb") + 1);
             assert_eq!(hit(2, Some(1), -4.0), pos("[bb"));
             assert_eq!(hit(4, Some(1), 8.4), pos("2 |") + 1);
             assert_eq!(hit(4, Some(1), 500.0), pos("2 |") + 1);
@@ -2976,5 +2976,339 @@ mod tests {
         vcx.simulate_click(link, Modifiers::none());
         w.update(&mut vcx, |e, _, _| assert_eq!(e.buffer.line_of(e.caret), 0))
             .unwrap();
+    }
+
+    /// A paragraph of one long line, and what follows it.
+    fn long_doc() -> String {
+        format!("{}end\n\n```\n{}\n```\n", "word ".repeat(80), "code ".repeat(80))
+    }
+
+    /// The painted rows of `line`: (display range, x of the row's start).
+    fn rows_of(e: &Editor, line: usize) -> Vec<std::ops::Range<usize>> {
+        let l = e.layout.as_ref().expect("painted");
+        let pl = l.lines.iter().find(|pl| pl.line == line).expect("line");
+        (0..pl.rows.count()).map(|r| pl.rows.range(r)).collect()
+    }
+
+    /// The window point `dx` into row `row` of `line`, mid-row.
+    fn at_row(e: &Editor, line: usize, row: usize, dx: f32) -> Point<Pixels> {
+        let l = e.layout.as_ref().expect("painted");
+        let g = &l.geometry;
+        point(
+            l.text_left + px(dx),
+            l.bounds.top() + px(PAD + g.y_of(line) + g.row_h(line) * (row as f32 + 0.5))
+                - l.scroll_y,
+        )
+    }
+
+    #[gpui_kit::test]
+    fn long_lines_wrap_to_the_column_in_every_view_mode(cx: &mut TestAppContext) {
+        use crate::live::ViewMode;
+        use crate::LINE_H;
+        let doc = long_doc();
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false)).unwrap();
+        for mode in [ViewMode::Live, ViewMode::Reading, ViewMode::Source] {
+            if w.update(&mut vcx, |e, _, _| e.live.mode).unwrap() != mode {
+                // Not the resize: switching modes, drawn before timing.
+                w.update(&mut vcx, |e, _, _| e.set_view_mode(mode)).unwrap();
+                redraw(w, &mut vcx);
+            }
+            redraw(w, &mut vcx);
+            w.update(&mut vcx, |e, _, _| {
+                let col = px(e.column.width);
+                let rows = rows_of(e, 0);
+                assert!(rows.len() >= 2, "{mode:?}: {rows:?}");
+                // Rows cover the line, in order, each breaking after a space.
+                assert_eq!(rows[0].start, 0);
+                assert_eq!(rows.last().unwrap().end, "word ".repeat(80).len() + 3);
+                for r in rows.windows(2) {
+                    assert_eq!(r[0].end, r[1].start);
+                    assert_eq!(&doc[r[0].end - 1..r[0].end], " ", "{mode:?}");
+                }
+                let l = e.layout.as_ref().unwrap();
+                let pl = l.lines.iter().find(|pl| pl.line == 0).unwrap();
+                for (_, x, row) in pl.rows.iter() {
+                    // Only its trailing space may pass the column's edge.
+                    let text = row.text.trim_end();
+                    assert!(x + row.x_for_index(text.len()) <= col, "{mode:?}");
+                }
+                // The geometry has the line's rows.
+                let g = l.geometry.clone();
+                assert_eq!(g.height(0), LINE_H * rows.len() as f32, "{mode:?}");
+                // Code keeps its lines whole when rendered; Source Mode
+                // wraps everything.
+                let code = rows_of(e, 3);
+                if mode == ViewMode::Source {
+                    assert!(code.len() >= 2);
+                } else {
+                    assert_eq!(code.len(), 1, "{mode:?}");
+                    assert_eq!(g.height(3), LINE_H);
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn rendered_prose_keeps_to_a_readable_measure(cx: &mut TestAppContext) {
+        use crate::live::ViewMode;
+        let (w, mut vcx) = painted(cx, &long_doc());
+        w.update(&mut vcx, |e, _, _| {
+            let l = e.layout.as_ref().unwrap();
+            // A wide window: the measure, centred.
+            assert_eq!(e.column.width, crate::wrap::MEASURE);
+            let left = l.text_left - l.bounds.left();
+            let right = l.bounds.right() - (l.text_left + px(e.column.width));
+            assert!((left - right).abs() < px(1.), "{left:?} {right:?}");
+            e.set_view_mode(ViewMode::Source);
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            let l = e.layout.as_ref().unwrap();
+            assert_eq!(l.text_left - l.bounds.left(), px(PAD));
+            assert!(e.column.width > crate::wrap::MEASURE);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clicks_and_arrows_move_by_rows(cx: &mut TestAppContext) {
+        let doc = long_doc();
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false)).unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, window, _| {
+            let rows = rows_of(e, 0);
+            // A click on the second row lands in it.
+            let o = e.offset_at_point(at_row(e, 0, 1, 30.0)).unwrap();
+            assert!(rows[1].contains(&o), "{o} in {rows:?}");
+            // Past a row's end: before the space it broke at, on that row.
+            let o = e.offset_at_point(at_row(e, 0, 0, 2000.0)).unwrap();
+            assert_eq!(o, rows[0].end - 1);
+            // Down and Up keep to the column, by rows.
+            e.move_to(2, false, false);
+            e.vertical(1, false, window);
+            assert_eq!(e.caret, rows[1].start + 2);
+            e.vertical(1, false, window);
+            assert_eq!(e.caret, rows[2].start + 2);
+            e.vertical(-2, false, window);
+            assert_eq!(e.caret, 2);
+            // Home and End: the row's start and end.
+            e.move_to(rows[1].start + 3, false, false);
+            let end = e.row_edge(true, window);
+            assert_eq!(end, rows[1].end - 1);
+            assert_eq!(e.row_edge(false, window), rows[1].start);
+            // The last row's end is the line's.
+            e.move_to(rows.last().unwrap().start + 1, false, false);
+            assert_eq!(e.row_edge(true, window), e.buffer.line_end(0));
+            // Down from the last row goes to the next line.
+            e.vertical(1, false, window);
+            assert_eq!(e.buffer.line_of(e.caret), 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ime_bounds_follow_the_caret_row(cx: &mut TestAppContext) {
+        use gpui_kit::EntityInputHandler as _;
+        let doc = long_doc();
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false)).unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, window, cx| {
+            let rows = rows_of(e, 0);
+            let bounds = e.layout.as_ref().unwrap().bounds;
+            let o = rows[1].start + 1;
+            let r = e.bounds_for_range(o..o + 1, bounds, window, cx).unwrap();
+            let want = at_row(e, 0, 1, 0.);
+            assert!(r.top() < want.y && want.y < r.bottom(), "{r:?} {want:?}");
+            assert!(r.left() < want.x + px(20.));
+            // The point maps back to the offset.
+            let back = e
+                .character_index_for_point(point(r.left() + px(1.), r.center().y), window, cx)
+                .unwrap();
+            assert_eq!(back, o);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_resize_rewraps_and_keeps_the_top_line_in_place(cx: &mut TestAppContext) {
+        let mut doc = String::new();
+        for i in 0..400 {
+            doc.push_str(&format!("{i} {}\n\n", "word ".repeat(40)));
+        }
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, cx| {
+            e.set_view_mode(crate::live::ViewMode::Source);
+            e.move_to(0, false, false);
+            e.scroll_y = px(5000.);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        let top_line = |e: &Editor| {
+            let l = e.layout.as_ref().unwrap();
+            l.geometry.line_at(f32::from(l.scroll_y - px(PAD)), e.buffer.len_lines())
+        };
+        let (line, rows) = w
+            .update(&mut vcx, |e, _, _| (top_line(e), rows_of(e, top_line(e)).len()))
+            .unwrap();
+        for width in [700., 400., 1200.] {
+            vcx.simulate_resize(gpui_kit::size(px(width), px(800.)));
+            vcx.run_until_parked();
+            w.update(&mut vcx, |e, _, _| {
+                assert_eq!(top_line(e), line, "at {width}");
+                let n = rows_of(e, line).len();
+                if width < 1000. {
+                    assert!(n > rows, "narrower: more rows ({n} vs {rows})");
+                }
+                // Painted lines are measured; the rest are estimates.
+                let l = e.layout.as_ref().unwrap();
+                for pl in &l.lines {
+                    assert_eq!(l.geometry.rows(pl.line), pl.rows.count().max(1));
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_scrollbar_drags_and_pages(cx: &mut TestAppContext) {
+        let doc = "line\n".repeat(500);
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, cx| {
+            e.move_to(0, false, false);
+            e.scroll_y = px(0.);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        let (thumb, track, view_h) = w
+            .update(&mut vcx, |e, _, _| {
+                let l = e.layout.as_ref().unwrap();
+                let sb = l.scrollbar.expect("a long Document has a scrollbar");
+                (sb.thumb, sb.track, l.bounds.size.height)
+            })
+            .unwrap();
+        // A click in the track below the thumb: a page down.
+        let below = point(thumb.center().x, track.bottom() - px(5.));
+        vcx.simulate_click(below, Modifiers::none());
+        let scrolled = w.update(&mut vcx, |e, _, _| e.scroll_y).unwrap();
+        assert_eq!(scrolled, view_h - px(crate::LINE_H));
+        w.update(&mut vcx, |e, _, _| assert_eq!(e.caret, 0, "the caret stays"))
+            .unwrap();
+        // Dragging the thumb to the bottom scrolls to the end.
+        let thumb = w
+            .update(&mut vcx, |e, _, _| e.layout.as_ref().unwrap().scrollbar.unwrap().thumb)
+            .unwrap();
+        vcx.simulate_mouse_down(thumb.center(), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(thumb.center().x, track.bottom() + px(50.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            point(thumb.center().x, track.bottom() + px(50.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            let l = e.layout.as_ref().unwrap();
+            assert_eq!(l.scroll_y, l.max_scroll);
+            assert!(e.scrollbar_drag.is_none());
+            assert_eq!(e.caret, 0);
+        })
+        .unwrap();
+        // A short Document has none.
+        let (w, _vcx) = painted(cx, "short\n");
+        w.update(cx, |e, _, _| assert!(e.layout.as_ref().unwrap().scrollbar.is_none()))
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn wrapped_rows_map_offsets_and_x_both_ways(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, "x\n");
+        w.update(&mut vcx, |_, window, _| {
+            let text = "- alpha beta gamma delta epsilon zeta";
+            let view = crate::preview::LineView::source(text);
+            let shaped = super::shape(&view, window);
+            let cw = shaped.x_for_index(1);
+            let rows = crate::wrap::Rows::wrap(shaped, cw * 14., crate::wrap::hang_at(text));
+            assert!(rows.count() >= 3);
+            // Rows after the first hang under the item's text.
+            assert_eq!(rows.row_x(1), cw * 2.);
+            for d in 0..=text.len() {
+                let (r, x) = rows.position(d);
+                assert!(rows.range(r).contains(&d) || d == text.len());
+                // Back from x: the same offset, except a row's end, which
+                // is drawn as the next row's start.
+                let back = rows.closest_index(r, x);
+                assert_eq!(back, d, "offset {d}");
+            }
+            // A selection across rows covers each to its end.
+            let spans = rows.spans(3, rows.range(2).start + 2);
+            assert_eq!(spans.len(), 3);
+            assert_eq!(spans[0].0, 0);
+            assert!(spans[1].1 == rows.row_x(1));
+        })
+        .unwrap();
+    }
+
+    /// PRD 3: a 5 MB, 50,000-line Document re-wraps on a window resize
+    /// within a frame. Only the lines in view are shaped; the rest of the
+    /// geometry is estimated from line lengths, in one pass.
+    #[gpui_kit::test]
+    fn resizing_a_large_document_stays_within_budget(cx: &mut TestAppContext) {
+        let mut doc = String::new();
+        for i in 0..5_000 {
+            doc.push_str(&format!("## Section *{i}*\n\n"));
+            for _ in 0..4 {
+                doc.push_str(&"word ".repeat(50));
+                doc.push_str("\n\n");
+            }
+        }
+        assert!(doc.len() > 5_000_000 && doc.lines().count() >= 50_000);
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, cx| {
+            e.move_to(doc.len() / 2, false, false);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        let budget = std::time::Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 8 });
+        let mut times = vec![];
+        // Source Mode's column is the window's width: every resize re-wraps.
+        let modes = [crate::live::ViewMode::Live, crate::live::ViewMode::Source];
+        let widths = [900., 700., 1300., 500., 1100., 800.];
+        for (i, (mode, width)) in modes
+            .into_iter()
+            .flat_map(|m| widths.into_iter().map(move |w| (m, w)))
+            .enumerate()
+        {
+            if w.update(&mut vcx, |e, _, _| e.live.mode).unwrap() != mode {
+                // Not the resize: switching modes, drawn before timing.
+                w.update(&mut vcx, |e, _, _| e.set_view_mode(mode)).unwrap();
+                redraw(w, &mut vcx);
+            }
+            let t = std::time::Instant::now();
+            vcx.simulate_resize(gpui_kit::size(px(width), px(900. - 10. * i as f32)));
+            vcx.run_until_parked();
+            times.push(t.elapsed());
+            w.update(&mut vcx, |e, _, _| {
+                let l = e.layout.as_ref().unwrap();
+                // Only what is in view was shaped.
+                assert!(l.lines.len() < 100, "{}", l.lines.len());
+                assert!(l.scrollbar.is_some());
+            })
+            .unwrap();
+        }
+        times.sort();
+        let median = times[times.len() / 2];
+        eprintln!("resize frames: {times:?}");
+        assert!(median < budget, "{median:?} (budget {budget:?})");
     }
 }
