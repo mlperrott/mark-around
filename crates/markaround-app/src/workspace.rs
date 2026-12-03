@@ -230,6 +230,31 @@ pub(crate) fn about_anywhere(cx: &mut App) {
     }
 }
 
+/// New File with no window open: a new window on an untitled Document.
+pub(crate) fn new_window(cx: &mut App) {
+    if let Err(e) = open_window(None, vec![], cx) {
+        eprintln!("markaround: could not open a window: {e}");
+    }
+}
+
+/// Open File (`folder` false) or Open Folder with no window open: ask,
+/// then open what was chosen as the OS's open would.
+pub(crate) fn open_anywhere(folder: bool, cx: &mut App) {
+    let chosen = cx.prompt_for_paths(PathPromptOptions {
+        files: !folder,
+        directories: folder,
+        multiple: !folder,
+        prompt: None,
+    });
+    cx.spawn(async move |cx| match chosen.await {
+        Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open(paths, cx)),
+        Ok(Ok(None)) => {} // cancelled
+        Ok(Err(e)) => eprintln!("markaround: cannot show the Open dialog: {e}"),
+        Err(_) => eprintln!("markaround: the Open dialog closed unexpectedly"),
+    })
+    .detach();
+}
+
 /// Open `path` as a tab in the Workspace of window `handle` (a followed
 /// link). Call it outside any update of that window.
 pub(crate) fn open_in_window(handle: AnyWindowHandle, path: PathBuf, cx: &mut App) {
@@ -503,6 +528,29 @@ impl Workspace {
     #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn focus_for_tests(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    /// Save the active Document (`as_new`: Save As), as its own Save
+    /// would; not while an overlay, a dialog or a "Save changes?" is up.
+    fn save_active(&mut self, as_new: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        if self.overlay.is_some() || self.prompting.is_some() || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let view = tab.view;
+        tab.editor.update(cx, |e, cx| {
+            if e.make_resident(view) {
+                if as_new {
+                    e.save_as(false, window, cx);
+                } else {
+                    e.save_or_ask(window, cx);
+                }
+                cx.notify();
+            }
+        });
     }
 
     pub(crate) fn active_editor(&self) -> Option<&Entity<Editor>> {
@@ -1225,6 +1273,17 @@ impl Render for Workspace {
                 ws.add_tab(None, window, cx)
             }))
             .on_action(|_: &crate::about::About, window, cx| crate::about::open(window, cx))
+            .on_action(|_: &crate::app_menu::Minimize, window, _| window.minimize_window())
+            .on_action(|_: &crate::app_menu::Zoom, window, _| window.zoom_window())
+            // The Document handles these itself; from elsewhere in the
+            // window (the file tree, the Outline) they act on the active
+            // one, unless something modal is up.
+            .on_action(Self::act(cx, |ws, _: &crate::edit::Save, window, cx| {
+                ws.save_active(false, window, cx)
+            }))
+            .on_action(Self::act(cx, |ws, _: &crate::edit::SaveAs, window, cx| {
+                ws.save_active(true, window, cx)
+            }))
             .on_action(Self::act(cx, |ws, _: &CloseTab, window, cx| {
                 ws.close_tab(ws.active, window, cx)
             }))
@@ -1957,6 +2016,77 @@ mod tests {
         // The Home tab's commands follow the View tab with only the
         // separator between.
         assert!(bold.left() - view.right() < gpui_kit::px(30.));
+    }
+
+    /// Save and Save As from elsewhere in the window (the menu bar with the
+    /// file tree focused) act on the active Document; not while an
+    /// overlay is up. Minimize and Zoom are the window's.
+    #[gpui_kit::test]
+    fn save_from_outside_the_document_saves_the_active_one(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let path = p[0].clone();
+        let (ws, mut vcx) = root_window(cx, None, p);
+        vcx.update(|window, _| window.activate_window());
+        let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        e.update(&mut vcx, |e, _| {
+            e.move_to(5, false, false);
+            e.insert("!", true);
+        });
+        let away = ws.read_with(&vcx, |ws, _| ws.focus.clone());
+        vcx.update(|window, cx| window.focus(&away, cx));
+        vcx.run_until_parked();
+        for a in [
+            Box::new(crate::app_menu::Minimize) as Box<dyn gpui_kit::Action>,
+            Box::new(crate::app_menu::Zoom),
+            Box::new(crate::edit::Save),
+            Box::new(crate::edit::SaveAs),
+        ] {
+            assert!(
+                vcx.update(|window, cx| window.is_action_available(a.as_ref(), cx)),
+                "{}",
+                a.name()
+            );
+        }
+        // An overlay up: nothing.
+        vcx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::overlay::CommandPalette), cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.dispatch_action(Box::new(crate::edit::Save), cx));
+        vcx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|window, cx| window.focus(&away, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.dispatch_action(Box::new(crate::edit::Save), cx));
+        vcx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello!");
+        assert!(!e.read_with(&vcx, |e, _| e.buffer.is_dirty()));
+    }
+
+    /// With no window open (macOS), New File opens one; Minimize and Zoom
+    /// have no window to act on, so the menu greys them out.
+    #[gpui_kit::test]
+    fn new_file_with_no_window_opens_one(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::app_menu::init);
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+        for a in [
+            Box::new(crate::app_menu::Minimize) as Box<dyn gpui_kit::Action>,
+            Box::new(crate::app_menu::Zoom),
+        ] {
+            assert!(!cx.update(|cx| cx.is_action_available(a.as_ref())));
+        }
+        for a in [
+            Box::new(super::NewFile) as Box<dyn gpui_kit::Action>,
+            Box::new(super::OpenFile),
+            Box::new(super::OpenFolder),
+        ] {
+            assert!(cx.update(|cx| cx.is_action_available(a.as_ref())));
+        }
+        cx.update(|cx| cx.dispatch_action(&super::NewFile));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
     }
 
     /// Each pane has its own status bar, slim, under its Document.

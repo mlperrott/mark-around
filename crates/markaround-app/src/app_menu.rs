@@ -1,5 +1,6 @@
-//! The app's menus, and the app-wide commands: About and Quit, which work
-//! with no window open, and Hide, Minimize and Zoom.
+//! The app's menus, and the app-wide commands: About, Quit, New File,
+//! Open File and Open Folder, which work with no window open (each opens
+//! one), Hide, and Minimize and Zoom, which need a window.
 //!
 //! On macOS the menu bar holds every command (`menus`): the app menu, File,
 //! Edit, Format, Insert, View, Window and Help. Each item runs the same
@@ -27,11 +28,15 @@ pub(crate) fn init(cx: &mut App) {
     // A Workspace runs About in its own window; these run when none does.
     cx.on_action(|_: &About, cx| crate::workspace::about_anywhere(cx));
     cx.on_action(|_: &Quit, cx| crate::workspace::quit(cx));
+    // A Workspace runs these in its own window; with none open (macOS keeps
+    // running), each opens one.
+    cx.on_action(|_: &ws::NewFile, cx| ws::new_window(cx));
+    cx.on_action(|_: &ws::OpenFile, cx| ws::open_anywhere(false, cx));
+    cx.on_action(|_: &ws::OpenFolder, cx| ws::open_anywhere(true, cx));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &Minimize, cx| with_active_window(cx, |w| w.minimize_window()));
-    cx.on_action(|_: &Zoom, cx| with_active_window(cx, |w| w.zoom_window()));
+    // Minimize and Zoom are a Workspace's: with no window they are off.
     if cfg!(target_os = "macos") {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -40,12 +45,6 @@ pub(crate) fn init(cx: &mut App) {
             KeyBinding::new("cmd-m", Minimize, None),
         ]);
         cx.set_menus(menus());
-    }
-}
-
-fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
-    if let Some(w) = cx.active_window() {
-        let _ = w.update(cx, |_, window, _| f(window));
     }
 }
 
