@@ -489,6 +489,16 @@ impl Buffer {
         self.rope.len_lines()
     }
 
+    /// The byte length of each line in `lines`, its terminator included,
+    /// in one pass (no per-line lookup).
+    pub fn line_lens(&self, lines: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        let n = lines.end.min(self.len_lines()).saturating_sub(lines.start);
+        self.rope
+            .lines_at(lines.start.min(self.len_lines()))
+            .take(n)
+            .map(|l| l.len_bytes())
+    }
+
     /// Text of `line` without its line terminator.
     pub fn line_text(&self, line: usize) -> String {
         let mut l = self.rope.line(line).to_string();
