@@ -469,6 +469,11 @@ impl Workspace {
             ("Open File…", Box::new(OpenFile), true),
             ("Open Folder…", Box::new(OpenFolder), true),
             ("New File", Box::new(NewFile), true),
+            (
+                "Focus File Tree",
+                Box::new(super::FocusFileTree),
+                self.folder.is_some(),
+            ),
             ("Close Tab", Box::new(CloseTab), tabs > 0),
             ("Next Tab", Box::new(NextTab), tabs > 1),
             ("Previous Tab", Box::new(PrevTab), tabs > 1),
