@@ -10,6 +10,9 @@
 //! keymap, and greys out the items no focused element handles. The Edit
 //! menu's items are also the OS's Cut, Copy, Paste, Select All, Undo and
 //! Redo, so they work in text fields (dialogs, the palette's query) too.
+//! The View menu checks the focused window's View Mode, Focus Mode, File
+//! Tree and Outline (`MenuState`); the Workspace reports them as it
+//! renders (`sync`), and the menu bar is rebuilt only when they change.
 //!
 //! Windows and Linux have no menu bar: the Ribbon's File menu
 //! (`file_menu`, `ribbon/file_menu.rs`) holds the file commands, About
@@ -17,6 +20,7 @@
 
 use crate::about::About;
 use crate::edit::{Copy, Cut, Redo, Save, SaveAs, SelectAll, Undo};
+use crate::live::ViewMode;
 use crate::ribbon::{self, DisplayMode};
 use crate::workspace::{self as ws, Quit};
 use gpui_kit::*;
@@ -44,8 +48,52 @@ pub(crate) fn init(cx: &mut App) {
             KeyBinding::new("alt-cmd-h", HideOthers, None),
             KeyBinding::new("cmd-m", Minimize, None),
         ]);
-        cx.set_menus(menus());
+        sync(MenuState::default(), cx);
+        // The last window gone: no Document's state to check.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                sync(MenuState::default(), cx);
+            }
+        })
+        .detach();
     }
+}
+
+/// What the View menu checks: the focused window's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MenuState {
+    /// The active Document's View Mode; `None` with no Document.
+    pub(crate) mode: Option<ViewMode>,
+    pub(crate) focus_mode: bool,
+    /// The File Tree is shown (a window without a Folder has none).
+    pub(crate) tree: bool,
+    pub(crate) outline: bool,
+}
+
+/// The state the menu bar was last built with.
+#[derive(Default)]
+struct Shown(Option<MenuState>);
+
+impl Global for Shown {}
+
+/// Show `state` in the menu bar: on macOS it is rebuilt, only if `state`
+/// differs from what it shows. The active window's Workspace calls this
+/// each time it renders.
+pub(crate) fn sync(state: MenuState, cx: &mut App) {
+    let shown = &mut cx.default_global::<Shown>().0;
+    if *shown == Some(state) {
+        return;
+    }
+    *shown = Some(state);
+    if cfg!(target_os = "macos") {
+        cx.set_menus(menus(&state));
+    }
+}
+
+/// The state the menu bar shows, if it has been built.
+#[cfg(test)]
+pub(crate) fn shown(cx: &App) -> Option<MenuState> {
+    cx.try_global::<Shown>().and_then(|s| s.0)
 }
 
 /// An item running `action`, named `name`.
@@ -158,8 +206,13 @@ fn insert_menu() -> Menu {
 }
 
 /// View: the View tab's commands, the panes', the Ribbon's Display Modes
-/// and KeyTips, and the overlays.
-fn view_menu() -> Menu {
+/// and KeyTips, and the overlays. Each View Mode item shows that mode
+/// (staying in it when already there) and is checked while it is on;
+/// the panes' and Focus Mode's toggles are checked while shown or on.
+fn view_menu(state: &MenuState) -> Menu {
+    let mode = |name: &str, action: Box<dyn Action>, m: ViewMode| {
+        item(name, action).checked(state.mode == Some(m))
+    };
     let mut display: Vec<MenuItem> = DisplayMode::ALL
         .iter()
         .map(|m| item(m.command_label(), m.action()))
@@ -173,14 +226,26 @@ fn view_menu() -> Menu {
         item("Show KeyTips", Box::new(ribbon::ShowKeyTips)),
     ]);
     Menu::new("View").items([
-        item("Live Preview", Box::new(ribbon::ShowLivePreview)),
-        item("Source Mode", Box::new(ribbon::ToggleSourceMode)),
-        item("Reading Mode", Box::new(ribbon::ToggleReadingMode)),
+        mode(
+            "Live Preview",
+            Box::new(ribbon::ShowLivePreview),
+            ViewMode::Live,
+        ),
+        mode(
+            "Source Mode",
+            Box::new(ribbon::ShowSourceMode),
+            ViewMode::Source,
+        ),
+        mode(
+            "Reading Mode",
+            Box::new(ribbon::ShowReadingMode),
+            ViewMode::Reading,
+        ),
         MenuItem::separator(),
-        item("File Tree", Box::new(ribbon::ToggleFileTree)),
+        item("File Tree", Box::new(ribbon::ToggleFileTree)).checked(state.tree),
         item("Focus File Tree", Box::new(ws::FocusFileTree)),
-        item("Outline", Box::new(ribbon::ToggleOutline)),
-        item("Focus Mode", Box::new(ribbon::ToggleFocusMode)),
+        item("Outline", Box::new(ribbon::ToggleOutline)).checked(state.outline),
+        item("Focus Mode", Box::new(ribbon::ToggleFocusMode)).checked(state.focus_mode),
         MenuItem::separator(),
         item("Split Right", Box::new(ws::SplitRight)),
         item("Split Down", Box::new(ws::SplitDown)),
@@ -195,8 +260,8 @@ fn view_menu() -> Menu {
     ])
 }
 
-/// The macOS menu bar.
-pub(crate) fn menus() -> Vec<Menu> {
+/// The macOS menu bar, its View menu checking `state`.
+pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
     vec![
         Menu::new("MarkAround").items([
             item("About MarkAround", Box::new(About)),
@@ -213,7 +278,7 @@ pub(crate) fn menus() -> Vec<Menu> {
         edit_menu(),
         format_menu(),
         insert_menu(),
-        view_menu(),
+        view_menu(state),
         Menu::new("Window").items([
             item("Minimize", Box::new(Minimize)),
             item("Zoom", Box::new(Zoom)),
@@ -251,13 +316,16 @@ pub(crate) fn flatten(items: &[MenuItem]) -> Vec<(String, Box<dyn Action>, Optio
 
 #[cfg(test)]
 mod tests {
-    use super::{flatten, menus};
+    use super::{flatten, menus, MenuState};
+    use crate::live::ViewMode;
     use crate::workspace::Workspace;
-    use gpui_kit::{AppContext as _, Entity, OsAction, TestAppContext, VisualTestContext};
+    use gpui_kit::{
+        AppContext as _, Entity, MenuItem, OsAction, TestAppContext, VisualTestContext,
+    };
     use std::collections::BTreeSet;
 
     fn all() -> Vec<(String, String, Option<OsAction>)> {
-        menus()
+        menus(&MenuState::default())
             .iter()
             .flat_map(|m| flatten(&m.items))
             .map(|(n, a, o)| (n, a.name().to_string(), o))
@@ -302,8 +370,8 @@ mod tests {
             "InsertTable",
             "CsvToTable",
             "InsertCodeBlock",
-            "ToggleSourceMode",
-            "ToggleReadingMode",
+            "ShowSourceMode",
+            "ShowReadingMode",
             "ShowLivePreview",
             "ToggleFileTree",
             "ToggleOutline",
@@ -330,7 +398,10 @@ mod tests {
         assert!(os.contains(&("Select All", OsAction::SelectAll)));
         assert!(os.contains(&("Undo", OsAction::Undo)));
         assert!(os.contains(&("Redo", OsAction::Redo)));
-        let titles: Vec<String> = menus().iter().map(|m| m.name.to_string()).collect();
+        let titles: Vec<String> = menus(&MenuState::default())
+            .iter()
+            .map(|m| m.name.to_string())
+            .collect();
         assert_eq!(
             titles,
             [
@@ -344,6 +415,72 @@ mod tests {
                 "Help"
             ]
         );
+    }
+
+    /// The names of the items `menus(state)` checks.
+    fn checked(state: &MenuState) -> Vec<String> {
+        fn walk(items: &[MenuItem], out: &mut Vec<String>) {
+            for i in items {
+                match i {
+                    MenuItem::Action {
+                        name,
+                        checked: true,
+                        ..
+                    } => out.push(name.to_string()),
+                    MenuItem::Submenu(m) => walk(&m.items, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = vec![];
+        for m in menus(state) {
+            walk(&m.items, &mut out);
+        }
+        out
+    }
+
+    /// The View menu checks the active View Mode and the panes and Focus
+    /// Mode that are on, and nothing else.
+    #[test]
+    fn the_view_menu_checks_the_state() {
+        assert!(checked(&MenuState::default()).is_empty());
+        for (mode, name) in [
+            (ViewMode::Live, "Live Preview"),
+            (ViewMode::Source, "Source Mode"),
+            (ViewMode::Reading, "Reading Mode"),
+        ] {
+            let state = MenuState {
+                mode: Some(mode),
+                ..MenuState::default()
+            };
+            assert_eq!(checked(&state), [name]);
+        }
+        let state = MenuState {
+            mode: Some(ViewMode::Source),
+            focus_mode: true,
+            tree: true,
+            outline: true,
+        };
+        assert_eq!(
+            checked(&state),
+            ["Source Mode", "File Tree", "Outline", "Focus Mode"]
+        );
+    }
+
+    /// The menu bar is rebuilt only when the state it shows changes.
+    #[gpui_kit::test]
+    fn sync_records_the_state_shown(cx: &mut TestAppContext) {
+        let state = MenuState {
+            mode: Some(ViewMode::Reading),
+            ..MenuState::default()
+        };
+        cx.update(|cx| {
+            assert_eq!(super::shown(cx), None);
+            super::sync(state, cx);
+            assert_eq!(super::shown(cx), Some(state));
+            super::sync(MenuState::default(), cx);
+            assert_eq!(super::shown(cx), Some(MenuState::default()));
+        });
     }
 
     /// A menu item runs its command as the platform runs it: an Action
@@ -370,7 +507,7 @@ mod tests {
         cx.update(|window, cx| window.focus(&focus, cx));
         e.update(&mut cx, |e, _| e.move_to(2, false, false));
         let menu = |name: &str| {
-            menus()
+            menus(&MenuState::default())
                 .iter()
                 .flat_map(|m| flatten(&m.items))
                 .find(|i| i.0 == name)
@@ -384,15 +521,32 @@ mod tests {
         }
         assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "**word**\n");
         assert_eq!(e.read_with(&cx, |e, _| (e.anchor, e.caret)), (0, 9));
-        let a = menu("Reading Mode");
-        cx.update(|window, cx| window.dispatch_action(a, cx));
-        let a = menu("Live Preview");
+        // Choosing a View Mode twice keeps it, and the menu checks it.
+        for (name, mode) in [
+            ("Reading Mode", ViewMode::Reading),
+            ("Source Mode", ViewMode::Source),
+            ("Live Preview", ViewMode::Live),
+        ] {
+            for _ in 0..2 {
+                let a = menu(name);
+                cx.update(|window, cx| window.dispatch_action(a, cx));
+                cx.run_until_parked();
+                assert_eq!(e.read_with(&cx, |e, _| e.live.mode), mode, "{name}");
+            }
+            let state = ws.read_with(&cx, |ws, cx| ws.menu_state(cx));
+            assert_eq!(state.mode, Some(mode));
+            let modes: Vec<String> = checked(&state)
+                .into_iter()
+                .filter(|n| n.ends_with("Mode") || n == "Live Preview")
+                .collect();
+            assert_eq!(modes, [name]);
+        }
+        let a = menu("Focus Mode");
         cx.update(|window, cx| window.dispatch_action(a, cx));
         cx.run_until_parked();
-        assert_eq!(
-            e.read_with(&cx, |e, _| e.live.mode),
-            crate::live::ViewMode::Live
-        );
+        let state = ws.read_with(&cx, |ws, cx| ws.menu_state(cx));
+        assert!(state.focus_mode);
+        assert!(checked(&state).contains(&"Focus Mode".to_string()));
         let a = menu("New File");
         cx.update(|window, cx| window.dispatch_action(a, cx));
         cx.run_until_parked();

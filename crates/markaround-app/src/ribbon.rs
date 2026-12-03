@@ -88,9 +88,12 @@ actions!(
         InsertMathBlock,
         ToggleSourceMode,
         ToggleReadingMode,
-        // Live Preview from any View Mode: the View menu's (the toggles
-        // lead back to it, but a menu item names one mode).
+        // One View Mode from any other, staying in it if already there:
+        // the View menu's (the toggles lead back to Live Preview, but a
+        // menu item names one mode).
         ShowLivePreview,
+        ShowSourceMode,
+        ShowReadingMode,
         ToggleFocusMode,
         ToggleFileTree,
         ToggleOutline,
@@ -472,6 +475,14 @@ pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>)
     });
     let el = edit::<ShowLivePreview, _>(el, cx, |e| {
         e.set_view_mode(ViewMode::Live);
+        true
+    });
+    let el = edit::<ShowSourceMode, _>(el, cx, |e| {
+        e.set_view_mode(ViewMode::Source);
+        true
+    });
+    let el = edit::<ShowReadingMode, _>(el, cx, |e| {
+        e.set_view_mode(ViewMode::Reading);
         true
     });
     edit::<ToggleFocusMode, _>(el, cx, |e| {
