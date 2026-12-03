@@ -1960,6 +1960,57 @@ mod tests {
         assert_ne!(lefts[0], lefts[1], "one in each pane");
     }
 
+    /// The remote images bar is one row, and its × hides it for that
+    /// Document, which keeps its images blocked; opened again, it shows
+    /// the bar again.
+    #[gpui_kit::test]
+    fn the_remote_images_bar_closes_until_the_document_reopens(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::Modifiers;
+        let (_d, p) = files(&[("a.md", "![far](https://example.com/far.png)\n")]);
+        let (ws, mut vcx) = root_window(cx, None, p.clone());
+        let bar = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.update(|w, _| {
+                w.try_find_by_label("Load remote images")
+                    .map(|b| b.bounds())
+            })
+        };
+        let load = bar(&mut vcx).expect("the bar");
+        let close = vcx.update(|w, _| w.find_by_label("Close the remote images bar").bounds());
+        assert_eq!(load.center().y, close.center().y, "one row");
+        vcx.simulate_click(close.center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(bar(&mut vcx).is_none());
+        let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        assert!(
+            e.update(&mut vcx, |e, _| e.blocks_remote()),
+            "still blocked"
+        );
+        // Closed and opened again: the bar is back.
+        ws.update_in(&mut vcx, |ws, window, cx| ws.close_tab(0, window, cx));
+        vcx.run_until_parked();
+        let (_ws, mut vcx) = root_window(cx, None, p);
+        assert!(bar(&mut vcx).is_some());
+    }
+
+    /// In a narrow window the remote images bar stays one row: the
+    /// answers at its end are cut off, never its ×.
+    #[gpui_kit::test]
+    fn a_narrow_remote_images_bar_keeps_its_close_button(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let (_d, p) = files(&[("a.md", "![far](https://example.com/far.png)\n")]);
+        let (_ws, mut vcx) = root_window(cx, None, p);
+        vcx.simulate_resize(gpui_kit::size(gpui_kit::px(360.), gpui_kit::px(500.)));
+        vcx.run_until_parked();
+        let width = vcx.update(|w, _| w.viewport_size().width);
+        assert_eq!(width, gpui_kit::px(360.));
+        let load = vcx.update(|w, _| w.find_by_label("Load remote images").bounds());
+        let close = vcx.update(|w, _| w.find_by_label("Close the remote images bar").bounds());
+        assert_eq!(load.center().y, close.center().y, "one row");
+        assert!(close.right() <= width, "{close:?}");
+        assert!(load.right() <= close.left(), "{load:?} {close:?}");
+    }
+
     /// With no Document the Outline panel has nothing to show: shown or
     /// hidden, the empty state is the same and no outline appears.
     #[gpui_kit::test]
