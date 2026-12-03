@@ -1,6 +1,8 @@
 //! The document canvas: a custom GPUI `Element` on core GPUI APIs only
 //! (ADR-0001). It shapes and paints just the visible lines, so cost does not
 //! grow with document length, and handles mouse placement and scrolling.
+//! Lines wrap into rows at the view's text column (`wrap.rs`); the geometry
+//! holds each line's rows, estimated until the line is first painted.
 
 use crate::geometry::Geometry;
 use crate::live::heading_scale;
@@ -8,10 +10,10 @@ use crate::preview::{LineView, RunStyle};
 use crate::tables::{CellView, RowKind, TableRow};
 use crate::wrap::{Column, Rows};
 use crate::{Editor, FONT_FAMILY, FONT_SIZE, LINE_H, PAD};
-use std::collections::HashMap;
 use gpui_kit::*;
 use markaround_syntax::decorate::Alert;
 use markaround_table::Align;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -298,7 +300,12 @@ const THUMB_HOT: u32 = 0x57606ab0;
 impl Scrollbar {
     /// The scrollbar of a canvas `bounds` scrolled to `scroll_y` of
     /// `max_scroll`, its content `total` tall. None when it all fits.
-    fn new(bounds: Bounds<Pixels>, total: Pixels, scroll_y: Pixels, max_scroll: Pixels) -> Option<Self> {
+    fn new(
+        bounds: Bounds<Pixels>,
+        total: Pixels,
+        scroll_y: Pixels,
+        max_scroll: Pixels,
+    ) -> Option<Self> {
         let view_h = bounds.size.height;
         if max_scroll <= px(0.) || total <= view_h {
             return None;
@@ -670,7 +677,8 @@ impl Element for EditorCanvas {
                 if !cx.has_active_drag() {
                     e.drop_hint = None;
                 }
-                let column = Column::for_canvas(f32::from(bounds.size.width), e.live.mode.rendered());
+                let column =
+                    Column::for_canvas(f32::from(bounds.size.width), e.live.mode.rendered());
                 e.column = column;
                 // Block image heights depend on the column and the display.
                 e.images.metrics = (column.width, window.scale_factor());
@@ -793,8 +801,8 @@ impl Element for EditorCanvas {
                 let scroll_y = e.scroll_y;
 
                 let first = g.line_at(f32::from(scroll_y - pad), n_lines);
-                let last = (g.line_at(f32::from(scroll_y + view_h - pad), n_lines) + 1)
-                    .min(n_lines);
+                let last =
+                    (g.line_at(f32::from(scroll_y + view_h - pad), n_lines) + 1).min(n_lines);
                 e.scroll_anchor = Some(ScrollAnchor {
                     offset: e.buffer.line_start(first),
                     revision: e.buffer.revision(),
@@ -984,7 +992,8 @@ impl Element for EditorCanvas {
                             if let Some(c) =
                                 cells.iter().find(|c| c.disp.start <= d && d <= c.disp.end)
                             {
-                                let x = text_left + c.text_x + c.shaped.x_for_index(d - c.disp.start);
+                                let x =
+                                    text_left + c.text_x + c.shaped.x_for_index(d - c.disp.start);
                                 drop_caret = Some(fill(
                                     Bounds::new(point(x - px(1.0), top), size(px(3.0), h)),
                                     rgb(DROP_CARET),
@@ -1025,7 +1034,14 @@ impl Element for EditorCanvas {
                         ));
                     }
                     block_quads(
-                        &view, &rows, text_left, col_right, origin, text_h, row_h, &mut quads,
+                        &view,
+                        &rows,
+                        text_left,
+                        col_right,
+                        origin,
+                        text_h,
+                        row_h,
+                        &mut quads,
                         &mut checks,
                     );
                     // Selection: the part of each row inside the selection,
@@ -1082,10 +1098,19 @@ impl Element for EditorCanvas {
                     }
                     // A line that doesn't wrap is cut off at the column's
                     // edge (code) or short of the scrollbar, and fades there.
-                    let cut = (rows.count() == 1 && e.wrap_width(line, &view).is_none())
-                        .then_some(if view.code_block { col_right } else { cut_right });
+                    let cut = (rows.count() == 1 && e.wrap_width(line, &view).is_none()).then_some(
+                        if view.code_block {
+                            col_right
+                        } else {
+                            cut_right
+                        },
+                    );
                     if let Some(c) = cut.filter(|&c| origin.x + width > c) {
-                        let bg = if view.code_block { CODE_BLOCK_BG } else { 0xffffff };
+                        let bg = if view.code_block {
+                            CODE_BLOCK_BG
+                        } else {
+                            0xffffff
+                        };
                         over.push(cut_fade(c, origin.y, row_h, bg));
                     }
                     for (i, x, row) in rows.iter() {
@@ -1762,7 +1787,12 @@ impl Editor {
 
     /// Byte `offset` on `line`, as drawn: its row, and its x from the left
     /// of the text column.
-    pub(crate) fn point_at(&mut self, line: usize, offset: usize, window: &Window) -> (usize, Pixels) {
+    pub(crate) fn point_at(
+        &mut self,
+        line: usize,
+        offset: usize,
+        window: &Window,
+    ) -> (usize, Pixels) {
         // A table row drawn as a grid: in its cell.
         if let Some(x) = cell_x(self, line, offset, window) {
             return (0, x);
@@ -1786,8 +1816,13 @@ impl Editor {
 
     /// The caret offset nearest `x` (from the text column's left) on row
     /// `row` of `line`. Always a caret boundary.
-    pub(crate) fn offset_in_row(&mut self, line: usize, row: usize, x: Pixels, window: &Window) -> usize {
-        let start = self.buffer.line_start(line);
+    pub(crate) fn offset_in_row(
+        &mut self,
+        line: usize,
+        row: usize,
+        x: Pixels,
+        window: &Window,
+    ) -> usize {
         if self.line_view(line).table.is_some() {
             // A grid row: in the cell under x, as painted; or its start,
             // which settles into its first cell.
@@ -1800,7 +1835,6 @@ impl Editor {
         }
         let (view, rows) = self.visual_line(line, window);
         let d = rows.closest_index(row, (x - indent(&view)).max(px(0.)));
-        let _ = start;
         self.line_offset(line, view.buf_of(d))
     }
 
@@ -1879,7 +1913,8 @@ impl Editor {
         let Some(sb) = l.scrollbar else {
             return false;
         };
-        let to = (d.scroll_y + sb.scroll_for(p.y - d.from_y, l.max_scroll)).clamp(px(0.), l.max_scroll);
+        let to =
+            (d.scroll_y + sb.scroll_for(p.y - d.from_y, l.max_scroll)).clamp(px(0.), l.max_scroll);
         if to == self.scroll_y {
             return false;
         }
@@ -1992,7 +2027,8 @@ impl Editor {
         } else {
             // Below the text (a block image): its last row.
             let row = ((y - g.y_of(line)) / f32::from(pl.row_h)) as usize;
-            pl.rows.closest_index(row.min(pl.rows.count().saturating_sub(1)), x)
+            pl.rows
+                .closest_index(row.min(pl.rows.count().saturating_sub(1)), x)
         };
         let mut disp = disp.min(pl.view.display.len());
         while !pl.view.display.is_char_boundary(disp) {
@@ -2288,12 +2324,7 @@ mod tests {
             assert_eq!(g.row_h(2), g.height(2));
             let l = e.layout.as_ref().unwrap();
             let (bounds, scroll_y, left) = (l.bounds, l.scroll_y, l.text_left);
-            let at = |y: f32| {
-                point(
-                    left + px(4.0),
-                    bounds.top() + px(PAD + y) - scroll_y,
-                )
-            };
+            let at = |y: f32| point(left + px(4.0), bounds.top() + px(PAD + y) - scroll_y);
             // A click on the text row hits it; on the image, no text.
             let line = |e: &mut Editor, y| e.painted_line_at(at(y)).map(|(pl, _)| pl.line);
             assert_eq!(line(e, LINE_H / 2.0), Some(0));
@@ -2980,7 +3011,11 @@ mod tests {
 
     /// A paragraph of one long line, and what follows it.
     fn long_doc() -> String {
-        format!("{}end\n\n```\n{}\n```\n", "word ".repeat(80), "code ".repeat(80))
+        format!(
+            "{}end\n\n```\n{}\n```\n",
+            "word ".repeat(80),
+            "code ".repeat(80)
+        )
     }
 
     /// The painted rows of `line`: (display range, x of the row's start).
@@ -3007,7 +3042,8 @@ mod tests {
         use crate::LINE_H;
         let doc = long_doc();
         let (w, mut vcx) = painted(cx, &doc);
-        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false)).unwrap();
+        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false))
+            .unwrap();
         for mode in [ViewMode::Live, ViewMode::Reading, ViewMode::Source] {
             if w.update(&mut vcx, |e, _, _| e.live.mode).unwrap() != mode {
                 // Not the resize: switching modes, drawn before timing.
@@ -3024,7 +3060,7 @@ mod tests {
                 assert_eq!(rows.last().unwrap().end, "word ".repeat(80).len() + 3);
                 for r in rows.windows(2) {
                     assert_eq!(r[0].end, r[1].start);
-                    assert_eq!(&doc[r[0].end - 1..r[0].end], " ", "{mode:?}");
+                    assert_eq!(doc.get(r[0].end - 1..r[0].end), Some(" "), "{mode:?}");
                 }
                 let l = e.layout.as_ref().unwrap();
                 let pl = l.lines.iter().find(|pl| pl.line == 0).unwrap();
@@ -3077,7 +3113,8 @@ mod tests {
     fn clicks_and_arrows_move_by_rows(cx: &mut TestAppContext) {
         let doc = long_doc();
         let (w, mut vcx) = painted(cx, &doc);
-        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false)).unwrap();
+        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false))
+            .unwrap();
         redraw(w, &mut vcx);
         w.update(&mut vcx, |e, window, _| {
             let rows = rows_of(e, 0);
@@ -3115,7 +3152,8 @@ mod tests {
         use gpui_kit::EntityInputHandler as _;
         let doc = long_doc();
         let (w, mut vcx) = painted(cx, &doc);
-        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false)).unwrap();
+        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false))
+            .unwrap();
         redraw(w, &mut vcx);
         w.update(&mut vcx, |e, window, cx| {
             let rows = rows_of(e, 0);
@@ -3151,10 +3189,13 @@ mod tests {
         redraw(w, &mut vcx);
         let top_line = |e: &Editor| {
             let l = e.layout.as_ref().unwrap();
-            l.geometry.line_at(f32::from(l.scroll_y - px(PAD)), e.buffer.len_lines())
+            l.geometry
+                .line_at(f32::from(l.scroll_y - px(PAD)), e.buffer.len_lines())
         };
         let (line, rows) = w
-            .update(&mut vcx, |e, _, _| (top_line(e), rows_of(e, top_line(e)).len()))
+            .update(&mut vcx, |e, _, _| {
+                (top_line(e), rows_of(e, top_line(e)).len())
+            })
             .unwrap();
         for width in [700., 400., 1200.] {
             vcx.simulate_resize(gpui_kit::size(px(width), px(800.)));
@@ -3198,11 +3239,15 @@ mod tests {
         vcx.simulate_click(below, Modifiers::none());
         let scrolled = w.update(&mut vcx, |e, _, _| e.scroll_y).unwrap();
         assert_eq!(scrolled, view_h - px(crate::LINE_H));
-        w.update(&mut vcx, |e, _, _| assert_eq!(e.caret, 0, "the caret stays"))
-            .unwrap();
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(e.caret, 0, "the caret stays")
+        })
+        .unwrap();
         // Dragging the thumb to the bottom scrolls to the end.
         let thumb = w
-            .update(&mut vcx, |e, _, _| e.layout.as_ref().unwrap().scrollbar.unwrap().thumb)
+            .update(&mut vcx, |e, _, _| {
+                e.layout.as_ref().unwrap().scrollbar.unwrap().thumb
+            })
             .unwrap();
         vcx.simulate_mouse_down(thumb.center(), MouseButton::Left, Modifiers::none());
         vcx.simulate_mouse_move(
@@ -3225,8 +3270,10 @@ mod tests {
         .unwrap();
         // A short Document has none.
         let (w, _vcx) = painted(cx, "short\n");
-        w.update(cx, |e, _, _| assert!(e.layout.as_ref().unwrap().scrollbar.is_none()))
-            .unwrap();
+        w.update(cx, |e, _, _| {
+            assert!(e.layout.as_ref().unwrap().scrollbar.is_none())
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -3310,5 +3357,33 @@ mod tests {
         let median = times[times.len() / 2];
         eprintln!("resize frames: {times:?}");
         assert!(median < budget, "{median:?} (budget {budget:?})");
+    }
+
+    /// Revealing syntax at the caret widens a line, which may then wrap to
+    /// more rows: the geometry follows what is painted.
+    #[gpui_kit::test]
+    fn revealed_syntax_rewraps_its_line(cx: &mut TestAppContext) {
+        let doc = format!("{}\n\nend\n", "**bold** ".repeat(70));
+        let (w, mut vcx) = painted(cx, &doc);
+        let rows = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+            w.update(vcx, |e, _, _| {
+                let l = e.layout.as_ref().unwrap();
+                for pl in &l.lines {
+                    assert_eq!(l.geometry.rows(pl.line), pl.rows.count().max(1));
+                }
+                rows_of(e, 0).len()
+            })
+            .unwrap()
+        };
+        let hidden = rows(w, &mut vcx);
+        // A selection across the line reveals every token's delimiters.
+        w.update(&mut vcx, |e, _, _| {
+            e.move_to(0, false, false);
+            e.move_to(e.buffer.line_end(0), true, false);
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        let shown = rows(w, &mut vcx);
+        assert!(shown > hidden, "{shown} rows with syntax, {hidden} without");
     }
 }
