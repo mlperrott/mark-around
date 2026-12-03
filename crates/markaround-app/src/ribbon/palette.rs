@@ -91,6 +91,7 @@ impl Ribbon {
                 Box::new(ToggleFileTree),
                 self.tree.is_some(),
             ),
+            cmd("View", "Outline", Box::new(ToggleOutline), self.has_editor),
             cmd(
                 "View",
                 "Focus Mode",
@@ -301,6 +302,6 @@ mod tests {
             );
         }
         // Home, headings, Insert, View, Table Tools.
-        assert_eq!(all.len(), 11 + 7 + 9 + 8 + 12);
+        assert_eq!(all.len(), 11 + 7 + 9 + 9 + 12);
     }
 }

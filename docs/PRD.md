@@ -91,7 +91,7 @@ Most files these users open belong to other tools and people, often under Git. U
 - **Command Palette** (`Cmd/Ctrl+P`): fuzzy search over commands.
 - **Full-text search** (`Cmd/Ctrl+Shift+F`): across the Folder's `.md` files, with match previews.
 - **OS file open:** if the file is inside a Folder already open in a window, it opens as a tab there. Otherwise it opens as a **Loose Document** in its own window.
-- Documents open in tabs. The Outline panel comes later.
+- Documents open in tabs.
 - **Split panes:** the editor area splits into two Panes, side by side (*Split Right*, `Cmd/Ctrl+Alt+Shift+S`) or one above the other (*Split Down*, `Cmd/Ctrl+Alt+Shift+U`), from the View tab, the Command Palette or the shortcut; *Close Split* (`Cmd/Ctrl+Alt+Shift+Q`) returns to one Pane, keeping every tab. A divider between them resizes them.
   - Each Pane has its own tabs and active tab. Splitting opens the active Document in the new Pane, which gets focus.
   - A Document can be open in both Panes: one text, undo history and Dirty state, with edits shown live in both, and a View of its own in each (caret, selection, scroll position, View Mode, Focus mode). It is parsed once, whatever the Views (section 3).
@@ -99,6 +99,13 @@ Most files these users open belong to other tools and people, often under Git. U
   - Files dragged from the OS act on the Pane under the pointer: only it shows the drop caret, dropped images go into its View, and dropped Markdown files open as tabs in it, which gets focus. Pasted image files go into the View that pasted, though focus moved to the other Pane while they were copied.
   - Closing a tab whose Document the other Pane also shows closes only that View, without asking. Closing a Document's last View asks "Save changes?" if it is Dirty. A Pane left without tabs closes.
   - For assistive technology, each Pane is a region named by its place (Left, Right, Top or Bottom pane).
+- **Outline panel** (`Cmd/Ctrl+Alt+Shift+G`, the View tab's Outline, or the Command Palette): the focused Pane's active Document's headings as a tree, docked on the right of the window (the Folder tree is on the left), in every View Mode.
+  - Top-level ATX and setext headings only, read from the block index ([ADR-0003](./adr/0003-pulldown-cmark-for-structure.md)); a heading inside a blockquote, list or alert is not listed. Titles show the rendered text: inline markup stripped, links and images as their text, escapes and entities resolved.
+  - Indented by level; a skipped level (`#` then `###`) indents one step, not two. Any heading with headings below it collapses and expands its section; a section stays collapsed while its heading's text is edited. Collapsed sections are the Document's, the same in both Panes.
+  - It updates as the Document is edited and when it reloads. Typing re-reads only the headings it touches, so it stays within the section 3 budgets on a 50,000-line, 5 MB Document.
+  - A click on a heading, or `Enter`, puts the caret of the focused Pane's View at its start, scrolled to the top of that View, and returns the keyboard to it; a View of the Document in the other Pane does not move. The heading whose section holds that View's caret is highlighted and scrolled into view as the caret moves. Focusing the other Pane shows its Document and View.
+  - From the keyboard: Up and Down, Home and End move between rows; Left collapses or goes to the parent; Right expands or goes to the first child; Space shows a heading without leaving the panel; Escape returns to the Document. Assistive technology sees a tree of tree items with their levels.
+  - Showing the panel is per window and takes the keyboard. The last choice is remembered as the default for new windows. With no Document open the panel is not drawn.
 
 ### 4.3 Live Preview engine
 

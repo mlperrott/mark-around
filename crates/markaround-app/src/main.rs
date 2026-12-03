@@ -44,6 +44,7 @@ mod icon;
 mod ime;
 mod lifecycle;
 mod os_open;
+mod outline;
 mod overlay;
 mod ribbon;
 mod workspace;
@@ -143,6 +144,11 @@ struct Editor {
     parked: Vec<views::ViewSlot>,
     /// Makes the resident view resident again when it gets focus.
     view_focus_sub: Option<Subscription>,
+    /// With `follow_caret`: scroll the caret's line to the top of the
+    /// view, not just into it (a heading chosen in the Outline).
+    reveal_top: bool,
+    /// The Outline panel's view of this Document (`outline.rs`).
+    outline: outline::DocOutline,
 }
 
 fn journal_dir() -> PathBuf {
@@ -282,6 +288,8 @@ impl Editor {
             view: views::next_view_id(),
             parked: vec![],
             view_focus_sub: None,
+            reveal_top: false,
+            outline: Default::default(),
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();
@@ -547,6 +555,8 @@ impl Editor {
         self.end_composition();
         self.buffer.commit_group();
         self.follow_caret = true;
+        // Any other move only brings the caret into view.
+        self.reveal_top = false;
         self.caret = to;
         self.live.cell_hint = None;
         self.cell_sel = None;

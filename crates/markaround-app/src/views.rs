@@ -70,6 +70,7 @@ pub(crate) struct ViewSlot {
     focus_cache: Option<(crate::live::FocusKey, Option<std::ops::Range<usize>>)>,
     a11y_notice: Option<(usize, String)>,
     drop_hint: Option<usize>,
+    reveal_top: bool,
 }
 
 /// Swap every per-view field between the Editor and a slot.
@@ -145,6 +146,7 @@ impl Editor {
                 focus_cache,
                 a11y_notice,
                 drop_hint,
+                reveal_top,
             ]
         );
         std::mem::swap(&mut self.view, &mut s.id);
@@ -295,6 +297,7 @@ impl Editor {
             focus_cache: None,
             a11y_notice: None,
             drop_hint: None,
+            reveal_top: false,
         });
         id
     }

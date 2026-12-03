@@ -20,15 +20,22 @@ struct Win {
 
 /// A window on a Document holding `text`, the keyboard in it.
 fn window(cx: &mut TestAppContext, text: &str) -> (tempfile::TempDir, Win) {
+    open(cx, text, false)
+}
+
+/// The same, with the Document's directory as the window's Folder if
+/// `folder`.
+fn open(cx: &mut TestAppContext, text: &str, folder: bool) -> (tempfile::TempDir, Win) {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("a.md");
     std::fs::write(&p, text).unwrap();
+    let folder = folder.then(|| d.path().to_path_buf());
     super::init_for_tests(cx);
     super::bind_keys_for_tests(cx);
     let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
     let keep = slot.clone();
     let w = cx.add_window(move |window, cx| {
-        let ws = cx.new(|cx| Workspace::new(None, vec![p], window, cx));
+        let ws = cx.new(|cx| Workspace::new(folder, vec![p], window, cx));
         *keep.borrow_mut() = Some(ws.clone());
         gpui_kit::base::Root::new(ws, window, cx)
     });
@@ -683,4 +690,21 @@ fn split_right_from_keytips_focuses_the_new_pane(cx: &mut TestAppContext) {
     assert_eq!(views, 2);
     assert_ne!(resident, first, "the new pane's view is resident");
     assert!(w.in_document(), "and has the keyboard");
+}
+
+/// The Ribbon's File Tree with a Document open runs on the Workspace while
+/// the Ribbon dispatches it: the Workspace must not update the Ribbon then.
+#[gpui_kit::test]
+fn the_file_tree_from_keytips_hides_and_shows_the_tree(cx: &mut TestAppContext) {
+    let (_d, mut w) = open(cx, "word\n", true);
+    let tree = |w: &Win| w.ribbon.read_with(&w.vcx, |r, _| r.view_state().3);
+    assert_eq!(tree(&w), Some(true));
+    w.keys(shortcut());
+    w.keys("w t");
+    assert!(w.keytips().is_off());
+    assert_eq!(tree(&w), Some(false));
+    assert!(w.in_document());
+    w.keys(shortcut());
+    w.keys("w t");
+    assert_eq!(tree(&w), Some(true));
 }
