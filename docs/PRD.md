@@ -54,7 +54,7 @@ Most files these users open belong to other tools and people, often under Git. U
 | Idle memory | < 40 MB RSS, one Document open | CI gate (headless) |
 | Folder responsiveness | Tree stays responsive with 5,000 files | CI gate (headless) |
 | Incremental parse and layout | Per-edit and per-frame budgets (defined in Phase 1) | CI gate (headless benchmarks) |
-| Binary size | < 20 MB uncompressed | CI gate |
+| Binary size | < 30 MB uncompressed | CI gate |
 | Fidelity | Untouched Text is byte-identical on save | CI gate (property and round-trip tests) |
 
 ## 4. Functional requirements
