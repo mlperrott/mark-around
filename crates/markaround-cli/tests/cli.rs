@@ -7,8 +7,8 @@
 #![allow(clippy::unwrap_used)]
 
 use markaround_ipc::protocol::{
-    Command, DocInfo, DocRef, LineEnding, Opened, Position, ReadReply, Reply, Request, Response,
-    SelectionReply,
+    Command, DocInfo, DocRef, EditReply, LineEnding, Opened, Position, ReadReply, Replacement,
+    Reply, Request, Response, SelectionReply, Span,
 };
 use markaround_ipc::{claim, Claim, Endpoint};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,27 @@ fn run(socket: &Path, cwd: &Path, args: &[&str]) -> Output {
         .env("MARKAROUND_SOCKET", socket)
         .output()
         .unwrap()
+}
+
+fn run_with_stdin(socket: &Path, cwd: &Path, args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+        .args(args)
+        .current_dir(cwd)
+        .env("MARKAROUND_SOCKET", socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
 }
 
 fn stdout(o: &Output) -> String {
@@ -105,6 +126,22 @@ fn stand_in(socket: &Path) -> Arc<Mutex<Vec<Request>>> {
                 start: pos(4),
                 end: pos(7),
                 text: "abc".into(),
+            })),
+            Command::Edit { edits, .. } if edits.iter().any(|e| e.old == "missing") => {
+                Response::error(
+                    "/n/a.md was not changed: edit 1: old text not found in the Document",
+                )
+            }
+            Command::Edit { edits, .. } => Response::ok(Reply::Edit(EditReply {
+                doc: doc("/n/a.md", true),
+                replaced: edits.len(),
+                ranges: edits
+                    .iter()
+                    .map(|_| Span {
+                        start: pos(4),
+                        end: pos(7),
+                    })
+                    .collect(),
             })),
             Command::Open { paths, .. } => Response::ok(Reply::Open(
                 paths
@@ -229,6 +266,101 @@ fn a_path_that_is_not_utf8_does_not_panic() {
             .output()
             .unwrap();
         assert!(matches!(o.status.code(), Some(1 | 2)), "{o:?}");
+    }
+}
+
+#[test]
+fn edit_with_options_and_with_stdin() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    let seen = stand_in(&s);
+    let rep = |old: &str, new: &str, all| Replacement {
+        old: old.into(),
+        new: new.into(),
+        all,
+    };
+
+    // A new text starting with `-` is text, not an option.
+    let o = run(
+        &s,
+        d.path(),
+        &["edit", "a.md", "--old", "x", "--new", "- item", "--all"],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "Edited /n/a.md (1 replacement; not saved)\n/n/a.md:2:3-2:6\n"
+    );
+    let o = run(
+        &s,
+        d.path(),
+        &["edit", "active", "--old=a", "--new=", "--json"],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["replaced"], 1);
+    assert_eq!(v["ranges"][0]["start"]["offset"], 4);
+
+    let json = r##"{"edits": [{"old": "# A\n", "new": "# B\n\nmore\n"}, {"old": "y", "new": "z", "all": true}]}"##;
+    let o = run_with_stdin(&s, d.path(), &["edit", "active", "--stdin"], json);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).starts_with("Edited /n/a.md (2 replacements"));
+
+    let cwd = d.path().join("a.md");
+    let got: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| match &r.command {
+            Command::Edit { doc, edits } => Some((doc.clone(), edits.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (DocRef::Path(cwd), vec![rep("x", "- item", true)]),
+            (DocRef::Active, vec![rep("a", "", false)]),
+            (
+                DocRef::Active,
+                vec![rep("# A\n", "# B\n\nmore\n", false), rep("y", "z", true)]
+            ),
+        ]
+    );
+
+    // The app's refusal is the error, exit 1.
+    let o = run(
+        &s,
+        d.path(),
+        &["edit", "active", "--old", "missing", "--new", "x"],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("old text not found"), "{}", stderr(&o));
+}
+
+#[test]
+fn edit_usage_errors_exit_2() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    for args in [
+        &["edit", "a.md"][..],
+        &["edit", "a.md", "--old", "x"],
+        &["edit", "--old", "x", "--new", "y"],
+        &["edit", "a.md", "--old", "x", "--new", "y", "--old", "z"],
+        &["edit", "a.md", "--stdin", "--old", "x"],
+        &["read", "a.md", "--all"],
+        &["edit", "a.md", "--new"],
+    ] {
+        let o = run(&s, d.path(), args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+    }
+    for bad in [
+        "not json",
+        r#"{"edits": []}"#,
+        r#"{"edits": [{"old": "a", "new": "b", "al": true}]}"#,
+    ] {
+        let o = run_with_stdin(&s, d.path(), &["edit", "a.md", "--stdin"], bad);
+        assert_eq!(o.status.code(), Some(2), "{bad}");
+        assert!(stderr(&o).contains("--stdin"), "{}", stderr(&o));
     }
 }
 

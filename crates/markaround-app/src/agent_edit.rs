@@ -16,8 +16,6 @@ use std::time::{Duration, Instant};
 pub(crate) const TINT_FADE: Duration = Duration::from_millis(2000);
 
 /// What an applied Agent Edit did.
-// Read by the Agent socket, which is wired to `apply_agent_edit` next.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentEditReport {
     /// How many matches were replaced; 0 when every new text equalled
@@ -115,8 +113,6 @@ impl Editor {
     /// together or none. It is one undo step of its own, makes the
     /// Document Dirty, and is never saved here. Allowed in Reading Mode;
     /// refused in a read-only Document and while a dialog is open on it.
-    // The Agent socket's `edit` command calls this; it is wired next.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn apply_agent_edit(
         &mut self,
         edits: &[Replacement],
@@ -136,8 +132,8 @@ impl Editor {
             return Err(AgentEditError::ReadOnly(why.clone()));
         }
         // The dialogs that belong to this Document. Window-level ones
-        // (Insert Link, the palette) are for the Agent socket to check
-        // where it finds the window.
+        // (Insert Link, an alert) are checked by the Agent socket, which
+        // finds the window (`agents::edit`).
         if self.closing || self.saving_as || self.any_view_asks_about_a_table() {
             return Err(AgentEditError::DialogOpen);
         }

@@ -6,7 +6,8 @@
 //! console, and an Agent runs this many times.
 
 use markaround_ipc::protocol::{
-    Command, DocInfo, DocRef, Outcome, Reply, Request, Response, SelectionReply,
+    Command, DocInfo, DocRef, EditReply, Outcome, Replacement, Reply, Request, Response,
+    SelectionReply,
 };
 use markaround_ipc::{Client, Endpoint};
 use std::ffi::{OsStr, OsString};
@@ -25,6 +26,13 @@ Commands:
   list              The open Documents, and which is the Active Document.
   open <path>...    Open files or Folders, starting MarkAround if needed.
   read <doc>        A Document's current text, unsaved changes included.
+  edit <doc> --old <text> --new <text> [--all]
+  edit <doc> --stdin
+                    One Agent Edit, live in the window and one undo step,
+                    not saved. Each old text must occur exactly once
+                    (every occurrence with --all). --stdin reads JSON:
+                    {\"edits\": [{\"old\": \"...\", \"new\": \"...\", \"all\": false}]},
+                    all applied or none.
   save <doc>        Save a Document as Ctrl/Cmd+S does; never asks, fails
                     instead (Untitled, read-only, changed on disk).
   selection         The Active Document's caret and selection.
@@ -85,18 +93,80 @@ struct Invocation {
     command: String,
     json: bool,
     operands: Vec<OsString>,
+    /// `edit`'s options.
+    edit: EditArgs,
+}
+
+#[derive(Default)]
+struct EditArgs {
+    old: Option<String>,
+    new: Option<String>,
+    all: bool,
+    stdin: bool,
+}
+
+impl EditArgs {
+    fn given(&self) -> bool {
+        self.old.is_some() || self.new.is_some() || self.all || self.stdin
+    }
+}
+
+/// The JSON `edit --stdin` reads.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StdinEdits {
+    edits: Vec<Replacement>,
+}
+
+/// The text option `name` takes: `--old=x` (`inline`) or `--old x`, taken
+/// as it is even when it starts with `-`.
+fn option_text(
+    name: &str,
+    inline: Option<&str>,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<String, Failure> {
+    match inline {
+        Some(v) => Ok(v.to_string()),
+        None => args
+            .next()
+            .ok_or_else(|| usage(format!("`{name}` needs a text")))?
+            .into_string()
+            .map_err(|_| usage(format!("`{name}` text must be UTF-8"))),
+    }
 }
 
 fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
     let mut json = false;
     let mut rest = vec![];
     let mut operands_only = false;
-    for a in args {
+    let mut edit = EditArgs::default();
+    let mut args = args.into_iter();
+    while let Some(a) = args.next() {
         if operands_only {
             rest.push(a);
             continue;
         }
-        match a.to_str().unwrap_or("") {
+        let s = a.to_str().unwrap_or("");
+        let (flag, inline) = match s.split_once('=') {
+            Some((f, v)) if f == "--old" || f == "--new" => (f, Some(v)),
+            _ => (s, None),
+        };
+        match flag {
+            "--old" | "--new" => {
+                let v = option_text(flag, inline, &mut args)?;
+                let slot = if flag == "--old" {
+                    &mut edit.old
+                } else {
+                    &mut edit.new
+                };
+                if slot.replace(v).is_some() {
+                    return Err(usage(format!(
+                        "`{flag}` is given twice: use --stdin for several replacements"
+                    )));
+                }
+            }
+            "--all" => edit.all = true,
+            "--stdin" => edit.stdin = true,
             "--" => operands_only = true,
             "--json" => json = true,
             "-h" | "--help" => return Ok(None),
@@ -121,6 +191,7 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
         command,
         json,
         operands: rest,
+        edit,
     }))
 }
 
@@ -144,6 +215,12 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
             Err(usage(format!("`{}` takes no arguments", inv.command)))
         }
     };
+    if inv.edit.given() && inv.command != "edit" {
+        return Err(usage(format!(
+            "--old, --new, --all and --stdin are for `edit`, not `{}`",
+            inv.command
+        )));
+    }
     let command = match inv.command.as_str() {
         "list" => {
             none(&inv.operands)?;
@@ -161,6 +238,10 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
         }
         "read" => Command::Read {
             doc: one_doc(&inv.operands)?,
+        },
+        "edit" => Command::Edit {
+            doc: one_doc(&inv.operands)?,
+            edits: edits(&inv.edit, io::stdin().lock())?,
         },
         "save" => Command::Save {
             doc: one_doc(&inv.operands)?,
@@ -186,6 +267,35 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
         },
     };
     print_reply(&reply, inv.json)
+}
+
+/// The replacements `edit` was given: `--old`/`--new` (`--all`), or the
+/// JSON on `stdin` with `--stdin`.
+fn edits(a: &EditArgs, stdin: impl io::Read) -> Result<Vec<Replacement>, Failure> {
+    if a.stdin {
+        if a.old.is_some() || a.new.is_some() || a.all {
+            return Err(usage(
+                "`--stdin` takes the replacements as JSON: leave out --old, --new and --all",
+            ));
+        }
+        let parsed: StdinEdits = serde_json::from_reader(stdin).map_err(|e| {
+            usage(format!(
+                "--stdin needs JSON like {{\"edits\": [{{\"old\": \"...\", \"new\": \"...\"}}]}}: {e}"
+            ))
+        })?;
+        if parsed.edits.is_empty() {
+            return Err(usage("--stdin gave no edits"));
+        }
+        return Ok(parsed.edits);
+    }
+    match (&a.old, &a.new) {
+        (Some(old), Some(new)) => Ok(vec![Replacement {
+            old: old.clone(),
+            new: new.clone(),
+            all: a.all,
+        }]),
+        _ => Err(usage("`edit` needs --old and --new, or --stdin")),
+    }
 }
 
 /// `p` made absolute against `cwd`, as the user named it: the app
@@ -323,6 +433,7 @@ fn print_reply(reply: &Reply, json: bool) -> Result<(), Failure> {
             Reply::List(docs) => serde_json::to_value(docs),
             Reply::Open(opened) => serde_json::to_value(opened),
             Reply::Read(r) => serde_json::to_value(r),
+            Reply::Edit(r) => serde_json::to_value(r),
             Reply::Save(d) => serde_json::to_value(d),
             Reply::Selection(s) => serde_json::to_value(s),
         }
@@ -396,8 +507,34 @@ fn print_plain(out: &mut impl Write, reply: &Reply) -> io::Result<()> {
         }
         // Exactly the text: no newline added.
         Reply::Read(r) => out.write_all(r.text.as_bytes())?,
+        Reply::Edit(r) => print_edit(out, r)?,
         Reply::Save(d) => writeln!(out, "Saved {}", d.id)?,
         Reply::Selection(s) => print_selection(out, s)?,
+    }
+    Ok(())
+}
+
+/// What an edit did, and where: `<doc>:<l>:<c>-<l>:<c>` per replacement.
+fn print_edit(out: &mut impl Write, r: &EditReply) -> io::Result<()> {
+    if r.replaced == 0 {
+        return writeln!(
+            out,
+            "No change to {}: each new text equals its old one",
+            r.doc.id
+        );
+    }
+    let s = if r.replaced == 1 { "" } else { "s" };
+    writeln!(
+        out,
+        "Edited {} ({} replacement{s}; not saved)",
+        r.doc.id, r.replaced
+    )?;
+    for x in &r.ranges {
+        writeln!(
+            out,
+            "{}:{}:{}-{}:{}",
+            r.doc.id, x.start.line, x.start.column, x.end.line, x.end.column
+        )?;
     }
     Ok(())
 }

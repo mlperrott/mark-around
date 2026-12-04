@@ -90,6 +90,11 @@ pub enum Command {
     },
     /// A Document's current text.
     Read { doc: DocRef },
+    /// One Agent Edit: every replacement applies, or none does.
+    Edit {
+        doc: DocRef,
+        edits: Vec<Replacement>,
+    },
     /// Save a Document losslessly, never opening a dialog.
     Save { doc: DocRef },
     /// The Active Document's caret and selection.
@@ -103,10 +108,23 @@ impl Command {
             Command::List => "list",
             Command::Open { .. } => "open",
             Command::Read { .. } => "read",
+            Command::Edit { .. } => "edit",
             Command::Save { .. } => "save",
             Command::Selection => "selection",
         }
     }
+}
+
+/// One replacement of an Agent Edit: `old`, which must occur exactly
+/// once (or every time, with `all`), becomes `new`. The `--stdin` JSON of
+/// `markaround edit` is `{"edits": [Replacement, ...]}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    pub old: String,
+    pub new: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
 }
 
 /// The app's answer to one request.
@@ -149,6 +167,7 @@ pub enum Reply {
     List(Vec<DocInfo>),
     Open(Vec<Opened>),
     Read(ReadReply),
+    Edit(EditReply),
     Save(DocInfo),
     Selection(SelectionReply),
 }
@@ -203,6 +222,25 @@ pub struct ReadReply {
     pub doc: DocInfo,
     /// The current text, unsaved changes included, without a BOM.
     pub text: String,
+}
+
+/// An applied Agent Edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditReply {
+    /// The Document after the edit (Dirty, unless nothing changed).
+    pub doc: DocInfo,
+    /// How many matches were replaced: 0 when each new text equalled its
+    /// old one.
+    pub replaced: usize,
+    /// Where each replaced match's new text now is, in document order.
+    pub ranges: Vec<Span>,
+}
+
+/// A range of the text, start before end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub start: Position,
+    pub end: Position,
 }
 
 /// A place in the text.
@@ -276,7 +314,7 @@ pub fn parse_request(line: &str) -> Result<Request, String> {
 }
 
 /// Every command this build understands.
-const KNOWN: [&str; 5] = ["list", "open", "read", "save", "selection"];
+const KNOWN: [&str; 6] = ["list", "open", "read", "edit", "save", "selection"];
 
 /// Parse one reply line, refusing an incompatible version (the CLI's
 /// side of `parse_request`). An error from the app is passed on as it is,
@@ -344,6 +382,21 @@ mod tests {
             DocRef::Path("/x/y.md".into()),
         ] {
             round_trip_request(Request::new(Command::Read { doc: doc.clone() }));
+            round_trip_request(Request::new(Command::Edit {
+                doc: doc.clone(),
+                edits: vec![
+                    Replacement {
+                        old: "a\r\n".into(),
+                        new: "\"b\"".into(),
+                        all: true,
+                    },
+                    Replacement {
+                        old: String::new(),
+                        new: "x".into(),
+                        all: false,
+                    },
+                ],
+            }));
             round_trip_request(Request::new(Command::Save { doc }));
         }
     }
@@ -363,6 +416,18 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             r#"{"v":1,"command":"save","doc":{"untitled":2}}"#
+        );
+        let r = Request::new(Command::Edit {
+            doc: DocRef::Active,
+            edits: vec![Replacement {
+                old: "a".into(),
+                new: "b".into(),
+                all: false,
+            }],
+        });
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"v":1,"command":"edit","doc":"active","edits":[{"old":"a","new":"b"}]}"#
         );
         assert_eq!(
             serde_json::to_string(&Response::error("no")).unwrap(),
@@ -397,6 +462,14 @@ mod tests {
                 text: "a\r\nb \"q\" \u{1F600}\n".into(),
             }),
             Reply::Save(doc()),
+            Reply::Edit(EditReply {
+                doc: doc(),
+                replaced: 1,
+                ranges: vec![Span {
+                    start: pos(1),
+                    end: pos(3),
+                }],
+            }),
             Reply::Selection(SelectionReply {
                 doc: doc(),
                 caret: pos(3),
@@ -435,9 +508,9 @@ mod tests {
 
     #[test]
     fn an_unknown_command_asks_for_a_newer_app() {
-        let e = parse_request(r#"{"v":1,"command":"edit","doc":"active"}"#).unwrap_err();
+        let e = parse_request(r#"{"v":1,"command":"rename","doc":"active"}"#).unwrap_err();
         assert!(
-            e.contains("`edit`") && e.contains("update MarkAround"),
+            e.contains("`rename`") && e.contains("update MarkAround"),
             "{e}"
         );
         let e = parse_request(r#"{"v":1,"command":"read"}"#).unwrap_err();
