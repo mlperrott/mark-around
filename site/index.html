@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MarkAround: the Markdown editor that keeps its hands off your bytes</title>
+<meta name="description" content="A native Markdown editor for macOS and Windows. Opens before you blink. Saves only what you touched.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230891b2'/%3E%3Cg transform='rotate(-8 32 32)' fill='none' stroke='%23fff' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M23.5 9 L20 48 Q19.6 53 24.5 53'/%3E%3Cpath d='M45.5 9 L42 48 Q41.6 53 46.5 53'/%3E%3Cpath d='M9.5 19.5 L55 19.5'/%3E%3Cpath d='M8.5 40.5 L54 40.5'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+/* Space Grotesk, SIL OFL 1.1: see fonts/OFL.txt. Served from this site, so
+   visitors make no third-party requests. */
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("fonts/space-grotesk.woff2") format("woff2");
+  font-weight: 300 700;
+  font-display: swap;
+}
+:root {
+  --bg: #fff8ec;
+  --ink: #15171c;
+  --muted: #555b66;
+  --card: #ffffff;
+  --line: #15171c;
+  --accent: #0e7490;      /* 5.4:1 on white: text and buttons */
+  --brand: #0891b2;       /* the icon tile, large shapes only */
+  --pop: #ffd23f;
+  --pink: #ff6fb5;
+  --code-bg: #15171c;
+  --code-ink: #e8e6df;
+  --add: #7ee2a8;
+  --del: #ff8f8f;
+  --shadow: 5px 5px 0 var(--line);
+  --sans: "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12141a;
+    --ink: #f3efe6;
+    --muted: #a8adb8;
+    --card: #1c1f27;
+    --line: #f3efe6;
+    --accent: #67e8f9;
+    --pop: #ffd23f;
+    --pink: #ff8cc6;
+    --code-bg: #0a0b0f;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 18px/1.55 var(--sans);
+  background-image: radial-gradient(color-mix(in srgb, var(--ink) 12%, transparent) 1.2px, transparent 1.2px);
+  background-size: 22px 22px;
+}
+a { color: var(--accent); }
+code, kbd { font-family: var(--mono); font-size: .88em; }
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 22px; }
+
+/* Header */
+header.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 22px 0; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.3rem; letter-spacing: -.02em; }
+.brand svg { width: 38px; height: 38px; }
+.sticker {
+  display: inline-block; background: var(--pop); color: #15171c; font-weight: 700;
+  border: 2px solid var(--line); border-radius: 999px; padding: 6px 14px; font-size: .9rem;
+  box-shadow: 3px 3px 0 var(--line); transform: rotate(-2deg);
+}
+
+/* Hero */
+.hero { display: grid; grid-template-columns: 1.2fr .8fr; gap: 30px; align-items: center; padding: 30px 0 10px; }
+h1 { font-size: clamp(2.5rem, 6.4vw, 4.6rem); line-height: .98; letter-spacing: -.045em; margin: 0 0 20px; }
+h1 .hl { background: linear-gradient(transparent 58%, var(--pink) 58%, var(--pink) 90%, transparent 90%); }
+h1 .hl2 { background: linear-gradient(transparent 58%, var(--pop) 58%, var(--pop) 90%, transparent 90%); }
+@media (prefers-color-scheme: dark) {
+  /* Darker stripes keep the light headline text readable (WCAG AA). */
+  h1 .hl { --pink: color-mix(in srgb, #ff8cc6 40%, #12141a); }
+  h1 .hl2 { --pop: color-mix(in srgb, #ffd23f 35%, #12141a); }
+}
+.lede { font-size: 1.2rem; color: var(--muted); max-width: 34em; margin: 0 0 18px; }
+.lede strong { color: var(--ink); }
+.critter-stage { display: grid; place-items: center; position: relative; }
+.critter { width: min(300px, 70vw); height: auto; filter: drop-shadow(8px 10px 0 var(--line)); transform-origin: 50% 100%; }
+.bubble {
+  position: absolute; top: 2%; right: 0; background: var(--card); border: 2px solid var(--line);
+  border-radius: 18px; padding: 8px 14px; font-weight: 700; box-shadow: 3px 3px 0 var(--line);
+  transform: rotate(4deg); font-size: .95rem;
+}
+.chips { display: flex; gap: 10px; flex-wrap: wrap; margin: 0; padding: 0; list-style: none; }
+.chips li { border: 2px solid var(--line); border-radius: 999px; padding: 4px 12px; font-size: .9rem; background: var(--card); }
+
+/* Demo */
+.demo { margin: 44px 0 16px; }
+.window { background: var(--card); border: 3px solid var(--line); border-radius: 16px; box-shadow: 9px 9px 0 var(--line); overflow: hidden; }
+.titlebar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 3px solid var(--line); background: color-mix(in srgb, var(--brand) 18%, var(--card)); }
+.dot { width: 13px; height: 13px; border-radius: 50%; border: 2px solid var(--line); }
+.dot:nth-child(1) { background: var(--pink); } .dot:nth-child(2) { background: var(--pop); } .dot:nth-child(3) { background: var(--add); }
+.titlebar .name { margin-left: 8px; font-family: var(--mono); font-size: .85rem; }
+.titlebar .saved { margin-left: auto; font-family: var(--mono); font-size: .8rem; border: 2px solid var(--line); border-radius: 6px; padding: 1px 8px; background: var(--add); color: #15171c; }
+.page { padding: 26px 30px 30px; font-size: 1.15rem; min-height: 170px; }
+.page .h { font-size: 1.7rem; font-weight: 700; margin: 0 0 10px; letter-spacing: -.02em; }
+.page p { margin: 0 0 6px; }
+.syn { color: var(--muted); font-family: var(--mono); font-weight: 400; }
+.caret { display: inline-block; width: 2px; height: 1.15em; background: var(--accent); vertical-align: -.18em; margin: 0 -1px; }
+.term { background: var(--code-bg); color: var(--code-ink); font-family: var(--mono); font-size: .92rem; padding: 18px 22px; border-top: 3px solid var(--line); line-height: 1.6; }
+.term .p { color: var(--pop); }
+.term .del { color: var(--del); } .term .add { color: var(--add); }
+.term .c { color: #8e95a3; }
+.demo-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 18px; flex-wrap: wrap; }
+.demo-foot p { margin: 0; color: var(--muted); font-size: .95rem; }
+button.pause {
+  font: 700 .9rem var(--sans); color: var(--ink); background: var(--card); border: 2px solid var(--line);
+  border-radius: 10px; padding: 6px 14px; box-shadow: 3px 3px 0 var(--line); cursor: pointer; display: none;
+}
+button.pause:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--line); }
+button.pause:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+
+/* Without motion, the demo shows its final frame: syntax revealed, the edit
+   made, saved, and the diff. The animation only runs when motion is welcome. */
+.line { display: grid; }
+.line > span { grid-area: 1 / 1; visibility: hidden; }
+.line > .v-final { visibility: visible; }
+@media (prefers-reduced-motion: no-preference) {
+  button.pause { display: inline-block; }
+  .critter { animation: boing 1.4s cubic-bezier(.3,1.6,.5,1) both; }
+  .critter-stage:hover .critter { animation: boing-again .9s cubic-bezier(.3,1.6,.5,1); }
+  @keyframes boing {
+    0% { transform: translateY(-60px) scale(.9, 1.1); }
+    45% { transform: translateY(0) scale(1.15, .85); }
+    70% { transform: translateY(-14px) scale(.96, 1.04); }
+    100% { transform: none; }
+  }
+  @keyframes boing-again {
+    0% { transform: translateY(-60px) scale(.9, 1.1); }
+    45% { transform: translateY(0) scale(1.15, .85); }
+    70% { transform: translateY(-14px) scale(.96, 1.04); }
+    100% { transform: none; }
+  }
+  .demo .anim { animation-duration: 11s; animation-iteration-count: infinite; animation-timing-function: steps(1, end); }
+  .demo.paused .anim { animation-play-state: paused; }
+  .line > .v-final { visibility: hidden; }
+  .v1 { animation-name: v1; } @keyframes v1 { 0% { visibility: visible } 16% { visibility: hidden } 100% { visibility: hidden } }
+  .v2 { animation-name: v2; } @keyframes v2 { 0% { visibility: hidden } 16% { visibility: visible } 34% { visibility: hidden } 100% { visibility: hidden } }
+  .v3 { animation-name: v3; } @keyframes v3 { 0% { visibility: hidden } 34% { visibility: visible } 100% { visibility: visible } }
+  .saved { animation-name: saved; } @keyframes saved { 0% { visibility: hidden } 50% { visibility: visible } 100% { visibility: visible } }
+  .term .l1 { animation-name: t1; } @keyframes t1 { 0% { visibility: hidden } 58% { visibility: visible } 100% { visibility: visible } }
+  .term .l2 { animation-name: t2; } @keyframes t2 { 0% { visibility: hidden } 66% { visibility: visible } 100% { visibility: visible } }
+  .term .l3 { animation-name: t3; } @keyframes t3 { 0% { visibility: hidden } 74% { visibility: visible } 100% { visibility: visible } }
+}
+
+/* Tiles */
+h2 { font-size: clamp(1.8rem, 4vw, 2.6rem); letter-spacing: -.035em; line-height: 1.05; margin: 70px 0 24px; }
+.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; }
+.tile { background: var(--card); border: 3px solid var(--line); border-radius: 16px; padding: 22px; box-shadow: var(--shadow); transition: transform .15s; }
+.tile:nth-child(1) { transform: rotate(-1deg); } .tile:nth-child(3) { transform: rotate(1deg); }
+.tile h3 { margin: 10px 0 8px; font-size: 1.35rem; letter-spacing: -.02em; }
+.tile p { margin: 0; color: var(--muted); font-size: 1rem; }
+.tile .art { height: 92px; border: 2px solid var(--line); border-radius: 10px; display: grid; place-items: center; font-family: var(--mono); font-size: .92rem; overflow: hidden; }
+.art.lp { background: color-mix(in srgb, var(--pink) 30%, var(--card)); font-family: var(--sans); font-size: 1.15rem; }
+.art.tb { background: color-mix(in srgb, var(--pop) 35%, var(--card)); padding: 8px; }
+.art.tb table { border-collapse: collapse; font-family: var(--sans); font-size: .9rem; }
+.art.tb td, .art.tb th { border: 2px solid var(--line); padding: 2px 10px; }
+.art.tb .sel { outline: 3px solid var(--accent); outline-offset: -3px; }
+.art.ag { background: var(--code-bg); color: var(--code-ink); padding: 10px 12px; place-items: center start; font-size: .8rem; line-height: 1.5; }
+.art.ag .p { color: var(--pop); }
+@media (prefers-reduced-motion: no-preference) {
+  .tile:hover { transform: rotate(0) translateY(-6px); }
+}
+
+/* Speed strip */
+.strip { margin: 70px 0 0; border-block: 3px solid var(--line); background: var(--pop); color: #15171c; overflow: hidden; }
+.strip p { margin: 0; padding: 14px 22px; font-weight: 700; font-size: 1.15rem; text-align: center; }
+.strip small { font-weight: 400; }
+
+footer { padding: 40px 0 50px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: .95rem; }
+
+@media (max-width: 820px) {
+  .hero { grid-template-columns: 1fr; }
+  .critter-stage { order: -1; }
+  .critter { width: 190px; }
+  .tiles { grid-template-columns: 1fr; }
+  .page { padding: 20px; font-size: 1rem; }
+}
+</style>
+</head>
+<body>
+<!-- The mascot below mirrors assets/icon.svg (the Bouncy Hash Critter):
+     keep the two in step when the icon changes. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="critter" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="14" fill="#0891b2"/>
+    <g transform="rotate(-8 32 32)" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M23.5 9 L20 48 Q19.6 53 24.5 53"/>
+      <path d="M45.5 9 L42 48 Q41.6 53 46.5 53"/>
+      <path d="M9.5 19.5 L55 19.5"/>
+      <path d="M8.5 40.5 L54 40.5"/>
+      <path d="M27 32.4 Q32.5 37.4 38 32.4" stroke-width="3.2"/>
+      <circle cx="28.2" cy="27.2" r="2.7" fill="#ffffff" stroke="none"/>
+      <circle cx="37" cy="27.2" r="2.7" fill="#ffffff" stroke="none"/>
+    </g>
+  </symbol>
+</svg>
+
+<div class="wrap">
+  <header class="top">
+    <div class="brand"><svg aria-hidden="true"><use href="#critter"/></svg>MarkAround</div>
+    <span class="sticker">Coming soon to macOS &amp; Windows</span>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <h1><span class="hl">Opens</span> before you blink. Saves only what you <span class="hl2">touched.</span></h1>
+        <p class="lede">A native Markdown editor written in Rust. Double-click a <code>.md</code>, edit it in a clean rendered view, save, and you're done. <strong>Untouched text stays byte-identical</strong>: your line endings, BOM, trailing spaces and odd indents are left alone. Your <code>git diff</code> shows your edit and nothing else.</p>
+        <ul class="chips" aria-label="Highlights">
+          <li>No Electron</li>
+          <li>GitHub-flavoured</li>
+          <li>Apache-2.0</li>
+        </ul>
+      </div>
+      <div class="critter-stage">
+        <svg class="critter" role="img" aria-label="The Bouncy Hash Critter, MarkAround's mascot: a smiling hash sign with feet"><use href="#critter"/></svg>
+        <span class="bubble" aria-hidden="true">boing!</span>
+      </div>
+    </section>
+
+    <section class="demo" id="demo" aria-labelledby="demo-title">
+      <h2 id="demo-title" style="margin-top:20px">Edit one word. Diff one line.</h2>
+      <p class="lede">In this demo, the cursor lands on a bold word and its <code>**</code> markers appear. One word gets changed and the file is saved with Cmd/Ctrl+S. Then <code>git diff</code> shows a single changed line.</p>
+      <div class="window" aria-hidden="true">
+        <div class="titlebar">
+          <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+          <span class="name">release-notes.md</span>
+          <span class="saved anim">Cmd/Ctrl+S ✓ saved</span>
+        </div>
+        <div class="page">
+          <p class="h">Release notes</p>
+          <p class="line">
+            <span class="v1 anim">Ship the <b>README</b> tomorrow.<span class="caret"></span></span>
+            <span class="v2 anim">Ship the <b><span class="syn">**</span>REA<span class="caret"></span>DME<span class="syn">**</span></b> tomorrow.</span>
+            <span class="v3 anim">Ship the <b>README</b> today<span class="caret"></span>.</span>
+            <span class="v-final">Ship the <b><span class="syn">**</span>REA<span class="caret"></span>DME<span class="syn">**</span></b> today.</span>
+          </p>
+          <p>Thank everyone who filed a bug. 🎉</p>
+        </div>
+        <div class="term">
+          <div><span class="p">$</span> git diff</div>
+          <div class="l1 anim"><span class="del">- Ship the **README** tomorrow.</span></div>
+          <div class="l2 anim"><span class="add">+ Ship the **README** today.</span></div>
+          <div class="l3 anim"><span class="c"># that's it. no reflowed lines, no CRLF chaos.</span></div>
+        </div>
+      </div>
+      <div class="demo-foot">
+        <p>Live Preview: syntax only appears where your cursor is.</p>
+        <button class="pause" type="button" aria-pressed="false">Pause demo</button>
+      </div>
+    </section>
+
+    <section aria-labelledby="tiles-title">
+      <h2 id="tiles-title">Small app. Big opinions.</h2>
+      <div class="tiles">
+        <article class="tile">
+          <div class="art lp" aria-hidden="true"><span>so <b>bold</b>, so <i>calm</i></span></div>
+          <h3>Live Preview</h3>
+          <p>Write straight in the rendered document. The raw <code>**</code> and <code>#</code> only show up where your cursor is, then they get out of the way.</p>
+        </article>
+        <article class="tile">
+          <div class="art tb" aria-hidden="true">
+            <table><tr><th>Critter</th><th>Bounce</th></tr><tr><td>#</td><td class="sel">∞</td></tr></table>
+          </div>
+          <h3>Tables like Word</h3>
+          <p>Tab between cells, add rows and columns, and never hand-align a pipe again. It all saves as a plain GitHub pipe table.</p>
+        </article>
+        <article class="tile">
+          <div class="art ag" aria-hidden="true"><div><span class="p">$</span> markaround edit active \<br>&nbsp;&nbsp;--old "teh" --new "the"<br>✓ 1 replacement</div></div>
+          <h3>Agents welcome</h3>
+          <p>Claude Code, Codex and Gemini CLI can edit the open document through the Agent CLI, and you watch it happen. Each edit is one undo step, and nothing reaches disk until someone saves.</p>
+        </article>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="strip"><p>Native Rust + GPUI · designed for a &lt;150&nbsp;ms cold start <small>(our target, not a lab result)</small> · zero Electron</p></div>
+
+<div class="wrap">
+  <footer>
+    <span>© 2026 Mark Perrott · <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a></span>
+    <span>Made with Rust and one very bouncy <code>#</code></span>
+  </footer>
+</div>
+
+<script>
+  const demo = document.getElementById("demo");
+  const btn = demo.querySelector("button.pause");
+  btn.addEventListener("click", () => {
+    const paused = demo.classList.toggle("paused");
+    btn.setAttribute("aria-pressed", String(paused));
+  });
+</script>
+</body>
+</html>
