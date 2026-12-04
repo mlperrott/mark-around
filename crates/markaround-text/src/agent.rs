@@ -164,19 +164,17 @@ fn with_line_ending(s: &str, ending: LineEnding) -> Cow<'_, str> {
 
 /// The offsets where `needle` starts in `hay`, overlapping ones included
 /// (so `aa` occurs twice in `aaa`).
-fn occurrences(hay: &str, needle: &str) -> Vec<usize> {
-    let mut at = vec![];
+fn occurrences<'a>(hay: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
     let mut from = 0;
-    while let Some(i) = hay.get(from..).and_then(|h| h.find(needle)) {
-        let p = from + i;
-        at.push(p);
+    std::iter::from_fn(move || {
+        let p = from + hay.get(from..)?.find(needle)?;
         // On to the next char, not past the match.
         from = p + hay
             .get(p..)
             .and_then(|t| t.chars().next())
             .map_or(1, char::len_utf8);
-    }
-    at
+        Some(p)
+    })
 }
 
 /// Find each replacement's matches in `text` (a Document's text, without
@@ -211,18 +209,20 @@ pub fn plan(
         let starts: Vec<usize> = if r.all {
             folded.text.match_indices(old).map(|(p, _)| p).collect()
         } else {
-            let at = occurrences(&folded.text, old);
-            if at.len() > 1 {
+            // The first, and how many there are, without keeping them.
+            let (first, count) =
+                occurrences(&folded.text, old).fold((None, 0), |(f, n), p| (f.or(Some(p)), n + 1));
+            if count > 1 {
                 return Err(AgentEditError::Ambiguous {
                     replacement: i,
-                    count: at.len(),
+                    count,
                 });
             }
-            at
+            first.into_iter().collect()
         };
         if starts.is_empty() {
             // Found only as bytes that split a CRLF (`a\r` in `a\r\nb`)?
-            let split = occurrences(text, &r.old).into_iter().any(|p| {
+            let split = occurrences(text, &r.old).any(|p| {
                 crate::splits_crlf(text.as_bytes(), p)
                     || crate::splits_crlf(text.as_bytes(), p + r.old.len())
             });
@@ -263,18 +263,21 @@ pub fn plan(
 
 /// Whether `text` with `pieces` applied starts with U+FEFF.
 fn starts_with_bom(text: &str, pieces: &[Piece]) -> bool {
-    let mut head = String::new();
+    // The result is the untouched spans and the pieces' texts in turn:
+    // the first non-empty one decides, and nothing is copied.
+    let bom = |s: &str| s.starts_with('\u{FEFF}');
     let mut at = 0;
     for p in pieces {
-        head.push_str(text.get(at..p.range.start).unwrap_or_default());
-        head.push_str(&p.text);
-        at = p.range.end;
-        if !head.is_empty() {
-            return head.starts_with('\u{FEFF}');
+        let before = text.get(at..p.range.start).unwrap_or_default();
+        if !before.is_empty() {
+            return bom(before);
         }
+        if !p.text.is_empty() {
+            return bom(&p.text);
+        }
+        at = p.range.end;
     }
-    head.push_str(text.get(at..).unwrap_or_default());
-    head.starts_with('\u{FEFF}')
+    bom(text.get(at..).unwrap_or_default())
 }
 
 /// Where each piece's text lies once all of `pieces` (sorted, as `plan`
@@ -465,6 +468,39 @@ mod tests {
             edit("\u{FEFF}abc", &[rep("a", "z")]).unwrap(),
             "\u{FEFF}zbc"
         );
+    }
+
+    #[test]
+    fn the_bom_check_looks_only_at_the_first_text_of_the_result() {
+        let p = |r: Range<usize>, t: &str| Piece {
+            range: r,
+            text: t.into(),
+            replacement: 0,
+        };
+        let text = "\u{FEFF}x";
+        // Deleting everything before the U+FEFF brings it to the front;
+        // an empty piece in front of text decides nothing.
+        assert!(starts_with_bom("ab\u{FEFF}", &[p(0..2, "")]));
+        assert!(!starts_with_bom("ab\u{FEFF}", &[p(0..1, "")]));
+        assert!(starts_with_bom(text, &[p(0..0, "")]));
+        assert!(!starts_with_bom(text, &[p(0..0, "y")]));
+        assert!(!starts_with_bom("", &[]));
+        // A long untouched prefix decides without the rest.
+        let long = format!("{}\u{FEFF}", "a".repeat(10_000));
+        assert!(!starts_with_bom(&long, &[p(10_000..10_003, "")]));
+    }
+
+    #[test]
+    fn ambiguity_counts_every_occurrence() {
+        let text = "ab".repeat(5000);
+        assert_eq!(
+            plan(&text, LineEnding::Lf, &[rep("ab", "x")]),
+            Err(AgentEditError::Ambiguous {
+                replacement: 0,
+                count: 5000
+            })
+        );
+        assert_eq!(occurrences("aaaa", "aa").collect::<Vec<_>>(), vec![0, 1, 2]);
     }
 
     #[test]
