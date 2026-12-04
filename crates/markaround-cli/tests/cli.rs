@@ -523,3 +523,40 @@ fn skill_usage_errors_exit_2() {
     let o = run(&home.join("s"), &home, &["list", "--project"]);
     assert_eq!(o.status.code(), Some(2));
 }
+
+/// A skill install that stops part way says what it already wrote, and
+/// names the path it stopped at.
+#[cfg(unix)]
+#[test]
+fn a_partial_skill_install_reports_what_it_did_and_where_it_stopped() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    std::fs::create_dir(home.join(".codex")).unwrap();
+    // A dotfile manager links the shared skill folder elsewhere.
+    let elsewhere = home.join("dotfiles");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let agents = home.join(".agents").join("skills").join("markaround");
+    std::fs::create_dir_all(agents.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &agents).unwrap();
+
+    let o = skill(&home, &home, &["install"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let claude = home.join(".claude").join("skills").join("markaround");
+    let wrote = claude.join("SKILL.md");
+    assert_eq!(stdout(&o), format!("Wrote {}\n", wrote.display()));
+    let e = stderr(&o);
+    assert!(e.contains(&agents.display().to_string()), "{e}");
+    assert!(e.contains("symbolic link"), "{e}");
+    assert!(!elsewhere.join("SKILL.md").exists());
+
+    // Uninstall leaves the link and what it points at alone.
+    std::fs::write(elsewhere.join("SKILL.md"), "theirs").unwrap();
+    let o = skill(&home, &home, &["uninstall"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), format!("Removed {}\n", wrote.display()));
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("SKILL.md")).unwrap(),
+        "theirs"
+    );
+}
