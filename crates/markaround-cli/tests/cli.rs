@@ -305,7 +305,7 @@ fn edit_with_options_and_with_stdin() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).starts_with("Edited /n/a.md (2 replacements"));
 
-    let cwd = d.path().join("a.md");
+    let cwd = cwd(&d).join("a.md");
     let got: Vec<_> = seen
         .lock()
         .unwrap()
