@@ -69,31 +69,38 @@ iconutil --convert iconset --output "$tmp/check.iconset" packaging/icons/markaro
 #    runs from the repository root.
 if $native; then
   arch=$(uname -m)
-  cargo build --profile dist -p markaround-app
+  cargo build --profile dist -p markaround-app -p markaround-cli
   cp "$target_dir/dist/markaround-app" "$tmp/markaround-app"
+  cp "$target_dir/dist/markaround" "$tmp/markaround"
 else
   arch=universal
   if command -v rustup >/dev/null; then
     rustup target add aarch64-apple-darwin x86_64-apple-darwin
   fi
   for triple in aarch64-apple-darwin x86_64-apple-darwin; do
-    cargo build --profile dist -p markaround-app --target "$triple"
+    cargo build --profile dist -p markaround-app -p markaround-cli --target "$triple"
   done
-  lipo -create -output "$tmp/markaround-app" \
-    "$target_dir/aarch64-apple-darwin/dist/markaround-app" \
-    "$target_dir/x86_64-apple-darwin/dist/markaround-app"
+  for bin in markaround-app markaround; do
+    lipo -create -output "$tmp/$bin" \
+      "$target_dir/aarch64-apple-darwin/dist/$bin" \
+      "$target_dir/x86_64-apple-darwin/dist/$bin"
+  done
 fi
 cargo bundle --profile dist -p markaround-app --format osx --binary-path "$tmp/markaround-app"
 app="$target_dir/dist/bundle/osx/MarkAround.app"
 [[ -d "$app" ]] || die "cargo bundle wrote no $app"
+# The command-line tool for Agents (PRD 4.9) sits beside the app, where it
+# finds the app and the app's Install Command-Line Tool finds it.
+cp "$tmp/markaround" "$app/Contents/MacOS/markaround"
 
 # cargo-bundle silently skips a metadata path that matches nothing.
-for f in Resources/markaround.icns Resources/LICENSE Resources/NOTICE MacOS/markaround-app; do
+for f in Resources/markaround.icns Resources/LICENSE Resources/NOTICE MacOS/markaround-app MacOS/markaround; do
   [[ -f "$app/Contents/$f" ]] || die "the bundle lacks Contents/$f"
 done
 plutil -extract CFBundleDocumentTypes xml1 -o /dev/null "$app/Contents/Info.plist" \
   || die "Info.plist lacks CFBundleDocumentTypes (packaging/macos/document-types.plist)"
 say "architectures: $(lipo -archs "$app/Contents/MacOS/markaround-app")"
+say "command-line tool: $(lipo -archs "$app/Contents/MacOS/markaround"), $(stat -f %z "$app/Contents/MacOS/markaround") bytes"
 
 # 2. Choose the signing identity.
 identity="-"
@@ -128,15 +135,20 @@ elif [[ -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
   identity="$MACOS_SIGN_IDENTITY"
 fi
 
-# 3. Sign the app.
+# 3. Sign the command-line tool, then the app around it: a bundle's
+#    signature covers the code inside it, which must be signed first.
+tool="$app/Contents/MacOS/markaround"
 if [[ "$identity" == "-" ]]; then
   warn "no signing identity: ad-hoc signature (runs on this Mac; Gatekeeper blocks it on others)"
+  codesign --force --sign - "$tool"
   codesign --force --sign - "$app"
 else
   say "signing with \"$identity\", hardened runtime"
+  codesign --force --timestamp --options runtime --sign "$identity" "$tool"
   codesign --force --timestamp --options runtime \
     --entitlements packaging/macos/entitlements.plist --sign "$identity" "$app"
 fi
+codesign --verify --strict --verbose=2 "$tool"
 codesign --verify --strict --verbose=2 "$app"
 
 # 4. The disk image: the app beside a link to /Applications.

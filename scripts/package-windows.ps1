@@ -5,7 +5,7 @@
 # NSIS 3.08 or later (makensis).
 #
 # Every file is Authenticode-signed (SHA-256): markaround-app.exe, the
-# uninstaller and the installer. The certificate comes from:
+# command-line tool markaround.exe, the uninstaller and the installer. The certificate comes from:
 #   WINDOWS_CERT_PFX, WINDOWS_CERT_PASSWORD
 #       A base64 .pfx code-signing certificate and its password: a real
 #       signature, timestamped by WINDOWS_TIMESTAMP_URL (default DigiCert's).
@@ -42,11 +42,15 @@ if (-not $makensis -and (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")
 if (-not $makensis) { throw 'package-windows: makensis not found: install NSIS (winget install NSIS.NSIS)' }
 
 # 1. Build. build.rs embeds the icon and version information.
-cargo build --profile dist -p markaround-app
+cargo build --profile dist -p markaround-app -p markaround-cli
 if ($LASTEXITCODE -ne 0) { throw 'package-windows: cargo build failed' }
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
 $exe = Join-Path $targetDir 'dist\markaround-app.exe'
 if (-not (Test-Path $exe)) { throw "package-windows: cargo wrote no $exe" }
+# The command-line tool for Agents (PRD 4.9), installed beside the app.
+$cli = Join-Path $targetDir 'dist\markaround.exe'
+if (-not (Test-Path $cli)) { throw "package-windows: cargo wrote no $cli" }
+Say "command-line tool: $((Get-Item $cli).Length) bytes"
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("markaround-sign-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -86,11 +90,11 @@ try {
 
   # 3. Sign the app, then build the installer; makensis signs the
   #    uninstaller and the installer through sign.ps1.
-  & $signScript $exe
+  & $signScript $exe $cli
   New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
   $installer = Join-Path $root "dist\MarkAround-$version-windows-x64-installer.exe"
   & $makensis /V3 /WX "/DVERSION=$version" "/DVERSION4=$version4" "/DROOT=$root" `
-    "/DSOURCE_EXE=$exe" "/DOUTFILE=$installer" "/DSIGN_SCRIPT=$signScript" `
+    "/DSOURCE_EXE=$exe" "/DSOURCE_CLI=$cli" "/DOUTFILE=$installer" "/DSIGN_SCRIPT=$signScript" `
     (Join-Path $root 'packaging\windows\markaround.nsi')
   if ($LASTEXITCODE -ne 0) { throw 'package-windows: makensis failed' }
 
@@ -100,7 +104,7 @@ try {
   #    accept only those, by the dev certificate, so a bad hash
   #    (HashMismatch) or a missing signature (NotSigned) still fails.
   $allowed = if ($realCert) { @('Valid') } else { @('Valid', 'UnknownError', 'NotTrusted') }
-  foreach ($file in @($exe, $installer)) {
+  foreach ($file in @($exe, $cli, $installer)) {
     $signature = Get-AuthenticodeSignature -FilePath $file
     if (-not $signature.SignerCertificate) { throw "package-windows: $file is not signed" }
     $status = $signature.Status.ToString()

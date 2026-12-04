@@ -230,6 +230,30 @@ pub(crate) fn about_anywhere(cx: &mut App) {
     }
 }
 
+/// Tell the user `title` and `detail` in a native alert, over the active
+/// window, or a new one when none is open (macOS app menu commands).
+pub(crate) fn alert_anywhere(title: &str, detail: String, cx: &mut App) {
+    let handle = match cx.active_window().or_else(|| cx.windows().first().copied()) {
+        Some(h) => h,
+        None => {
+            if let Err(e) = open_window(None, vec![], cx) {
+                eprintln!("markaround: could not open a window: {e}");
+                return;
+            }
+            let Some(h) = cx.windows().last().copied() else {
+                return;
+            };
+            h
+        }
+    };
+    let title = title.to_string();
+    let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        // The answer is only OK: nothing waits on it.
+        drop(window.prompt(PromptLevel::Info, &title, Some(&detail), &["OK"], cx));
+    });
+}
+
 /// New File with no window open: a new window on an untitled Document.
 pub(crate) fn new_window(cx: &mut App) {
     if let Err(e) = open_window(None, vec![], cx) {
