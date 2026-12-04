@@ -28,6 +28,7 @@ mod app_menu;
 mod attach;
 mod canvas;
 mod cells;
+mod cli_install;
 mod clipboard_html;
 mod edit;
 mod geometry;
@@ -1226,6 +1227,7 @@ fn main() {
         }
         bind_all_keys(cx);
         app_menu::init(cx);
+        cli_install::init(cx);
         let nothing_named = folders.is_empty() && files.is_empty() && sent.is_empty();
         for (dir, inside) in folders {
             if let Err(e) = workspace::open_window(Some(dir), inside, cx) {

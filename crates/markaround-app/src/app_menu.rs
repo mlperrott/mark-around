@@ -266,6 +266,11 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
         Menu::new("MarkAround").items([
             item("About MarkAround", Box::new(About)),
             MenuItem::separator(),
+            item(
+                "Install Command-Line Tool…",
+                Box::new(crate::cli_install::InstallCommandLineTool),
+            ),
+            MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             item("Hide MarkAround", Box::new(Hide)),
