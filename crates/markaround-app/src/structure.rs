@@ -39,6 +39,13 @@ impl CellSel {
 }
 
 /// A table command, from the Ribbon, a shortcut, a grip or a `+` button.
+impl PendingStructural {
+    /// Still waiting on the text of `revision`, the one it was planned on.
+    pub(crate) fn current_at(&self, revision: u64) -> bool {
+        self.revision == revision
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TableCommand {
     InsertRowAbove,
