@@ -604,8 +604,8 @@ mod tests {
 
     /// Greptile: a Document whose path is not UTF-8 is listed (flagged,
     /// named lossily) and can be read as `active`; the rest of the list
-    /// still comes.
-    #[cfg(unix)]
+    /// still comes. Not on macOS: its file systems refuse such names.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[gpui_kit::test]
     fn a_path_that_is_not_utf8_is_listed_lossily(cx: &mut TestAppContext) {
         use std::os::unix::ffi::OsStrExt;
