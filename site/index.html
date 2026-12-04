@@ -76,7 +76,11 @@ header.top { display: flex; align-items: center; justify-content: space-between;
 h1 { font-size: clamp(2.5rem, 6.4vw, 4.6rem); line-height: .98; letter-spacing: -.045em; margin: 0 0 20px; }
 h1 .hl { background: linear-gradient(transparent 58%, var(--pink) 58%, var(--pink) 90%, transparent 90%); }
 h1 .hl2 { background: linear-gradient(transparent 58%, var(--pop) 58%, var(--pop) 90%, transparent 90%); }
-@media (prefers-color-scheme: dark) { h1 .hl, h1 .hl2 { color: var(--ink); } }
+@media (prefers-color-scheme: dark) {
+  /* Darker stripes keep the light headline text readable (WCAG AA). */
+  h1 .hl { --pink: color-mix(in srgb, #ff8cc6 40%, #12141a); }
+  h1 .hl2 { --pop: color-mix(in srgb, #ffd23f 35%, #12141a); }
+}
 .lede { font-size: 1.2rem; color: var(--muted); max-width: 34em; margin: 0 0 18px; }
 .lede strong { color: var(--ink); }
 .critter-stage { display: grid; place-items: center; position: relative; }
@@ -117,12 +121,20 @@ button.pause:focus-visible { outline: 3px solid var(--accent); outline-offset: 3
 
 /* Without motion, the demo shows its final frame: syntax revealed, the edit
    made, saved, and the diff. The animation only runs when motion is welcome. */
-.s-old, .c1, .c3 { display: none; }
+.line { display: grid; }
+.line > span { grid-area: 1 / 1; visibility: hidden; }
+.line > .v-final { visibility: visible; }
 @media (prefers-reduced-motion: no-preference) {
   button.pause { display: inline-block; }
   .critter { animation: boing 1.4s cubic-bezier(.3,1.6,.5,1) both; }
-  .critter-stage:hover .critter { animation: boing .9s cubic-bezier(.3,1.6,.5,1); }
+  .critter-stage:hover .critter { animation: boing-again .9s cubic-bezier(.3,1.6,.5,1); }
   @keyframes boing {
+    0% { transform: translateY(-60px) scale(.9, 1.1); }
+    45% { transform: translateY(0) scale(1.15, .85); }
+    70% { transform: translateY(-14px) scale(.96, 1.04); }
+    100% { transform: none; }
+  }
+  @keyframes boing-again {
     0% { transform: translateY(-60px) scale(.9, 1.1); }
     45% { transform: translateY(0) scale(1.15, .85); }
     70% { transform: translateY(-14px) scale(.96, 1.04); }
@@ -130,13 +142,10 @@ button.pause:focus-visible { outline: 3px solid var(--accent); outline-offset: 3
   }
   .demo .anim { animation-duration: 11s; animation-iteration-count: infinite; animation-timing-function: steps(1, end); }
   .demo.paused .anim { animation-play-state: paused; }
-  .c1 { display: inline-block; }
-  .c1 { animation-name: c1; }   @keyframes c1 { 0% { opacity: 1 } 16% { opacity: 0 } 100% { opacity: 0 } }
-  .c2 { animation-name: c2; }   @keyframes c2 { 0% { opacity: 0 } 16% { opacity: 1 } 34% { opacity: 0 } 100% { opacity: 0 } }
-  .c3 { display: inline-block; animation-name: c3; } @keyframes c3 { 0% { opacity: 0 } 34% { opacity: 1 } 100% { opacity: 1 } }
-  .syn { animation-name: syn; } @keyframes syn { 0% { font-size: 0 } 16% { font-size: 1em } 34% { font-size: 0 } 100% { font-size: 0 } }
-  .s-old { display: inline; animation-name: sold; } @keyframes sold { 0% { font-size: 1em } 34% { font-size: 0 } 100% { font-size: 0 } }
-  .s-new { animation-name: snew; } @keyframes snew { 0% { font-size: 0 } 34% { font-size: 1em } 100% { font-size: 1em } }
+  .line > .v-final { visibility: hidden; }
+  .v1 { animation-name: v1; } @keyframes v1 { 0% { visibility: visible } 16% { visibility: hidden } 100% { visibility: hidden } }
+  .v2 { animation-name: v2; } @keyframes v2 { 0% { visibility: hidden } 16% { visibility: visible } 34% { visibility: hidden } 100% { visibility: hidden } }
+  .v3 { animation-name: v3; } @keyframes v3 { 0% { visibility: hidden } 34% { visibility: visible } 100% { visibility: visible } }
   .saved { animation-name: saved; } @keyframes saved { 0% { visibility: hidden } 50% { visibility: visible } 100% { visibility: visible } }
   .term .l1 { animation-name: t1; } @keyframes t1 { 0% { visibility: hidden } 58% { visibility: visible } 100% { visibility: visible } }
   .term .l2 { animation-name: t2; } @keyframes t2 { 0% { visibility: hidden } 66% { visibility: visible } 100% { visibility: visible } }
@@ -221,7 +230,7 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
 
     <section class="demo" id="demo" aria-labelledby="demo-title">
       <h2 id="demo-title" style="margin-top:20px">Edit one word. Diff one line.</h2>
-      <p id="demo-desc" class="lede">In this demo, the cursor lands on a bold word and its <code>**</code> markers appear. One word gets changed and the file is saved with Cmd/Ctrl+S. Then <code>git diff</code> shows a single changed line.</p>
+      <p class="lede">In this demo, the cursor lands on a bold word and its <code>**</code> markers appear. One word gets changed and the file is saved with Cmd/Ctrl+S. Then <code>git diff</code> shows a single changed line.</p>
       <div class="window" aria-hidden="true">
         <div class="titlebar">
           <span class="dot"></span><span class="dot"></span><span class="dot"></span>
@@ -230,7 +239,12 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
         </div>
         <div class="page">
           <p class="h">Release notes</p>
-          <p>Ship the <b><span class="syn anim">**</span>REA<span class="caret c2 anim"></span>DME<span class="syn anim">**</span></b> <span class="s-old anim">tomorrow</span><span class="s-new anim">today</span><span class="caret c3 anim"></span>.<span class="caret c1 anim"></span></p>
+          <p class="line">
+            <span class="v1 anim">Ship the <b>README</b> tomorrow.<span class="caret"></span></span>
+            <span class="v2 anim">Ship the <b><span class="syn">**</span>REA<span class="caret"></span>DME<span class="syn">**</span></b> tomorrow.</span>
+            <span class="v3 anim">Ship the <b>README</b> today<span class="caret"></span>.</span>
+            <span class="v-final">Ship the <b><span class="syn">**</span>REA<span class="caret"></span>DME<span class="syn">**</span></b> today.</span>
+          </p>
           <p>Thank everyone who filed a bug. 🎉</p>
         </div>
         <div class="term">
@@ -242,7 +256,7 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
       </div>
       <div class="demo-foot">
         <p>Live Preview: syntax only appears where your cursor is.</p>
-        <button class="pause" type="button" aria-pressed="false" aria-controls="demo">Pause demo</button>
+        <button class="pause" type="button" aria-pressed="false">Pause demo</button>
       </div>
     </section>
 
@@ -286,7 +300,6 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
   btn.addEventListener("click", () => {
     const paused = demo.classList.toggle("paused");
     btn.setAttribute("aria-pressed", String(paused));
-    btn.textContent = paused ? "Play demo" : "Pause demo";
   });
 </script>
 </body>

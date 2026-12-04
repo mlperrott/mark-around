@@ -9,8 +9,7 @@ on:
     branches: [main]
     paths: ["site/**", ".github/workflows/pages.yml"]
   workflow_dispatch:
-permissions:
-  contents: read
+permissions: {}
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -26,17 +25,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh api "repos/${{ github.repository }}/pages" --silent 2>/dev/null; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
+          # 404: Pages is off. 200: deploy only if its source is GitHub
+          # Actions. Anything else is an error, not a silent skip.
+          status=$(curl -sS -o pages.json -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pages")
+          if [[ "$status" == 404 ]]; then
             echo "::notice::GitHub Pages is not turned on for this repo; skipping the deploy."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$status" == 200 ]]; then
+            if [[ "$(jq -r .build_type pages.json)" == workflow ]]; then
+              echo "enabled=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::Pages publishes from a branch, not GitHub Actions; skipping the deploy."
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "::error::GET /pages returned HTTP $status"; cat pages.json; exit 1
           fi
   deploy:
     needs: check
     if: needs.check.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
