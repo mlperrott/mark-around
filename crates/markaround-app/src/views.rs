@@ -86,6 +86,23 @@ impl Editor {
         self.view
     }
 
+    /// View `id`'s anchor and caret in the current text, without making
+    /// it resident (an Agent asking where the user is must not move
+    /// anything). `None` if this Document has no such view.
+    pub(crate) fn view_selection(&self, id: ViewId) -> Option<(usize, usize)> {
+        if id == self.view {
+            return Some((self.anchor, self.caret));
+        }
+        let s = self.parked.iter().find(|s| s.id == id)?;
+        let mut o = [s.anchor, s.caret];
+        if self.buffer.map_offsets(s.revision, &mut o) {
+            Some((o[0], o[1]))
+        } else {
+            // As `bring_in` does: only the caret is near where it was.
+            Some((o[1], o[1]))
+        }
+    }
+
     /// How many views show this Document.
     pub(crate) fn view_count(&self) -> usize {
         1 + self.parked.len()

@@ -22,13 +22,20 @@
 # Alt+F10 and the KeyTips shortcut does not fire. `rawkey F10` presses and
 # releases the key's keycode through XTEST with no modifiers (needs libXtst):
 #   rawkey F10
+# The app gets an Agent socket of its own (MARKAROUND_SOCKET), so a
+# MarkAround the user is running neither takes the file nor answers. `cli`
+# runs the markaround command against it (CLI, default
+# target/debug/markaround), appending its output to <out-dir>/cli.log:
+#   cli read active
 set -euo pipefail
 file="${1:?usage: ui-drive <file.md> <out-dir>}"
 out="${2:?usage: ui-drive <file.md> <out-dir>}"
 APP="${APP:-target/debug/markaround-app}"
+CLI="${CLI:-target/debug/markaround}"
 num="${DISPLAY_NUM:-99}"
 [[ -x "$APP" ]] || { echo "ui-drive: $APP is not built (cargo build -p markaround-app)" >&2; exit 1; }
 mkdir -p "$out"
+export MARKAROUND_SOCKET="${MARKAROUND_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/markaround-ui-drive-$num.sock}"
 export DISPLAY=":$num" VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
 
 # `rawkey`: one keysym's keycode, down then up, through XTEST, no modifiers.
@@ -95,6 +102,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     wait) sleep "$rest" ;;
     rawkey) python3 -I -c "$rawkey_py" "$rest" ;;
     x) xdotool "${args[@]}" ;;
+    cli) { echo "\$ markaround $rest"; "$CLI" "${args[@]}" || echo "(exit $?)"; } >>"$out/cli.log" 2>&1 ;;
     *) echo "ui-drive: unknown step '$cmd'" >&2; exit 1 ;;
   esac
   sleep 0.3

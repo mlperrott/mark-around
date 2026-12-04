@@ -164,7 +164,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         other => return Err(usage(format!("unknown command `{other}`"))),
     };
-    let reply = match connect(&ep) {
+    let reply = match connect(&ep)? {
         Some(c) => ask(c, &command)?,
         None => match &command {
             // Nothing is open when nothing runs.
@@ -192,9 +192,25 @@ fn absolute(cwd: &Path, p: &str) -> PathBuf {
     }
 }
 
-/// A connection to the running app; `None` if none answers.
-fn connect(ep: &Endpoint) -> Option<Client> {
-    Client::connect(ep).ok()
+/// A connection to the running app; `None` if none answers. Any other
+/// failure (a socket path too long, no permission) is reported, not taken
+/// for an app that is not running.
+fn connect(ep: &Endpoint) -> Result<Option<Client>, Failure> {
+    match Client::connect(ep) {
+        Ok(c) => Ok(Some(c)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(fail(format!(
+            "cannot connect to MarkAround at {}: {e}",
+            ep.path.display()
+        ))),
+    }
 }
 
 /// Send `command` and take the app's reply; an error reply is a failure.
@@ -220,13 +236,13 @@ fn launch_and_open(ep: &Endpoint, paths: &[PathBuf], command: &Command) -> Resul
         .map_err(|e| fail(format!("cannot start {}: {e}", app.display())))?;
     let start = Instant::now();
     loop {
-        if let Some(c) = connect(ep) {
+        if let Some(c) = connect(ep)? {
             return ask(c, command);
         }
         if let Ok(Some(status)) = child.try_wait() {
             // A second launch hands its paths over and exits at once, so
             // the app may answer only now.
-            if let Some(c) = connect(ep) {
+            if let Some(c) = connect(ep)? {
                 return ask(c, command);
             }
             return Err(fail(format!(
