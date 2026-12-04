@@ -1,0 +1,21 @@
+[package]
+name = "markaround-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "markaround"
+path = "src/main.rs"
+
+[dependencies]
+markaround-ipc = { path = "../markaround-ipc" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

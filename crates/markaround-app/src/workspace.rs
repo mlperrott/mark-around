@@ -337,6 +337,8 @@ impl Workspace {
         let all = &mut cx.default_global::<Workspaces>().0;
         all.retain(|(_, w)| w.upgrade().is_some());
         all.push(me);
+        // For the Active Document an Agent asks about.
+        crate::agents::track_window(window, cx);
         if let Some(f) = folder {
             ws.set_folder(&f, cx);
         }
@@ -518,9 +520,15 @@ impl Workspace {
         .detach();
     }
 
-    #[cfg(test)]
+    /// Each tab's Editor, in both panes: a Document shown in both comes
+    /// twice.
     pub(crate) fn editors(&self) -> impl Iterator<Item = &Entity<Editor>> {
         self.all_tabs().map(|t| &t.editor)
+    }
+
+    /// The focused pane's active tab: its Editor, and the view it shows.
+    pub(crate) fn active_tab(&self) -> Option<(&Entity<Editor>, crate::views::ViewId)> {
+        self.tabs.get(self.active).map(|t| (&t.editor, t.view))
     }
 
     /// The window's own focus, which has the keyboard with no Document

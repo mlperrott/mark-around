@@ -7,8 +7,10 @@
 //! in, which it replaces. A file already open anywhere is shown where it is:
 //! one Editor per file, app-wide.
 //!
-//! Each process keeps that rule for itself. A second launch on Linux or
-//! Windows is a second process; forwarding it to the first is not done yet.
+//! A second launch of the app hands its paths to the running one over the
+//! Agent socket and exits (`agents::claim_at_launch`), so one process
+//! keeps the rule on every platform. macOS sends a running app its
+//! documents itself.
 
 use crate::lifecycle::{canonical_path, editor_for};
 use crate::workspace::{self, Workspace};
@@ -21,16 +23,26 @@ pub(crate) const APP_ID: &str = "markaround";
 
 /// Open each path as the OS asked. Failures are reported on stderr: there
 /// may be no window yet to show them in.
-/// Folders open first, so a file named alongside its Folder opens there.
 pub(crate) fn open(paths: Vec<PathBuf>, cx: &mut App) {
-    let (mut paths, files): (Vec<PathBuf>, Vec<PathBuf>) =
-        paths.into_iter().partition(|p| p.is_dir());
-    paths.extend(files);
-    for p in paths {
-        if let Err(e) = open_one(p.clone(), cx) {
+    for (p, r) in paths.clone().into_iter().zip(open_each(paths, cx)) {
+        if let Err(e) = r {
             eprintln!("markaround: could not open {}: {e}", p.display());
         }
     }
+}
+
+/// Open each path as the OS asked, and say how each went, in the order
+/// given. Folders open first, so a file named alongside its Folder opens
+/// there.
+pub(crate) fn open_each(paths: Vec<PathBuf>, cx: &mut App) -> Vec<Result<()>> {
+    let mut order: Vec<usize> = (0..paths.len()).collect();
+    // Stable: Folders first, otherwise as given.
+    order.sort_by_key(|&i| !paths[i].is_dir());
+    let mut results: Vec<Option<Result<()>>> = paths.iter().map(|_| None).collect();
+    for i in order {
+        results[i] = Some(open_one(paths[i].clone(), cx));
+    }
+    results.into_iter().map(|r| r.unwrap_or(Ok(()))).collect()
 }
 
 fn open_one(path: PathBuf, cx: &mut App) -> Result<()> {

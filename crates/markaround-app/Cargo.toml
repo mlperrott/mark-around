@@ -16,6 +16,8 @@ markaround-syntax = { path = "../markaround-syntax" }
 markaround-table = { path = "../markaround-table" }
 markaround-search = { path = "../markaround-search" }
 markaround-html = { path = "../markaround-html" }
+# The Agent CLI's socket and protocol (agents.rs).
+markaround-ipc = { path = "../markaround-ipc" }
 # All three are already in GPUI's tree, at these versions: the window icon
 # and the open-documents channel add no new crates.
 async-channel = "2"
