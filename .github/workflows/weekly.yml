@@ -1,7 +1,8 @@
 name: weekly
 # The slow checks: release-mode property tests, the PRD 3 budgets, and the
 # macOS and Windows tests that PR runs skip. Weekly, and skipped when main
-# has not changed since the last run. Run it by hand before a release.
+# has not changed since the last run (the landing page in site/ does not
+# count). Run it by hand before a release.
 on:
   schedule:
     - cron: "17 3 * * 1"
@@ -18,7 +19,7 @@ jobs:
       - id: check
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]] \
-             || [[ -n "$(git log --since='8 days ago' --format=%H -1)" ]]; then
+             || [[ -n "$(git log --since='8 days ago' --format=%H -1 -- . ':!site' ':!.github/workflows/pages.yml')" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
