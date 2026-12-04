@@ -203,7 +203,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
   - `list`: the open Documents, with path, Dirty state and the Active Document. It exits 0 when MarkAround is not running, printing nothing, or `[]` with `--json`.
   - `open <path>...`: opens the paths as OS file open does, starting MarkAround if it is not running. It returns once they are open, so the next command finds them, and reports each path that failed.
   - `read <doc>`: the Document's current text, unsaved changes included, exactly as it is, without a BOM.
-  - `edit <doc>`: one Agent Edit. The replacement is given as `--old`/`--new` text (with `--all` to replace every occurrence), or with `--stdin` as JSON: `{"edits": [{"old", "new", "all"}]}`. All the replacements in one call are one Agent Edit: all of them apply, or none do.
+  - `edit <doc>`: one Agent Edit. The replacement is given as `--old`/`--new` text (with `--all` to replace every occurrence), or with `--stdin` as JSON: `{"edits": [{"old", "new", "all"}]}`. All the replacements in one call are one Agent Edit: all of them apply, or none do. Every old text is matched against the Document as it was before the call, and the matches must not overlap; a replacement never sees another's new text.
   - `save <doc>`: saves the Document losslessly, as `Cmd/Ctrl+S` does, but never opens a dialog. It fails, with a non-zero exit, on an Untitled Document, a read-only Document, or a file changed on disk since it was loaded.
   - `selection`: the Active Document, its caret and selection as line, column and byte offsets, and the selected text.
   - `skill install`: writes the bundled Agent Skill for this CLI version where the user's harnesses will find it:
@@ -226,7 +226,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 - **Not running:** `open` launches the app. `list` reports no Documents. Every other command fails with "MarkAround is not running".
 - **Transport and security:**
   - The app listens on a per-user local socket and never on a TCP port. On macOS and Linux the socket is in a directory only the user can open. On Windows a named pipe is named for the user, opened only by the user's account, and closed to remote clients.
-  - It is on by default, and a setting turns it off.
+  - It is on by default. A setting turns off Agent access: the app then refuses every request but `open`, so a second launch is still handed to the running app.
   - A socket left behind by a crash is detected and replaced safely.
   - Messages are one JSON object per line, and each request carries a protocol version. The app refuses an incompatible version with a message saying which side to update.
   - `MARKAROUND_SOCKET` names another socket, so development and test runs leave the user's running app alone.

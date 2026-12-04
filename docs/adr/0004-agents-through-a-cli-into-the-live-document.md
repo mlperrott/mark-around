@@ -6,7 +6,7 @@ We chose a CLI with a skill over an MCP server first. It costs an agent almost n
 
 ## Consequences
 
-- The socket is on by default, with a setting to turn it off. Only the user's own account can open it, and it is never a TCP port.
+- The socket is on by default. A setting turns off Agent access, leaving only `open` so single-instance forwarding keeps working. Only the user's own account can open it, and it is never a TCP port.
 - The CLI is a separate GPUI-free binary, because Windows GUI builds have no console. Installers put it on `PATH`. Messages are JSON lines carrying a protocol version.
 - Undo works in Reading Mode, so an Agent Edit that lands there can be undone where it was seen.
 - This is not a plugin system. The command set is fixed and no third-party code runs in the app, so PRD §8 still holds.
