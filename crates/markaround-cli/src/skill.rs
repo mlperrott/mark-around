@@ -71,33 +71,116 @@ pub(crate) fn dirs(base: &Path, targets: &[Target]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Write `SKILL.md` into each of `dirs`, creating them. The files written.
-pub(crate) fn install(dirs: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
-    dirs.iter()
-        .map(|d| {
-            std::fs::create_dir_all(d)?;
-            let f = d.join("SKILL.md");
-            std::fs::write(&f, SKILL_MD)?;
-            Ok(f)
-        })
-        .collect()
+/// Where installing or uninstalling stopped: the files done before it,
+/// the path that failed, and why.
+#[derive(Debug)]
+pub(crate) struct Stopped {
+    pub(crate) done: Vec<PathBuf>,
+    pub(crate) path: PathBuf,
+    pub(crate) error: String,
 }
 
-/// Remove the skill from each of `dirs`: its `SKILL.md`, then the folder
-/// if nothing else is in it. The files removed.
-pub(crate) fn uninstall(dirs: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
-    let mut removed = vec![];
+/// Write `SKILL.md` into each of `dirs`, creating them. The files written.
+/// The skill folder and its `SKILL.md` must be a real folder and file: a
+/// symbolic link (a dotfile manager's) is refused, never written through.
+/// Folders above them may be links.
+pub(crate) fn install(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, Stopped> {
+    let mut done = vec![];
     for d in dirs {
-        let f = d.join("SKILL.md");
-        match std::fs::remove_file(&f) {
-            Ok(()) => removed.push(f),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+        match install_one(d) {
+            Ok(f) => done.push(f),
+            Err((path, error)) => return Err(Stopped { done, path, error }),
         }
+    }
+    Ok(done)
+}
+
+/// An error at `p`, as `install_one` reports it.
+fn at(p: &Path) -> impl FnOnce(io::Error) -> (PathBuf, String) + '_ {
+    move |e| (p.to_path_buf(), e.to_string())
+}
+
+fn install_one(d: &Path) -> Result<PathBuf, (PathBuf, String)> {
+    std::fs::create_dir_all(d).map_err(at(d))?;
+    let m = std::fs::symlink_metadata(d).map_err(at(d))?;
+    if m.file_type().is_symlink() {
+        return Err((d.to_path_buf(), LINK_REFUSED.into()));
+    }
+    if !m.is_dir() {
+        return Err((d.to_path_buf(), "is not a folder".into()));
+    }
+    let f = d.join("SKILL.md");
+    match std::fs::symlink_metadata(&f) {
+        Ok(m) if m.file_type().is_symlink() => return Err((f, LINK_REFUSED.into())),
+        Ok(m) if !m.is_file() => return Err((f, "is not a file".into())),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err((f, e.to_string())),
+    }
+    // A new file renamed over the old one: replaces it whole, and never
+    // writes through anything at that name.
+    let tmp = d.join(format!(".SKILL.md.{}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, SKILL_MD).and_then(|()| std::fs::rename(&tmp, &f));
+    if let Err(e) = written {
+        std::fs::remove_file(&tmp).ok();
+        return Err((f, e.to_string()));
+    }
+    Ok(f)
+}
+
+const LINK_REFUSED: &str =
+    "is a symbolic link: the skill is written only into a real folder (remove the link, or use --target or --project)";
+
+/// Remove the skill from each of `dirs`: its `SKILL.md`, then the folder
+/// if nothing else is in it. The files removed. A folder or `SKILL.md`
+/// that is missing, a symbolic link or not what it should be is not the
+/// skill this installed, and is left alone; nothing is followed.
+pub(crate) fn uninstall(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, Stopped> {
+    let mut done = vec![];
+    for d in dirs {
+        let gone = |e: &io::Error| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        };
+        match std::fs::symlink_metadata(d) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) if gone(&e) => continue,
+            Err(e) => {
+                return Err(Stopped {
+                    done,
+                    path: d.clone(),
+                    error: e.to_string(),
+                })
+            }
+        }
+        let f = d.join("SKILL.md");
+        match std::fs::symlink_metadata(&f) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if gone(&e) => continue,
+            Err(e) => {
+                return Err(Stopped {
+                    done,
+                    path: f,
+                    error: e.to_string(),
+                })
+            }
+        }
+        if let Err(e) = std::fs::remove_file(&f) {
+            return Err(Stopped {
+                done,
+                path: f,
+                error: e.to_string(),
+            });
+        }
+        done.push(f);
         // Only an empty folder goes: anything else in it is the user's.
         std::fs::remove_dir(d).ok();
     }
-    Ok(removed)
+    Ok(done)
 }
 
 /// The user's home folder.
@@ -111,6 +194,45 @@ pub(crate) fn home() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dotfile manager's links are never written or deleted through.
+    #[cfg(unix)]
+    #[test]
+    fn links_are_refused_on_install_and_left_on_uninstall() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let elsewhere = t.path().join("dotfiles");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("SKILL.md"), "theirs").unwrap();
+        // The skill folder is a link.
+        let d = t.path().join("a").join("skills").join(NAME);
+        std::fs::create_dir_all(d.parent().unwrap()).unwrap();
+        symlink(&elsewhere, &d).unwrap();
+        let e = install(std::slice::from_ref(&d)).unwrap_err();
+        assert_eq!(e.path, d);
+        assert!(e.error.contains("symbolic link"), "{}", e.error);
+        assert!(uninstall(std::slice::from_ref(&d)).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(elsewhere.join("SKILL.md")).unwrap(),
+            b"theirs"
+        );
+        // SKILL.md is a link.
+        let d2 = t.path().join("b").join("skills").join(NAME);
+        std::fs::create_dir_all(&d2).unwrap();
+        symlink(elsewhere.join("SKILL.md"), d2.join("SKILL.md")).unwrap();
+        let e = install(std::slice::from_ref(&d2)).unwrap_err();
+        assert_eq!(e.path, d2.join("SKILL.md"));
+        assert!(uninstall(std::slice::from_ref(&d2)).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(elsewhere.join("SKILL.md")).unwrap(),
+            b"theirs"
+        );
+        // A file where a folder should be: not installed there.
+        let f = t.path().join("c");
+        std::fs::write(&f, "x").unwrap();
+        let under_file = f.join("skills").join(NAME);
+        assert!(uninstall(&[under_file]).unwrap().is_empty());
+    }
 
     /// `.gitattributes` keeps it LF on a Windows checkout too, so every
     /// platform embeds the same bytes.

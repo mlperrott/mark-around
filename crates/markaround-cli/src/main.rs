@@ -348,8 +348,7 @@ fn run_skill(inv: &Invocation, cwd: &Path) -> Result<(), Failure> {
     let dirs = skill::dirs(base, &skill::targets(&home, target));
     match action {
         "install" => {
-            let wrote =
-                skill::install(&dirs).map_err(|e| fail(format!("cannot write the skill: {e}")))?;
+            let wrote = skill::install(&dirs).map_err(|s| stopped(s, "Wrote", "write"))?;
             for f in wrote {
                 println!("Wrote {}", f.display());
             }
@@ -360,8 +359,7 @@ fn run_skill(inv: &Invocation, cwd: &Path) -> Result<(), Failure> {
                 Some(_) => dirs,
                 None => skill::dirs(base, &[skill::Target::Claude, skill::Target::Agents]),
             };
-            let removed = skill::uninstall(&dirs)
-                .map_err(|e| fail(format!("cannot remove the skill: {e}")))?;
+            let removed = skill::uninstall(&dirs).map_err(|s| stopped(s, "Removed", "remove"))?;
             if removed.is_empty() {
                 println!("The MarkAround skill was not installed there.");
             }
@@ -376,6 +374,15 @@ fn run_skill(inv: &Invocation, cwd: &Path) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// A skill install or uninstall that stopped part way: what it did first
+/// is printed, then the failure names the path.
+fn stopped(s: skill::Stopped, did: &str, verb: &str) -> Failure {
+    for f in &s.done {
+        println!("{did} {}", f.display());
+    }
+    fail(format!("cannot {verb} {}: {}", s.path.display(), s.error))
 }
 
 /// The replacements `edit` was given: `--old`/`--new` (`--all`), or the
