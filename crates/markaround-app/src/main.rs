@@ -1176,10 +1176,16 @@ fn bind_all_keys(cx: &mut App) {
 }
 
 fn main() {
-    let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    // Not `args()`: a path that is not UTF-8 must not panic.
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     // A MarkAround already running takes the paths, and this launch ends;
-    // else this one listens for Agents (and later launches).
-    let agent_socket = agents::claim_at_launch(&args);
+    // else this one listens for Agents (and later launches). That is
+    // settled before GPUI starts, except on macOS: a launch from Finder
+    // has no arguments, and gets its documents only once the app runs
+    // (`on_open_urls`), so it claims there, once they have arrived.
+    let claim_early = !cfg!(target_os = "macos");
+    let early_socket = claim_early.then(|| agents::claim_at_launch(&args));
+    let launch_args = args.clone();
     let (folders, files) = route(args);
     let app = gpui_kit::application().with_assets(ribbon::Assets);
     // macOS sends documents opened from Finder, at launch or later, as file
@@ -1204,17 +1210,22 @@ fn main() {
         gpui_kit::init(cx);
         // Before the bindings: the KeyTips shortcut is the user's.
         cx.set_global(settings::UserSettings::load(settings::settings_path()));
-        if let Some(server) = agent_socket {
-            agents::serve(server, cx);
-        }
-        bind_all_keys(cx);
-        app_menu::init(cx);
         // Documents macOS sent with the launch count as named: no
         // untitled window for them to leave behind.
         let mut sent = vec![];
         while let Ok(paths) = urls_rx.try_recv() {
             sent.extend(paths);
         }
+        let agent_socket = early_socket.unwrap_or_else(|| {
+            let mut all = launch_args;
+            all.extend(sent.iter().cloned());
+            agents::claim_at_launch(&all)
+        });
+        if let Some(server) = agent_socket {
+            agents::serve(server, cx);
+        }
+        bind_all_keys(cx);
+        app_menu::init(cx);
         let nothing_named = folders.is_empty() && files.is_empty() && sent.is_empty();
         for (dir, inside) in folders {
             if let Err(e) = workspace::open_window(Some(dir), inside, cx) {
