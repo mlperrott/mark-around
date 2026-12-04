@@ -44,6 +44,10 @@ _Avoid_: Group, split (for the area)
 One Pane's presentation of a Document: its caret, selection, scroll position, View Mode and Focus mode. A Document open in both Panes has two Views but one text, one undo history and one Dirty state.
 _Avoid_: Editor (for one Pane's state), cursor set
 
+**Active Document**:
+The Document in the focused Pane of the MarkAround window the user activated most recently, whether or not MarkAround is frontmost: the one the user was last looking at, and the one an Agent means when it says "active".
+_Avoid_: Current document, focused file
+
 ## View Modes
 
 **View Mode**:
@@ -58,7 +62,7 @@ A View Mode showing the Document's raw Markdown text with syntax highlighting.
 _Avoid_: Raw mode, code view
 
 **Reading Mode**:
-A View Mode showing the Document fully rendered with editing locked.
+A View Mode showing the Document fully rendered, with typing locked; Undo and Redo still work.
 _Avoid_: Preview, view-only mode
 
 ## Tables
@@ -85,3 +89,13 @@ How much of the Ribbon is shown: Compact (one row, the default), Classic (full l
 
 **Contextual Tab**:
 A Ribbon tab that appears only while the cursor is in a particular kind of content. Table Tools is the first one.
+
+## Agents
+
+**Agent**:
+A program, usually an AI coding assistant, that lists, opens, reads, changes and saves open Documents on the user's behalf through MarkAround's command line. An Agent sees each Document's current text, including unsaved changes.
+_Avoid_: Bot, AI, assistant, harness (the harness is what runs the Agent)
+
+**Agent Edit**:
+One change an Agent makes to an open Document: one or more pieces of exact text, each replaced with new text, all applied together or not at all. It changes the Document as typing would, making it Dirty as one undo step of its own, and it can be undone even in Reading Mode. It never reaches disk unless the Agent or the user saves, and is briefly highlighted where it lands.
+_Avoid_: Patch, external change (that is a change made to the file on disk)
