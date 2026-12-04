@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MarkAround: the Markdown editor that keeps its hands off your bytes</title>
-<meta name="description" content="A native Markdown editor for macOS and Windows. Opens before you blink. Saves only what you touched.">
+<title>MarkAround: Markdown, minus the markup</title>
+<meta name="description" content="A native Markdown editor for macOS and Windows. Edit the rendered document; the syntax only shows up where your cursor is.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230891b2'/%3E%3Cg transform='rotate(-8 32 32)' fill='none' stroke='%23fff' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M23.5 9 L20 48 Q19.6 53 24.5 53'/%3E%3Cpath d='M45.5 9 L42 48 Q41.6 53 46.5 53'/%3E%3Cpath d='M9.5 19.5 L55 19.5'/%3E%3Cpath d='M8.5 40.5 L54 40.5'/%3E%3C/g%3E%3C/svg%3E">
 <style>
@@ -29,7 +29,6 @@
   --code-bg: #15171c;
   --code-ink: #e8e6df;
   --add: #7ee2a8;
-  --del: #ff8f8f;
   --shadow: 5px 5px 0 var(--line);
   --sans: "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
@@ -100,16 +99,17 @@ h1 .hl2 { background: linear-gradient(transparent 58%, var(--pop) 58%, var(--pop
 .dot { width: 13px; height: 13px; border-radius: 50%; border: 2px solid var(--line); }
 .dot:nth-child(1) { background: var(--pink); } .dot:nth-child(2) { background: var(--pop); } .dot:nth-child(3) { background: var(--add); }
 .titlebar .name { margin-left: 8px; font-family: var(--mono); font-size: .85rem; }
-.titlebar .saved { margin-left: auto; font-family: var(--mono); font-size: .8rem; border: 2px solid var(--line); border-radius: 6px; padding: 1px 8px; background: var(--add); color: #15171c; }
 .page { padding: 26px 30px 30px; font-size: 1.15rem; min-height: 170px; }
 .page .h { font-size: 1.7rem; font-weight: 700; margin: 0 0 10px; letter-spacing: -.02em; }
-.page p { margin: 0 0 6px; }
+.page p { margin: 0 0 12px; }
+.page table { border-collapse: collapse; font-size: 1rem; }
+.page th, .page td { border: 2px solid var(--line); padding: 3px 14px; text-align: left; }
+.page th { background: color-mix(in srgb, var(--pop) 30%, var(--card)); }
+.page td.on { outline: 3px solid var(--accent); outline-offset: -3px; }
+.page tr.new td { background: color-mix(in srgb, var(--add) 25%, var(--card)); }
+.tip { font-family: var(--mono); font-size: .8rem; color: var(--muted); margin-left: 12px; }
 .syn { color: var(--muted); font-family: var(--mono); font-weight: 400; }
 .caret { display: inline-block; width: 2px; height: 1.15em; background: var(--accent); vertical-align: -.18em; margin: 0 -1px; }
-.term { background: var(--code-bg); color: var(--code-ink); font-family: var(--mono); font-size: .92rem; padding: 18px 22px; border-top: 3px solid var(--line); line-height: 1.6; }
-.term .p { color: var(--pop); }
-.term .del { color: var(--del); } .term .add { color: var(--add); }
-.term .c { color: #8e95a3; }
 .demo-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 18px; flex-wrap: wrap; }
 .demo-foot p { margin: 0; color: var(--muted); font-size: .95rem; }
 button.pause {
@@ -119,11 +119,12 @@ button.pause {
 button.pause:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--line); }
 button.pause:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 
-/* Without motion, the demo shows its final frame: syntax revealed, the edit
-   made, saved, and the diff. The animation only runs when motion is welcome. */
-.line { display: grid; }
-.line > span { grid-area: 1 / 1; visibility: hidden; }
-.line > .v-final { visibility: visible; }
+/* The demo is four stacked frames. Without motion it shows the still frame
+   (the cursor on the bold word, its ** revealed); the animation runs only
+   when motion is welcome. */
+.frames { display: grid; }
+.frames > .page { grid-area: 1 / 1; visibility: hidden; }
+.frames > .still { visibility: visible; }
 @media (prefers-reduced-motion: no-preference) {
   button.pause { display: inline-block; }
   .critter { animation: boing 1.4s cubic-bezier(.3,1.6,.5,1) both; }
@@ -142,14 +143,11 @@ button.pause:focus-visible { outline: 3px solid var(--accent); outline-offset: 3
   }
   .demo .anim { animation-duration: 11s; animation-iteration-count: infinite; animation-timing-function: steps(1, end); }
   .demo.paused .anim { animation-play-state: paused; }
-  .line > .v-final { visibility: hidden; }
-  .v1 { animation-name: v1; } @keyframes v1 { 0% { visibility: visible } 16% { visibility: hidden } 100% { visibility: hidden } }
-  .v2 { animation-name: v2; } @keyframes v2 { 0% { visibility: hidden } 16% { visibility: visible } 34% { visibility: hidden } 100% { visibility: hidden } }
-  .v3 { animation-name: v3; } @keyframes v3 { 0% { visibility: hidden } 34% { visibility: visible } 100% { visibility: visible } }
-  .saved { animation-name: saved; } @keyframes saved { 0% { visibility: hidden } 50% { visibility: visible } 100% { visibility: visible } }
-  .term .l1 { animation-name: t1; } @keyframes t1 { 0% { visibility: hidden } 58% { visibility: visible } 100% { visibility: visible } }
-  .term .l2 { animation-name: t2; } @keyframes t2 { 0% { visibility: hidden } 66% { visibility: visible } 100% { visibility: visible } }
-  .term .l3 { animation-name: t3; } @keyframes t3 { 0% { visibility: hidden } 74% { visibility: visible } 100% { visibility: visible } }
+  .frames > .still { visibility: hidden; }
+  .f1 { animation-name: f1; } @keyframes f1 { 0% { visibility: visible } 25% { visibility: hidden } 100% { visibility: hidden } }
+  .f2 { animation-name: f2; } @keyframes f2 { 0% { visibility: hidden } 25% { visibility: visible } 50% { visibility: hidden } 100% { visibility: hidden } }
+  .f3 { animation-name: f3; } @keyframes f3 { 0% { visibility: hidden } 50% { visibility: visible } 75% { visibility: hidden } 100% { visibility: hidden } }
+  .f4 { animation-name: f4; } @keyframes f4 { 0% { visibility: hidden } 75% { visibility: visible } 100% { visibility: visible } }
 }
 
 /* Tiles */
@@ -160,7 +158,8 @@ h2 { font-size: clamp(1.8rem, 4vw, 2.6rem); letter-spacing: -.035em; line-height
 .tile h3 { margin: 10px 0 8px; font-size: 1.35rem; letter-spacing: -.02em; }
 .tile p { margin: 0; color: var(--muted); font-size: 1rem; }
 .tile .art { height: 92px; border: 2px solid var(--line); border-radius: 10px; display: grid; place-items: center; font-family: var(--mono); font-size: .92rem; overflow: hidden; }
-.art.lp { background: color-mix(in srgb, var(--pink) 30%, var(--card)); font-family: var(--sans); font-size: 1.15rem; }
+.art.sp { background: color-mix(in srgb, var(--pink) 30%, var(--card)); font-family: var(--sans); font-size: 2.4rem; font-weight: 700; letter-spacing: -.04em; }
+.art.sp small { font-size: .85rem; font-weight: 400; letter-spacing: 0; margin-left: 6px; color: var(--muted); }
 .art.tb { background: color-mix(in srgb, var(--pop) 35%, var(--card)); padding: 8px; }
 .art.tb table { border-collapse: collapse; font-family: var(--sans); font-size: .9rem; }
 .art.tb td, .art.tb th { border: 2px solid var(--line); padding: 2px 10px; }
@@ -214,11 +213,12 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
   <main>
     <section class="hero">
       <div>
-        <h1><span class="hl">Opens</span> before you blink. Saves only what you <span class="hl2">touched.</span></h1>
-        <p class="lede">A native Markdown editor written in Rust. Double-click a <code>.md</code>, edit it in a clean rendered view, save, and you're done. <strong>Untouched text stays byte-identical</strong>: your line endings, BOM, trailing spaces and odd indents are left alone. Your <code>git diff</code> shows your edit and nothing else.</p>
+        <h1><span class="hl">Markdown,</span> minus the <span class="hl2">markup.</span></h1>
+        <p class="lede">A native Markdown editor for macOS and Windows, written in Rust. Double-click a <code>.md</code> and <strong>edit the rendered document</strong>: the <code>**</code> and <code>#</code> only show up where your cursor is. Built to open before you've finished blinking.</p>
         <ul class="chips" aria-label="Highlights">
           <li>No Electron</li>
           <li>GitHub-flavoured</li>
+          <li>Leaves your other bytes alone</li>
           <li>Apache-2.0</li>
         </ul>
       </div>
@@ -229,33 +229,43 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
     </section>
 
     <section class="demo" id="demo" aria-labelledby="demo-title">
-      <h2 id="demo-title" style="margin-top:20px">Edit one word. Diff one line.</h2>
-      <p class="lede">In this demo, the cursor lands on a bold word and its <code>**</code> markers appear. One word gets changed and the file is saved with Cmd/Ctrl+S. Then <code>git diff</code> shows a single changed line.</p>
+      <h2 id="demo-title" style="margin-top:20px">Syntax when you need it. Gone when you don't.</h2>
+      <p class="lede">In this demo, the cursor visits a heading, a bold word and a table. The Markdown appears only under the cursor, and pressing Tab in the last cell adds a row.</p>
       <div class="window" aria-hidden="true">
         <div class="titlebar">
           <span class="dot"></span><span class="dot"></span><span class="dot"></span>
           <span class="name">release-notes.md</span>
-          <span class="saved anim">Cmd/Ctrl+S ✓ saved</span>
         </div>
-        <div class="page">
-          <p class="h">Release notes</p>
-          <p class="line">
-            <span class="v1 anim">Ship the <b>README</b> tomorrow.<span class="caret"></span></span>
-            <span class="v2 anim">Ship the <b><span class="syn">**</span>REA<span class="caret"></span>DME<span class="syn">**</span></b> tomorrow.</span>
-            <span class="v3 anim">Ship the <b>README</b> today<span class="caret"></span>.</span>
-            <span class="v-final">Ship the <b><span class="syn">**</span>REA<span class="caret"></span>DME<span class="syn">**</span></b> today.</span>
-          </p>
-          <p>Thank everyone who filed a bug. 🎉</p>
-        </div>
-        <div class="term">
-          <div><span class="p">$</span> git diff</div>
-          <div class="l1 anim"><span class="del">- Ship the **README** tomorrow.</span></div>
-          <div class="l2 anim"><span class="add">+ Ship the **README** today.</span></div>
-          <div class="l3 anim"><span class="c"># that's it. no reflowed lines, no CRLF chaos.</span></div>
+        <div class="frames">
+          <div class="page f1 anim">
+            <p class="h">Release notes</p>
+            <p>Ship the <b>README</b> today.<span class="caret"></span></p>
+            <table><tr><th>Feature</th><th>Status</th></tr><tr><td>Live Preview</td><td>✓</td></tr><tr><td>Tables</td><td>✓</td></tr></table>
+          </div>
+          <div class="page f2 anim">
+            <p class="h"><span class="syn"># </span>Rel<span class="caret"></span>ease notes</p>
+            <p>Ship the <b>README</b> today.</p>
+            <table><tr><th>Feature</th><th>Status</th></tr><tr><td>Live Preview</td><td>✓</td></tr><tr><td>Tables</td><td>✓</td></tr></table>
+          </div>
+          <div class="page f3 anim">
+            <p class="h">Release notes</p>
+            <p>Ship the <b><span class="syn">**</span>REA<span class="caret"></span>DME<span class="syn">**</span></b> today.</p>
+            <table><tr><th>Feature</th><th>Status</th></tr><tr><td>Live Preview</td><td>✓</td></tr><tr><td>Tables</td><td>✓</td></tr></table>
+          </div>
+          <div class="page f4 anim">
+            <p class="h">Release notes</p>
+            <p>Ship the <b>README</b> today.</p>
+            <table><tr><th>Feature</th><th>Status</th></tr><tr><td>Live Preview</td><td>✓</td></tr><tr><td>Tables</td><td>✓</td></tr><tr class="new"><td class="on">Agents<span class="caret"></span></td><td></td></tr></table><span class="tip">Tab → new row</span>
+          </div>
+          <div class="page still">
+            <p class="h">Release notes</p>
+            <p>Ship the <b><span class="syn">**</span>REA<span class="caret"></span>DME<span class="syn">**</span></b> today.</p>
+            <table><tr><th>Feature</th><th>Status</th></tr><tr><td>Live Preview</td><td>✓</td></tr><tr><td>Tables</td><td>✓</td></tr></table>
+          </div>
         </div>
       </div>
       <div class="demo-foot">
-        <p>Live Preview: syntax only appears where your cursor is.</p>
+        <p>That's Live Preview. No split pane, no toggle.</p>
         <button class="pause" type="button" aria-pressed="false">Pause demo</button>
       </div>
     </section>
@@ -264,9 +274,9 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
       <h2 id="tiles-title">Small app. Big opinions.</h2>
       <div class="tiles">
         <article class="tile">
-          <div class="art lp" aria-hidden="true"><span>so <b>bold</b>, so <i>calm</i></span></div>
-          <h3>Live Preview</h3>
-          <p>Write straight in the rendered document. The raw <code>**</code> and <code>#</code> only show up where your cursor is, then they get out of the way.</p>
+          <div class="art sp" aria-hidden="true"><span>&lt;150ms<small>target</small></span></div>
+          <h3>Native, not Electron</h3>
+          <p>Rust on GPUI, drawn on the GPU. Designed for a cold start under 150&nbsp;ms and smooth scrolling through very large files. Those are our targets, not lab results yet.</p>
         </article>
         <article class="tile">
           <div class="art tb" aria-hidden="true">
@@ -285,12 +295,12 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
   </main>
 </div>
 
-<div class="strip"><p>Native Rust + GPUI · designed for a &lt;150&nbsp;ms cold start <small>(our target, not a lab result)</small> · zero Electron</p></div>
+<div class="strip"><p>Plain <code>.md</code> files · no account · no cloud · no Electron · one very bouncy <code>#</code></p></div>
 
 <div class="wrap">
   <footer>
     <span>© 2026 Mark Perrott · <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a></span>
-    <span>Made with Rust and one very bouncy <code>#</code></span>
+    <span>Made with Rust</span>
   </footer>
 </div>
 
