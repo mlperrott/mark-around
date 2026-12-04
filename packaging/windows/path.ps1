@@ -16,9 +16,11 @@ $ErrorActionPreference = 'Stop'
 $Folder = $env:MARKAROUND_PATH_FOLDER
 if (-not $Folder) { throw 'path.ps1: MARKAROUND_PATH_FOLDER is not set' }
 
-# A folder as PATH names it, for comparing: no trailing backslash, except a
-# drive root's (C:\ is not C:, the current folder on drive C).
+# A folder as PATH names it, for comparing only (other entries are kept as
+# written): no spaces or quotes around it, and no trailing backslash except
+# a drive root's (C:\ is not C:, the current folder on drive C).
 function Normalize([string]$p) {
+  $p = $p.Trim().Trim('"')
   if ($p -match '^[A-Za-z]:\\$') { return $p }
   return $p.TrimEnd('\')
 }
@@ -28,7 +30,7 @@ try {
   $old = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
   $want = Normalize $Folder
   # Every other entry stays, in order and as written; empty ones go.
-  $kept = @($old -split ';' | Where-Object { $_ -and ((Normalize $_) -ine $want) })
+  $kept = @($old -split ';' | Where-Object { $_.Trim() -and ((Normalize $_) -ine $want) })
   $entries = if ($Action -eq 'add') { $kept + $want } else { $kept }
   $new = $entries -join ';'
   if ($new -ceq $old) { exit 0 }
