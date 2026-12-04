@@ -11,10 +11,10 @@ name: ci
 on:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "*.md", "packaging/**/*.md"]
+    paths-ignore: ["docs/**", "*.md", "packaging/**/*.md", "site/**", ".github/workflows/pages.yml"]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
-    paths-ignore: ["docs/**", "*.md", "packaging/**/*.md"]
+    paths-ignore: ["docs/**", "*.md", "packaging/**/*.md", "site/**", ".github/workflows/pages.yml"]
   workflow_dispatch:
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
