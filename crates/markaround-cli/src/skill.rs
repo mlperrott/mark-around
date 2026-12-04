@@ -112,6 +112,13 @@ pub(crate) fn home() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// `.gitattributes` keeps it LF on a Windows checkout too, so every
+    /// platform embeds the same bytes.
+    #[test]
+    fn the_skill_is_embedded_with_lf_line_endings() {
+        assert!(!SKILL_MD.contains('\r'));
+    }
+
     #[test]
     fn the_skill_has_frontmatter_naming_it() {
         let front = SKILL_MD.strip_prefix("---\n").unwrap();
