@@ -475,6 +475,37 @@ fn skill_install_finds_the_harnesses_and_uninstall_removes_it() {
 }
 
 #[test]
+fn skill_target_takes_an_equals_sign() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    let o = skill(&home, &home, &["install", "--target=claude"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(home
+        .join(".claude")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md")
+        .is_file());
+    assert!(!home.join(".agents").exists());
+}
+
+/// An option whose text is not UTF-8 is refused, not taken for a <doc>.
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_option_is_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = tempfile::tempdir().unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+        .args(["edit", "a.md", "--new", "x"])
+        .arg(std::ffi::OsStr::from_bytes(b"--old=\xff"))
+        .env("MARKAROUND_SOCKET", endpoint(&d))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("UTF-8"), "{}", stderr(&o));
+}
+
+#[test]
 fn skill_usage_errors_exit_2() {
     let h = tempfile::tempdir().unwrap();
     let home = cwd(&h);
@@ -484,6 +515,7 @@ fn skill_usage_errors_exit_2() {
         &["install", "--target", "vim"],
         &["print", "--project"],
         &["install", "extra"],
+        &["install", "--target", "claude", "--target=agents"],
     ] {
         let o = skill(&home, &home, args);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
