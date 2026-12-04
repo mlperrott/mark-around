@@ -135,7 +135,10 @@ impl Editor {
         if let Some(why) = &self.read_only {
             return Err(AgentEditError::ReadOnly(why.clone()));
         }
-        if self.closing || self.saving_as {
+        // The dialogs that belong to this Document. Window-level ones
+        // (Insert Link, the palette) are for the Agent socket to check
+        // where it finds the window.
+        if self.closing || self.saving_as || self.any_view_asks_about_a_table() {
             return Err(AgentEditError::DialogOpen);
         }
         let pieces = agent::plan(&self.buffer.text(), self.buffer.line_ending(), edits)?;
@@ -146,8 +149,10 @@ impl Editor {
             });
         }
         // A composition becomes text as typed, its own undo step, before
-        // the Agent's.
-        self.end_composition();
+        // the Agent's; the journal is written once, after both.
+        if self.marked.take().is_some() {
+            self.buffer.commit_group();
+        }
         let before = self.buffer.revision();
         let removed = match pieces.as_slice() {
             [p] => self.buffer.slice(p.range.clone()),
@@ -417,6 +422,29 @@ mod tests {
                 Err(AgentEditError::DialogOpen)
             );
             assert_eq!(e.buffer.text(), "abc\n");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_drop_hidden_cells_question_holds_agent_edits_off(cx: &mut TestAppContext) {
+        use crate::structure::{Outcome, TableCommand};
+        let doc = "| a | b |\n|---|---|\n| 1 | 2 | 3 |\n\ntext\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, cx| {
+            e.move_to(3, false, false);
+            assert_eq!(
+                e.table_command(TableCommand::InsertRowBelow),
+                Outcome::Confirm(1)
+            );
+            assert_eq!(
+                e.apply_agent_edit(&[rep("text", "new")], cx),
+                Err(AgentEditError::DialogOpen)
+            );
+            assert_eq!(e.buffer.text(), doc);
+            // The answer still acts on the table, then the Agent may edit.
+            assert!(e.confirm_structural());
+            e.apply_agent_edit(&[rep("text", "new")], cx).unwrap();
         })
         .unwrap();
     }
