@@ -532,7 +532,8 @@ impl Buffer {
         self.current_id() != self.saved_id
     }
 
-    /// Undo one group. Returns the byte offset to place the caret at.
+    /// Undo one group. Returns the byte offset to place the caret at, on
+    /// a caret boundary (an edit may end between a `\r` and a `\n`).
     pub fn undo(&mut self) -> Option<usize> {
         self.commit_group();
         let group = self.undo.pop()?;
@@ -547,7 +548,7 @@ impl Buffer {
             self.set_format(before);
         }
         self.redo.push(group);
-        Some(caret)
+        Some(self.caret_floor(caret))
     }
 
     pub fn redo(&mut self) -> Option<usize> {
@@ -567,7 +568,7 @@ impl Buffer {
             self.set_format(after);
         }
         self.undo.push(group);
-        Some(caret)
+        Some(self.caret_floor(caret))
     }
 
     pub fn len_lines(&self) -> usize {
@@ -1226,6 +1227,20 @@ mod tests {
         assert!(b.is_dirty());
         b.mark_unsaved();
         assert!(b.is_dirty());
+    }
+
+    #[test]
+    fn undo_and_redo_never_put_the_caret_inside_a_crlf() {
+        // Deleting the x joins `\r` and `\n` into a CRLF; the edit ends
+        // between them.
+        let mut b = Buffer::open(b"a\rx\nb").unwrap();
+        b.replace_all(&[(2..3, "")]).unwrap();
+        assert_eq!(b.text(), "a\r\nb");
+        let c = b.undo().unwrap();
+        assert!(b.is_caret_boundary(c));
+        let c = b.redo().unwrap();
+        assert!(b.is_caret_boundary(c), "{c}");
+        assert_eq!(c, 1);
     }
 
     #[test]
