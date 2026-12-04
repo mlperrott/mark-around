@@ -7,18 +7,21 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-interprocess = "2.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The user's SID names the pipe and is the only account let in. Both are
-# already in interprocess's tree, at these versions.
+# The pipe's listener (its security descriptor, first-instance flag and
+# remote-client refusal). Unix uses the standard library's sockets.
+# The user's SID names the pipe and is the only account let in, and the
+# client checks the server's process runs as it: widestring and
+# windows-sys are already in interprocess's tree, at these versions.
 [target.'cfg(windows)'.dependencies]
+interprocess = "2.4"
 widestring = "1.2"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"

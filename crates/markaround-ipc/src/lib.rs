@@ -13,4 +13,4 @@ mod windows;
 #[cfg(unix)]
 pub use endpoint::unix_socket_path;
 pub use endpoint::{Endpoint, SOCKET_ENV};
-pub use transport::{claim, Claim, Client, Server, MAX_LINE};
+pub use transport::{claim, Claim, Client, Server, MAX_REPLY, MAX_REQUEST};
