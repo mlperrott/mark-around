@@ -116,12 +116,25 @@ pub(crate) fn canonical_path(p: &Path) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_default().join(p)
     };
-    match (abs.parent(), abs.file_name()) {
-        (Some(dir), Some(name)) => std::fs::canonicalize(dir)
-            .map(|d| d.join(name))
-            .unwrap_or(abs.clone()),
-        _ => abs,
+    // Component by component: what exists is resolved (links followed),
+    // what does not yet is added as named. `out` never holds a link, so a
+    // `..` is always its parent: `link/../new.md` is the link target's
+    // sibling, and `nope/../new.md` (nope missing) is `new.md` here.
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                out.pop();
+                continue;
+            }
+            c => out.push(c),
+        }
+        if let Ok(real) = std::fs::canonicalize(&out) {
+            out = real;
+        }
     }
+    out
 }
 
 /// Which Editor has each file open, app-wide: a file is open at most once,
@@ -137,6 +150,22 @@ pub(crate) fn editor_for(path: &Path, cx: &App) -> Option<EntityId> {
         .0
         .get(&canonical_path(path))
         .copied()
+}
+
+/// The key Editor `id` is registered under: the canonical path its file
+/// had when opened or last saved. It is what Agents are told, so it names
+/// the Document even once a link it was opened through no longer resolves.
+pub(crate) fn open_key(id: EntityId, cx: &App) -> Option<PathBuf> {
+    cx.try_global::<OpenPaths>()?
+        .0
+        .iter()
+        .find(|(_, v)| **v == id)
+        .map(|(k, _)| k.clone())
+}
+
+/// The Editor registered under exactly `key` (`open_key`).
+pub(crate) fn editor_at_key(key: &Path, cx: &App) -> Option<EntityId> {
+    cx.try_global::<OpenPaths>()?.0.get(key).copied()
 }
 
 /// What the user picked in the "Save changes?" prompt.
@@ -441,7 +470,7 @@ impl Editor {
     /// Save to a path the user chose. The platform dialog already confirmed
     /// any overwrite, but a file open in another tab is refused: two Editors
     /// would then write one file and share its journal.
-    fn save_as_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn save_as_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         if editor_for(&path, cx).is_some_and(|id| id != cx.entity_id()) {
             self.status = Some(format!(
                 "Not saved: {} is open in another tab. Close it first.",
@@ -600,6 +629,34 @@ mod tests {
     use gpui_kit::{Context, TestAppContext, Window, WindowHandle};
     use std::fs;
     use std::path::PathBuf;
+
+    /// A file not created yet: `..` after a link is the link target's
+    /// parent, as the OS will resolve it, and `..` after a missing
+    /// directory just drops it. (Greptile: folding `..` first keyed
+    /// `link/../new.md` beside the link, opening one file twice.)
+    #[cfg(unix)]
+    #[test]
+    fn a_new_files_path_resolves_links_before_dot_dot() {
+        use super::canonical_path;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("b/sub")).unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        std::os::unix::fs::symlink(root.join("b/sub"), root.join("a/link")).unwrap();
+        assert_eq!(
+            canonical_path(&root.join("a/link/../new.md")),
+            root.join("b/new.md")
+        );
+        assert_eq!(
+            canonical_path(&root.join("a/nope/../new.md")),
+            root.join("a/new.md")
+        );
+        assert_eq!(
+            canonical_path(&root.join("a/nope/../link/new.md")),
+            root.join("b/sub/new.md")
+        );
+        assert_eq!(canonical_path(&root.join("a/link")), root.join("b/sub"));
+    }
 
     struct Doc {
         _dir: tempfile::TempDir,

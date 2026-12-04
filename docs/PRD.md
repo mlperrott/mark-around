@@ -210,7 +210,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
     - `~/.claude/skills/markaround` when `~/.claude` exists;
     - `~/.agents/skills/markaround` when another harness's folder exists (`~/.codex`, `~/.gemini`, `~/.cursor`), or when no harness's folder is found.
     - `--target claude|agents` forces one location, and `--project` writes into the current repo instead. It prints what it wrote. `skill uninstall` removes it, and `skill print` writes it to stdout.
-- **Addressing:** `<doc>` is a file path in any form, resolved against the CLI's working directory and matched as OS file open matches it; `active`, for the Active Document; or the short id `list` gives an Untitled Document. `./active` is a path.
+- **Addressing:** `<doc>` is a file path in any form, resolved against the CLI's working directory and matched as OS file open matches it; `active`, for the Active Document; or the short id `list` gives an Untitled Document. `./active` is a path. A Document whose path is not UTF-8 is listed with the bad bytes replaced and flagged, and is named as `active`.
 - **Output:** plain text by default. Every command takes `--json`, which for `list` and `read` adds whether each Document is read-only, has changed on disk, and its line ending.
 - **Agent Edits:**
   - They act only on open Documents. For other files the Agent uses its own tools, or runs `open` first.
@@ -268,6 +268,8 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 | `markaround-text` | Buffer, edits, undo, line endings and BOM | No |
 | `markaround-syntax` | Dialect parser wrapper, block index | No |
 | `markaround-table` | Grid model, row and whole-table serialization | No |
+| `markaround-ipc` | The Agent CLI's protocol, socket path and transport (section 4.9) | No |
+| `markaround-cli` | The `markaround` command-line tool | No |
 | `markaround-app` | Shell, Ribbon, canvas `Element` | Yes |
 
 - **Testing:**
