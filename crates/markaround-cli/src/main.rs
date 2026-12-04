@@ -700,6 +700,9 @@ fn print_edit(out: &mut impl Write, r: &EditReply) -> io::Result<()> {
             r.doc.id, x.start.line, x.start.column, x.end.line, x.end.column
         )?;
     }
+    if r.truncated {
+        writeln!(out, "(only the first {} are listed)", r.ranges.len())?;
+    }
     Ok(())
 }
 

@@ -19,7 +19,7 @@ use crate::Editor;
 use gpui_kit::*;
 use markaround_ipc::protocol::{
     Command, DocInfo, DocRef, EditReply, LineEnding, Opened, Outcome, Position, ReadReply, Reply,
-    Request, Response, SelectionReply, Span, UNTITLED_PREFIX,
+    Request, Response, SelectionReply, Span, MAX_EDIT_RANGES, UNTITLED_PREFIX,
 };
 use markaround_ipc::{Claim, Endpoint, Server};
 use std::collections::HashMap;
@@ -362,6 +362,7 @@ fn edit(
     let ranges = report
         .ranges
         .iter()
+        .take(MAX_EDIT_RANGES)
         .map(|r| Span {
             start: position(b, r.start),
             end: position(b, r.end),
@@ -370,6 +371,7 @@ fn edit(
     Ok(Reply::Edit(EditReply {
         doc,
         replaced: report.replaced,
+        truncated: report.ranges.len() > MAX_EDIT_RANGES,
         ranges,
     }))
 }
@@ -832,6 +834,30 @@ mod tests {
         let e = edit(cx, DocRef::Active, &[("absent", "x", false)]).unwrap_err();
         assert!(e.contains("not found"), "{e}");
         assert!(!read_text(cx, DocRef::Active).unwrap().contains('x'));
+    }
+
+    /// An `--all` over many matches lists only the first ranges, and
+    /// still counts every replacement.
+    #[gpui_kit::test]
+    fn edit_lists_at_most_max_edit_ranges(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let p = d.path().join("many.md");
+        let n = super::MAX_EDIT_RANGES + 5;
+        fs::write(&p, "x\n".repeat(n)).unwrap();
+        open_paths(cx, &[&p]);
+        let r = edit(cx, DocRef::Path(p.clone()), &[("x", "yz", true)]).unwrap();
+        assert_eq!(r.replaced, n);
+        assert_eq!(r.ranges.len(), super::MAX_EDIT_RANGES);
+        assert!(r.truncated);
+        let last = r.ranges.last().unwrap();
+        assert_eq!(
+            (last.start.line, last.end.column),
+            (super::MAX_EDIT_RANGES, 3)
+        );
+        assert_eq!(read_text(cx, DocRef::Active).unwrap(), "yz\n".repeat(n));
+        let whole = "yz\n".repeat(n);
+        let r = edit(cx, DocRef::Active, &[(&whole, "done", false)]).unwrap();
+        assert_eq!((r.replaced, r.ranges.len(), r.truncated), (1, 1, false));
     }
 
     #[gpui_kit::test]
