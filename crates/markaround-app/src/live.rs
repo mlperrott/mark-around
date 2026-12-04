@@ -1792,8 +1792,11 @@ mod tests {
                 e.table_command(crate::structure::TableCommand::InsertRowBelow),
                 crate::structure::Outcome::Refused
             );
-            // Undo is an edit too.
+            // Undo and Redo still work (ADR-0004: an Agent Edit may land
+            // in Reading Mode), and nothing above was recorded.
             e.undo();
+            assert_eq!(e.buffer.text(), doc);
+            e.redo();
             assert_eq!(
                 e.buffer.text(),
                 "one! two\n\n- [ ] task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"

@@ -96,6 +96,15 @@ impl Editor {
         self.live.mode.rendered() || self.parked.iter().any(|s| s.mode.rendered())
     }
 
+    /// Some view holds a Structural Table Edit while "Drop hidden cells?"
+    /// asks about it; any edit before the answer would drop it unseen.
+    pub(crate) fn any_view_asks_about_a_table(&self) -> bool {
+        let r = self.buffer.revision();
+        std::iter::once(&self.pending_table)
+            .chain(self.parked.iter().map(|s| &s.pending_table))
+            .any(|p| p.as_ref().is_some_and(|p| p.current_at(r)))
+    }
+
     /// Drop every view's painted layout: something the whole Document
     /// draws with changed (remote image consent, the Folder), not its text.
     pub(crate) fn drop_layouts(&mut self) {

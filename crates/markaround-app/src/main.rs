@@ -22,6 +22,7 @@ pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
 mod a11y;
 mod about;
+mod agent_edit;
 mod app_menu;
 mod attach;
 mod canvas;
@@ -161,6 +162,9 @@ struct Editor {
     reveal_top: bool,
     /// The Outline panel's view of this Document (`outline.rs`).
     outline: outline::DocOutline,
+    /// Where the latest Agent Edits landed, tinted in every view while
+    /// they fade (`agent_edit.rs`).
+    agent_tints: agent_edit::AgentTints,
 }
 
 fn journal_dir() -> PathBuf {
@@ -305,6 +309,7 @@ impl Editor {
             view_focus_sub: None,
             reveal_top: false,
             outline: Default::default(),
+            agent_tints: Default::default(),
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();
@@ -412,8 +417,9 @@ impl Editor {
             .map_or(PAGE_LINES, |l| l.page_lines as isize)
     }
 
-    /// Edits are refused: the Document is read-only, or in Reading Mode.
-    /// Selection, copy and saving still work.
+    /// The user's edits are refused: the Document is read-only, or in
+    /// Reading Mode. Selection, copy and saving still work, and in Reading
+    /// Mode so do Undo, Redo and Agent Edits (`agent_edit.rs`).
     fn locked(&self) -> bool {
         self.read_only.is_some() || self.live.mode == live::ViewMode::Reading
     }
@@ -655,7 +661,8 @@ impl Editor {
     }
 
     fn undo(&mut self) {
-        if self.locked() {
+        // Works in Reading Mode, where an Agent Edit may have landed.
+        if self.read_only.is_some() {
             return;
         }
         self.end_composition();
@@ -667,7 +674,8 @@ impl Editor {
     }
 
     fn redo(&mut self) {
-        if self.locked() {
+        // Works in Reading Mode, where an Agent Edit may have landed.
+        if self.read_only.is_some() {
             return;
         }
         self.end_composition();

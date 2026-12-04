@@ -511,7 +511,8 @@ impl Workspace {
         // The Editor's commands that have no Ribbon button.
         // Undo, the clipboard and Select All (`edit.rs`): those that
         // change the text are off in a locked Document, as their keys do
-        // nothing there.
+        // nothing there, except that Undo and Redo work in Reading Mode
+        // (an Agent Edit may land there).
         let editable = editor.as_ref().is_some_and(|e| !e.read(cx).locked());
         let has_editor = editor.is_some();
         let writable = editor
@@ -522,6 +523,7 @@ impl Workspace {
             .map(move |(label, action)| {
                 let on = match label {
                     "Copy" | "Select All" => has_editor,
+                    "Undo" | "Redo" => writable,
                     _ => editable,
                 };
                 (label, "Edit", action, on)
