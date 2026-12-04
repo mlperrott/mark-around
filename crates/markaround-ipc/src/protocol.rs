@@ -160,6 +160,11 @@ pub struct DocInfo {
     pub id: String,
     /// Its file; `None` for an Untitled Document.
     pub path: Option<PathBuf>,
+    /// The file's path is not UTF-8, so `path` and `id` are it with the
+    /// bad bytes replaced: they name no file, and the Document can be
+    /// named only as `active`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path_lossy: bool,
     /// An Untitled Document's short id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untitled: Option<u32>,
@@ -305,6 +310,7 @@ mod tests {
         DocInfo {
             id: "/tmp/a.md".into(),
             path: Some("/tmp/a.md".into()),
+            path_lossy: false,
             untitled: None,
             dirty: true,
             read_only: false,

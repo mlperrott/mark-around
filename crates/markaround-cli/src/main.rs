@@ -30,7 +30,9 @@ Commands:
   selection         The Active Document's caret and selection.
 
 <doc> is a file path, `active` for the Active Document, or an Untitled
-Document's id from `list` (untitled:N). `./active` is a path.
+Document's id from `list` (untitled:N). `./active` is a path. A file
+whose path is not UTF-8 is listed with its bad bytes replaced and marked
+`path not UTF-8`: name it as `active`.
 
 Options:
   --json            Print the result as JSON.
@@ -363,6 +365,9 @@ fn flags(d: &DocInfo) -> String {
     }
     if d.changed_on_disk {
         f.push("changed on disk");
+    }
+    if d.path_lossy {
+        f.push("path not UTF-8: use `active`");
     }
     if f.is_empty() {
         String::new()

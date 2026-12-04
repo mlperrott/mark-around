@@ -215,6 +215,13 @@ fn describe(editor: &Entity<Editor>, cx: &mut App) -> DocInfo {
         Some(_) => None,
         None => Some(untitled_id(editor.entity_id(), cx)),
     };
+    // JSON carries only UTF-8: a path that is not is sent with its bad
+    // bytes replaced, and flagged, rather than failing the whole reply.
+    let path_lossy = path.as_ref().is_some_and(|p| p.to_str().is_none());
+    let path = path.map(|p| match p.to_str() {
+        Some(_) => p,
+        None => PathBuf::from(p.to_string_lossy().into_owned()),
+    });
     let e = editor.read(cx);
     DocInfo {
         id: match (&path, untitled) {
@@ -222,6 +229,7 @@ fn describe(editor: &Entity<Editor>, cx: &mut App) -> DocInfo {
             (None, n) => format!("{UNTITLED_PREFIX}{}", n.unwrap_or_default()),
         },
         path,
+        path_lossy,
         untitled,
         dirty: e.buffer.is_dirty(),
         read_only: e.read_only.is_some(),
@@ -592,6 +600,37 @@ mod tests {
         fs::remove_file(&real).unwrap();
         let id = listed(cx)[0].id.clone();
         assert_eq!(read_text(cx, DocRef::Path(id.into())).unwrap(), "r");
+    }
+
+    /// Greptile: a Document whose path is not UTF-8 is listed (flagged,
+    /// named lossily) and can be read as `active`; the rest of the list
+    /// still comes.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_path_that_is_not_utf8_is_listed_lossily(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStrExt;
+        let d = setup(cx);
+        let good = d.path().join("good.md");
+        fs::write(&good, "g").unwrap();
+        let bad = d.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.md"));
+        fs::write(&bad, "b").unwrap();
+        open_paths(cx, &[&good]);
+        // Opened as the OS would (JSON cannot carry this path).
+        cx.update(|cx| crate::os_open::open(vec![bad.clone()], cx));
+        cx.run_until_parked();
+        let r = cx.update(|cx| handle(Command::List, cx));
+        let Outcome::Ok(Reply::List(docs)) = r.outcome else {
+            panic!("{r:?}")
+        };
+        assert_eq!(docs.len(), 2);
+        // Every path is UTF-8, so the reply encodes as JSON.
+        assert!(docs
+            .iter()
+            .all(|d| d.path.as_ref().is_some_and(|p| p.to_str().is_some())));
+        assert!(!docs[0].path_lossy);
+        assert!(docs[1].path_lossy && docs[1].active);
+        assert!(docs[1].id.ends_with("caf\u{FFFD}.md"), "{}", docs[1].id);
+        assert_eq!(read_text(cx, DocRef::Active).unwrap(), "b");
     }
 
     /// Neon #9: a file deleted moments ago is not brought back.
