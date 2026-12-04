@@ -855,9 +855,15 @@ impl Element for EditorCanvas {
                 let color: Hsla = rgb(TEXT).into();
                 let sel_color: Hsla = rgba(0x2563eb55).into();
                 let sel = e.sel();
-                // Agent Edits fading out, under the selection.
+                // Agent Edits fading out, under the selection: those in
+                // view, which keep frames coming while they fade.
+                let painted_bytes = e.buffer.line_start(first)..if last < n_lines {
+                    e.buffer.line_start(last)
+                } else {
+                    e.buffer.len_bytes()
+                };
                 let tints: Vec<(std::ops::Range<usize>, Hsla)> = e
-                    .agent_tints(std::time::Instant::now())
+                    .agent_tints(std::time::Instant::now(), painted_bytes)
                     .into_iter()
                     .map(|(r, k)| {
                         let mut c: Hsla = rgb(AGENT_TINT).into();
@@ -865,7 +871,9 @@ impl Element for EditorCanvas {
                         (r, c)
                     })
                     .collect();
-                e.animate_tints(window);
+                if !tints.is_empty() {
+                    window.request_animation_frame();
+                }
                 let marked = e.marked.clone();
                 // The caret's cell, when it is in a table drawn as a grid.
                 let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));

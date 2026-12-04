@@ -7,7 +7,7 @@
 //! replaced text is tinted in every View for `TINT_FADE`.
 
 use crate::Editor;
-use gpui_kit::{Context, Window};
+use gpui_kit::Context;
 use markaround_text::agent::{self, AgentEditError, Replacement};
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -27,12 +27,86 @@ pub(crate) struct AgentEditReport {
     pub(crate) ranges: Vec<Range<usize>>,
 }
 
+/// The most span-by-edit steps carrying tints through the edits since
+/// they were last looked at may take; past it they are dropped instead (a
+/// replace-all of many matches, then its Undo, would otherwise cost the
+/// product of the two on the UI thread).
+const TINT_MAP_BUDGET: usize = 1 << 20;
+
 /// The tinted ranges of a Document's latest Agent Edits, shared by every
-/// View, as offsets in the text of `revision`.
+/// View, as offsets in the text of `revision`: non-empty, sorted and
+/// disjoint, each with when it landed.
 #[derive(Debug, Default)]
 pub(crate) struct AgentTints {
     revision: u64,
     spans: Vec<(Range<usize>, Instant)>,
+}
+
+impl AgentTints {
+    /// Carry the spans through the Buffer's edits since `revision`. A span
+    /// whose text was replaced, even in part (an Undo of the Agent Edit, a
+    /// paste over it), is dropped: what it showed is gone. Text inserted
+    /// at either end stays outside it. All are dropped when the edits are
+    /// no longer known, or too many to follow.
+    fn follow(&mut self, buffer: &markaround_text::Buffer) {
+        let since = std::mem::replace(&mut self.revision, buffer.revision());
+        if since == self.revision || self.spans.is_empty() {
+            return;
+        }
+        let affordable = buffer
+            .edit_count_since(since)
+            .is_some_and(|n| n.saturating_mul(self.spans.len()) <= TINT_MAP_BUDGET);
+        let Some(edits) = buffer.edits_since(since).filter(|_| affordable) else {
+            self.spans.clear();
+            return;
+        };
+        for (at, removed, inserted) in edits {
+            self.spans
+                .retain_mut(|(r, _)| follow_span(r, at, removed, inserted));
+        }
+    }
+
+    /// Add `ranges`, tinted from `now`, to spans already carried to the
+    /// current text, keeping them sorted and disjoint (where two would
+    /// overlap, the newer stays).
+    fn add(&mut self, ranges: &[Range<usize>], now: Instant) {
+        self.spans.extend(
+            ranges
+                .iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| (r.clone(), now)),
+        );
+        self.spans.sort_by_key(|(r, _)| r.start);
+        let mut kept: Vec<(Range<usize>, Instant)> = Vec::with_capacity(self.spans.len());
+        for s in self.spans.drain(..) {
+            match kept.last_mut() {
+                Some(last) if s.0.start < last.0.end => {
+                    if s.1 >= last.1 {
+                        *last = s;
+                    }
+                }
+                _ => kept.push(s),
+            }
+        }
+        self.spans = kept;
+    }
+}
+
+/// Carry span `r` through `removed` bytes at `at` replaced by `inserted`
+/// bytes. False when the span's text was replaced, so it goes.
+fn follow_span(r: &mut Range<usize>, at: usize, removed: usize, inserted: usize) -> bool {
+    let end = at + removed;
+    if removed > 0 && at < r.end && end > r.start {
+        return false;
+    }
+    if end <= r.start {
+        // Before the span, or inserted at its start: it moves.
+        *r = r.start - removed + inserted..r.end - removed + inserted;
+    } else if at < r.end {
+        // Inserted inside it: the span takes it in.
+        r.end += inserted;
+    }
+    true
 }
 
 impl Editor {
@@ -116,60 +190,42 @@ impl Editor {
     }
 
     /// Tint `ranges` of the current text from `now`, keeping earlier tints
-    /// that have not faded. A pure deletion has nothing to tint.
+    /// that have not faded or been replaced. A pure deletion has nothing
+    /// to tint.
     fn tint(&mut self, ranges: &[Range<usize>], now: Instant) {
-        self.agent_tints(now);
-        let t = &mut self.agent_tints;
-        t.revision = self.buffer.revision();
-        t.spans.extend(
-            ranges
-                .iter()
-                .filter(|r| !r.is_empty())
-                .map(|r| (r.clone(), now)),
-        );
+        self.agent_tints.follow(&self.buffer);
+        self.agent_tints.add(ranges, now);
     }
 
-    /// The Agent Edit tints still showing at `now`, carried through any
-    /// edits since, with how strongly each shows (1 when new, falling to 0
-    /// at `TINT_FADE`). Faded ones are dropped; if the edits since are no
-    /// longer known, all are.
-    pub(crate) fn agent_tints(&mut self, now: Instant) -> Vec<(Range<usize>, f32)> {
+    /// The Agent Edit tints showing at `now` that overlap `bytes` (the
+    /// painted part of the text), carried through any edits since, with
+    /// how strongly each shows: 1 when new, falling to 0 at `TINT_FADE`.
+    /// Faded ones are dropped. Empty when nothing in `bytes` is tinted: no
+    /// frame is then needed for them (PRD 3, idle CPU).
+    pub(crate) fn agent_tints(
+        &mut self,
+        now: Instant,
+        bytes: Range<usize>,
+    ) -> Vec<(Range<usize>, f32)> {
         let t = &mut self.agent_tints;
         if t.spans.is_empty() {
             return vec![];
         }
-        if t.revision != self.buffer.revision() {
-            // Text typed at a tint's start or end stays outside it.
-            let mut starts: Vec<usize> = t.spans.iter().map(|(r, _)| r.start).collect();
-            let mut ends: Vec<usize> = t.spans.iter().map(|(r, _)| r.end).collect();
-            let known = self.buffer.map_offsets(t.revision, &mut starts)
-                && self.buffer.map_offsets_before(t.revision, &mut ends);
-            if !known {
-                t.spans.clear();
-            }
-            for ((r, _), (s, e)) in t.spans.iter_mut().zip(starts.into_iter().zip(ends)) {
-                *r = s..e.max(s);
-            }
-            t.revision = self.buffer.revision();
-        }
+        t.follow(&self.buffer);
         t.spans
-            .retain(|(r, at)| !r.is_empty() && now.saturating_duration_since(*at) < TINT_FADE);
+            .retain(|(_, at)| now.saturating_duration_since(*at) < TINT_FADE);
+        // Sorted and disjoint, so their ends are sorted too.
+        let from = t.spans.partition_point(|(r, _)| r.end <= bytes.start);
+        let to = t.spans.partition_point(|(r, _)| r.start < bytes.end);
         t.spans
+            .get(from..to.max(from))
+            .unwrap_or_default()
             .iter()
             .map(|(r, at)| {
                 let age = now.saturating_duration_since(*at).as_secs_f32();
                 (r.clone(), 1.0 - age / TINT_FADE.as_secs_f32())
             })
             .collect()
-    }
-
-    /// While a tint is fading, ask for the next frame so it keeps
-    /// fading; once all have faded, no more frames are asked for (PRD 3,
-    /// idle CPU).
-    pub(crate) fn animate_tints(&self, window: &mut Window) {
-        if !self.agent_tints.spans.is_empty() {
-            window.request_animation_frame();
-        }
     }
 }
 
@@ -189,6 +245,9 @@ mod tests {
             e
         })
     }
+
+    /// Every byte: the whole Document in view.
+    const EVERYWHERE: Range<usize> = 0..usize::MAX;
 
     fn rep(old: &str, new: &str) -> Replacement {
         Replacement {
@@ -310,8 +369,11 @@ mod tests {
             assert_eq!(theirs, now + 1, "past CHANGE_LOG pieces, still followed");
             // Both views see the tint.
             let t = Instant::now();
-            assert_eq!(e.agent_tints(t).len(), 400);
-            assert_eq!(e.with_view(other, |e| e.agent_tints(t).len()), Some(400));
+            assert_eq!(e.agent_tints(t, EVERYWHERE).len(), 400);
+            assert_eq!(
+                e.with_view(other, |e| e.agent_tints(t, EVERYWHERE).len()),
+                Some(400)
+            );
         })
         .unwrap();
     }
@@ -365,7 +427,7 @@ mod tests {
         w.update(cx, |e, _, _| {
             let t0 = Instant::now();
             e.agent_edit(&[rep("two", "2!")], t0).unwrap();
-            assert_eq!(e.agent_tints(t0), vec![(4..6, 1.0)]);
+            assert_eq!(e.agent_tints(t0, EVERYWHERE), vec![(4..6, 1.0)]);
             // Typed before it, and right after it: the tint moves, and
             // does not take in the typing.
             e.move_to(0, false, false);
@@ -373,17 +435,95 @@ mod tests {
             e.move_to(7, false, false);
             e.insert("x", true);
             let half = t0 + TINT_FADE / 2;
-            let t = e.agent_tints(half);
+            let t = e.agent_tints(half, EVERYWHERE);
             assert_eq!(t.len(), 1);
             assert_eq!(t[0].0, 5..7);
             assert!((t[0].1 - 0.5).abs() < 0.01);
             // Faded: gone, and no more frames are wanted.
-            assert!(e.agent_tints(t0 + TINT_FADE).is_empty());
+            assert!(e.agent_tints(t0 + TINT_FADE, EVERYWHERE).is_empty());
             assert!(e.agent_tints.spans.is_empty());
             // A pure deletion tints nothing.
             e.agent_edit(&[rep("one", "")], t0 + TINT_FADE).unwrap();
             assert!(e.agent_tints.spans.is_empty());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn undoing_an_agent_edit_takes_its_tint_away(cx: &mut TestAppContext) {
+        let w = editor(cx, "one text two\n");
+        w.update(cx, |e, _, _| {
+            let t0 = Instant::now();
+            e.agent_edit(&[rep("text", "new text")], t0).unwrap();
+            assert_eq!(e.agent_tints(t0, EVERYWHERE), vec![(4..12, 1.0)]);
+            e.undo();
+            assert!(
+                e.agent_tints(t0, EVERYWHERE).is_empty(),
+                "the original text is not the Agent's"
+            );
+            // A paste over part of a tint takes it away too.
+            e.agent_edit(&[rep("two", "2222")], t0).unwrap();
+            e.select_range(10..12);
+            e.insert("x", true);
+            assert!(e.agent_tints(t0, EVERYWHERE).is_empty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_huge_replace_all_and_its_undo_drop_the_tints_rather_than_stall(cx: &mut TestAppContext) {
+        let text = "ab\n".repeat(20_000);
+        let w = editor(cx, &text);
+        w.update(cx, |e, _, _| {
+            let t0 = Instant::now();
+            let all = Replacement {
+                old: "a".into(),
+                new: "A".into(),
+                all: true,
+            };
+            e.agent_edit(&[all], t0).unwrap();
+            assert_eq!(e.agent_tints.spans.len(), 20_000);
+            let started = Instant::now();
+            // 20 000 spans through 20 000 pieces is over the budget.
+            e.undo();
+            assert!(e.agent_tints(t0, EVERYWHERE).is_empty());
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            // Typing (one piece) still carries a large set.
+            e.redo();
+            e.agent_tints.spans.clear();
+            e.tint(&[0..1, 3..4, 6..7], t0);
+            e.move_to(0, false, false);
+            e.insert(">", true);
+            assert_eq!(e.agent_tints(t0, EVERYWHERE).len(), 3);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn only_tints_in_view_are_painted_and_ask_for_frames(cx: &mut TestAppContext) {
+        let w = editor(cx, "aaa\nbbb\nccc\n");
+        w.update(cx, |e, _, _| {
+            let t0 = Instant::now();
+            e.agent_edit(&[rep("ccc", "CCC")], t0).unwrap();
+            // Lines 0 and 1 in view: nothing to paint, so no frames.
+            assert!(e.agent_tints(t0, 0..8).is_empty());
+            assert_eq!(e.agent_tints(t0, 8..12), vec![(8..11, 1.0)]);
+            assert_eq!(e.agent_tints(t0, 10..11).len(), 1, "partly in view");
+            assert!(e.agent_tints(t0, 11..12).is_empty());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn spans_follow_edits_around_them() {
+        let f = |mut r: Range<usize>, at, rm, ins| follow_span(&mut r, at, rm, ins).then_some(r);
+        assert_eq!(f(4..8, 0, 2, 5), Some(7..11), "replaced before it");
+        assert_eq!(f(4..8, 4, 0, 1), Some(5..9), "inserted at its start");
+        assert_eq!(f(4..8, 8, 0, 1), Some(4..8), "inserted at its end");
+        assert_eq!(f(4..8, 6, 0, 2), Some(4..10), "inserted inside");
+        assert_eq!(f(4..8, 8, 3, 0), Some(4..8), "removed after it");
+        assert_eq!(f(4..8, 2, 2, 0), Some(2..6), "removed up to it");
+        assert_eq!(f(4..8, 7, 2, 0), None, "its end replaced");
+        assert_eq!(f(4..8, 0, 10, 1), None, "all of it replaced");
     }
 }

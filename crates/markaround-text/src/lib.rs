@@ -341,17 +341,48 @@ impl Buffer {
         self.map_offsets_biased(revision, offsets, true)
     }
 
-    fn map_offsets_biased(&self, revision: u64, offsets: &mut [usize], before: bool) -> bool {
-        // Revisions come from one counter shared by every Buffer, so only a
-        // revision this Buffer made is known: the base, or one in the log.
-        let since = if revision == self.changes_base {
+    /// How far into `changes` the changes since `revision` start; None
+    /// when they are not known. Revisions come from one counter shared by
+    /// every Buffer, so only a revision this Buffer made is known: the
+    /// base, or one in the log.
+    fn changes_after(&self, revision: u64) -> Option<usize> {
+        if revision == self.changes_base {
             Some(0)
         } else {
             self.changes
                 .iter()
                 .position(|c| c.revision == revision)
                 .map(|i| i + 1)
-        };
+        }
+    }
+
+    /// Every replaced span since `revision`, in the order made, as
+    /// (start, removed length, inserted length), each in the text as the
+    /// ones before it left it: for ranges kept elsewhere that need more
+    /// than `map_offsets`. None when the changes are no longer known.
+    pub fn edits_since(
+        &self,
+        revision: u64,
+    ) -> Option<impl Iterator<Item = (usize, usize, usize)> + '_> {
+        let from = self.changes_after(revision)?;
+        Some(
+            self.changes
+                .iter()
+                .skip(from)
+                .flat_map(|c| &c.pieces)
+                .map(|p| (p.start, p.removed, p.inserted)),
+        )
+    }
+
+    /// How many replaced spans `edits_since(revision)` would give, without
+    /// listing them.
+    pub fn edit_count_since(&self, revision: u64) -> Option<usize> {
+        let from = self.changes_after(revision)?;
+        Some(self.changes.iter().skip(from).map(|c| c.pieces.len()).sum())
+    }
+
+    fn map_offsets_biased(&self, revision: u64, offsets: &mut [usize], before: bool) -> bool {
+        let since = self.changes_after(revision);
         for c in self
             .changes
             .iter()
@@ -961,6 +992,20 @@ mod tests {
         let mut o = [1];
         assert!(b.map_offsets(r0, &mut o));
         assert_eq!(o, [6]);
+    }
+
+    #[test]
+    fn edits_since_lists_each_replaced_span_in_order() {
+        let mut b = Buffer::open(b"abcdef").unwrap();
+        let r0 = b.revision();
+        b.replace_all(&[(1..2, "XY"), (4..6, "")]).unwrap();
+        b.replace(0..0, ">").unwrap();
+        let e: Vec<_> = b.edits_since(r0).unwrap().collect();
+        // replace_all goes right to left.
+        assert_eq!(e, vec![(4, 2, 0), (1, 1, 2), (0, 0, 1)]);
+        assert_eq!(b.edit_count_since(r0), Some(3));
+        assert_eq!(b.edit_count_since(b.revision()), Some(0));
+        assert!(b.edits_since(Buffer::new().revision()).is_none());
     }
 
     #[test]
