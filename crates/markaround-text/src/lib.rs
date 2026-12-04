@@ -4,6 +4,7 @@
 //! verbatim (including any `\r\n`). `save_bytes` reproduces the original bytes
 //! exactly when no edits were made.
 
+pub mod agent;
 pub mod journal;
 
 use ropey::Rope;
@@ -96,10 +97,19 @@ pub struct Buffer {
 /// How many text changes `map_offsets` can follow back.
 const CHANGE_LOG: usize = 256;
 
-/// One text change, by position and lengths, and the revision it made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One change to the text and the revision it made: one or more pieces,
+/// each in the text as the pieces before it left it. A whole undo step, or
+/// an Agent Edit, is one change however many pieces it has, so other
+/// views can follow it (`map_offsets`) however large it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
     revision: u64,
+    pieces: Vec<Piece>,
+}
+
+/// One replaced span, by position and lengths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Piece {
     start: usize,
     removed: usize,
     inserted: usize,
@@ -238,12 +248,69 @@ impl Buffer {
         Ok(())
     }
 
+    /// Replace several byte ranges as one undo step of their own, closing
+    /// any open group before and after. `edits` are in the text as it is
+    /// now, sorted and not overlapping (an empty range may touch its
+    /// neighbours but not share another empty range's position); each end
+    /// in bounds and on a char boundary. Otherwise nothing changes. Other
+    /// views follow it as one change (`map_offsets`).
+    pub fn replace_all(&mut self, edits: &[(Range<usize>, &str)]) -> Result<(), RangeError> {
+        for (i, (r, _)) in edits.iter().enumerate() {
+            self.check_range(r)?;
+            if let Some((p, _)) = i.checked_sub(1).and_then(|j| edits.get(j)) {
+                if r.start < p.end || (r.start == p.start && p.is_empty() && r.is_empty()) {
+                    return Err(RangeError);
+                }
+            }
+        }
+        if edits.is_empty() {
+            return Ok(());
+        }
+        self.commit_group();
+        let mut log = Vec::with_capacity(edits.len());
+        // Right to left, so each range is still where it was given.
+        for (r, with) in edits.iter().rev() {
+            let removed = self.splice(r.clone(), with, &mut log);
+            self.open_group.push(Edit {
+                start: r.start,
+                removed,
+                inserted: (*with).to_string(),
+            });
+        }
+        self.log_change(log);
+        self.redo.clear();
+        self.commit_group();
+        Ok(())
+    }
+
     fn raw_replace(&mut self, range: Range<usize>, with: &str) -> String {
+        let mut log = Vec::with_capacity(1);
+        let removed = self.splice(range, with, &mut log);
+        self.log_change(log);
+        removed
+    }
+
+    /// Replace a range in the rope, adding the piece to `log`; the caller
+    /// records `log` as one change (`log_change`).
+    fn splice(&mut self, range: Range<usize>, with: &str, log: &mut Vec<Piece>) -> String {
         let s = self.rope.byte_to_char(range.start);
         let e = self.rope.byte_to_char(range.end);
         let removed = self.rope.slice(s..e).to_string();
         self.rope.remove(s..e);
         self.rope.insert(s, with);
+        log.push(Piece {
+            start: range.start,
+            removed: removed.len(),
+            inserted: with.len(),
+        });
+        removed
+    }
+
+    /// Record `pieces`, made in order, as one change with a new revision.
+    fn log_change(&mut self, pieces: Vec<Piece>) {
+        if pieces.is_empty() {
+            return;
+        }
         self.revision = next_revision();
         if self.changes.len() == CHANGE_LOG {
             if let Some(old) = self.changes.pop_front() {
@@ -252,11 +319,8 @@ impl Buffer {
         }
         self.changes.push_back(Change {
             revision: self.revision,
-            start: range.start,
-            removed: removed.len(),
-            inserted: with.len(),
+            pieces,
         });
-        removed
     }
 
     /// Carry byte offsets taken at `revision` through every text change
@@ -292,6 +356,7 @@ impl Buffer {
             .changes
             .iter()
             .skip(since.unwrap_or(self.changes.len()))
+            .flat_map(|c| &c.pieces)
         {
             let end = c.start.saturating_add(c.removed);
             for o in offsets.iter_mut() {
@@ -362,9 +427,11 @@ impl Buffer {
     /// redo history those edits cleared is not restored.
     pub fn cancel_open_group(&mut self) -> Option<usize> {
         let edits = std::mem::take(&mut self.open_group);
+        let mut log = Vec::with_capacity(edits.len());
         for e in edits.iter().rev() {
-            self.raw_replace(e.start..e.start + e.inserted.len(), &e.removed);
+            self.splice(e.start..e.start + e.inserted.len(), &e.removed, &mut log);
         }
+        self.log_change(log);
         edits.first().map(|e| e.start)
     }
 
@@ -470,10 +537,12 @@ impl Buffer {
         self.commit_group();
         let group = self.undo.pop()?;
         let mut caret = 0;
+        let mut log = Vec::with_capacity(group.edits.len());
         for e in group.edits.iter().rev() {
-            self.raw_replace(e.start..e.start + e.inserted.len(), &e.removed);
+            self.splice(e.start..e.start + e.inserted.len(), &e.removed, &mut log);
             caret = e.start + e.removed.len();
         }
+        self.log_change(log);
         if let Some((before, _)) = group.format {
             self.set_format(before);
         }
@@ -488,10 +557,12 @@ impl Buffer {
         self.commit_group();
         let group = self.redo.pop()?;
         let mut caret = 0;
+        let mut log = Vec::with_capacity(group.edits.len());
         for e in &group.edits {
-            self.raw_replace(e.start..e.start + e.removed.len(), &e.inserted);
+            self.splice(e.start..e.start + e.removed.len(), &e.inserted, &mut log);
             caret = e.start + e.inserted.len();
         }
+        self.log_change(log);
         if let Some((_, after)) = group.format {
             self.set_format(after);
         }
