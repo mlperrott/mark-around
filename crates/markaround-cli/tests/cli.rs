@@ -24,6 +24,13 @@ fn endpoint(d: &tempfile::TempDir) -> PathBuf {
     }
 }
 
+/// The directory as the CLI sees it once it is its working directory: on
+/// macOS the temporary directory is reached through a link (`/var` is
+/// `/private/var`), and the CLI resolves paths against the real one.
+fn cwd(d: &tempfile::TempDir) -> PathBuf {
+    d.path().canonicalize().unwrap()
+}
+
 fn run(socket: &Path, cwd: &Path, args: &[&str]) -> Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
         .args(args)
@@ -165,10 +172,10 @@ fn list_read_save_and_selection() {
     let seen = seen.lock().unwrap();
     let docs: Vec<&Command> = seen.iter().map(|r| &r.command).collect();
     assert!(docs.contains(&&Command::Read {
-        doc: DocRef::Path(d.path().join("notes/x.md"))
+        doc: DocRef::Path(cwd(&d).join("notes/x.md"))
     }));
     assert!(docs.contains(&&Command::Save {
-        doc: DocRef::Path(d.path().join("./active"))
+        doc: DocRef::Path(cwd(&d).join("./active"))
     }));
     assert!(docs.contains(&&Command::Save {
         doc: DocRef::Untitled(3)
@@ -182,7 +189,7 @@ fn open_reports_each_path_that_failed() {
     let seen = stand_in(&s);
     let o = run(&s, d.path(), &["open", "good.md", "bad.md"]);
     assert_eq!(o.status.code(), Some(1));
-    let good = d.path().join("good.md");
+    let good = cwd(&d).join("good.md");
     assert_eq!(stdout(&o), format!("{}\n", good.display()));
     assert!(
         stderr(&o).contains("bad.md: Permission denied"),
