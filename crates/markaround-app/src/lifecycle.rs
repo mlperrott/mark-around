@@ -111,15 +111,30 @@ pub(crate) fn canonical_path(p: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(p) {
         return c;
     }
-    // `.` and `..` folded first: a path through a directory that does not
-    // exist yet still has one spelling.
-    let abs = crate::lexical(p);
-    match (abs.parent(), abs.file_name()) {
-        (Some(dir), Some(name)) => std::fs::canonicalize(dir)
-            .map(|d| d.join(name))
-            .unwrap_or(abs.clone()),
-        _ => abs,
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    // Component by component: what exists is resolved (links followed),
+    // what does not yet is added as named. `out` never holds a link, so a
+    // `..` is always its parent: `link/../new.md` is the link target's
+    // sibling, and `nope/../new.md` (nope missing) is `new.md` here.
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                out.pop();
+                continue;
+            }
+            c => out.push(c),
+        }
+        if let Ok(real) = std::fs::canonicalize(&out) {
+            out = real;
+        }
     }
+    out
 }
 
 /// Which Editor has each file open, app-wide: a file is open at most once,
@@ -614,6 +629,34 @@ mod tests {
     use gpui_kit::{Context, TestAppContext, Window, WindowHandle};
     use std::fs;
     use std::path::PathBuf;
+
+    /// A file not created yet: `..` after a link is the link target's
+    /// parent, as the OS will resolve it, and `..` after a missing
+    /// directory just drops it. (Greptile: folding `..` first keyed
+    /// `link/../new.md` beside the link, opening one file twice.)
+    #[cfg(unix)]
+    #[test]
+    fn a_new_files_path_resolves_links_before_dot_dot() {
+        use super::canonical_path;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("b/sub")).unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        std::os::unix::fs::symlink(root.join("b/sub"), root.join("a/link")).unwrap();
+        assert_eq!(
+            canonical_path(&root.join("a/link/../new.md")),
+            root.join("b/new.md")
+        );
+        assert_eq!(
+            canonical_path(&root.join("a/nope/../new.md")),
+            root.join("a/new.md")
+        );
+        assert_eq!(
+            canonical_path(&root.join("a/nope/../link/new.md")),
+            root.join("b/sub/new.md")
+        );
+        assert_eq!(canonical_path(&root.join("a/link")), root.join("b/sub"));
+    }
 
     struct Doc {
         _dir: tempfile::TempDir,
