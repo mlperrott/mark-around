@@ -1,0 +1,397 @@
+//! `markaround`: the command line an Agent uses to work with the Documents
+//! open in MarkAround (PRD 4.9, ADR-0004). It talks to the running app over
+//! its per-user socket (`markaround-ipc`), and starts the app for `open`.
+//!
+//! A console binary of its own, free of GPUI: a Windows GUI build has no
+//! console, and an Agent runs this many times.
+
+use markaround_ipc::protocol::{
+    Command, DocInfo, DocRef, Outcome, Reply, Request, Response, SelectionReply,
+};
+use markaround_ipc::{Client, Endpoint};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "\
+Usage: markaround <command> [--json] [arguments]
+
+Work with the Documents open in MarkAround: what an Agent reads and
+changes is the open Document, unsaved changes included.
+
+Commands:
+  list              The open Documents, and which is the Active Document.
+  open <path>...    Open files or Folders, starting MarkAround if needed.
+  read <doc>        A Document's current text, unsaved changes included.
+  save <doc>        Save a Document as Ctrl/Cmd+S does; never asks, fails
+                    instead (Untitled, read-only, changed on disk).
+  selection         The Active Document's caret and selection.
+
+<doc> is a file path, `active` for the Active Document, or an Untitled
+Document's id from `list` (untitled:N). `./active` is a path.
+
+Options:
+  --json            Print the result as JSON.
+  -h, --help        Show this help.
+  -V, --version     Show the version.
+
+MARKAROUND_SOCKET names another socket than the user's own.";
+
+/// How long one request may wait for the app.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long `open` waits for a MarkAround it started to answer.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+const NOT_RUNNING: &str = "MarkAround is not running";
+
+/// What went wrong, and the exit code for it.
+struct Failure {
+    message: String,
+    code: u8,
+}
+
+fn fail(message: impl Into<String>) -> Failure {
+    Failure {
+        message: message.into(),
+        code: 1,
+    }
+}
+
+fn usage(message: impl Into<String>) -> Failure {
+    Failure {
+        message: format!("{}\nRun `markaround --help` for usage.", message.into()),
+        code: 2,
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(f) => {
+            eprintln!("markaround: {}", f.message);
+            ExitCode::from(f.code)
+        }
+    }
+}
+
+/// A parsed command line.
+struct Invocation {
+    command: String,
+    json: bool,
+    operands: Vec<String>,
+}
+
+fn parse(args: Vec<String>) -> Result<Option<Invocation>, Failure> {
+    let mut json = false;
+    let mut rest = vec![];
+    let mut operands_only = false;
+    for a in args {
+        if operands_only {
+            rest.push(a);
+            continue;
+        }
+        match a.as_str() {
+            "--" => operands_only = true,
+            "--json" => json = true,
+            "-h" | "--help" => return Ok(None),
+            "-V" | "--version" => {
+                println!("markaround {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            s if s.starts_with('-') && s.len() > 1 => {
+                return Err(usage(format!("unknown option `{s}`")))
+            }
+            _ => rest.push(a),
+        }
+    }
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let command = rest.remove(0);
+    Ok(Some(Invocation {
+        command,
+        json,
+        operands: rest,
+    }))
+}
+
+fn run(args: Vec<String>) -> Result<(), Failure> {
+    let Some(inv) = parse(args)? else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    let cwd = std::env::current_dir()
+        .map_err(|e| fail(format!("cannot read the working directory: {e}")))?;
+    let ep = Endpoint::from_env().map_err(|e| fail(format!("cannot find MarkAround: {e}")))?;
+    let one_doc = |ops: &[String]| match ops {
+        [d] => Ok(DocRef::parse(d, &cwd)),
+        [] => Err(usage(format!("`{}` needs a <doc>", inv.command))),
+        _ => Err(usage(format!("`{}` takes one <doc>", inv.command))),
+    };
+    let none = |ops: &[String]| {
+        if ops.is_empty() {
+            Ok(())
+        } else {
+            Err(usage(format!("`{}` takes no arguments", inv.command)))
+        }
+    };
+    let command = match inv.command.as_str() {
+        "list" => {
+            none(&inv.operands)?;
+            Command::List
+        }
+        "open" => {
+            if inv.operands.is_empty() {
+                return Err(usage("`open` needs a path"));
+            }
+            let paths = inv.operands.iter().map(|p| absolute(&cwd, p)).collect();
+            Command::Open {
+                paths,
+                launch: false,
+            }
+        }
+        "read" => Command::Read {
+            doc: one_doc(&inv.operands)?,
+        },
+        "save" => Command::Save {
+            doc: one_doc(&inv.operands)?,
+        },
+        "selection" => {
+            none(&inv.operands)?;
+            Command::Selection
+        }
+        other => return Err(usage(format!("unknown command `{other}`"))),
+    };
+    let reply = match connect(&ep) {
+        Some(c) => ask(c, &command)?,
+        None => match &command {
+            // Nothing is open when nothing runs.
+            Command::List => Reply::List(vec![]),
+            Command::Open { paths, .. } => launch_and_open(&ep, paths, &command)?,
+            _ => {
+                return Err(fail(format!(
+                    "{NOT_RUNNING} (or its socket is not where this tool looks: {})",
+                    ep.path.display()
+                )))
+            }
+        },
+    };
+    print_reply(&reply, inv.json)
+}
+
+/// `p` made absolute against `cwd`, as the user named it: the app
+/// resolves links.
+fn absolute(cwd: &Path, p: &str) -> PathBuf {
+    let p = Path::new(p);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
+/// A connection to the running app; `None` if none answers.
+fn connect(ep: &Endpoint) -> Option<Client> {
+    Client::connect(ep).ok()
+}
+
+/// Send `command` and take the app's reply; an error reply is a failure.
+fn ask(mut c: Client, command: &Command) -> Result<Reply, Failure> {
+    let Response { outcome, .. } = c
+        .request(&Request::new(command.clone()), REPLY_TIMEOUT)
+        .map_err(fail)?;
+    match outcome {
+        Outcome::Ok(r) => Ok(r),
+        Outcome::Error(e) => Err(fail(e)),
+    }
+}
+
+/// Start MarkAround on `paths`, wait for it to answer, then ask it to open
+/// them, so the reply comes once they are open.
+fn launch_and_open(ep: &Endpoint, paths: &[PathBuf], command: &Command) -> Result<Reply, Failure> {
+    let app = find_app().ok_or_else(|| {
+        fail(format!(
+            "{NOT_RUNNING}, and the app (markaround-app) was not found next to this tool or on PATH"
+        ))
+    })?;
+    let mut child = spawn_detached(&app, paths)
+        .map_err(|e| fail(format!("cannot start {}: {e}", app.display())))?;
+    let start = Instant::now();
+    loop {
+        if let Some(c) = connect(ep) {
+            return ask(c, command);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            // A second launch hands its paths over and exits at once, so
+            // the app may answer only now.
+            if let Some(c) = connect(ep) {
+                return ask(c, command);
+            }
+            return Err(fail(format!(
+                "MarkAround exited ({status}) before it was ready"
+            )));
+        }
+        if start.elapsed() > LAUNCH_TIMEOUT {
+            return Err(fail(format!(
+                "MarkAround did not start within {} s",
+                LAUNCH_TIMEOUT.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The app's executable: next to this tool (installed together, or a
+/// build's target directory), in the macOS app bundle, or on `PATH`.
+fn find_app() -> Option<PathBuf> {
+    let name = format!("markaround-app{}", std::env::consts::EXE_SUFFIX);
+    let mut candidates = vec![];
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.canonicalize().ok())
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        candidates.push(dir.join(&name));
+    }
+    if cfg!(target_os = "macos") {
+        let bundle = Path::new("MarkAround.app/Contents/MacOS").join(&name);
+        candidates.push(Path::new("/Applications").join(&bundle));
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(Path::new(&home).join("Applications").join(&bundle));
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|d| d.join(&name)));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Start the app on its own: no shared terminal input or output (an
+/// Agent's harness waits for this tool's output to close), and on its own
+/// process group, so this tool's Ctrl+C does not reach it.
+fn spawn_detached(app: &Path, paths: &[PathBuf]) -> io::Result<std::process::Child> {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(app);
+    cmd.args(paths)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn()
+}
+
+fn print_reply(reply: &Reply, json: bool) -> Result<(), Failure> {
+    let mut out = io::stdout().lock();
+    let written = if json {
+        let value = match reply {
+            Reply::List(docs) => serde_json::to_value(docs),
+            Reply::Open(opened) => serde_json::to_value(opened),
+            Reply::Read(r) => serde_json::to_value(r),
+            Reply::Save(d) => serde_json::to_value(d),
+            Reply::Selection(s) => serde_json::to_value(s),
+        }
+        .map_err(|e| fail(format!("cannot print the reply: {e}")))?;
+        serde_json::to_writer_pretty(&mut out, &value)
+            .map_err(io::Error::from)
+            .and_then(|()| writeln!(out))
+    } else {
+        print_plain(&mut out, reply)
+    };
+    written
+        .and_then(|()| out.flush())
+        .map_err(|e| fail(format!("cannot print the reply: {e}")))?;
+    // Every path of an `open` is reported; any that failed fails the run.
+    if let Reply::Open(opened) = reply {
+        let failed: Vec<String> = opened
+            .iter()
+            .filter_map(|o| {
+                let e = o.error.as_ref()?;
+                Some(format!("{}: {e}", o.path.display()))
+            })
+            .collect();
+        if !failed.is_empty() {
+            return Err(fail(format!("could not open {}", failed.join("; "))));
+        }
+    }
+    Ok(())
+}
+
+fn flags(d: &DocInfo) -> String {
+    let mut f = vec![];
+    if d.active {
+        f.push("active");
+    }
+    if d.dirty {
+        f.push("dirty");
+    }
+    if d.read_only {
+        f.push("read-only");
+    }
+    if d.changed_on_disk {
+        f.push("changed on disk");
+    }
+    if f.is_empty() {
+        String::new()
+    } else {
+        format!("  ({})", f.join(", "))
+    }
+}
+
+fn print_plain(out: &mut impl Write, reply: &Reply) -> io::Result<()> {
+    match reply {
+        Reply::List(docs) => {
+            for d in docs {
+                writeln!(out, "{}{}", d.id, flags(d))?;
+            }
+        }
+        Reply::Open(opened) => {
+            for o in opened {
+                if o.error.is_none() {
+                    let id = o
+                        .doc
+                        .as_ref()
+                        .map_or_else(|| o.path.display().to_string(), |d| d.id.clone());
+                    writeln!(out, "{id}")?;
+                }
+            }
+        }
+        // Exactly the text: no newline added.
+        Reply::Read(r) => out.write_all(r.text.as_bytes())?,
+        Reply::Save(d) => writeln!(out, "Saved {}", d.id)?,
+        Reply::Selection(s) => print_selection(out, s)?,
+    }
+    Ok(())
+}
+
+/// `<doc>:<line>:<column>` for a caret, `<doc>:<l>:<c>-<l>:<c>` for a
+/// selection followed by its text.
+fn print_selection(out: &mut impl Write, s: &SelectionReply) -> io::Result<()> {
+    let (a, b) = (s.start, s.end);
+    if a.offset == b.offset {
+        writeln!(out, "{}:{}:{}", s.doc.id, a.line, a.column)
+    } else {
+        writeln!(
+            out,
+            "{}:{}:{}-{}:{}",
+            s.doc.id, a.line, a.column, b.line, b.column
+        )?;
+        out.write_all(s.text.as_bytes())?;
+        if !s.text.ends_with('\n') {
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+}
