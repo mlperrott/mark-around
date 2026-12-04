@@ -18,8 +18,8 @@ use crate::workspace;
 use crate::Editor;
 use gpui_kit::*;
 use markaround_ipc::protocol::{
-    Command, DocInfo, DocRef, LineEnding, Opened, Outcome, Position, ReadReply, Reply, Request,
-    Response, SelectionReply, UNTITLED_PREFIX,
+    Command, DocInfo, DocRef, EditReply, LineEnding, Opened, Outcome, Position, ReadReply, Reply,
+    Request, Response, SelectionReply, Span, UNTITLED_PREFIX,
 };
 use markaround_ipc::{Claim, Endpoint, Server};
 use std::collections::HashMap;
@@ -118,6 +118,7 @@ pub(crate) fn handle(command: Command, cx: &mut App) -> Response {
         Command::List => Ok(Reply::List(list(cx))),
         Command::Open { paths, launch } => Ok(Reply::Open(open(paths, launch, cx))),
         Command::Read { doc } => read(doc, cx),
+        Command::Edit { doc, edits } => edit(doc, edits, cx),
         Command::Save { doc } => save(doc, cx),
         Command::Selection => selection(cx),
     };
@@ -314,6 +315,74 @@ fn read(doc: DocRef, cx: &mut App) -> Result<Reply, String> {
     Ok(Reply::Read(ReadReply { doc, text }))
 }
 
+/// A window showing `editor` has a dialog open (Insert Link, an alert):
+/// the user is in the middle of something there.
+fn dialog_over(editor: &Entity<Editor>, cx: &mut App) -> bool {
+    use gpui_kit::component::WindowExt as _;
+    let id = editor.entity_id();
+    let windows: Vec<AnyWindowHandle> = workspace::all(cx)
+        .into_iter()
+        .filter(|(_, ws)| ws.read(cx).editors().any(|e| e.entity_id() == id))
+        .map(|(h, _)| h)
+        .collect();
+    windows.into_iter().any(|h| {
+        h.update(cx, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap_or(false)
+    })
+}
+
+/// One Agent Edit (`Editor::apply_agent_edit`): live, one undo step, never
+/// saved.
+fn edit(
+    doc: DocRef,
+    edits: Vec<markaround_ipc::protocol::Replacement>,
+    cx: &mut App,
+) -> Result<Reply, String> {
+    let (editor, _) = resolve(doc, cx)?;
+    let name = describe(&editor, cx).id;
+    let refused = |why: String| format!("{name} was not changed: {why}");
+    if dialog_over(&editor, cx) {
+        return Err(refused(
+            markaround_text::agent::AgentEditError::DialogOpen.to_string(),
+        ));
+    }
+    let edits: Vec<_> = edits
+        .into_iter()
+        .map(|r| markaround_text::agent::Replacement {
+            old: r.old,
+            new: r.new,
+            all: r.all,
+        })
+        .collect();
+    let report = editor
+        .update(cx, |e, cx| e.apply_agent_edit(&edits, cx))
+        .map_err(|e| refused(e.to_string()))?;
+    let doc = describe(&editor, cx);
+    let b = &editor.read(cx).buffer;
+    let ranges = report
+        .ranges
+        .iter()
+        .map(|r| Span {
+            start: position(b, r.start),
+            end: position(b, r.end),
+        })
+        .collect();
+    Ok(Reply::Edit(EditReply {
+        doc,
+        replaced: report.replaced,
+        ranges,
+    }))
+}
+
+/// Byte `offset` of `b`'s text as a line, column and offset.
+fn position(b: &markaround_text::Buffer, offset: usize) -> Position {
+    Position {
+        line: b.line_of(offset) + 1,
+        column: b.column_of(offset) + 1,
+        offset,
+    }
+}
+
 /// Save as Cmd/Ctrl+S does, losslessly, but never with a dialog: what
 /// would need one fails instead.
 fn save(doc: DocRef, cx: &mut App) -> Result<Reply, String> {
@@ -365,11 +434,7 @@ fn selection(cx: &mut App) -> Result<Reply, String> {
         .view_selection(view)
         .ok_or("The Active Document's view has closed.")?;
     let b = &e.buffer;
-    let at = |offset: usize| Position {
-        line: b.line_of(offset) + 1,
-        column: b.column_of(offset) + 1,
-        offset,
-    };
+    let at = |offset: usize| position(b, offset);
     let (start, end) = (anchor.min(caret), anchor.max(caret));
     Ok(Reply::Selection(SelectionReply {
         doc,
@@ -389,7 +454,9 @@ mod tests {
     use crate::workspace;
     use crate::Editor;
     use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
-    use markaround_ipc::protocol::{Command, DocInfo, DocRef, LineEnding, Opened, Outcome, Reply};
+    use markaround_ipc::protocol::{
+        Command, DocInfo, DocRef, EditReply, LineEnding, Opened, Outcome, Replacement, Reply,
+    };
     use std::fs;
     use std::path::Path;
 
@@ -703,6 +770,93 @@ mod tests {
         assert_eq!((s.end.line, s.end.column, s.end.offset), (2, 8, 14));
         assert_eq!(s.caret, s.end);
         assert_eq!(s.anchor, s.start);
+    }
+
+    fn edit(
+        cx: &mut TestAppContext,
+        doc: DocRef,
+        edits: &[(&str, &str, bool)],
+    ) -> Result<EditReply, String> {
+        let edits = edits
+            .iter()
+            .map(|(old, new, all)| Replacement {
+                old: old.to_string(),
+                new: new.to_string(),
+                all: *all,
+            })
+            .collect();
+        ask(cx, Command::Edit { doc, edits }).map(|r| match r {
+            Reply::Edit(r) => r,
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[gpui_kit::test]
+    fn edit_changes_the_open_document_live_and_unsaved(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let p = d.path().join("a.md");
+        fs::write(&p, "# Title\r\n\r\nold line\r\nold\r\n").unwrap();
+        open_paths(cx, &[&p]);
+        let r = edit(
+            cx,
+            DocRef::Path(p.clone()),
+            &[
+                ("old line\n", "new\nlines\n", false),
+                ("# Title", "# T", false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(r.replaced, 2);
+        assert!(r.doc.dirty);
+        let s = r.ranges[1];
+        assert_eq!((s.start.line, s.start.column, s.start.offset), (3, 1, 7));
+        assert_eq!((s.end.line, s.end.offset), (5, 19));
+        assert_eq!(
+            read_text(cx, DocRef::Active).unwrap(),
+            "# T\r\n\r\nnew\r\nlines\r\nold\r\n"
+        );
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            b"# Title\r\n\r\nold line\r\nold\r\n",
+            "never saved"
+        );
+        // One undo step.
+        editor_of(cx, &p).update(cx, |e, _| e.undo());
+        assert_eq!(
+            read_text(cx, DocRef::Active).unwrap(),
+            "# Title\r\n\r\nold line\r\nold\r\n"
+        );
+        // Errors say what to do, and change nothing.
+        let e = edit(cx, DocRef::Active, &[("old", "x", false)]).unwrap_err();
+        assert!(e.contains("occurs 2 times"), "{e}");
+        let e = edit(cx, DocRef::Active, &[("absent", "x", false)]).unwrap_err();
+        assert!(e.contains("not found"), "{e}");
+        assert!(!read_text(cx, DocRef::Active).unwrap().contains('x'));
+    }
+
+    #[gpui_kit::test]
+    fn edit_refuses_read_only_documents_and_open_dialogs(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let p = d.path().join("latin1.md");
+        fs::write(&p, b"caf\xe9").unwrap();
+        open_paths(cx, &[&p]);
+        let e = edit(cx, DocRef::Path(p.clone()), &[("caf", "x", false)]).unwrap_err();
+        assert!(e.contains("read-only"), "{e}");
+        let q = d.path().join("b.md");
+        fs::write(&q, "text").unwrap();
+        open_paths(cx, &[&q]);
+        let w = window_of(cx, &q);
+        use gpui_kit::component::WindowExt as _;
+        cx.update(|cx| {
+            w.update(cx, |_, window, cx| {
+                window.open_alert_dialog(cx, |alert, _, _| alert.title("Busy"))
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let e = edit(cx, DocRef::Path(q.clone()), &[("text", "x", false)]).unwrap_err();
+        assert!(e.contains("dialog"), "{e}");
+        assert_eq!(read_text(cx, DocRef::Path(q)).unwrap(), "text");
     }
 
     #[gpui_kit::test]
