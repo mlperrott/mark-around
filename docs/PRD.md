@@ -195,6 +195,48 @@ Most files these users open belong to other tools and people, often under Git. U
   - At most 2–3 colours, plus a monochrome variant that adapts to light and dark modes.
 - **v0.1** ships a simple monoline `#` glyph icon. The full Critter, empty-state art, the About dialog and the `.icns`/`.ico` pipeline arrive with signed installers.
 
+### 4.9 Agents ([ADR-0004](./adr/0004-agents-through-a-cli-into-the-live-document.md))
+
+An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) works with the Documents open in MarkAround through the `markaround` command-line tool. Edits appear live in the user's window.
+
+- **Commands:**
+  - `list`: the open Documents, with path, Dirty state and the Active Document. It exits 0 when MarkAround is not running, printing nothing, or `[]` with `--json`.
+  - `open <path>...`: opens the paths as OS file open does, starting MarkAround if it is not running. It returns once they are open, so the next command finds them, and reports each path that failed.
+  - `read <doc>`: the Document's current text, unsaved changes included, exactly as it is, without a BOM.
+  - `edit <doc>`: one Agent Edit. The replacement is given as `--old`/`--new` text (with `--all` to replace every occurrence), or with `--stdin` as JSON: `{"edits": [{"old", "new", "all"}]}`. All the replacements in one call are one Agent Edit: all of them apply, or none do.
+  - `save <doc>`: saves the Document losslessly, as `Cmd/Ctrl+S` does, but never opens a dialog. It fails, with a non-zero exit, on an Untitled Document, a read-only Document, or a file changed on disk since it was loaded.
+  - `selection`: the Active Document, its caret and selection as line, column and byte offsets, and the selected text.
+  - `skill install`: writes the bundled Agent Skill for this CLI version where the user's harnesses will find it:
+    - `~/.claude/skills/markaround` when `~/.claude` exists;
+    - `~/.agents/skills/markaround` when another harness's folder exists (`~/.codex`, `~/.gemini`, `~/.cursor`), or when no harness's folder is found.
+    - `--target claude|agents` forces one location, and `--project` writes into the current repo instead. It prints what it wrote. `skill uninstall` removes it, and `skill print` writes it to stdout.
+- **Addressing:** `<doc>` is a file path in any form, resolved against the CLI's working directory and matched as OS file open matches it; `active`, for the Active Document; or the short id `list` gives an Untitled Document. `./active` is a path.
+- **Output:** plain text by default. Every command takes `--json`, which for `list` and `read` adds whether each Document is read-only, has changed on disk, and its line ending.
+- **Agent Edits:**
+  - They act only on open Documents. For other files the Agent uses its own tools, or runs `open` first.
+  - An Agent Edit changes the buffer, never the file. It makes the Document Dirty and is one undo step, never merged with the user's typing. Nothing is saved unless something asks.
+  - It needs no lock. Each old text must occur exactly once, whatever else the user has changed, unless `all` is given. Otherwise the edit fails and reports the match count. An empty old text is allowed only in an empty Document.
+  - Line endings: old text matches whatever the Document's line endings are, line breaks in new text take the Document's line ending, and a match that would split a `\r\n` is refused.
+  - It touches only the matched bytes, so Untouched Text, and the user's caret and selection elsewhere, are unaffected. An IME composition in progress is committed first.
+  - It applies in Reading Mode and shows live there. Undo and Redo work in Reading Mode, so the user can take it back where they saw it.
+  - It is refused for a read-only Document (UTF-16 or invalid UTF-8), and while a dialog is open on the Document (Save As, Save changes?).
+  - The replaced text gets a tinted background, in every View of the Document, that fades over about 2 s. The tint moves with later edits.
+- **Active Document:** the focused Pane's tab in the MarkAround window the user activated most recently, frontmost or not. When that window has no tab, a command for `active` fails rather than choosing another window.
+- **Single instance:** a second launch of MarkAround itself, from a double-click, the OS or the command line, hands its paths to the running app and exits. The CLI's `open` uses the same route.
+- **Not running:** `open` launches the app. `list` reports no Documents. Every other command fails with "MarkAround is not running".
+- **Transport and security:**
+  - The app listens on a per-user local socket and never on a TCP port. On macOS and Linux the socket is in a directory only the user can open. On Windows a named pipe is named for the user, opened only by the user's account, and closed to remote clients.
+  - It is on by default, and a setting turns it off.
+  - A socket left behind by a crash is detected and replaced safely.
+  - Messages are one JSON object per line, and each request carries a protocol version. The app refuses an incompatible version with a message saying which side to update.
+  - `MARKAROUND_SOCKET` names another socket, so development and test runs leave the user's running app alone.
+- **Packaging:**
+  - The CLI is a small console binary, separate from the app and signed with it. Installers put it on `PATH`; on macOS the app offers *Install Command-Line Tool*.
+  - The protocol and CLI crates never depend on GPUI.
+- **Later:**
+  - `markaround mcp`, a stdio MCP server over the same protocol, for the ChatGPT and Claude desktop apps, which cannot run a shell.
+  - `new`, `reveal` and `close`, if users ask for them.
+
 ## 5. Technical architecture
 
 - **UI ([ADR-0001](./adr/0001-gpui-kit-shell-custom-canvas.md)):**
@@ -266,6 +308,7 @@ Most files these users open belong to other tools and people, often under Git. U
 - The full Hash Critter, empty states and the About dialog.
 - The accessibility audit, and the release checks on reference hardware.
 - Signed and notarized `.dmg`, plus Authenticode-signed `.msi`/`.exe`, with generated `.icns`/`.ico`.
+- The Agent CLI and its Agent Skill (section 4.9), and single-instance forwarding of a second launch on Linux and Windows.
 
 ## 7. Risks and mitigations
 
@@ -283,7 +326,7 @@ Most files these users open belong to other tools and people, often under Git. U
 ## 8. Out of scope for v1.0
 
 - Mobile apps.
-- Plugins and extensions.
+- Plugins and extensions. The Agent CLI (section 4.9) is not one: its command set is fixed, and no third-party code runs in the app.
 - Cloud sync and real-time collaboration. Files work with iCloud, Dropbox, OneDrive, Syncthing or Git.
 - Vault semantics: wikilinks, backlinks, graph view and canvas.
 - Syntax outside the Dialect, such as `==highlight==`, `[[links]]` and `%%comments%%`. It is kept as literal text.
