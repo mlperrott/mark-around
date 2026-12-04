@@ -118,9 +118,21 @@ fn install_one(d: &Path) -> Result<PathBuf, (PathBuf, String)> {
         Err(e) => return Err((f, e.to_string())),
     }
     // A new file renamed over the old one: replaces it whole, and never
-    // writes through anything at that name.
+    // writes through anything at that name. The temporary file is made
+    // fresh (`create_new`, which never follows a link): whatever was left
+    // at its name, a link included, is removed first, not written through.
     let tmp = d.join(format!(".SKILL.md.{}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, SKILL_MD).and_then(|()| std::fs::rename(&tmp, &f));
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        std::fs::remove_file(&tmp).map_err(|e| (tmp.clone(), e.to_string()))?;
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| (tmp.clone(), e.to_string()))?;
+    let written = io::Write::write_all(&mut out, SKILL_MD.as_bytes())
+        .and_then(|()| out.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, &f));
     if let Err(e) = written {
         std::fs::remove_file(&tmp).ok();
         return Err((f, e.to_string()));
@@ -227,6 +239,25 @@ mod tests {
             std::fs::read(elsewhere.join("SKILL.md")).unwrap(),
             b"theirs"
         );
+        // A link planted at the temporary file's name is not written
+        // through.
+        let d3 = t.path().join("p").join("skills").join(NAME);
+        std::fs::create_dir_all(&d3).unwrap();
+        let tmp = d3.join(format!(".SKILL.md.{}.tmp", std::process::id()));
+        symlink(elsewhere.join("SKILL.md"), &tmp).unwrap();
+        assert_eq!(
+            install(std::slice::from_ref(&d3)).unwrap(),
+            vec![d3.join("SKILL.md")]
+        );
+        assert_eq!(
+            std::fs::read(elsewhere.join("SKILL.md")).unwrap(),
+            b"theirs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d3.join("SKILL.md")).unwrap(),
+            SKILL_MD
+        );
+        assert!(std::fs::symlink_metadata(&tmp).is_err());
         // A file where a folder should be: not installed there.
         let f = t.path().join("c");
         std::fs::write(&f, "x").unwrap();
