@@ -9,6 +9,7 @@ use markaround_ipc::protocol::{
     Command, DocInfo, DocRef, Outcome, Reply, Request, Response, SelectionReply,
 };
 use markaround_ipc::{Client, Endpoint};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -66,7 +67,8 @@ fn usage(message: impl Into<String>) -> Failure {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Not `args()`: a path that is not UTF-8 must not panic.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
@@ -80,10 +82,10 @@ fn main() -> ExitCode {
 struct Invocation {
     command: String,
     json: bool,
-    operands: Vec<String>,
+    operands: Vec<OsString>,
 }
 
-fn parse(args: Vec<String>) -> Result<Option<Invocation>, Failure> {
+fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
     let mut json = false;
     let mut rest = vec![];
     let mut operands_only = false;
@@ -92,7 +94,7 @@ fn parse(args: Vec<String>) -> Result<Option<Invocation>, Failure> {
             rest.push(a);
             continue;
         }
-        match a.as_str() {
+        match a.to_str().unwrap_or("") {
             "--" => operands_only = true,
             "--json" => json = true,
             "-h" | "--help" => return Ok(None),
@@ -110,6 +112,9 @@ fn parse(args: Vec<String>) -> Result<Option<Invocation>, Failure> {
         return Ok(None);
     }
     let command = rest.remove(0);
+    let command = command
+        .into_string()
+        .map_err(|c| usage(format!("unknown command `{}`", c.to_string_lossy())))?;
     Ok(Some(Invocation {
         command,
         json,
@@ -117,7 +122,7 @@ fn parse(args: Vec<String>) -> Result<Option<Invocation>, Failure> {
     }))
 }
 
-fn run(args: Vec<String>) -> Result<(), Failure> {
+fn run(args: Vec<OsString>) -> Result<(), Failure> {
     let Some(inv) = parse(args)? else {
         println!("{USAGE}");
         return Ok(());
@@ -125,12 +130,12 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     let cwd = std::env::current_dir()
         .map_err(|e| fail(format!("cannot read the working directory: {e}")))?;
     let ep = Endpoint::from_env().map_err(|e| fail(format!("cannot find MarkAround: {e}")))?;
-    let one_doc = |ops: &[String]| match ops {
+    let one_doc = |ops: &[OsString]| match ops {
         [d] => Ok(DocRef::parse(d, &cwd)),
         [] => Err(usage(format!("`{}` needs a <doc>", inv.command))),
         _ => Err(usage(format!("`{}` takes one <doc>", inv.command))),
     };
-    let none = |ops: &[String]| {
+    let none = |ops: &[OsString]| {
         if ops.is_empty() {
             Ok(())
         } else {
@@ -183,7 +188,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
 
 /// `p` made absolute against `cwd`, as the user named it: the app
 /// resolves links.
-fn absolute(cwd: &Path, p: &str) -> PathBuf {
+fn absolute(cwd: &Path, p: &OsStr) -> PathBuf {
     let p = Path::new(p);
     if p.is_absolute() {
         p.to_path_buf()
