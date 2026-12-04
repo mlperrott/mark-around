@@ -1,3 +1,5 @@
 # Scripts must keep LF line endings, including on Windows checkouts (CI runs them with bash).
 scripts/* text eol=lf
 *.sh text eol=lf
+# Embedded byte for byte in the CLI (include_str!): LF on every checkout.
+crates/markaround-cli/skill/SKILL.md text eol=lf
