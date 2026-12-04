@@ -163,6 +163,10 @@ const ADD_HOVER: u32 = 0xeaeef2;
 const DROP_MARK: u32 = 0x2563eb;
 /// Where dragged image files would be inserted.
 const DROP_CARET: u32 = 0xea580c;
+/// Where an Agent Edit landed, at full strength; it fades from there
+/// (`agent_edit.rs`). Amber, apart from the blue of the selection.
+const AGENT_TINT: u32 = 0xf59e0b;
+const AGENT_TINT_ALPHA: f32 = 0.35;
 
 /// A grid table as painted: its painted rows and columns, in window
 /// coordinates, and its chrome when shown. Kept for hit-testing.
@@ -851,6 +855,17 @@ impl Element for EditorCanvas {
                 let color: Hsla = rgb(TEXT).into();
                 let sel_color: Hsla = rgba(0x2563eb55).into();
                 let sel = e.sel();
+                // Agent Edits fading out, under the selection.
+                let tints: Vec<(std::ops::Range<usize>, Hsla)> = e
+                    .agent_tints(std::time::Instant::now())
+                    .into_iter()
+                    .map(|(r, k)| {
+                        let mut c: Hsla = rgb(AGENT_TINT).into();
+                        c.a = AGENT_TINT_ALPHA * k;
+                        (r, c)
+                    })
+                    .collect();
+                e.animate_tints(window);
                 let marked = e.marked.clone();
                 // The caret's cell, when it is in a table drawn as a grid.
                 let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));
@@ -949,6 +964,31 @@ impl Element for EditorCanvas {
                                 b.cols = col_x;
                             }
                             b.rows.extend(row.map(|r| (r, top, top + h)));
+                        }
+                        // Agent Edit tints: the part of each cell's text
+                        // they cover.
+                        let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line));
+                        for (r, tint) in tints
+                            .iter()
+                            .filter(|(r, _)| r.start <= end && start < r.end)
+                        {
+                            let d = |o: usize| view.disp_of(o.clamp(start, end) - start);
+                            let (ds, de) = (d(r.start), d(r.end));
+                            for c in &cells {
+                                let (a, b) = (ds.max(c.disp.start), de.min(c.disp.end));
+                                if a < b {
+                                    let x = |i: usize| {
+                                        left + c.text_x + c.shaped.x_for_index(i - c.disp.start)
+                                    };
+                                    quads.push(fill(
+                                        Bounds::from_corners(
+                                            point(x(a), top),
+                                            point(x(b), top + h),
+                                        ),
+                                        *tint,
+                                    ));
+                                }
+                            }
                         }
                         // Selected cells.
                         let in_sel = cell_sel
@@ -1103,6 +1143,19 @@ impl Element for EditorCanvas {
                         cut_right
                     });
                     let marks_from = quads.len();
+                    // Agent Edit tints, under the selection, as it is drawn.
+                    for (r, tint) in tints.iter().filter(|(r, _)| r.start < end && r.end > start) {
+                        for (row, x0, x1) in rows.spans(d(r.start), d(r.end)) {
+                            let y = origin.y + row_h * row as f32;
+                            quads.push(fill(
+                                Bounds::from_corners(
+                                    point(origin.x + x0.min(x1), y),
+                                    point(origin.x + x0.max(x1), y + row_h),
+                                ),
+                                *tint,
+                            ));
+                        }
+                    }
                     // Selection: the part of each row inside the selection,
                     // plus a stub when the line break itself is selected.
                     if sel.start < sel.end && sel.start <= end && sel.end > start {

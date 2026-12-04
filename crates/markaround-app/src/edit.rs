@@ -345,8 +345,8 @@ mod tests {
         assert_eq!(copied(&mut cx), "http://x");
     }
 
-    /// Reading Mode refuses Cut and Undo, as it refused their keys; Copy
-    /// and Select All still work.
+    /// Reading Mode refuses Cut, as it refuses typing; Copy, Select All,
+    /// and Undo and Redo (of an Agent Edit that landed there) still work.
     #[gpui_kit::test]
     fn a_locked_document_copies_but_does_not_cut(cx: &mut TestAppContext) {
         let d = tempfile::tempdir().unwrap();
@@ -366,5 +366,17 @@ mod tests {
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("text\n")
         );
+        e.update(&mut cx, |e, cx| {
+            let r = markaround_text::agent::Replacement {
+                old: "text".into(),
+                new: "agent".into(),
+                all: false,
+            };
+            e.apply_agent_edit(&[r], cx).unwrap();
+        });
+        cx.simulate_keystrokes(&format!("{M}-z"));
+        assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "text\n");
+        cx.simulate_keystrokes(&format!("{M}-shift-z"));
+        assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "agent\n");
     }
 }
