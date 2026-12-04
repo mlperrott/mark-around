@@ -855,8 +855,9 @@ impl Element for EditorCanvas {
                 let color: Hsla = rgb(TEXT).into();
                 let sel_color: Hsla = rgba(0x2563eb55).into();
                 let sel = e.sel();
-                // Agent Edits fading out, under the selection: those in
-                // view, which keep frames coming while they fade.
+                // Agent Edits fading out, under the selection: those on the
+                // painted lines. Only a tint actually drawn in view keeps
+                // frames coming while it fades (`tint_shows`).
                 let painted_bytes = e.buffer.line_start(first)..if last < n_lines {
                     e.buffer.line_start(last)
                 } else {
@@ -871,9 +872,7 @@ impl Element for EditorCanvas {
                         (r, c)
                     })
                     .collect();
-                if !tints.is_empty() {
-                    window.request_animation_frame();
-                }
+                let mut tint_shown = false;
                 let marked = e.marked.clone();
                 // The caret's cell, when it is in a table drawn as a grid.
                 let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));
@@ -988,13 +987,12 @@ impl Element for EditorCanvas {
                                     let x = |i: usize| {
                                         left + c.text_x + c.shaped.x_for_index(i - c.disp.start)
                                     };
-                                    quads.push(fill(
-                                        Bounds::from_corners(
-                                            point(x(a), top),
-                                            point(x(b), top + h),
-                                        ),
-                                        *tint,
-                                    ));
+                                    let q = Bounds::from_corners(
+                                        point(x(a), top),
+                                        point(x(b), top + h),
+                                    );
+                                    tint_shown |= tint_shows(&q, &bounds);
+                                    quads.push(fill(q, *tint));
                                 }
                             }
                         }
@@ -1155,13 +1153,12 @@ impl Element for EditorCanvas {
                     for (r, tint) in tints.iter().filter(|(r, _)| r.start < end && r.end > start) {
                         for (row, x0, x1) in rows.spans(d(r.start), d(r.end)) {
                             let y = origin.y + row_h * row as f32;
-                            quads.push(fill(
-                                Bounds::from_corners(
-                                    point(origin.x + x0.min(x1), y),
-                                    point(origin.x + x0.max(x1), y + row_h),
-                                ),
-                                *tint,
-                            ));
+                            let q = Bounds::from_corners(
+                                point(origin.x + x0.min(x1), y),
+                                point(origin.x + x0.max(x1), y + row_h),
+                            );
+                            tint_shown |= tint_shows(&q, &bounds);
+                            quads.push(fill(q, *tint));
                         }
                     }
                     // Selection: the part of each row inside the selection,
@@ -1245,6 +1242,10 @@ impl Element for EditorCanvas {
                         indent,
                         cells: vec![],
                     });
+                }
+                // A tint in view keeps fading: the next frame repaints it.
+                if tint_shown {
+                    window.request_animation_frame();
                 }
                 // Grips and `+` buttons for the table under the pointer or
                 // holding the caret, and where a dragged grip would drop.
@@ -1825,6 +1826,14 @@ fn block_quads(
 }
 
 /// The lines painted at `scroll_y` in a view `view_h` tall: `first..last`.
+/// Whether a tint drawn as `q` can be seen in `view`: it has an area, and
+/// some of it is inside. Rows of a wrapped line below the view, or text
+/// whose syntax is hidden, are on painted lines but show no tint, and must
+/// not keep frames coming.
+fn tint_shows(q: &Bounds<Pixels>, view: &Bounds<Pixels>) -> bool {
+    q.size.width > px(0.) && q.size.height > px(0.) && q.intersects(view)
+}
+
 fn painted_range(g: &Geometry, scroll_y: Pixels, view_h: Pixels, n_lines: usize) -> (usize, usize) {
     let pad = px(PAD);
     let first = g.line_at(f32::from(scroll_y - pad), n_lines);
@@ -2412,6 +2421,20 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_tint_with_area_in_view_shows() {
+        use gpui_kit::{point, px, size, Bounds};
+        let view = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+        let at = |x: f32, y: f32, w: f32, h: f32| {
+            super::tint_shows(&Bounds::new(point(px(x), px(y)), size(px(w), px(h))), &view)
+        };
+        assert!(at(10., 10., 20., 22.));
+        assert!(at(10., 90., 20., 22.), "partly in view");
+        assert!(!at(10., 120., 20., 22.), "a wrapped row below the view");
+        assert!(!at(10., -40., 20., 22.), "above it");
+        assert!(!at(10., 10., 0., 22.), "hidden syntax: no width");
+    }
+
     use crate::{Editor, PAD};
     use gpui_kit::{
         point, px, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext,
