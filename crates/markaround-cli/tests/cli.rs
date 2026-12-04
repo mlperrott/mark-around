@@ -1,0 +1,220 @@
+//! The CLI against a stand-in app: a listener on a temporary
+//! `MARKAROUND_SOCKET` answering as the app would. Never the user's own
+//! socket.
+
+// clippy's allow-unwrap-in-tests covers #[test] functions, not this
+// file's helpers.
+#![allow(clippy::unwrap_used)]
+
+use markaround_ipc::protocol::{
+    Command, DocInfo, DocRef, LineEnding, Opened, Position, ReadReply, Reply, Request, Response,
+    SelectionReply,
+};
+use markaround_ipc::{claim, Claim, Endpoint};
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::{Arc, Mutex};
+
+fn endpoint(d: &tempfile::TempDir) -> PathBuf {
+    if cfg!(windows) {
+        let name = d.path().file_name().unwrap().to_string_lossy().into_owned();
+        PathBuf::from(format!(r"\\.\pipe\markaround-cli-test-{name}"))
+    } else {
+        d.path().join("s.sock")
+    }
+}
+
+fn run(socket: &Path, cwd: &Path, args: &[&str]) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+        .args(args)
+        .current_dir(cwd)
+        .env("MARKAROUND_SOCKET", socket)
+        .output()
+        .unwrap()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8(o.stdout.clone()).unwrap()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8(o.stderr.clone()).unwrap()
+}
+
+fn doc(path: &str, active: bool) -> DocInfo {
+    DocInfo {
+        id: path.into(),
+        path: Some(path.into()),
+        untitled: None,
+        dirty: active,
+        read_only: false,
+        changed_on_disk: false,
+        line_ending: LineEnding::Lf,
+        active,
+    }
+}
+
+/// A stand-in app: answers as the app would, and records the requests.
+fn stand_in(socket: &Path) -> Arc<Mutex<Vec<Request>>> {
+    let seen = Arc::new(Mutex::new(vec![]));
+    let log = seen.clone();
+    let Claim::Listening(server) = claim(&Endpoint::named(socket)).unwrap() else {
+        panic!("something already listens there");
+    };
+    server.serve(move |req: Request| {
+        log.lock().unwrap().push(req.clone());
+        let pos = |offset| Position {
+            line: 2,
+            column: offset - 1,
+            offset,
+        };
+        match req.command {
+            Command::List => Response::ok(Reply::List(vec![
+                doc("/n/a.md", true),
+                doc("/n/b.md", false),
+            ])),
+            Command::Read {
+                doc: DocRef::Active,
+            } => Response::ok(Reply::Read(ReadReply {
+                doc: doc("/n/a.md", true),
+                text: "# A\r\nno newline at end".into(),
+            })),
+            Command::Read { .. } => Response::error("No open Document is that file"),
+            Command::Save {
+                doc: DocRef::Untitled(n),
+            } => Response::error(format!("untitled:{n} is an Untitled Document")),
+            Command::Save { .. } => Response::ok(Reply::Save(doc("/n/a.md", true))),
+            Command::Selection => Response::ok(Reply::Selection(SelectionReply {
+                doc: doc("/n/a.md", true),
+                caret: pos(7),
+                anchor: pos(4),
+                start: pos(4),
+                end: pos(7),
+                text: "abc".into(),
+            })),
+            Command::Open { paths, .. } => Response::ok(Reply::Open(
+                paths
+                    .into_iter()
+                    .map(|p| {
+                        let bad = p.ends_with("bad.md");
+                        Opened {
+                            error: bad.then(|| "Permission denied".into()),
+                            doc: (!bad).then(|| doc(&p.to_string_lossy(), false)),
+                            path: p,
+                        }
+                    })
+                    .collect(),
+            )),
+        }
+    });
+    seen
+}
+
+#[test]
+fn not_running_lists_nothing_and_fails_the_rest() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    let o = run(&s, d.path(), &["list"]);
+    assert!(o.status.success());
+    assert_eq!(stdout(&o), "");
+    let o = run(&s, d.path(), &["list", "--json"]);
+    assert!(o.status.success());
+    assert_eq!(stdout(&o).trim(), "[]");
+    for args in [&["read", "active"][..], &["save", "a.md"], &["selection"]] {
+        let o = run(&s, d.path(), args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(stderr(&o).contains("MarkAround is not running"), "{args:?}");
+    }
+}
+
+#[test]
+fn list_read_save_and_selection() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    let seen = stand_in(&s);
+
+    let o = run(&s, d.path(), &["list"]);
+    assert_eq!(stdout(&o), "/n/a.md  (active, dirty)\n/n/b.md\n");
+    let o = run(&s, d.path(), &["--json", "list"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v[0]["line_ending"], "lf");
+    assert_eq!(v[1]["active"], false);
+
+    // The text exactly: CRLF kept, no newline added.
+    let o = run(&s, d.path(), &["read", "active"]);
+    assert!(o.status.success());
+    assert_eq!(stdout(&o), "# A\r\nno newline at end");
+    let o = run(&s, d.path(), &["read", "--json", "active"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["text"], "# A\r\nno newline at end");
+    assert_eq!(v["doc"]["read_only"], false);
+
+    // A relative path is resolved against the CLI's working directory.
+    let o = run(&s, d.path(), &["read", "notes/x.md"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("No open Document"), "{}", stderr(&o));
+    let o = run(&s, d.path(), &["save", "untitled:3"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("Untitled"));
+    let o = run(&s, d.path(), &["save", "./active"]);
+    assert_eq!(stdout(&o), "Saved /n/a.md\n");
+
+    let o = run(&s, d.path(), &["selection"]);
+    assert_eq!(stdout(&o), "/n/a.md:2:3-2:6\nabc\n");
+
+    let seen = seen.lock().unwrap();
+    let docs: Vec<&Command> = seen.iter().map(|r| &r.command).collect();
+    assert!(docs.contains(&&Command::Read {
+        doc: DocRef::Path(d.path().join("notes/x.md"))
+    }));
+    assert!(docs.contains(&&Command::Save {
+        doc: DocRef::Path(d.path().join("./active"))
+    }));
+    assert!(docs.contains(&&Command::Save {
+        doc: DocRef::Untitled(3)
+    }));
+}
+
+#[test]
+fn open_reports_each_path_that_failed() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    let seen = stand_in(&s);
+    let o = run(&s, d.path(), &["open", "good.md", "bad.md"]);
+    assert_eq!(o.status.code(), Some(1));
+    let good = d.path().join("good.md");
+    assert_eq!(stdout(&o), format!("{}\n", good.display()));
+    assert!(
+        stderr(&o).contains("bad.md: Permission denied"),
+        "{}",
+        stderr(&o)
+    );
+    let o = run(&s, d.path(), &["open", "--json", "good.md"]);
+    assert!(o.status.success());
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v[0]["path"], good.to_string_lossy().as_ref());
+    assert!(matches!(
+        &seen.lock().unwrap()[0].command,
+        Command::Open { paths, launch: false } if paths[0] == good
+    ));
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    for args in [
+        &["frobnicate"][..],
+        &["read"],
+        &["read", "a", "b"],
+        &["list", "x"],
+        &["open"],
+        &["list", "--nope"],
+    ] {
+        let o = run(&s, d.path(), args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+    }
+    let o = run(&s, d.path(), &["--help"]);
+    assert!(o.status.success());
+    assert!(stdout(&o).contains("selection"));
+}
