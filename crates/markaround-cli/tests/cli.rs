@@ -383,3 +383,111 @@ fn usage_errors_exit_2() {
     assert!(o.status.success());
     assert!(stdout(&o).contains("selection"));
 }
+
+/// `markaround skill ...` with `home` as the home folder.
+fn skill(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+        .arg("skill")
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn skill_install_finds_the_harnesses_and_uninstall_removes_it() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    let p = tempfile::tempdir().unwrap();
+    let project = cwd(&p);
+    let bundled = stdout(&skill(&home, &project, &["print"]));
+    assert!(bundled.starts_with("---\nname: markaround\n"), "{bundled}");
+
+    // No harness folder: the shared location.
+    let o = skill(&home, &project, &["install"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let agents = home
+        .join(".agents")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md");
+    assert_eq!(stdout(&o), format!("Wrote {}\n", agents.display()));
+    assert_eq!(std::fs::read_to_string(&agents).unwrap(), bundled);
+
+    // Claude Code and Codex both.
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    std::fs::create_dir(home.join(".codex")).unwrap();
+    let o = skill(&home, &project, &["install"]);
+    let claude = home
+        .join(".claude")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md");
+    assert_eq!(
+        stdout(&o),
+        format!("Wrote {}\nWrote {}\n", claude.display(), agents.display())
+    );
+
+    // Forced, into the project.
+    let o = skill(
+        &home,
+        &project,
+        &["install", "--project", "--target", "claude"],
+    );
+    let local = project
+        .join(".claude")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md");
+    assert_eq!(stdout(&o), format!("Wrote {}\n", local.display()));
+    assert!(!project.join(".agents").exists());
+
+    // Uninstall takes it from everywhere in the home folder, leaving the
+    // user's own files.
+    std::fs::write(
+        home.join(".agents")
+            .join("skills")
+            .join("markaround")
+            .join("notes.txt"),
+        "mine",
+    )
+    .unwrap();
+    let o = skill(&home, &project, &["uninstall"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!claude.exists() && !claude.parent().unwrap().exists());
+    assert!(!agents.exists());
+    assert!(home
+        .join(".agents")
+        .join("skills")
+        .join("markaround")
+        .join("notes.txt")
+        .exists());
+    assert!(
+        local.exists(),
+        "the project's copy is only removed with --project"
+    );
+    let o = skill(&home, &project, &["uninstall", "--project"]);
+    assert_eq!(stdout(&o), format!("Removed {}\n", local.display()));
+    let o = skill(&home, &project, &["uninstall"]);
+    assert!(stdout(&o).contains("not installed"));
+}
+
+#[test]
+fn skill_usage_errors_exit_2() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    for args in [
+        &[][..],
+        &["frob"],
+        &["install", "--target", "vim"],
+        &["print", "--project"],
+        &["install", "extra"],
+    ] {
+        let o = skill(&home, &home, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+    }
+    let o = run(&home.join("s"), &home, &["list", "--project"]);
+    assert_eq!(o.status.code(), Some(2));
+}

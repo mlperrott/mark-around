@@ -5,6 +5,8 @@
 //! A console binary of its own, free of GPUI: a Windows GUI build has no
 //! console, and an Agent runs this many times.
 
+mod skill;
+
 use markaround_ipc::protocol::{
     Command, DocInfo, DocRef, EditReply, Outcome, Replacement, Reply, Request, Response,
     SelectionReply,
@@ -36,6 +38,15 @@ Commands:
   save <doc>        Save a Document as Ctrl/Cmd+S does; never asks, fails
                     instead (Untitled, read-only, changed on disk).
   selection         The Active Document's caret and selection.
+  skill install [--target claude|agents] [--project]
+                    Write the Agent Skill for this version where your coding
+                    harnesses find it: ~/.claude/skills/markaround if
+                    ~/.claude exists, ~/.agents/skills/markaround if
+                    ~/.codex, ~/.gemini or ~/.cursor does, or if none is
+                    found. --project writes under the current folder.
+  skill uninstall [--target claude|agents] [--project]
+                    Remove it again.
+  skill print       Write the skill to stdout.
 
 <doc> is a file path, `active` for the Active Document, or an Untitled
 Document's id from `list` (untitled:N). `./active` is a path. A file
@@ -95,6 +106,9 @@ struct Invocation {
     operands: Vec<OsString>,
     /// `edit`'s options.
     edit: EditArgs,
+    /// `skill`'s options: `--target`, `--project`.
+    target: Option<String>,
+    project: bool,
 }
 
 #[derive(Default)]
@@ -140,6 +154,8 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
     let mut rest = vec![];
     let mut operands_only = false;
     let mut edit = EditArgs::default();
+    let mut target = None;
+    let mut project = false;
     let mut args = args.into_iter();
     while let Some(a) = args.next() {
         if operands_only {
@@ -166,6 +182,8 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
                 }
             }
             "--all" => edit.all = true,
+            "--target" => target = Some(option_text("--target", None, &mut args)?),
+            "--project" => project = true,
             "--stdin" => edit.stdin = true,
             "--" => operands_only = true,
             "--json" => json = true,
@@ -192,6 +210,8 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
         json,
         operands: rest,
         edit,
+        target,
+        project,
     }))
 }
 
@@ -202,6 +222,15 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
     };
     let cwd = std::env::current_dir()
         .map_err(|e| fail(format!("cannot read the working directory: {e}")))?;
+    if (inv.target.is_some() || inv.project) && inv.command != "skill" {
+        return Err(usage(format!(
+            "--target and --project are for `skill`, not `{}`",
+            inv.command
+        )));
+    }
+    if inv.command == "skill" {
+        return run_skill(&inv, &cwd);
+    }
     let ep = Endpoint::from_env().map_err(|e| fail(format!("cannot find MarkAround: {e}")))?;
     let one_doc = |ops: &[OsString]| match ops {
         [d] => Ok(DocRef::parse(d, &cwd)),
@@ -267,6 +296,67 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
         },
     };
     print_reply(&reply, inv.json)
+}
+
+/// `skill install|uninstall|print`: needs no running app.
+fn run_skill(inv: &Invocation, cwd: &Path) -> Result<(), Failure> {
+    let action = match inv.operands.as_slice() {
+        [a] => a.to_str().unwrap_or(""),
+        [] => return Err(usage("`skill` needs install, uninstall or print")),
+        _ => return Err(usage("`skill` takes one of install, uninstall or print")),
+    };
+    let target = match inv.target.as_deref() {
+        None => None,
+        Some(t) => Some(
+            skill::Target::parse(t)
+                .ok_or_else(|| usage(format!("--target is claude or agents, not `{t}`")))?,
+        ),
+    };
+    if action == "print" {
+        if target.is_some() || inv.project {
+            return Err(usage("`skill print` takes no --target or --project"));
+        }
+        let mut out = io::stdout().lock();
+        return out
+            .write_all(skill::SKILL_MD.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| fail(format!("cannot print the skill: {e}")));
+    }
+    let home = skill::home().ok_or_else(|| fail("cannot find your home folder"))?;
+    let base = if inv.project { cwd } else { &home };
+    // Which harnesses the user has is in the home folder, also with
+    // --project.
+    let dirs = skill::dirs(base, &skill::targets(&home, target));
+    match action {
+        "install" => {
+            let wrote =
+                skill::install(&dirs).map_err(|e| fail(format!("cannot write the skill: {e}")))?;
+            for f in wrote {
+                println!("Wrote {}", f.display());
+            }
+        }
+        "uninstall" => {
+            // Without --target, from wherever it may be.
+            let dirs = match target {
+                Some(_) => dirs,
+                None => skill::dirs(base, &[skill::Target::Claude, skill::Target::Agents]),
+            };
+            let removed = skill::uninstall(&dirs)
+                .map_err(|e| fail(format!("cannot remove the skill: {e}")))?;
+            if removed.is_empty() {
+                println!("The MarkAround skill was not installed there.");
+            }
+            for f in removed {
+                println!("Removed {}", f.display());
+            }
+        }
+        other => {
+            return Err(usage(format!(
+                "`skill {other}`: use install, uninstall or print"
+            )))
+        }
+    }
+    Ok(())
 }
 
 /// The replacements `edit` was given: `--old`/`--new` (`--all`), or the
