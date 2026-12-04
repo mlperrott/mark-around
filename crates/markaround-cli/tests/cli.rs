@@ -7,8 +7,8 @@
 #![allow(clippy::unwrap_used)]
 
 use markaround_ipc::protocol::{
-    Command, DocInfo, DocRef, LineEnding, Opened, Position, ReadReply, Reply, Request, Response,
-    SelectionReply,
+    Command, DocInfo, DocRef, EditReply, LineEnding, Opened, Position, ReadReply, Replacement,
+    Reply, Request, Response, SelectionReply, Span,
 };
 use markaround_ipc::{claim, Claim, Endpoint};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,27 @@ fn run(socket: &Path, cwd: &Path, args: &[&str]) -> Output {
         .env("MARKAROUND_SOCKET", socket)
         .output()
         .unwrap()
+}
+
+fn run_with_stdin(socket: &Path, cwd: &Path, args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+        .args(args)
+        .current_dir(cwd)
+        .env("MARKAROUND_SOCKET", socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
 }
 
 fn stdout(o: &Output) -> String {
@@ -105,6 +126,35 @@ fn stand_in(socket: &Path) -> Arc<Mutex<Vec<Request>>> {
                 start: pos(4),
                 end: pos(7),
                 text: "abc".into(),
+            })),
+            Command::Edit { edits, .. } if edits.iter().any(|e| e.old == "missing") => {
+                Response::error(
+                    "/n/a.md was not changed: edit 1: old text not found in the Document",
+                )
+            }
+            // As the app answers an `--all` with more matches than it lists.
+            Command::Edit { edits, .. } if edits.iter().any(|e| e.old == "many") => {
+                Response::ok(Reply::Edit(EditReply {
+                    doc: doc("/n/a.md", true),
+                    replaced: 5000,
+                    ranges: vec![Span {
+                        start: pos(4),
+                        end: pos(7),
+                    }],
+                    truncated: true,
+                }))
+            }
+            Command::Edit { edits, .. } => Response::ok(Reply::Edit(EditReply {
+                doc: doc("/n/a.md", true),
+                replaced: edits.len(),
+                truncated: false,
+                ranges: edits
+                    .iter()
+                    .map(|_| Span {
+                        start: pos(4),
+                        end: pos(7),
+                    })
+                    .collect(),
             })),
             Command::Open { paths, .. } => Response::ok(Reply::Open(
                 paths
@@ -233,6 +283,101 @@ fn a_path_that_is_not_utf8_does_not_panic() {
 }
 
 #[test]
+fn edit_with_options_and_with_stdin() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    let seen = stand_in(&s);
+    let rep = |old: &str, new: &str, all| Replacement {
+        old: old.into(),
+        new: new.into(),
+        all,
+    };
+
+    // A new text starting with `-` is text, not an option.
+    let o = run(
+        &s,
+        d.path(),
+        &["edit", "a.md", "--old", "x", "--new", "- item", "--all"],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "Edited /n/a.md (1 replacement; not saved)\n/n/a.md:2:3-2:6\n"
+    );
+    let o = run(
+        &s,
+        d.path(),
+        &["edit", "active", "--old=a", "--new=", "--json"],
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["replaced"], 1);
+    assert_eq!(v["ranges"][0]["start"]["offset"], 4);
+
+    let json = r##"{"edits": [{"old": "# A\n", "new": "# B\n\nmore\n"}, {"old": "y", "new": "z", "all": true}]}"##;
+    let o = run_with_stdin(&s, d.path(), &["edit", "active", "--stdin"], json);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).starts_with("Edited /n/a.md (2 replacements"));
+
+    let cwd = cwd(&d).join("a.md");
+    let got: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| match &r.command {
+            Command::Edit { doc, edits } => Some((doc.clone(), edits.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (DocRef::Path(cwd), vec![rep("x", "- item", true)]),
+            (DocRef::Active, vec![rep("a", "", false)]),
+            (
+                DocRef::Active,
+                vec![rep("# A\n", "# B\n\nmore\n", false), rep("y", "z", true)]
+            ),
+        ]
+    );
+
+    // The app's refusal is the error, exit 1.
+    let o = run(
+        &s,
+        d.path(),
+        &["edit", "active", "--old", "missing", "--new", "x"],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("old text not found"), "{}", stderr(&o));
+}
+
+#[test]
+fn edit_usage_errors_exit_2() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    for args in [
+        &["edit", "a.md"][..],
+        &["edit", "a.md", "--old", "x"],
+        &["edit", "--old", "x", "--new", "y"],
+        &["edit", "a.md", "--old", "x", "--new", "y", "--old", "z"],
+        &["edit", "a.md", "--stdin", "--old", "x"],
+        &["read", "a.md", "--all"],
+        &["edit", "a.md", "--new"],
+    ] {
+        let o = run(&s, d.path(), args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+    }
+    for bad in [
+        "not json",
+        r#"{"edits": []}"#,
+        r#"{"edits": [{"old": "a", "new": "b", "al": true}]}"#,
+    ] {
+        let o = run_with_stdin(&s, d.path(), &["edit", "a.md", "--stdin"], bad);
+        assert_eq!(o.status.code(), Some(2), "{bad}");
+        assert!(stderr(&o).contains("--stdin"), "{}", stderr(&o));
+    }
+}
+
+#[test]
 fn usage_errors_exit_2() {
     let d = tempfile::tempdir().unwrap();
     let s = endpoint(&d);
@@ -250,4 +395,251 @@ fn usage_errors_exit_2() {
     let o = run(&s, d.path(), &["--help"]);
     assert!(o.status.success());
     assert!(stdout(&o).contains("selection"));
+}
+
+/// `markaround skill ...` with `home` as the home folder.
+fn skill(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+        .arg("skill")
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn skill_install_finds_the_harnesses_and_uninstall_removes_it() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    let p = tempfile::tempdir().unwrap();
+    let project = cwd(&p);
+    let bundled = stdout(&skill(&home, &project, &["print"]));
+    assert!(bundled.starts_with("---\nname: markaround\n"), "{bundled}");
+
+    // No harness folder: the shared location.
+    let o = skill(&home, &project, &["install"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let agents = home
+        .join(".agents")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md");
+    assert_eq!(stdout(&o), format!("Wrote {}\n", agents.display()));
+    assert_eq!(std::fs::read_to_string(&agents).unwrap(), bundled);
+
+    // Claude Code and Codex both.
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    std::fs::create_dir(home.join(".codex")).unwrap();
+    let o = skill(&home, &project, &["install"]);
+    let claude = home
+        .join(".claude")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md");
+    assert_eq!(
+        stdout(&o),
+        format!("Wrote {}\nWrote {}\n", claude.display(), agents.display())
+    );
+
+    // Forced, into the project.
+    let o = skill(
+        &home,
+        &project,
+        &["install", "--project", "--target", "claude"],
+    );
+    let local = project
+        .join(".claude")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md");
+    assert_eq!(stdout(&o), format!("Wrote {}\n", local.display()));
+    assert!(!project.join(".agents").exists());
+
+    // Uninstall takes it from everywhere in the home folder, leaving the
+    // user's own files.
+    std::fs::write(
+        home.join(".agents")
+            .join("skills")
+            .join("markaround")
+            .join("notes.txt"),
+        "mine",
+    )
+    .unwrap();
+    let o = skill(&home, &project, &["uninstall"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!claude.exists() && !claude.parent().unwrap().exists());
+    assert!(!agents.exists());
+    assert!(home
+        .join(".agents")
+        .join("skills")
+        .join("markaround")
+        .join("notes.txt")
+        .exists());
+    assert!(
+        local.exists(),
+        "the project's copy is only removed with --project"
+    );
+    let o = skill(&home, &project, &["uninstall", "--project"]);
+    assert_eq!(stdout(&o), format!("Removed {}\n", local.display()));
+    let o = skill(&home, &project, &["uninstall"]);
+    assert!(stdout(&o).contains("not installed"));
+}
+
+#[test]
+fn skill_target_takes_an_equals_sign() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    let o = skill(&home, &home, &["install", "--target=claude"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(home
+        .join(".claude")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md")
+        .is_file());
+    assert!(!home.join(".agents").exists());
+}
+
+/// An option whose text is not UTF-8 is refused, not taken for a <doc>.
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_option_is_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = tempfile::tempdir().unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+        .args(["edit", "a.md", "--new", "x"])
+        .arg(std::ffi::OsStr::from_bytes(b"--old=\xff"))
+        .env("MARKAROUND_SOCKET", endpoint(&d))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("UTF-8"), "{}", stderr(&o));
+}
+
+#[test]
+fn skill_usage_errors_exit_2() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    for args in [
+        &[][..],
+        &["frob"],
+        &["install", "--target", "vim"],
+        &["print", "--project"],
+        &["install", "extra"],
+        &["install", "--target", "claude", "--target=agents"],
+    ] {
+        let o = skill(&home, &home, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+    }
+    let o = run(&home.join("s"), &home, &["list", "--project"]);
+    assert_eq!(o.status.code(), Some(2));
+}
+
+/// A skill install that stops part way says what it already wrote, and
+/// names the path it stopped at.
+#[cfg(unix)]
+#[test]
+fn a_partial_skill_install_reports_what_it_did_and_where_it_stopped() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    std::fs::create_dir(home.join(".codex")).unwrap();
+    // A dotfile manager links the shared skill folder elsewhere.
+    let elsewhere = home.join("dotfiles");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let agents = home.join(".agents").join("skills").join("markaround");
+    std::fs::create_dir_all(agents.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &agents).unwrap();
+
+    let o = skill(&home, &home, &["install"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let claude = home.join(".claude").join("skills").join("markaround");
+    let wrote = claude.join("SKILL.md");
+    assert_eq!(stdout(&o), format!("Wrote {}\n", wrote.display()));
+    let e = stderr(&o);
+    assert!(e.contains(&agents.display().to_string()), "{e}");
+    assert!(e.contains("symbolic link"), "{e}");
+    assert!(!elsewhere.join("SKILL.md").exists());
+
+    // Uninstall leaves the link and what it points at alone.
+    std::fs::write(elsewhere.join("SKILL.md"), "theirs").unwrap();
+    let o = skill(&home, &home, &["uninstall"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), format!("Removed {}\n", wrote.display()));
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("SKILL.md")).unwrap(),
+        "theirs"
+    );
+}
+
+/// Every command takes --json, `skill` too; its usage is checked before
+/// the home folder is needed.
+#[test]
+fn skill_takes_json_and_needs_home_only_when_it_uses_it() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    let json = |o: &Output| -> serde_json::Value {
+        assert!(o.status.success(), "{}", stderr(o));
+        serde_json::from_str(&stdout(o)).unwrap()
+    };
+    let v = json(&skill(&home, &home, &["print", "--json"]));
+    assert!(v["skill"]
+        .as_str()
+        .unwrap()
+        .starts_with("---\nname: markaround\n"));
+    let f = home
+        .join(".agents")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md");
+    let f = f.to_str().unwrap();
+    let v = json(&skill(&home, &home, &["install", "--json"]));
+    assert_eq!(v, serde_json::json!({ "wrote": [f] }));
+    let v = json(&skill(&home, &home, &["uninstall", "--json"]));
+    assert_eq!(v, serde_json::json!({ "removed": [f] }));
+    let v = json(&skill(&home, &home, &["uninstall", "--json"]));
+    assert_eq!(v, serde_json::json!({ "removed": [] }));
+
+    // edit's options are refused before `skill` runs.
+    let o = skill(&home, &home, &["install", "--old", "a"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(!Path::new(f).exists());
+
+    let no_home = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+            .arg("skill")
+            .args(args)
+            .current_dir(&home)
+            .env_remove("HOME")
+            .env_remove("USERPROFILE")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(no_home(&["frob"]).status.code(), Some(2));
+    assert_eq!(no_home(&["install"]).status.code(), Some(1));
+    let o = no_home(&["install", "--project", "--target", "claude"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = no_home(&["uninstall", "--project"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).starts_with("Removed "), "{}", stdout(&o));
+}
+
+/// A reply that lists only the first ranges says so.
+#[test]
+fn an_edit_reply_cut_short_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    stand_in(&s);
+    let o = run(
+        &s,
+        d.path(),
+        &["edit", "a.md", "--old", "many", "--new", "y", "--all"],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "Edited /n/a.md (5000 replacements; not saved)\n/n/a.md:2:3-2:6\n(only the first 1 are listed)\n"
+    );
 }

@@ -5,12 +5,15 @@
 //! A console binary of its own, free of GPUI: a Windows GUI build has no
 //! console, and an Agent runs this many times.
 
+mod skill;
+
 use markaround_ipc::protocol::{
-    Command, DocInfo, DocRef, Outcome, Reply, Request, Response, SelectionReply,
+    Command, DocInfo, DocRef, EditReply, Outcome, Replacement, Reply, Request, Response,
+    SelectionReply,
 };
-use markaround_ipc::{Client, Endpoint};
+use markaround_ipc::{Client, Endpoint, MAX_REQUEST};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -25,9 +28,25 @@ Commands:
   list              The open Documents, and which is the Active Document.
   open <path>...    Open files or Folders, starting MarkAround if needed.
   read <doc>        A Document's current text, unsaved changes included.
+  edit <doc> --old <text> --new <text> [--all]
+  edit <doc> --stdin
+                    One Agent Edit, live in the window and one undo step,
+                    not saved. Each old text must occur exactly once
+                    (every occurrence with --all). --stdin reads JSON:
+                    {\"edits\": [{\"old\": \"...\", \"new\": \"...\", \"all\": false}]},
+                    all applied or none.
   save <doc>        Save a Document as Ctrl/Cmd+S does; never asks, fails
                     instead (Untitled, read-only, changed on disk).
   selection         The Active Document's caret and selection.
+  skill install [--target claude|agents] [--project]
+                    Write the Agent Skill for this version where your coding
+                    harnesses find it: ~/.claude/skills/markaround if
+                    ~/.claude exists, ~/.agents/skills/markaround if
+                    ~/.codex, ~/.gemini or ~/.cursor does, or if none is
+                    found. --project writes under the current folder.
+  skill uninstall [--target claude|agents] [--project]
+                    Remove it again.
+  skill print       Write the skill to stdout.
 
 <doc> is a file path, `active` for the Active Document, or an Untitled
 Document's id from `list` (untitled:N). `./active` is a path. A file
@@ -85,18 +104,106 @@ struct Invocation {
     command: String,
     json: bool,
     operands: Vec<OsString>,
+    /// `edit`'s options.
+    edit: EditArgs,
+    /// `skill`'s options: `--target`, `--project`.
+    target: Option<String>,
+    project: bool,
 }
+
+#[derive(Default)]
+struct EditArgs {
+    old: Option<String>,
+    new: Option<String>,
+    all: bool,
+    stdin: bool,
+}
+
+impl EditArgs {
+    fn given(&self) -> bool {
+        self.old.is_some() || self.new.is_some() || self.all || self.stdin
+    }
+}
+
+/// The JSON `edit --stdin` reads.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StdinEdits {
+    edits: Vec<Replacement>,
+}
+
+/// The text option `name` takes: `--old=x` (`inline`) or `--old x`, taken
+/// as it is even when it starts with `-`.
+fn option_text(
+    name: &str,
+    inline: Option<&str>,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<String, Failure> {
+    match inline {
+        Some(v) => Ok(v.to_string()),
+        None => args
+            .next()
+            .ok_or_else(|| usage(format!("`{name}` needs a text")))?
+            .into_string()
+            .map_err(|_| usage(format!("`{name}` text must be UTF-8"))),
+    }
+}
+
+/// The options that take a text, as `--x text` or `--x=text`.
+const TEXT_OPTIONS: [&str; 3] = ["--old", "--new", "--target"];
 
 fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
     let mut json = false;
     let mut rest = vec![];
     let mut operands_only = false;
-    for a in args {
+    let mut edit = EditArgs::default();
+    let mut target = None;
+    let mut project = false;
+    let mut args = args.into_iter();
+    while let Some(a) = args.next() {
         if operands_only {
             rest.push(a);
             continue;
         }
-        match a.to_str().unwrap_or("") {
+        // An option that is not UTF-8 (`--old=` and bytes that are not)
+        // is an error, never taken for a <doc>.
+        let s = match a.to_str() {
+            Some(s) => s,
+            None if a.to_string_lossy().starts_with("--") => {
+                return Err(usage(format!(
+                    "`{}`: option text must be UTF-8",
+                    a.to_string_lossy()
+                )))
+            }
+            None => "",
+        };
+        let (flag, inline) = match s.split_once('=') {
+            Some((f, v)) if TEXT_OPTIONS.contains(&f) => (f, Some(v)),
+            _ => (s, None),
+        };
+        match flag {
+            "--old" | "--new" => {
+                let v = option_text(flag, inline, &mut args)?;
+                let slot = if flag == "--old" {
+                    &mut edit.old
+                } else {
+                    &mut edit.new
+                };
+                if slot.replace(v).is_some() {
+                    return Err(usage(format!(
+                        "`{flag}` is given twice: use --stdin for several replacements"
+                    )));
+                }
+            }
+            "--all" => edit.all = true,
+            "--target" => {
+                let v = option_text(flag, inline, &mut args)?;
+                if target.replace(v).is_some() {
+                    return Err(usage("`--target` is given twice"));
+                }
+            }
+            "--project" => project = true,
+            "--stdin" => edit.stdin = true,
             "--" => operands_only = true,
             "--json" => json = true,
             "-h" | "--help" => return Ok(None),
@@ -121,6 +228,9 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
         command,
         json,
         operands: rest,
+        edit,
+        target,
+        project,
     }))
 }
 
@@ -131,6 +241,21 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
     };
     let cwd = std::env::current_dir()
         .map_err(|e| fail(format!("cannot read the working directory: {e}")))?;
+    if (inv.target.is_some() || inv.project) && inv.command != "skill" {
+        return Err(usage(format!(
+            "--target and --project are for `skill`, not `{}`",
+            inv.command
+        )));
+    }
+    if inv.edit.given() && inv.command != "edit" {
+        return Err(usage(format!(
+            "--old, --new, --all and --stdin are for `edit`, not `{}`",
+            inv.command
+        )));
+    }
+    if inv.command == "skill" {
+        return run_skill(&inv, &cwd);
+    }
     let ep = Endpoint::from_env().map_err(|e| fail(format!("cannot find MarkAround: {e}")))?;
     let one_doc = |ops: &[OsString]| match ops {
         [d] => Ok(DocRef::parse(d, &cwd)),
@@ -162,6 +287,10 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
         "read" => Command::Read {
             doc: one_doc(&inv.operands)?,
         },
+        "edit" => Command::Edit {
+            doc: one_doc(&inv.operands)?,
+            edits: edits(&inv.edit, io::stdin().lock())?,
+        },
         "save" => Command::Save {
             doc: one_doc(&inv.operands)?,
         },
@@ -186,6 +315,151 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
         },
     };
     print_reply(&reply, inv.json)
+}
+
+/// `skill install|uninstall|print`: needs no running app.
+fn run_skill(inv: &Invocation, cwd: &Path) -> Result<(), Failure> {
+    #[derive(PartialEq)]
+    enum Action {
+        Install,
+        Uninstall,
+        Print,
+    }
+    let action = match inv.operands.as_slice() {
+        [a] => match a.to_str() {
+            Some("install") => Action::Install,
+            Some("uninstall") => Action::Uninstall,
+            Some("print") => Action::Print,
+            _ => {
+                return Err(usage(format!(
+                    "`skill {}`: use install, uninstall or print",
+                    a.to_string_lossy()
+                )))
+            }
+        },
+        [] => return Err(usage("`skill` needs install, uninstall or print")),
+        _ => return Err(usage("`skill` takes one of install, uninstall or print")),
+    };
+    let target = match inv.target.as_deref() {
+        None => None,
+        Some(t) => Some(
+            skill::Target::parse(t)
+                .ok_or_else(|| usage(format!("--target is claude or agents, not `{t}`")))?,
+        ),
+    };
+    if action == Action::Print {
+        if target.is_some() || inv.project {
+            return Err(usage("`skill print` takes no --target or --project"));
+        }
+        let mut out = io::stdout().lock();
+        let written = if inv.json {
+            serde_json::to_writer_pretty(&mut out, &serde_json::json!({ "skill": skill::SKILL_MD }))
+                .map_err(io::Error::from)
+                .and_then(|()| writeln!(out))
+        } else {
+            out.write_all(skill::SKILL_MD.as_bytes())
+        };
+        return written
+            .and_then(|()| out.flush())
+            .map_err(|e| fail(format!("cannot print the skill: {e}")));
+    }
+    // The home folder is read only when it is used: as the base without
+    // --project, and to find the harnesses when install has no --target.
+    let home = skill::home();
+    let need_home = || {
+        home.as_deref()
+            .ok_or_else(|| fail("cannot find your home folder"))
+    };
+    let base = if inv.project { cwd } else { need_home()? };
+    let targets = match (&action, target) {
+        (_, Some(t)) => vec![t],
+        // Without --target, from wherever it may be.
+        (Action::Uninstall, None) => vec![skill::Target::Claude, skill::Target::Agents],
+        // Which harnesses the user has is in the home folder, also with
+        // --project.
+        (_, None) => skill::targets(need_home()?, None),
+    };
+    let dirs = skill::dirs(base, &targets);
+    let (key, did, done) = if action == Action::Install {
+        let done = skill::install(&dirs).map_err(|s| stopped(s, inv.json, "wrote", "write"))?;
+        ("wrote", "Wrote", done)
+    } else {
+        let done =
+            skill::uninstall(&dirs).map_err(|s| stopped(s, inv.json, "removed", "remove"))?;
+        ("removed", "Removed", done)
+    };
+    print_skill_paths(&done, inv.json, key, did);
+    Ok(())
+}
+
+/// The files a skill install or uninstall wrote or removed: one line each,
+/// or with `json`, `{key: [paths]}`.
+fn print_skill_paths(done: &[PathBuf], json: bool, key: &str, did: &str) {
+    if json {
+        let paths: Vec<String> = done
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        println!("{}", serde_json::json!({ key: paths }));
+    } else if done.is_empty() {
+        println!("The MarkAround skill was not installed there.");
+    } else {
+        for f in done {
+            println!("{did} {}", f.display());
+        }
+    }
+}
+
+/// A skill install or uninstall that stopped part way: what it did first
+/// is printed, then the failure names the path.
+fn stopped(s: skill::Stopped, json: bool, key: &str, verb: &str) -> Failure {
+    if json || !s.done.is_empty() {
+        let did = if key == "wrote" { "Wrote" } else { "Removed" };
+        print_skill_paths(&s.done, json, key, did);
+    }
+    fail(format!("cannot {verb} {}: {}", s.path.display(), s.error))
+}
+
+/// The replacements `edit` was given: `--old`/`--new` (`--all`), or the
+/// JSON on `stdin` with `--stdin`.
+fn edits(a: &EditArgs, stdin: impl io::Read) -> Result<Vec<Replacement>, Failure> {
+    if a.stdin {
+        if a.old.is_some() || a.new.is_some() || a.all {
+            return Err(usage(
+                "`--stdin` takes the replacements as JSON: leave out --old, --new and --all",
+            ));
+        }
+        // No more than the app takes in one request, read whole before
+        // parsing: a larger request would only end in a broken pipe.
+        let mut json = vec![];
+        stdin
+            .take(MAX_REQUEST + 1)
+            .read_to_end(&mut json)
+            .map_err(|e| fail(format!("cannot read --stdin: {e}")))?;
+        if json.len() as u64 > MAX_REQUEST {
+            return Err(fail(format!(
+                "--stdin is too large: MarkAround takes at most {} MiB",
+                MAX_REQUEST >> 20
+            )));
+        }
+        let parsed: StdinEdits = serde_json::from_slice(&json).map_err(|e| {
+            usage(format!(
+                "--stdin needs JSON like {{\"edits\": [{{\"old\": \"...\", \"new\": \"...\"}}]}}: {e}"
+            ))
+        })?;
+        if parsed.edits.is_empty() {
+            return Err(usage("--stdin gave no edits"));
+        }
+        return Ok(parsed.edits);
+    }
+    match (&a.old, &a.new) {
+        (Some(old), Some(new)) => Ok(vec![Replacement {
+            old: old.clone(),
+            new: new.clone(),
+            all: a.all,
+        }]),
+        _ => Err(usage("`edit` needs --old and --new, or --stdin")),
+    }
 }
 
 /// `p` made absolute against `cwd`, as the user named it: the app
@@ -323,6 +597,7 @@ fn print_reply(reply: &Reply, json: bool) -> Result<(), Failure> {
             Reply::List(docs) => serde_json::to_value(docs),
             Reply::Open(opened) => serde_json::to_value(opened),
             Reply::Read(r) => serde_json::to_value(r),
+            Reply::Edit(r) => serde_json::to_value(r),
             Reply::Save(d) => serde_json::to_value(d),
             Reply::Selection(s) => serde_json::to_value(s),
         }
@@ -396,8 +671,37 @@ fn print_plain(out: &mut impl Write, reply: &Reply) -> io::Result<()> {
         }
         // Exactly the text: no newline added.
         Reply::Read(r) => out.write_all(r.text.as_bytes())?,
+        Reply::Edit(r) => print_edit(out, r)?,
         Reply::Save(d) => writeln!(out, "Saved {}", d.id)?,
         Reply::Selection(s) => print_selection(out, s)?,
+    }
+    Ok(())
+}
+
+/// What an edit did, and where: `<doc>:<l>:<c>-<l>:<c>` per replacement.
+fn print_edit(out: &mut impl Write, r: &EditReply) -> io::Result<()> {
+    if r.replaced == 0 {
+        return writeln!(
+            out,
+            "No change to {}: each new text equals its old one",
+            r.doc.id
+        );
+    }
+    let s = if r.replaced == 1 { "" } else { "s" };
+    writeln!(
+        out,
+        "Edited {} ({} replacement{s}; not saved)",
+        r.doc.id, r.replaced
+    )?;
+    for x in &r.ranges {
+        writeln!(
+            out,
+            "{}:{}:{}-{}:{}",
+            r.doc.id, x.start.line, x.start.column, x.end.line, x.end.column
+        )?;
+    }
+    if r.truncated {
+        writeln!(out, "(only the first {} are listed)", r.ranges.len())?;
     }
     Ok(())
 }
@@ -419,5 +723,25 @@ fn print_selection(out: &mut impl Write, s: &SelectionReply) -> io::Result<()> {
             writeln!(out)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Over the request limit is refused before anything is sent.
+    #[test]
+    fn stdin_over_the_request_limit_is_too_large() {
+        let a = EditArgs {
+            stdin: true,
+            ..EditArgs::default()
+        };
+        let input = io::repeat(b' ').take(MAX_REQUEST + 1);
+        let e = edits(&a, input).err().unwrap();
+        assert_eq!(e.code, 1);
+        assert!(e.message.contains("too large"), "{}", e.message);
+        let ok = br#"{"edits": [{"old": "a", "new": "b"}]}"#;
+        assert_eq!(edits(&a, &ok[..]).ok().unwrap().len(), 1);
     }
 }

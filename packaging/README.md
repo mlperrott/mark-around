@@ -4,6 +4,10 @@ The installers (PRD 6, v1.0): a macOS `.dmg` and a Windows installer `.exe`,
 each signed, with icons generated from `assets/icon.svg`. Both also register
 MarkAround for `.md` files (PRD 4.6).
 
+Both also ship `markaround`, the command-line tool Agents use to work with
+the open Documents (PRD 4.9), next to the app and on `PATH`: see
+[The command-line tool](#the-command-line-tool).
+
 Every platform starts the app with the opened files as arguments, or (macOS)
 sends them to the running app. A file inside a Folder already open in a
 window opens as a tab there; any other file opens as a Loose Document in its
@@ -92,7 +96,12 @@ architecture, faster) does each step:
    `NOTICE` resources) from the working directory and silently skips a
    missing one, so the script runs from the root and then checks that each
    arrived.
-2. `codesign` signs the app: with a Developer ID, using the hardened runtime,
+   The command-line tool is built the same way (`-p markaround-cli`,
+   universal through `lipo`) and copied into `Contents/MacOS/markaround`,
+   beside `markaround-app`.
+2. `codesign` signs `Contents/MacOS/markaround` first (a bundle's
+   signature covers the code inside it, which must already be signed), then
+   the app: with a Developer ID, using the hardened runtime,
    [`macos/entitlements.plist`](macos/entitlements.plist) (empty: the app
    needs no exception) and a secure timestamp; without one, ad-hoc (`-`).
 3. `hdiutil` makes the `.dmg`: the app beside a link to `/Applications`. With
@@ -119,7 +128,8 @@ record to it, so changing it later strands them.
 `scripts/package-windows.ps1` (PowerShell 7 or Windows PowerShell 5.1; needs
 the Rust MSVC toolchain, the Windows SDK for `rc.exe` and `signtool.exe`, and
 [NSIS](https://nsis.sourceforge.io) 3.08 or later) builds
-`markaround-app.exe` with the `dist` profile, signs it, and builds the
+`markaround-app.exe` and the command-line tool `markaround.exe` with the
+`dist` profile, signs both, and builds the
 installer from [`windows/markaround.nsi`](windows/markaround.nsi). makensis
 signs the uninstaller and the installer itself, through `!uninstfinalize`
 and `!finalize`, with [`windows/sign.ps1`](windows/sign.ps1).
@@ -127,6 +137,14 @@ and `!finalize`, with [`windows/sign.ps1`](windows/sign.ps1).
 The installer is per user: no administrator prompt, installed in
 `%LOCALAPPDATA%\Programs\MarkAround`, with a Start menu shortcut and an entry
 in Settings > Apps whose uninstaller removes everything it wrote.
+`markaround.exe` is installed beside the app, and the install folder is
+added to the user's own `PATH` (`HKCU\Environment\Path`) by
+[`windows/path.ps1`](windows/path.ps1), which the installer and uninstaller
+carry and run: NSIS's own strings stop at 1024 characters and would cut a
+long `PATH` short, so the script reads and writes the value whole through
+.NET, keeps `%VARIABLES%` unexpanded and writes `REG_EXPAND_SZ`. The
+uninstaller takes the folder off again. Both then broadcast
+`WM_SETTINGCHANGE`, so terminals opened afterwards find `markaround`.
 
 Windows 10 and later do not let an app make itself the default handler; it
 registers as a candidate and the user chooses it under Open with. The
@@ -185,6 +203,25 @@ Then `windows/sign.ps1` is the one file to change: point `signtool` at the
 token or at the signing service (for example Azure Trusted Signing's
 `/dlib`).
 
+## The command-line tool
+
+`markaround` (`crates/markaround-cli`) is a small console binary, about
+0.5 MB in the `dist` profile on Linux x86-64, against the app's 30 MB
+budget (`scripts/budget-size`, which measures the app only). It finds the
+app next to itself, so `open` can start it.
+
+- **macOS:** inside the bundle, `Contents/MacOS/markaround`. The app menu's
+  *Install Command-Line Tool…* links it into `/usr/local/bin` when the user
+  may write there, else into `~/.local/bin` (created), and says which, and
+  how to add that folder to `PATH` when it is not there. A link, so it
+  always runs the installed app's own version.
+- **Windows:** `markaround.exe` beside the app, its folder on the user's
+  `PATH` (above).
+- **Linux:** see below.
+
+`markaround skill install` then writes the bundled Agent Skill where the
+user's coding harnesses look for it.
+
 ## Linux (development only; not a release target)
 
 [`linux/markaround.desktop`](linux/markaround.desktop) declares
@@ -199,11 +236,16 @@ xdg-mime default markaround.desktop text/markdown   # optional
 ```
 
 `markaround-app` must be on `PATH`. On X11 the window icon is also set
-directly from the embedded SVG.
+directly from the embedded SVG. For the command-line tool, put it beside
+the app:
+
+```sh
+cargo build --release -p markaround-app -p markaround-cli
+install -m 755 target/release/markaround-app target/release/markaround ~/.local/bin/
+```
 
 ## One process per launch
 
-On Linux and Windows each opened file starts a new process, with its own
-windows. Forwarding a second launch to the running app is not done yet, so
-the same file can be open in two processes; each still keeps one Editor per
-file within itself.
+A second launch of the app, from a file manager, the OS or the command line,
+hands its paths to the running app over the Agent socket and exits, on
+every platform (PRD 4.9, `crates/markaround-app/src/agents.rs`).

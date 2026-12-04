@@ -4246,6 +4246,7 @@ name = "markaround-cli"
 version = "0.0.1"
 dependencies = [
  "markaround-ipc",
+ "serde",
  "serde_json",
  "tempfile",
 ]
