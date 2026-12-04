@@ -26,9 +26,15 @@ fn endpoint(d: &tempfile::TempDir) -> PathBuf {
 
 /// The directory as the CLI sees it once it is its working directory: on
 /// macOS the temporary directory is reached through a link (`/var` is
-/// `/private/var`), and the CLI resolves paths against the real one.
+/// `/private/var`), and the CLI resolves paths against the real one. On
+/// Windows the working directory keeps the spelling it was given (a short
+/// `RUNNER~1` name, no `\\?\` prefix), so it is the path as made.
 fn cwd(d: &tempfile::TempDir) -> PathBuf {
-    d.path().canonicalize().unwrap()
+    if cfg!(windows) {
+        d.path().to_path_buf()
+    } else {
+        d.path().canonicalize().unwrap()
+    }
 }
 
 fn run(socket: &Path, cwd: &Path, args: &[&str]) -> Output {
