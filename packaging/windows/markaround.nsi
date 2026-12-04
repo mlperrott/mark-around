@@ -36,7 +36,9 @@ RequestExecutionLevel user
 !macro USER_PATH ACTION
   InitPluginsDir
   File "/oname=$PLUGINSDIR\path.ps1" "${ROOT}\packaging\windows\path.ps1"
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\path.ps1" ${ACTION} "$INSTDIR"'
+  ; By full path: a bare name is looked up in the installer's own folder
+  ; (Downloads) first.
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\path.ps1" ${ACTION} "$INSTDIR"'
   Pop $0
   StrCmp $0 "0" +2 0
     DetailPrint "Could not update your PATH (${ACTION} $INSTDIR: $0): run the markaround command by its full path."
