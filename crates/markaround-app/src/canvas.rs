@@ -163,6 +163,10 @@ const ADD_HOVER: u32 = 0xeaeef2;
 const DROP_MARK: u32 = 0x2563eb;
 /// Where dragged image files would be inserted.
 const DROP_CARET: u32 = 0xea580c;
+/// Where an Agent Edit landed, at full strength; it fades from there
+/// (`agent_edit.rs`). Amber, apart from the blue of the selection.
+const AGENT_TINT: u32 = 0xf59e0b;
+const AGENT_TINT_ALPHA: f32 = 0.35;
 
 /// A grid table as painted: its painted rows and columns, in window
 /// coordinates, and its chrome when shown. Kept for hit-testing.
@@ -851,6 +855,24 @@ impl Element for EditorCanvas {
                 let color: Hsla = rgb(TEXT).into();
                 let sel_color: Hsla = rgba(0x2563eb55).into();
                 let sel = e.sel();
+                // Agent Edits fading out, under the selection: those on the
+                // painted lines. Only a tint actually drawn in view keeps
+                // frames coming while it fades (`tint_shows`).
+                let painted_bytes = e.buffer.line_start(first)..if last < n_lines {
+                    e.buffer.line_start(last)
+                } else {
+                    e.buffer.len_bytes()
+                };
+                let tints: Vec<(std::ops::Range<usize>, Hsla)> = e
+                    .agent_tints(std::time::Instant::now(), painted_bytes)
+                    .into_iter()
+                    .map(|(r, k)| {
+                        let mut c: Hsla = rgb(AGENT_TINT).into();
+                        c.a = AGENT_TINT_ALPHA * k;
+                        (r, c)
+                    })
+                    .collect();
+                let mut tint_shown = false;
                 let marked = e.marked.clone();
                 // The caret's cell, when it is in a table drawn as a grid.
                 let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));
@@ -949,6 +971,30 @@ impl Element for EditorCanvas {
                                 b.cols = col_x;
                             }
                             b.rows.extend(row.map(|r| (r, top, top + h)));
+                        }
+                        // Agent Edit tints: the part of each cell's text
+                        // they cover.
+                        let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line));
+                        for (r, tint) in tints
+                            .iter()
+                            .filter(|(r, _)| r.start <= end && start < r.end)
+                        {
+                            let d = |o: usize| view.disp_of(o.clamp(start, end) - start);
+                            let (ds, de) = (d(r.start), d(r.end));
+                            for c in &cells {
+                                let (a, b) = (ds.max(c.disp.start), de.min(c.disp.end));
+                                if a < b {
+                                    let x = |i: usize| {
+                                        left + c.text_x + c.shaped.x_for_index(i - c.disp.start)
+                                    };
+                                    let q = Bounds::from_corners(
+                                        point(x(a), top),
+                                        point(x(b), top + h),
+                                    );
+                                    tint_shown |= tint_shows(&q, &bounds);
+                                    quads.push(fill(q, *tint));
+                                }
+                            }
                         }
                         // Selected cells.
                         let in_sel = cell_sel
@@ -1103,6 +1149,18 @@ impl Element for EditorCanvas {
                         cut_right
                     });
                     let marks_from = quads.len();
+                    // Agent Edit tints, under the selection, as it is drawn.
+                    for (r, tint) in tints.iter().filter(|(r, _)| r.start < end && r.end > start) {
+                        for (row, x0, x1) in rows.spans(d(r.start), d(r.end)) {
+                            let y = origin.y + row_h * row as f32;
+                            let q = Bounds::from_corners(
+                                point(origin.x + x0.min(x1), y),
+                                point(origin.x + x0.max(x1), y + row_h),
+                            );
+                            tint_shown |= tint_shows(&q, &bounds);
+                            quads.push(fill(q, *tint));
+                        }
+                    }
                     // Selection: the part of each row inside the selection,
                     // plus a stub when the line break itself is selected.
                     if sel.start < sel.end && sel.start <= end && sel.end > start {
@@ -1184,6 +1242,10 @@ impl Element for EditorCanvas {
                         indent,
                         cells: vec![],
                     });
+                }
+                // A tint in view keeps fading: the next frame repaints it.
+                if tint_shown {
+                    window.request_animation_frame();
                 }
                 // Grips and `+` buttons for the table under the pointer or
                 // holding the caret, and where a dragged grip would drop.
@@ -1764,6 +1826,14 @@ fn block_quads(
 }
 
 /// The lines painted at `scroll_y` in a view `view_h` tall: `first..last`.
+/// Whether a tint drawn as `q` can be seen in `view`: it has an area, and
+/// some of it is inside. Rows of a wrapped line below the view, or text
+/// whose syntax is hidden, are on painted lines but show no tint, and must
+/// not keep frames coming.
+fn tint_shows(q: &Bounds<Pixels>, view: &Bounds<Pixels>) -> bool {
+    q.size.width > px(0.) && q.size.height > px(0.) && q.intersects(view)
+}
+
 fn painted_range(g: &Geometry, scroll_y: Pixels, view_h: Pixels, n_lines: usize) -> (usize, usize) {
     let pad = px(PAD);
     let first = g.line_at(f32::from(scroll_y - pad), n_lines);
@@ -2351,6 +2421,20 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_tint_with_area_in_view_shows() {
+        use gpui_kit::{point, px, size, Bounds};
+        let view = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+        let at = |x: f32, y: f32, w: f32, h: f32| {
+            super::tint_shows(&Bounds::new(point(px(x), px(y)), size(px(w), px(h))), &view)
+        };
+        assert!(at(10., 10., 20., 22.));
+        assert!(at(10., 90., 20., 22.), "partly in view");
+        assert!(!at(10., 120., 20., 22.), "a wrapped row below the view");
+        assert!(!at(10., -40., 20., 22.), "above it");
+        assert!(!at(10., 10., 0., 22.), "hidden syntax: no width");
+    }
+
     use crate::{Editor, PAD};
     use gpui_kit::{
         point, px, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext,
