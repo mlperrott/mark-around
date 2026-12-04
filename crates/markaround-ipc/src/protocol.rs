@@ -37,14 +37,17 @@ pub enum DocRef {
 pub const UNTITLED_PREFIX: &str = "untitled:";
 
 impl DocRef {
-    /// Parse a command-line `<doc>`: `active`, `untitled:N`, or a path,
-    /// resolved against `cwd` (`./active` is a path).
-    pub fn parse(arg: &str, cwd: &Path) -> Self {
+    /// Parse a command-line `<doc>`: `active`, `untitled:N` (N in
+    /// digits only), or a path, resolved against `cwd` (`./active` is a
+    /// path). A path need not be UTF-8.
+    pub fn parse(arg: &std::ffi::OsStr, cwd: &Path) -> Self {
         if arg == "active" {
             return DocRef::Active;
         }
         if let Some(n) = arg
-            .strip_prefix(UNTITLED_PREFIX)
+            .to_str()
+            .and_then(|a| a.strip_prefix(UNTITLED_PREFIX))
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|n| n.parse::<u32>().ok())
         {
             return DocRef::Untitled(n);
@@ -438,21 +441,16 @@ mod tests {
     #[test]
     fn doc_arguments() {
         let cwd = Path::new("/work");
-        assert_eq!(DocRef::parse("active", cwd), DocRef::Active);
-        assert_eq!(
-            DocRef::parse("./active", cwd),
-            DocRef::Path("/work/./active".into())
-        );
-        assert_eq!(DocRef::parse("untitled:4", cwd), DocRef::Untitled(4));
-        assert_eq!(
-            DocRef::parse("untitled:x", cwd),
-            DocRef::Path("/work/untitled:x".into())
-        );
+        let p = |s: &str| DocRef::parse(std::ffi::OsStr::new(s), cwd);
+        assert_eq!(p("active"), DocRef::Active);
+        // Neon #11: a sign is not a digit.
+        assert_eq!(p("untitled:+1"), DocRef::Path("/work/untitled:+1".into()));
+        assert_eq!(p("untitled:"), DocRef::Path("/work/untitled:".into()));
+        assert_eq!(p("./active"), DocRef::Path("/work/./active".into()));
+        assert_eq!(p("untitled:4"), DocRef::Untitled(4));
+        assert_eq!(p("untitled:x"), DocRef::Path("/work/untitled:x".into()));
         if cfg!(unix) {
-            assert_eq!(
-                DocRef::parse("/abs/a.md", cwd),
-                DocRef::Path("/abs/a.md".into())
-            );
+            assert_eq!(p("/abs/a.md"), DocRef::Path("/abs/a.md".into()));
         }
     }
 }

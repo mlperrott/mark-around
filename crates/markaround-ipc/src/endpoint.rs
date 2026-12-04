@@ -120,7 +120,7 @@ pub fn unix_socket_path(env: &dyn Fn(&str) -> Option<OsString>, uid: u32, macos:
 /// other access away. Refuses a directory another user owns.
 #[cfg(unix)]
 pub(crate) fn secure_dir(dir: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -129,20 +129,38 @@ pub(crate) fn secure_dir(dir: &std::path::Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    let meta = std::fs::symlink_metadata(dir)?;
-    // SAFETY: getuid cannot fail and has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    if !meta.file_type().is_dir() || meta.uid() != uid {
-        return Err(io::Error::new(
+    // Opened without following a link, and checked and fixed through the
+    // open handle (fstat, fchmod): the directory cannot be swapped for
+    // another between the check and the fix.
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir);
+    let not_ours = || {
+        io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
                 "{} is not a directory owned by this user: Agents cannot connect",
                 dir.display()
             ),
-        ));
+        )
+    };
+    let handle = match handle {
+        Ok(h) => h,
+        // A link (ELOOP) or not a directory (ENOTDIR).
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Err(not_ours())
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = handle.metadata()?;
+    // SAFETY: getuid cannot fail and has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    if !meta.file_type().is_dir() || meta.uid() != uid {
+        return Err(not_ours());
     }
     if meta.mode() & 0o077 != 0 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -224,5 +242,17 @@ mod tests {
         let link = d.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
         assert!(secure_dir(&link).is_err());
+        // And a link to a directory open to others is not "fixed" through.
+        let open = d.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let to_open = d.path().join("to-open");
+        std::os::unix::fs::symlink(&open, &to_open).unwrap();
+        assert!(secure_dir(&to_open).is_err());
+        assert_eq!(mode(&open), 0o755);
+        // A file in its place is refused.
+        let file = d.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(secure_dir(&file).is_err());
     }
 }

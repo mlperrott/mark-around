@@ -199,6 +199,25 @@ fn open_reports_each_path_that_failed() {
     ));
 }
 
+/// Neon #11: an argument that is not UTF-8 fails cleanly, never panics.
+#[cfg(unix)]
+#[test]
+fn a_path_that_is_not_utf8_does_not_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    let bad = std::ffi::OsStr::from_bytes(b"caf\xe9.md");
+    for args in [vec!["read".as_ref(), bad], vec![bad]] {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+            .args(args)
+            .current_dir(d.path())
+            .env("MARKAROUND_SOCKET", &s)
+            .output()
+            .unwrap();
+        assert!(matches!(o.status.code(), Some(1 | 2)), "{o:?}");
+    }
+}
+
 #[test]
 fn usage_errors_exit_2() {
     let d = tempfile::tempdir().unwrap();
