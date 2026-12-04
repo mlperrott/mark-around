@@ -149,6 +149,9 @@ fn option_text(
     }
 }
 
+/// The options that take a text, as `--x text` or `--x=text`.
+const TEXT_OPTIONS: [&str; 3] = ["--old", "--new", "--target"];
+
 fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
     let mut json = false;
     let mut rest = vec![];
@@ -162,9 +165,20 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
             rest.push(a);
             continue;
         }
-        let s = a.to_str().unwrap_or("");
+        // An option that is not UTF-8 (`--old=` and bytes that are not)
+        // is an error, never taken for a <doc>.
+        let s = match a.to_str() {
+            Some(s) => s,
+            None if a.to_string_lossy().starts_with("--") => {
+                return Err(usage(format!(
+                    "`{}`: option text must be UTF-8",
+                    a.to_string_lossy()
+                )))
+            }
+            None => "",
+        };
         let (flag, inline) = match s.split_once('=') {
-            Some((f, v)) if f == "--old" || f == "--new" => (f, Some(v)),
+            Some((f, v)) if TEXT_OPTIONS.contains(&f) => (f, Some(v)),
             _ => (s, None),
         };
         match flag {
@@ -182,7 +196,12 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
                 }
             }
             "--all" => edit.all = true,
-            "--target" => target = Some(option_text("--target", None, &mut args)?),
+            "--target" => {
+                let v = option_text(flag, inline, &mut args)?;
+                if target.replace(v).is_some() {
+                    return Err(usage("`--target` is given twice"));
+                }
+            }
             "--project" => project = true,
             "--stdin" => edit.stdin = true,
             "--" => operands_only = true,
