@@ -71,6 +71,13 @@ impl Client {
     /// Windows pipe takes none of its own) and covers the send too.
     pub fn request(&mut self, req: &Request, timeout: Duration) -> Result<Response, String> {
         let mut line = serde_json::to_string(req).map_err(|e| format!("Cannot send: {e}"))?;
+        if line.len() as u64 > MAX_REQUEST {
+            // The app would close the connection part way through it.
+            return Err(format!(
+                "The request is too large: MarkAround takes at most {} MiB",
+                MAX_REQUEST >> 20
+            ));
+        }
         line.push('\n');
         let mut stream = self
             .stream
@@ -635,6 +642,27 @@ mod tests {
 
     /// Neon #2: a request times out on every platform, whatever the stream
     /// supports.
+    /// A request the app would refuse is not sent, and the connection
+    /// goes on.
+    #[test]
+    fn an_over_long_request_is_refused_before_sending() {
+        let d = tempfile::tempdir().unwrap();
+        let ep = endpoint(&d);
+        let Claim::Listening(server) = claim(&ep).unwrap() else {
+            panic!("nothing was running");
+        };
+        server.serve(echo);
+        let mut c = Client::connect(&ep).unwrap();
+        let big = Request::new(Command::Open {
+            paths: vec!["x".repeat(MAX_REQUEST as usize).into()],
+            launch: false,
+        });
+        let e = c.request(&big, T).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        let r = c.request(&Request::new(Command::List), T).unwrap();
+        assert_eq!(r.outcome, Outcome::Ok(Reply::List(vec![])));
+    }
+
     #[test]
     fn a_request_the_app_does_not_answer_times_out() {
         let d = tempfile::tempdir().unwrap();
