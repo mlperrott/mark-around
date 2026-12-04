@@ -450,9 +450,12 @@ fn serve_connection<S: Read + Write>(
             },
             Err(e) => (Response::error(format!("Bad request: {e}")), false),
         };
-        let Ok(mut line) = serde_json::to_string(&reply) else {
-            return;
-        };
+        // A reply that cannot be encoded is still answered: an error
+        // reply always encodes.
+        let mut line = serde_json::to_string(&reply).unwrap_or_else(|e| {
+            let error = Response::error(format!("MarkAround could not encode its reply: {e}"));
+            serde_json::to_string(&error).unwrap_or_default()
+        });
         line.push('\n');
         let s = conn.get_mut();
         if s.write_all(line.as_bytes())
@@ -594,6 +597,40 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out}");
         assert!(lines[1].contains("too long"), "{out}");
+    }
+
+    /// Greptile: a reply that fails to encode (a path that is not UTF-8)
+    /// is answered with an error, not a closed connection.
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_that_cannot_be_encoded_is_an_error_reply() {
+        use crate::protocol::{DocInfo, LineEnding};
+        use std::os::unix::ffi::OsStrExt;
+        let bad = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/caf\xe9.md"));
+        let handler = move |_: Request| {
+            Response::ok(Reply::List(vec![DocInfo {
+                id: "x".into(),
+                path: Some(bad.clone()),
+                path_lossy: false,
+                untitled: None,
+                dirty: false,
+                read_only: false,
+                changed_on_disk: false,
+                line_ending: LineEnding::Lf,
+                active: false,
+            }]))
+        };
+        let mut conn = Scripted {
+            input: io::Cursor::new(b"{\"v\":1,\"command\":\"list\"}\n".to_vec()),
+            output: vec![],
+        };
+        serve_connection(&mut conn, &handler, MAX_REQUEST);
+        let out = String::from_utf8(conn.output).unwrap();
+        let r = crate::protocol::parse_response(out.trim_end()).unwrap();
+        assert!(
+            matches!(&r.outcome, Outcome::Error(e) if e.contains("could not encode")),
+            "{out}"
+        );
     }
 
     /// Neon #2: a request times out on every platform, whatever the stream

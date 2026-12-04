@@ -52,6 +52,7 @@ fn doc(path: &str, active: bool) -> DocInfo {
     DocInfo {
         id: path.into(),
         path: Some(path.into()),
+        path_lossy: false,
         untitled: None,
         dirty: active,
         read_only: false,
