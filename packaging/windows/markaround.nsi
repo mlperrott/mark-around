@@ -44,7 +44,11 @@ RequestExecutionLevel user
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\path.ps1" ${ACTION}'
   Pop $0
   StrCmp $0 "0" +2 0
-    DetailPrint "Could not update your PATH (${ACTION} $INSTDIR: $0): run the markaround command by its full path."
+!if "${ACTION}" == "add"
+    DetailPrint "Could not add $INSTDIR to your PATH ($0): run the markaround command by its full path."
+!else
+    DetailPrint "Could not take $INSTDIR off your PATH ($0): remove it in Edit environment variables for your account."
+!endif
   SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
 !macroend
 
