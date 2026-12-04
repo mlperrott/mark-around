@@ -11,9 +11,9 @@ use markaround_ipc::protocol::{
     Command, DocInfo, DocRef, EditReply, Outcome, Replacement, Reply, Request, Response,
     SelectionReply,
 };
-use markaround_ipc::{Client, Endpoint};
+use markaround_ipc::{Client, Endpoint, MAX_REQUEST};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -429,7 +429,20 @@ fn edits(a: &EditArgs, stdin: impl io::Read) -> Result<Vec<Replacement>, Failure
                 "`--stdin` takes the replacements as JSON: leave out --old, --new and --all",
             ));
         }
-        let parsed: StdinEdits = serde_json::from_reader(stdin).map_err(|e| {
+        // No more than the app takes in one request, read whole before
+        // parsing: a larger request would only end in a broken pipe.
+        let mut json = vec![];
+        stdin
+            .take(MAX_REQUEST + 1)
+            .read_to_end(&mut json)
+            .map_err(|e| fail(format!("cannot read --stdin: {e}")))?;
+        if json.len() as u64 > MAX_REQUEST {
+            return Err(fail(format!(
+                "--stdin is too large: MarkAround takes at most {} MiB",
+                MAX_REQUEST >> 20
+            )));
+        }
+        let parsed: StdinEdits = serde_json::from_slice(&json).map_err(|e| {
             usage(format!(
                 "--stdin needs JSON like {{\"edits\": [{{\"old\": \"...\", \"new\": \"...\"}}]}}: {e}"
             ))
@@ -707,5 +720,25 @@ fn print_selection(out: &mut impl Write, s: &SelectionReply) -> io::Result<()> {
             writeln!(out)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Over the request limit is refused before anything is sent.
+    #[test]
+    fn stdin_over_the_request_limit_is_too_large() {
+        let a = EditArgs {
+            stdin: true,
+            ..EditArgs::default()
+        };
+        let input = io::repeat(b' ').take(MAX_REQUEST + 1);
+        let e = edits(&a, input).err().unwrap();
+        assert_eq!(e.code, 1);
+        assert!(e.message.contains("too large"), "{}", e.message);
+        let ok = br#"{"edits": [{"old": "a", "new": "b"}]}"#;
+        assert_eq!(edits(&a, &ok[..]).ok().unwrap().len(), 1);
     }
 }
