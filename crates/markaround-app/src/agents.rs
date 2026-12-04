@@ -207,7 +207,10 @@ fn describe(editor: &Entity<Editor>, cx: &mut App) -> DocInfo {
     let active = active_document(cx)
         .ok()
         .is_some_and(|(a, _)| a.entity_id() == editor.entity_id());
-    let path = editor.read(cx).path.as_deref().map(canonical_path);
+    // The key it is registered under, so `resolve` finds what `list` says.
+    let path = editor.read(cx).path.as_deref().map(|p| {
+        crate::lifecycle::open_key(editor.entity_id(), cx).unwrap_or_else(|| canonical_path(p))
+    });
     let untitled = match path {
         Some(_) => None,
         None => Some(untitled_id(editor.entity_id(), cx)),
@@ -236,7 +239,10 @@ fn resolve(doc: DocRef, cx: &App) -> Result<(Entity<Editor>, Option<ViewId>), St
     let find = |id: EntityId| documents(cx).into_iter().find(|e| e.entity_id() == id);
     match doc {
         DocRef::Active => active_document(cx).map(|(e, v)| (e, Some(v))),
-        DocRef::Path(p) => editor_for(&p, cx)
+        // A key `list` gave, exactly; else the path as OS file open
+        // matches it.
+        DocRef::Path(p) => crate::lifecycle::editor_at_key(&p, cx)
+            .or_else(|| editor_for(&p, cx))
             .and_then(find)
             .map(|e| (e, None))
             .ok_or_else(|| {
@@ -249,6 +255,8 @@ fn resolve(doc: DocRef, cx: &App) -> Result<(Entity<Editor>, Option<ViewId>), St
             .try_global::<UntitledIds>()
             .and_then(|u| u.ids.iter().find(|(_, v)| **v == n).map(|(id, _)| *id))
             .and_then(find)
+            // Saved since (Save As): it is named by its path now.
+            .filter(|e| e.read(cx).path.is_none())
             .map(|e| (e, None))
             .ok_or_else(|| {
                 format!("No open Document is {UNTITLED_PREFIX}{n}: `markaround list` shows them.")
@@ -319,7 +327,19 @@ fn save(doc: DocRef, cx: &mut App) -> Result<Reply, String> {
         }
         if e.external.is_some() {
             return Err(format!(
-                "{name} changed on disk since MarkAround read it: the user must choose Reload or Keep mine first."
+                "{name} changed on disk, or was deleted, since MarkAround read it: the user must choose Reload or Keep mine first."
+            ));
+        }
+        // Deleted within the last look at the file (a second): Cmd/Ctrl+S
+        // would write it again, but an Agent must not bring back a file
+        // the user just removed.
+        let gone = e.path.as_deref().is_some_and(|p| {
+            e.disk.is_some()
+                && matches!(std::fs::metadata(p), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+        });
+        if gone {
+            return Err(format!(
+                "{name} was deleted on disk: only the user can save it again."
             ));
         }
         let saved = e.try_save();
@@ -523,6 +543,75 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("Reload or Keep mine"), "{e}");
+    }
+
+    /// Neon #6: an Untitled Document saved under a name is no longer
+    /// `untitled:N`.
+    #[gpui_kit::test]
+    fn an_untitled_id_stops_naming_a_document_once_saved(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        cx.update(|cx| workspace::open_window(None, vec![], cx).unwrap());
+        cx.run_until_parked();
+        assert_eq!(listed(cx)[0].id, "untitled:1");
+        let editor = cx.update(|cx| documents(cx).remove(0));
+        let p = d.path().join("named.md");
+        assert!(editor.update(cx, |e, cx| e.save_as_to(p.clone(), cx)));
+        let e = read_text(cx, DocRef::Untitled(1)).unwrap_err();
+        assert!(e.contains("untitled:1"), "{e}");
+        let docs = listed(cx);
+        assert_eq!(docs[0].untitled, None);
+        assert_eq!(read_text(cx, DocRef::Path(p)).unwrap(), "");
+    }
+
+    /// Neon #7: the id `list` gives is one `read` finds, also for a path
+    /// through a directory that did not exist when it was opened...
+    #[gpui_kit::test]
+    fn a_listed_id_always_resolves(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let odd = d.path().join("nope").join("..").join("new.md");
+        open_paths(cx, &[&odd]);
+        let id = listed(cx)[0].id.clone();
+        let real = d.path().canonicalize().unwrap().join("new.md");
+        assert_eq!(id, real.display().to_string());
+        assert_eq!(read_text(cx, DocRef::Path(id.into())).unwrap(), "");
+        assert_eq!(
+            read_text(cx, DocRef::Path(d.path().join("new.md"))).unwrap(),
+            ""
+        );
+    }
+
+    /// ...and for a file opened through a link whose target is gone.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_listed_id_resolves_after_a_links_target_goes(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let (real, link) = (d.path().join("real.md"), d.path().join("link.md"));
+        fs::write(&real, "r").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        open_paths(cx, &[&link]);
+        fs::remove_file(&real).unwrap();
+        let id = listed(cx)[0].id.clone();
+        assert_eq!(read_text(cx, DocRef::Path(id.into())).unwrap(), "r");
+    }
+
+    /// Neon #9: a file deleted moments ago is not brought back.
+    #[gpui_kit::test]
+    fn save_refuses_a_file_deleted_on_disk(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let p = d.path().join("a.md");
+        fs::write(&p, "a").unwrap();
+        open_paths(cx, &[&p]);
+        editor_of(cx, &p).update(cx, |e, _| e.insert("x", true));
+        fs::remove_file(&p).unwrap();
+        let e = ask(
+            cx,
+            Command::Save {
+                doc: DocRef::Path(p.clone()),
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("deleted"), "{e}");
+        assert!(!p.exists());
     }
 
     #[gpui_kit::test]

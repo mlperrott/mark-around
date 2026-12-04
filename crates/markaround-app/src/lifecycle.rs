@@ -111,11 +111,9 @@ pub(crate) fn canonical_path(p: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(p) {
         return c;
     }
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(p)
-    };
+    // `.` and `..` folded first: a path through a directory that does not
+    // exist yet still has one spelling.
+    let abs = crate::lexical(p);
     match (abs.parent(), abs.file_name()) {
         (Some(dir), Some(name)) => std::fs::canonicalize(dir)
             .map(|d| d.join(name))
@@ -137,6 +135,22 @@ pub(crate) fn editor_for(path: &Path, cx: &App) -> Option<EntityId> {
         .0
         .get(&canonical_path(path))
         .copied()
+}
+
+/// The key Editor `id` is registered under: the canonical path its file
+/// had when opened or last saved. It is what Agents are told, so it names
+/// the Document even once a link it was opened through no longer resolves.
+pub(crate) fn open_key(id: EntityId, cx: &App) -> Option<PathBuf> {
+    cx.try_global::<OpenPaths>()?
+        .0
+        .iter()
+        .find(|(_, v)| **v == id)
+        .map(|(k, _)| k.clone())
+}
+
+/// The Editor registered under exactly `key` (`open_key`).
+pub(crate) fn editor_at_key(key: &Path, cx: &App) -> Option<EntityId> {
+    cx.try_global::<OpenPaths>()?.0.get(key).copied()
 }
 
 /// What the user picked in the "Save changes?" prompt.
@@ -441,7 +455,7 @@ impl Editor {
     /// Save to a path the user chose. The platform dialog already confirmed
     /// any overwrite, but a file open in another tab is refused: two Editors
     /// would then write one file and share its journal.
-    fn save_as_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn save_as_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         if editor_for(&path, cx).is_some_and(|id| id != cx.entity_id()) {
             self.status = Some(format!(
                 "Not saved: {} is open in another tab. Close it first.",
