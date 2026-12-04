@@ -232,9 +232,17 @@ pub struct EditReply {
     /// How many matches were replaced: 0 when each new text equalled its
     /// old one.
     pub replaced: usize,
-    /// Where each replaced match's new text now is, in document order.
+    /// Where each replaced match's new text now is, in document order:
+    /// the first `MAX_EDIT_RANGES` of them.
     pub ranges: Vec<Span>,
+    /// More matches were replaced than `ranges` lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
+
+/// The most ranges an `EditReply` lists: an `--all` replacing millions of
+/// matches still answers promptly, and within the reply limit.
+pub const MAX_EDIT_RANGES: usize = 1000;
 
 /// A range of the text, start before end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +477,16 @@ mod tests {
                     start: pos(1),
                     end: pos(3),
                 }],
+                truncated: false,
+            }),
+            Reply::Edit(EditReply {
+                doc: doc(),
+                replaced: 2,
+                ranges: vec![Span {
+                    start: pos(1),
+                    end: pos(3),
+                }],
+                truncated: true,
             }),
             Reply::Selection(SelectionReply {
                 doc: doc(),

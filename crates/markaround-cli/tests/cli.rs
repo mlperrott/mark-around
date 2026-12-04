@@ -132,9 +132,22 @@ fn stand_in(socket: &Path) -> Arc<Mutex<Vec<Request>>> {
                     "/n/a.md was not changed: edit 1: old text not found in the Document",
                 )
             }
+            // As the app answers an `--all` with more matches than it lists.
+            Command::Edit { edits, .. } if edits.iter().any(|e| e.old == "many") => {
+                Response::ok(Reply::Edit(EditReply {
+                    doc: doc("/n/a.md", true),
+                    replaced: 5000,
+                    ranges: vec![Span {
+                        start: pos(4),
+                        end: pos(7),
+                    }],
+                    truncated: true,
+                }))
+            }
             Command::Edit { edits, .. } => Response::ok(Reply::Edit(EditReply {
                 doc: doc("/n/a.md", true),
                 replaced: edits.len(),
+                truncated: false,
                 ranges: edits
                     .iter()
                     .map(|_| Span {
@@ -611,4 +624,22 @@ fn skill_takes_json_and_needs_home_only_when_it_uses_it() {
     let o = no_home(&["uninstall", "--project"]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).starts_with("Removed "), "{}", stdout(&o));
+}
+
+/// A reply that lists only the first ranges says so.
+#[test]
+fn an_edit_reply_cut_short_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    stand_in(&s);
+    let o = run(
+        &s,
+        d.path(),
+        &["edit", "a.md", "--old", "many", "--new", "y", "--all"],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "Edited /n/a.md (5000 replacements; not saved)\n/n/a.md:2:3-2:6\n(only the first 1 are listed)\n"
+    );
 }
