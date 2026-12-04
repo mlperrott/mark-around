@@ -4220,6 +4220,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "markaround-html",
+ "markaround-ipc",
  "markaround-search",
  "markaround-syntax",
  "markaround-table",

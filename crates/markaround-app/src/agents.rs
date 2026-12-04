@@ -1,0 +1,630 @@
+//! The app's side of the Agent CLI (PRD 4.9, ADR-0004): the per-user
+//! socket the `markaround` command talks to, and the answers to its
+//! requests.
+//!
+//! At launch, before any window opens, the app claims the socket
+//! (`claim_at_launch`). If another MarkAround answers there, this launch
+//! hands it its paths and exits: single-instance on every platform. Else it
+//! listens; each request is answered on the GPUI foreground, where the
+//! Documents live (`serve`).
+//!
+//! The `agents = off` setting turns Agent access off: the app still
+//! listens, so a second launch is still forwarded, but refuses every
+//! request except `open`.
+
+use crate::lifecycle::{canonical_path, editor_for};
+use crate::views::ViewId;
+use crate::workspace;
+use crate::Editor;
+use gpui_kit::*;
+use markaround_ipc::protocol::{
+    Command, DocInfo, DocRef, LineEnding, Opened, Outcome, Position, ReadReply, Reply, Request,
+    Response, SelectionReply, UNTITLED_PREFIX,
+};
+use markaround_ipc::{Claim, Endpoint, Server};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// The settings key; `off` turns Agent access off.
+const SETTING: &str = "agents";
+
+/// How long a second launch waits for the running app to open its paths.
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Take the Agent socket for this launch, before any window opens. If
+/// another MarkAround answers there, hand it `paths` and exit this
+/// process. `None` if this launch cannot listen (the reason is printed):
+/// it runs on its own, without Agents.
+pub(crate) fn claim_at_launch(paths: &[PathBuf]) -> Option<Server> {
+    let claimed = Endpoint::from_env().and_then(|ep| markaround_ipc::claim(&ep));
+    let client = match claimed {
+        Ok(Claim::Listening(server)) => return Some(server),
+        Ok(Claim::Running(client)) => client,
+        Err(e) => {
+            eprintln!("markaround: Agents cannot connect to this MarkAround: {e}");
+            return None;
+        }
+    };
+    let paths = paths
+        .iter()
+        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let mut client = client;
+    let req = Request::new(Command::Open {
+        paths,
+        launch: true,
+    });
+    match client.request(&req, FORWARD_TIMEOUT).map(|r| r.outcome) {
+        Ok(Outcome::Ok(Reply::Open(opened))) => {
+            let mut failed = false;
+            for o in opened {
+                if let Some(e) = o.error {
+                    eprintln!("markaround: could not open {}: {e}", o.path.display());
+                    failed = true;
+                }
+            }
+            std::process::exit(i32::from(failed));
+        }
+        Ok(Outcome::Ok(_)) => {
+            eprintln!("markaround: the running MarkAround answered oddly; starting another");
+        }
+        Ok(Outcome::Error(e)) | Err(e) => {
+            eprintln!(
+                "markaround: the running MarkAround did not take the files ({e}); starting another"
+            );
+        }
+    }
+    None
+}
+
+/// A request waiting for the foreground, and where its answer goes.
+type Job = (Request, std::sync::mpsc::Sender<Response>);
+
+/// Answer requests from `server` on the foreground, each in turn.
+pub(crate) fn serve(server: Server, cx: &mut App) {
+    let (tx, rx) = async_channel::unbounded::<Job>();
+    server.serve(move |req| {
+        let quitting = || Response::error("MarkAround is quitting");
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if tx.send_blocking((req, reply_tx)).is_err() {
+            return quitting();
+        }
+        reply_rx.recv().unwrap_or_else(|_| quitting())
+    });
+    cx.spawn(async move |cx| {
+        while let Ok((req, reply)) = rx.recv().await {
+            let answer = cx.update(|cx| handle(req.command, cx));
+            // Fails only if the CLI went away meanwhile: nobody to tell.
+            reply.send(answer).ok();
+        }
+    })
+    .detach();
+}
+
+/// Agent access is on (the default).
+fn enabled(cx: &App) -> bool {
+    crate::settings::get(cx, SETTING).as_deref() != Some("off")
+}
+
+/// Answer one request.
+pub(crate) fn handle(command: Command, cx: &mut App) -> Response {
+    if !matches!(command, Command::Open { .. }) && !enabled(cx) {
+        return Response::error(format!(
+            "Agent access is turned off in MarkAround's settings ({SETTING} = off)."
+        ));
+    }
+    let reply = match command {
+        Command::List => Ok(Reply::List(list(cx))),
+        Command::Open { paths, launch } => Ok(Reply::Open(open(paths, launch, cx))),
+        Command::Read { doc } => read(doc, cx),
+        Command::Save { doc } => save(doc, cx),
+        Command::Selection => selection(cx),
+    };
+    match reply {
+        Ok(r) => Response::ok(r),
+        Err(e) => Response::error(e),
+    }
+}
+
+/// The MarkAround windows, the one the user activated most recently last.
+#[derive(Default)]
+struct WindowOrder(Vec<AnyWindowHandle>);
+
+impl Global for WindowOrder {}
+
+fn note_active(handle: AnyWindowHandle, cx: &mut App) {
+    let order = &mut cx.default_global::<WindowOrder>().0;
+    order.retain(|h| *h != handle);
+    order.push(handle);
+}
+
+/// Follow which window the user activated last, for the Active Document.
+/// A new window counts as activated: it opens in front.
+pub(crate) fn track_window(window: &mut Window, cx: &mut Context<workspace::Workspace>) {
+    note_active(window.window_handle(), cx);
+    cx.observe_window_activation(window, |_, window, cx| {
+        if window.is_window_active() {
+            note_active(window.window_handle(), cx);
+        }
+    })
+    .detach();
+}
+
+/// The Active Document: the focused pane's tab in the window the user
+/// activated most recently, and the view it shows. Fails if that window
+/// has no tab, rather than choosing another.
+fn active_document(cx: &App) -> Result<(Entity<Editor>, ViewId), String> {
+    let all = workspace::all(cx);
+    let order = cx.try_global::<WindowOrder>().map_or(&[][..], |o| &o.0[..]);
+    let ws = order
+        .iter()
+        .rev()
+        .find_map(|h| all.iter().find(|(w, _)| w == h))
+        .map(|(_, ws)| ws)
+        .ok_or("No MarkAround window is open.")?;
+    ws.read(cx)
+        .active_tab()
+        .map(|(e, view)| (e.clone(), view))
+        .ok_or_else(|| "The MarkAround window used last has no open Document.".into())
+}
+
+/// Every open Document, once each, window by window.
+fn documents(cx: &App) -> Vec<Entity<Editor>> {
+    let mut out: Vec<Entity<Editor>> = vec![];
+    for (_, ws) in workspace::all(cx) {
+        for e in ws.read(cx).editors() {
+            if !out.iter().any(|o| o.entity_id() == e.entity_id()) {
+                out.push(e.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Short ids for Untitled Documents (`untitled:N`), given out as Agents
+/// first see them, never reused while the app runs.
+#[derive(Default)]
+struct UntitledIds {
+    last: u32,
+    ids: HashMap<EntityId, u32>,
+}
+
+impl Global for UntitledIds {}
+
+fn untitled_id(id: EntityId, cx: &mut App) -> u32 {
+    let u = cx.default_global::<UntitledIds>();
+    if let Some(n) = u.ids.get(&id) {
+        return *n;
+    }
+    u.last += 1;
+    u.ids.insert(id, u.last);
+    u.last
+}
+
+/// How `list` and the other replies describe a Document.
+fn describe(editor: &Entity<Editor>, cx: &mut App) -> DocInfo {
+    let active = active_document(cx)
+        .ok()
+        .is_some_and(|(a, _)| a.entity_id() == editor.entity_id());
+    let path = editor.read(cx).path.as_deref().map(canonical_path);
+    let untitled = match path {
+        Some(_) => None,
+        None => Some(untitled_id(editor.entity_id(), cx)),
+    };
+    let e = editor.read(cx);
+    DocInfo {
+        id: match (&path, untitled) {
+            (Some(p), _) => p.display().to_string(),
+            (None, n) => format!("{UNTITLED_PREFIX}{}", n.unwrap_or_default()),
+        },
+        path,
+        untitled,
+        dirty: e.buffer.is_dirty(),
+        read_only: e.read_only.is_some(),
+        changed_on_disk: e.external.is_some(),
+        line_ending: match e.buffer.line_ending() {
+            markaround_text::LineEnding::Lf => LineEnding::Lf,
+            markaround_text::LineEnding::CrLf => LineEnding::Crlf,
+        },
+        active,
+    }
+}
+
+/// The Document a command names, and for `active` the view it is in.
+fn resolve(doc: DocRef, cx: &App) -> Result<(Entity<Editor>, Option<ViewId>), String> {
+    let find = |id: EntityId| documents(cx).into_iter().find(|e| e.entity_id() == id);
+    match doc {
+        DocRef::Active => active_document(cx).map(|(e, v)| (e, Some(v))),
+        DocRef::Path(p) => editor_for(&p, cx)
+            .and_then(find)
+            .map(|e| (e, None))
+            .ok_or_else(|| {
+                format!(
+                    "{} is not open in MarkAround: open it first with `markaround open`.",
+                    p.display()
+                )
+            }),
+        DocRef::Untitled(n) => cx
+            .try_global::<UntitledIds>()
+            .and_then(|u| u.ids.iter().find(|(_, v)| **v == n).map(|(id, _)| *id))
+            .and_then(find)
+            .map(|e| (e, None))
+            .ok_or_else(|| {
+                format!("No open Document is {UNTITLED_PREFIX}{n}: `markaround list` shows them.")
+            }),
+    }
+}
+
+fn list(cx: &mut App) -> Vec<DocInfo> {
+    documents(cx).iter().map(|e| describe(e, cx)).collect()
+}
+
+/// Open `paths` as OS file open does; once they are open, describe each.
+/// A second launch with no paths opens a window, as a first launch would.
+fn open(paths: Vec<PathBuf>, launch: bool, cx: &mut App) -> Vec<Opened> {
+    if launch && paths.is_empty() {
+        workspace::new_window(cx);
+        return vec![];
+    }
+    let results = crate::os_open::open_each(paths.clone(), cx);
+    paths
+        .into_iter()
+        .zip(results)
+        .map(|(path, r)| match r {
+            Err(e) => Opened {
+                path,
+                error: Some(e.to_string()),
+                doc: None,
+            },
+            Ok(()) => {
+                let editor = editor_for(&path, cx)
+                    .and_then(|id| documents(cx).into_iter().find(|e| e.entity_id() == id));
+                Opened {
+                    doc: editor.map(|e| describe(&e, cx)),
+                    error: None,
+                    path,
+                }
+            }
+        })
+        .collect()
+}
+
+fn read(doc: DocRef, cx: &mut App) -> Result<Reply, String> {
+    let (editor, _) = resolve(doc, cx)?;
+    let doc = describe(&editor, cx);
+    // The Buffer holds the text without its BOM.
+    let text = editor.read(cx).buffer.text();
+    Ok(Reply::Read(ReadReply { doc, text }))
+}
+
+/// Save as Cmd/Ctrl+S does, losslessly, but never with a dialog: what
+/// would need one fails instead.
+fn save(doc: DocRef, cx: &mut App) -> Result<Reply, String> {
+    let (editor, _) = resolve(doc, cx)?;
+    let name = describe(&editor, cx).id;
+    editor.update(cx, |e, cx| {
+        if e.path.is_none() {
+            return Err(format!(
+                "{name} is an Untitled Document: it has no file yet, and only the user can choose one (Save As)."
+            ));
+        }
+        if let Some(why) = &e.read_only {
+            return Err(format!("{name} is read-only and cannot be saved: {why}"));
+        }
+        if e.saving_as || e.closing {
+            return Err(format!(
+                "A Save As or \"Save changes?\" dialog is open on {name}: try again once the user has answered it."
+            ));
+        }
+        if e.external.is_some() {
+            return Err(format!(
+                "{name} changed on disk since MarkAround read it: the user must choose Reload or Keep mine first."
+            ));
+        }
+        let saved = e.try_save();
+        cx.notify();
+        saved.map_err(|why| format!("{name} was not saved: {why}"))
+    })?;
+    Ok(Reply::Save(describe(&editor, cx)))
+}
+
+fn selection(cx: &mut App) -> Result<Reply, String> {
+    let (editor, view) = active_document(cx)?;
+    let doc = describe(&editor, cx);
+    let e = editor.read(cx);
+    let (anchor, caret) = e
+        .view_selection(view)
+        .ok_or("The Active Document's view has closed.")?;
+    let b = &e.buffer;
+    let at = |offset: usize| Position {
+        line: b.line_of(offset) + 1,
+        column: b.column_of(offset) + 1,
+        offset,
+    };
+    let (start, end) = (anchor.min(caret), anchor.max(caret));
+    Ok(Reply::Selection(SelectionReply {
+        doc,
+        caret: at(caret),
+        anchor: at(anchor),
+        start: at(start),
+        end: at(end),
+        text: b.slice(start..end).unwrap_or_default(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's own `test` would shadow the built-in one.
+    use super::{documents, handle, SETTING};
+    use crate::lifecycle::editor_for;
+    use crate::workspace;
+    use crate::Editor;
+    use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+    use markaround_ipc::protocol::{Command, DocInfo, DocRef, LineEnding, Opened, Outcome, Reply};
+    use std::fs;
+    use std::path::Path;
+
+    fn setup(cx: &mut TestAppContext) -> tempfile::TempDir {
+        cx.update(gpui_kit::init);
+        tempfile::tempdir().unwrap()
+    }
+
+    fn ask(cx: &mut TestAppContext, command: Command) -> Result<Reply, String> {
+        let r = cx.update(|cx| handle(command, cx));
+        cx.run_until_parked();
+        match r.outcome {
+            Outcome::Ok(r) => Ok(r),
+            Outcome::Error(e) => Err(e),
+        }
+    }
+
+    fn open_paths(cx: &mut TestAppContext, paths: &[&Path]) -> Vec<Opened> {
+        let paths = paths.iter().map(|p| p.to_path_buf()).collect();
+        match ask(
+            cx,
+            Command::Open {
+                paths,
+                launch: false,
+            },
+        ) {
+            Ok(Reply::Open(o)) => o,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn listed(cx: &mut TestAppContext) -> Vec<DocInfo> {
+        match ask(cx, Command::List) {
+            Ok(Reply::List(docs)) => docs,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn read_text(cx: &mut TestAppContext, doc: DocRef) -> Result<String, String> {
+        ask(cx, Command::Read { doc }).map(|r| match r {
+            Reply::Read(r) => r.text,
+            other => panic!("{other:?}"),
+        })
+    }
+
+    fn editor_of(cx: &mut TestAppContext, path: &Path) -> Entity<Editor> {
+        cx.update(|cx| {
+            let id = editor_for(path, cx).unwrap();
+            documents(cx)
+                .into_iter()
+                .find(|e| e.entity_id() == id)
+                .unwrap()
+        })
+    }
+
+    fn window_of(cx: &mut TestAppContext, path: &Path) -> AnyWindowHandle {
+        cx.update(|cx| {
+            let id = editor_for(path, cx).unwrap();
+            workspace::all(cx)
+                .into_iter()
+                .find(|(_, ws)| ws.read(cx).editors().any(|e| e.entity_id() == id))
+                .unwrap()
+                .0
+        })
+    }
+
+    #[gpui_kit::test]
+    fn list_and_the_active_document_follow_window_activation(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let (a, b) = (d.path().join("a.md"), d.path().join("b.md"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let opened = open_paths(cx, &[&a, &b]);
+        assert!(opened.iter().all(|o| o.error.is_none() && o.doc.is_some()));
+        // Each is a Loose Document in its own window; b's opened last.
+        let docs = listed(cx);
+        let ids: Vec<_> = docs.iter().map(|d| (d.id.clone(), d.active)).collect();
+        let canon = |p: &Path| p.canonicalize().unwrap().display().to_string();
+        assert_eq!(ids, [(canon(&a), false), (canon(&b), true)]);
+        assert_eq!(read_text(cx, DocRef::Active).unwrap(), "b");
+        // The user activates a's window: it is the Active Document now,
+        // though it was created first.
+        let wa = window_of(cx, &a);
+        cx.update(|cx| wa.update(cx, |_, window, _| window.activate_window()))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(read_text(cx, DocRef::Active).unwrap(), "a");
+    }
+
+    #[gpui_kit::test]
+    fn read_gives_the_buffer_without_its_bom(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let p = d.path().join("crlf.md");
+        fs::write(&p, b"\xEF\xBB\xBF# T\r\nx\r\n").unwrap();
+        open_paths(cx, &[&p]);
+        // Unsaved changes included.
+        editor_of(cx, &p).update(cx, |e, _| {
+            e.select_range(0..0);
+            e.insert("A", true);
+        });
+        let r = ask(
+            cx,
+            Command::Read {
+                doc: DocRef::Path(d.path().join(".").join("crlf.md")),
+            },
+        );
+        let Ok(Reply::Read(r)) = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!(r.text, "A# T\r\nx\r\n");
+        assert_eq!(r.doc.line_ending, LineEnding::Crlf);
+        assert!(r.doc.dirty);
+        let e = read_text(cx, DocRef::Path(d.path().join("other.md"))).unwrap_err();
+        assert!(e.contains("not open"), "{e}");
+    }
+
+    #[gpui_kit::test]
+    fn save_writes_losslessly_and_never_asks(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let p = d.path().join("a.md");
+        let original = b"\xEF\xBB\xBFkeep  \r\nthis\tas is\r\n";
+        fs::write(&p, original).unwrap();
+        open_paths(cx, &[&p]);
+        let editor = editor_of(cx, &p);
+        editor.update(cx, |e, _| {
+            let end = e.buffer.len_bytes();
+            e.select_range(end..end);
+            e.insert("more", true);
+        });
+        let r = ask(
+            cx,
+            Command::Save {
+                doc: DocRef::Path(p.clone()),
+            },
+        );
+        assert!(matches!(&r, Ok(Reply::Save(doc)) if !doc.dirty), "{r:?}");
+        let mut want = original.to_vec();
+        want.extend_from_slice(b"more");
+        assert_eq!(fs::read(&p).unwrap(), want);
+
+        // Changed on disk since: refused, and the file left alone.
+        editor.update(cx, |e, _| e.insert("!", true));
+        fs::write(&p, "theirs").unwrap();
+        let e = ask(
+            cx,
+            Command::Save {
+                doc: DocRef::Active,
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("changed on disk"), "{e}");
+        assert_eq!(fs::read(&p).unwrap(), b"theirs");
+        // Refused again while the banner is up.
+        let e = ask(
+            cx,
+            Command::Save {
+                doc: DocRef::Active,
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("Reload or Keep mine"), "{e}");
+    }
+
+    #[gpui_kit::test]
+    fn untitled_and_read_only_documents_are_not_saved(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        cx.update(|cx| workspace::open_window(None, vec![], cx).unwrap());
+        cx.run_until_parked();
+        let docs = listed(cx);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].id, "untitled:1");
+        assert_eq!(docs[0].path, None);
+        assert_eq!(read_text(cx, DocRef::Untitled(1)).unwrap(), "");
+        let e = ask(
+            cx,
+            Command::Save {
+                doc: DocRef::Untitled(1),
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("Untitled"), "{e}");
+        assert!(read_text(cx, DocRef::Untitled(2)).is_err());
+
+        let p = d.path().join("latin1.md");
+        fs::write(&p, b"caf\xe9").unwrap();
+        open_paths(cx, &[&p]);
+        let e = ask(
+            cx,
+            Command::Save {
+                doc: DocRef::Path(p.clone()),
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("read-only"), "{e}");
+        assert_eq!(fs::read(&p).unwrap(), b"caf\xe9");
+    }
+
+    #[gpui_kit::test]
+    fn selection_reports_lines_columns_and_offsets(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let p = d.path().join("s.md");
+        fs::write(&p, "first\nsé cond\n").unwrap();
+        open_paths(cx, &[&p]);
+        // From "é" (line 2, column 2, byte 7) to after "cond".
+        editor_of(cx, &p).update(cx, |e, _| e.select_range(7..14));
+        let Ok(Reply::Selection(s)) = ask(cx, Command::Selection) else {
+            panic!()
+        };
+        assert_eq!(s.text, "é cond");
+        assert_eq!((s.start.line, s.start.column, s.start.offset), (2, 2, 7));
+        assert_eq!((s.end.line, s.end.column, s.end.offset), (2, 8, 14));
+        assert_eq!(s.caret, s.end);
+        assert_eq!(s.anchor, s.start);
+    }
+
+    #[gpui_kit::test]
+    fn with_agent_access_off_only_open_is_answered(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        cx.update(|cx| {
+            let mut s = crate::settings::UserSettings::load(None);
+            s.settings.set(SETTING, "off");
+            cx.set_global(s);
+        });
+        let p = d.path().join("a.md");
+        fs::write(&p, "a").unwrap();
+        let opened = open_paths(cx, &[&p]);
+        assert!(opened[0].doc.is_some());
+        for c in [
+            Command::List,
+            Command::Selection,
+            Command::Read {
+                doc: DocRef::Active,
+            },
+        ] {
+            let e = ask(cx, c).unwrap_err();
+            assert!(e.contains("turned off"), "{e}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_second_launch_with_no_paths_opens_a_window(cx: &mut TestAppContext) {
+        setup(cx);
+        let r = ask(
+            cx,
+            Command::Open {
+                paths: vec![],
+                launch: true,
+            },
+        );
+        assert_eq!(r, Ok(Reply::Open(vec![])));
+        assert_eq!(cx.update(|cx| workspace::all(cx).len()), 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_active_window_without_a_tab_fails_rather_than_choosing_another(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let p = d.path().join("a.md");
+        fs::write(&p, "a").unwrap();
+        open_paths(cx, &[&p]);
+        let folder = d.path().join("empty");
+        fs::create_dir(&folder).unwrap();
+        open_paths(cx, &[&folder]);
+        let e = read_text(cx, DocRef::Active).unwrap_err();
+        assert!(e.contains("no open Document"), "{e}");
+    }
+}

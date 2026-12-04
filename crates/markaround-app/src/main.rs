@@ -23,6 +23,7 @@ pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 mod a11y;
 mod about;
 mod agent_edit;
+mod agents;
 mod app_menu;
 mod attach;
 mod canvas;
@@ -689,11 +690,23 @@ impl Editor {
     /// Save to the Document's file, unless the file changed on disk since
     /// the version this Document is based on: then show the banner instead.
     fn save(&mut self) {
-        if self.read_only.is_some() {
-            return;
+        // Why it failed is in the status bar already (`try_save`).
+        let _shown = self.try_save();
+    }
+
+    /// `save`, saying why nothing was written: no file, read-only, the
+    /// file changed on disk, or the write failed. The status bar shows the
+    /// same.
+    fn try_save(&mut self) -> Result<(), String> {
+        if let Some(why) = &self.read_only {
+            return Err(why.clone());
         }
         let Some(path) = self.path.clone() else {
-            return;
+            return Err("An Untitled Document has no file yet.".into());
+        };
+        let refuse = |e: &mut Self, why: String| {
+            e.status = Some(why.clone());
+            Err(why)
         };
         let stamp = DiskStamp::of(&path).ok();
         match std::fs::read(&path) {
@@ -702,23 +715,27 @@ impl Editor {
                 if hash != self.base_hash {
                     self.disk = stamp;
                     self.external = Some(External::Changed(hash));
-                    self.status = Some(
+                    return refuse(
+                        self,
                         "Not saved: the file changed on disk. Reload, or Keep mine to overwrite it."
                             .into(),
                     );
-                    return;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             // Never overwrite a file whose contents couldn't be checked.
             Err(e) => {
-                self.status = Some(format!(
-                    "Not saved: cannot read the file to check it ({e})."
-                ));
-                return;
+                return refuse(
+                    self,
+                    format!("Not saved: cannot read the file to check it ({e})."),
+                );
             }
         }
-        self.write_to(&path);
+        if self.write_to(&path) {
+            Ok(())
+        } else {
+            Err(self.status.clone().unwrap_or_else(|| "Save failed.".into()))
+        }
     }
 
     /// Write the buffer to `path`, whatever it holds, and on success make it
@@ -1160,6 +1177,9 @@ fn bind_all_keys(cx: &mut App) {
 
 fn main() {
     let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    // A MarkAround already running takes the paths, and this launch ends;
+    // else this one listens for Agents (and later launches).
+    let agent_socket = agents::claim_at_launch(&args);
     let (folders, files) = route(args);
     let app = gpui_kit::application().with_assets(ribbon::Assets);
     // macOS sends documents opened from Finder, at launch or later, as file
@@ -1184,6 +1204,9 @@ fn main() {
         gpui_kit::init(cx);
         // Before the bindings: the KeyTips shortcut is the user's.
         cx.set_global(settings::UserSettings::load(settings::settings_path()));
+        if let Some(server) = agent_socket {
+            agents::serve(server, cx);
+        }
         bind_all_keys(cx);
         app_menu::init(cx);
         // Documents macOS sent with the launch count as named: no
