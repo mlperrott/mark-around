@@ -268,6 +268,8 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 | `markaround-text` | Buffer, edits, undo, line endings and BOM | No |
 | `markaround-syntax` | Dialect parser wrapper, block index | No |
 | `markaround-table` | Grid model, row and whole-table serialization | No |
+| `markaround-ipc` | The Agent CLI's protocol, socket path and transport (section 4.9) | No |
+| `markaround-cli` | The `markaround` command-line tool | No |
 | `markaround-app` | Shell, Ribbon, canvas `Element` | Yes |
 
 - **Testing:**
