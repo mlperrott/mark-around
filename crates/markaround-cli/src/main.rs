@@ -247,6 +247,12 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
             inv.command
         )));
     }
+    if inv.edit.given() && inv.command != "edit" {
+        return Err(usage(format!(
+            "--old, --new, --all and --stdin are for `edit`, not `{}`",
+            inv.command
+        )));
+    }
     if inv.command == "skill" {
         return run_skill(&inv, &cwd);
     }
@@ -263,12 +269,6 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
             Err(usage(format!("`{}` takes no arguments", inv.command)))
         }
     };
-    if inv.edit.given() && inv.command != "edit" {
-        return Err(usage(format!(
-            "--old, --new, --all and --stdin are for `edit`, not `{}`",
-            inv.command
-        )));
-    }
     let command = match inv.command.as_str() {
         "list" => {
             none(&inv.operands)?;
@@ -319,8 +319,24 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
 
 /// `skill install|uninstall|print`: needs no running app.
 fn run_skill(inv: &Invocation, cwd: &Path) -> Result<(), Failure> {
+    #[derive(PartialEq)]
+    enum Action {
+        Install,
+        Uninstall,
+        Print,
+    }
     let action = match inv.operands.as_slice() {
-        [a] => a.to_str().unwrap_or(""),
+        [a] => match a.to_str() {
+            Some("install") => Action::Install,
+            Some("uninstall") => Action::Uninstall,
+            Some("print") => Action::Print,
+            _ => {
+                return Err(usage(format!(
+                    "`skill {}`: use install, uninstall or print",
+                    a.to_string_lossy()
+                )))
+            }
+        },
         [] => return Err(usage("`skill` needs install, uninstall or print")),
         _ => return Err(usage("`skill` takes one of install, uninstall or print")),
     };
@@ -331,56 +347,75 @@ fn run_skill(inv: &Invocation, cwd: &Path) -> Result<(), Failure> {
                 .ok_or_else(|| usage(format!("--target is claude or agents, not `{t}`")))?,
         ),
     };
-    if action == "print" {
+    if action == Action::Print {
         if target.is_some() || inv.project {
             return Err(usage("`skill print` takes no --target or --project"));
         }
         let mut out = io::stdout().lock();
-        return out
-            .write_all(skill::SKILL_MD.as_bytes())
+        let written = if inv.json {
+            serde_json::to_writer_pretty(&mut out, &serde_json::json!({ "skill": skill::SKILL_MD }))
+                .map_err(io::Error::from)
+                .and_then(|()| writeln!(out))
+        } else {
+            out.write_all(skill::SKILL_MD.as_bytes())
+        };
+        return written
             .and_then(|()| out.flush())
             .map_err(|e| fail(format!("cannot print the skill: {e}")));
     }
-    let home = skill::home().ok_or_else(|| fail("cannot find your home folder"))?;
-    let base = if inv.project { cwd } else { &home };
-    // Which harnesses the user has is in the home folder, also with
-    // --project.
-    let dirs = skill::dirs(base, &skill::targets(&home, target));
-    match action {
-        "install" => {
-            let wrote = skill::install(&dirs).map_err(|s| stopped(s, "Wrote", "write"))?;
-            for f in wrote {
-                println!("Wrote {}", f.display());
-            }
-        }
-        "uninstall" => {
-            // Without --target, from wherever it may be.
-            let dirs = match target {
-                Some(_) => dirs,
-                None => skill::dirs(base, &[skill::Target::Claude, skill::Target::Agents]),
-            };
-            let removed = skill::uninstall(&dirs).map_err(|s| stopped(s, "Removed", "remove"))?;
-            if removed.is_empty() {
-                println!("The MarkAround skill was not installed there.");
-            }
-            for f in removed {
-                println!("Removed {}", f.display());
-            }
-        }
-        other => {
-            return Err(usage(format!(
-                "`skill {other}`: use install, uninstall or print"
-            )))
+    // The home folder is read only when it is used: as the base without
+    // --project, and to find the harnesses when install has no --target.
+    let home = skill::home();
+    let need_home = || {
+        home.as_deref()
+            .ok_or_else(|| fail("cannot find your home folder"))
+    };
+    let base = if inv.project { cwd } else { need_home()? };
+    let targets = match (&action, target) {
+        (_, Some(t)) => vec![t],
+        // Without --target, from wherever it may be.
+        (Action::Uninstall, None) => vec![skill::Target::Claude, skill::Target::Agents],
+        // Which harnesses the user has is in the home folder, also with
+        // --project.
+        (_, None) => skill::targets(need_home()?, None),
+    };
+    let dirs = skill::dirs(base, &targets);
+    let (key, did, done) = if action == Action::Install {
+        let done = skill::install(&dirs).map_err(|s| stopped(s, inv.json, "wrote", "write"))?;
+        ("wrote", "Wrote", done)
+    } else {
+        let done =
+            skill::uninstall(&dirs).map_err(|s| stopped(s, inv.json, "removed", "remove"))?;
+        ("removed", "Removed", done)
+    };
+    print_skill_paths(&done, inv.json, key, did);
+    Ok(())
+}
+
+/// The files a skill install or uninstall wrote or removed: one line each,
+/// or with `json`, `{key: [paths]}`.
+fn print_skill_paths(done: &[PathBuf], json: bool, key: &str, did: &str) {
+    if json {
+        let paths: Vec<String> = done
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        println!("{}", serde_json::json!({ key: paths }));
+    } else if done.is_empty() {
+        println!("The MarkAround skill was not installed there.");
+    } else {
+        for f in done {
+            println!("{did} {}", f.display());
         }
     }
-    Ok(())
 }
 
 /// A skill install or uninstall that stopped part way: what it did first
 /// is printed, then the failure names the path.
-fn stopped(s: skill::Stopped, did: &str, verb: &str) -> Failure {
-    for f in &s.done {
-        println!("{did} {}", f.display());
+fn stopped(s: skill::Stopped, json: bool, key: &str, verb: &str) -> Failure {
+    if json || !s.done.is_empty() {
+        let did = if key == "wrote" { "Wrote" } else { "Removed" };
+        print_skill_paths(&s.done, json, key, did);
     }
     fail(format!("cannot {verb} {}: {}", s.path.display(), s.error))
 }

@@ -560,3 +560,55 @@ fn a_partial_skill_install_reports_what_it_did_and_where_it_stopped() {
         "theirs"
     );
 }
+
+/// Every command takes --json, `skill` too; its usage is checked before
+/// the home folder is needed.
+#[test]
+fn skill_takes_json_and_needs_home_only_when_it_uses_it() {
+    let h = tempfile::tempdir().unwrap();
+    let home = cwd(&h);
+    let json = |o: &Output| -> serde_json::Value {
+        assert!(o.status.success(), "{}", stderr(o));
+        serde_json::from_str(&stdout(o)).unwrap()
+    };
+    let v = json(&skill(&home, &home, &["print", "--json"]));
+    assert!(v["skill"]
+        .as_str()
+        .unwrap()
+        .starts_with("---\nname: markaround\n"));
+    let f = home
+        .join(".agents")
+        .join("skills")
+        .join("markaround")
+        .join("SKILL.md");
+    let f = f.to_str().unwrap();
+    let v = json(&skill(&home, &home, &["install", "--json"]));
+    assert_eq!(v, serde_json::json!({ "wrote": [f] }));
+    let v = json(&skill(&home, &home, &["uninstall", "--json"]));
+    assert_eq!(v, serde_json::json!({ "removed": [f] }));
+    let v = json(&skill(&home, &home, &["uninstall", "--json"]));
+    assert_eq!(v, serde_json::json!({ "removed": [] }));
+
+    // edit's options are refused before `skill` runs.
+    let o = skill(&home, &home, &["install", "--old", "a"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(!Path::new(f).exists());
+
+    let no_home = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_markaround"))
+            .arg("skill")
+            .args(args)
+            .current_dir(&home)
+            .env_remove("HOME")
+            .env_remove("USERPROFILE")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(no_home(&["frob"]).status.code(), Some(2));
+    assert_eq!(no_home(&["install"]).status.code(), Some(1));
+    let o = no_home(&["install", "--project", "--target", "claude"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = no_home(&["uninstall", "--project"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).starts_with("Removed "), "{}", stdout(&o));
+}
