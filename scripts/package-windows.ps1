@@ -54,6 +54,11 @@ Say "command-line tool: $((Get-Item $cli).Length) bytes"
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("markaround-sign-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
+# Sign copies: signing target\dist in place would leave the signature (a
+# throwaway one, without WINDOWS_CERT_PFX) on the files that
+# scripts/package-msix.ps1 packs, which the Store signs itself.
+$exe = (Copy-Item $exe -Destination $tmp -PassThru).FullName
+$cli = (Copy-Item $cli -Destination $tmp -PassThru).FullName
 $realCert = [bool]$env:WINDOWS_CERT_PFX
 # No comma: in an X.500 name it separates attributes.
 $devSubject = 'CN=MarkAround Development (untrusted self-signed)'

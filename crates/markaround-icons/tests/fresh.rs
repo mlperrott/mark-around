@@ -5,7 +5,7 @@
 //! paths differ by a unit or two between x86_64 and aarch64.
 
 use markaround_icons::{
-    icns_images, ico_images, Icon, OsType, ICNS_ENTRIES, ICO_SIZES, MACOS_BODY,
+    icns_images, ico_images, Icon, OsType, ICNS_ENTRIES, ICO_SIZES, MACOS_BODY, MSIX_ASSETS,
 };
 use resvg::tiny_skia::Pixmap;
 
@@ -64,5 +64,28 @@ fn committed_icns_matches_the_svg() {
             png,
             &icon.render(size, MACOS_BODY).unwrap(),
         );
+    }
+}
+
+#[test]
+fn committed_msix_assets_match_the_svg() {
+    let icon = Icon::parse(SVG).unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging/windows/msix/Assets");
+    let mut found: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}; run scripts/make-icons", dir.display()))
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    let mut want: Vec<String> = MSIX_ASSETS.iter().map(|(n, _)| (*n).to_owned()).collect();
+    want.sort();
+    assert_eq!(
+        found, want,
+        "stale or missing files; run scripts/make-icons"
+    );
+    for (name, size) in MSIX_ASSETS {
+        let png = std::fs::read(dir.join(name))
+            .unwrap_or_else(|e| panic!("{name}: {e}; run scripts/make-icons"));
+        assert_close(name, &png, &icon.render(size, 1.0).unwrap());
     }
 }

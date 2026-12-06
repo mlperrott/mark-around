@@ -29,6 +29,16 @@ pub const ICNS_ENTRIES: [(&OsType, u32); 10] = [
     (b"ic10", 1024),
 ];
 
+/// The Microsoft Store (MSIX) package's images: file name and pixel size.
+/// `AppxManifest.xml` names each, at its 100% scale size. The package has no
+/// `resources.pri`, which scaled and `.targetsize-NNN` variants need to be
+/// found, so there are none.
+pub const MSIX_ASSETS: [(&str, u32); 3] = [
+    ("Square44x44Logo.png", 44),
+    ("Square150x150Logo.png", 150),
+    ("StoreLogo.png", 50),
+];
+
 /// An `.icns` entry's four-character type code, such as `ic10`.
 pub type OsType = [u8; 4];
 
@@ -121,6 +131,14 @@ impl Icon {
             out.extend_from_slice(png);
         }
         Ok(out)
+    }
+
+    /// The MSIX package's tile and logo images: a PNG per [`MSIX_ASSETS`] entry.
+    pub fn msix_assets(&self) -> Result<Vec<(&'static str, Vec<u8>)>, Error> {
+        MSIX_ASSETS
+            .iter()
+            .map(|&(name, size)| Ok((name, self.png(size, 1.0)?)))
+            .collect()
     }
 
     /// The macOS `.icns`: one PNG image per entry in [`ICNS_ENTRIES`].
@@ -216,6 +234,18 @@ mod tests {
         assert_eq!(sizes, ICO_SIZES);
         for (size, png) in images {
             let pixmap = Pixmap::decode_png(&png).unwrap();
+            assert_eq!((pixmap.width(), pixmap.height()), (size, size));
+        }
+    }
+
+    #[test]
+    fn msix_assets_have_their_sizes() {
+        let icon = Icon::parse(SVG).unwrap();
+        let assets = icon.msix_assets().unwrap();
+        assert_eq!(assets.len(), MSIX_ASSETS.len());
+        for ((name, png), (want, size)) in assets.iter().zip(MSIX_ASSETS) {
+            assert_eq!(*name, want);
+            let pixmap = Pixmap::decode_png(png).unwrap();
             assert_eq!((pixmap.width(), pixmap.height()), (size, size));
         }
     }
