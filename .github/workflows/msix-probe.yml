@@ -16,10 +16,6 @@ jobs:
           $base = (Get-Content -Raw "$src\AppxManifest.xml").Replace('@VERSION@','0.0.1.0')
           $variants = [ordered]@{
             full = $base
-            version1 = $base.Replace('0.0.1.0','1.0.1.0')
-            nocli = [regex]::Replace($base,'(?s)<Application Id="MarkAroundCli".*?</Application>','')
-            nofta = [regex]::Replace($base,'(?s)<Extensions>\s*<uap:Extension Category="windows.fileTypeAssociation">.*?</Extensions>','')
-            nomaxtested = $base.Replace(' MaxVersionTested="10.0.26100.0"','')
           }
           foreach ($k in $variants.Keys) {
             $d = Join-Path $env:RUNNER_TEMP "l-$k"

@@ -30,16 +30,15 @@ pub const ICNS_ENTRIES: [(&OsType, u32); 10] = [
 ];
 
 /// The Microsoft Store (MSIX) package's images: file name and pixel size.
-/// `AppxManifest.xml` names each without its `.scale-NNN` or `.targetsize-NNN`
-/// suffix, and Windows picks the one that suits the display.
-pub const MSIX_ASSETS: [(&str, u32); 7] = [
-    ("Square44x44Logo.scale-100.png", 44),
-    ("Square44x44Logo.scale-200.png", 88),
+/// `AppxManifest.xml` names the three without a qualifier, at their 100%
+/// scale size (the package has no `resources.pri`, which `makeappx` would
+/// need to find scaled files); Windows also looks for the `.targetsize-NNN`
+/// one by its name and uses it for the taskbar and Start menu.
+pub const MSIX_ASSETS: [(&str, u32); 4] = [
+    ("Square44x44Logo.png", 44),
     ("Square44x44Logo.targetsize-256.png", 256),
-    ("Square150x150Logo.scale-100.png", 150),
-    ("Square150x150Logo.scale-200.png", 300),
-    ("StoreLogo.scale-100.png", 50),
-    ("StoreLogo.scale-200.png", 100),
+    ("Square150x150Logo.png", 150),
+    ("StoreLogo.png", 50),
 ];
 
 /// An `.icns` entry's four-character type code, such as `ic10`.
