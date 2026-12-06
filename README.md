@@ -1,10 +1,124 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.svg" width="64" height="64" alt="MarkAround icon">
 
-# mark-around
+# MarkAround
 
-Created in [T3 Code](https://t3.codes).
+**A fast native Markdown editor built in Rust on GPUI.**
+
+Double-click a `.md` file and edit the rendered Document directly: raw Markdown syntax appears only where your cursor is, tables edit like a spreadsheet grid, and **Untouched Text is saved byte for byte**. Plain `.md` files on disk — no Electron, no vault lock-in, no account, no cloud.
+
+> **Status:** MarkAround is in active pre-release development (`v0.0.1`). Target release platforms are **macOS** (Apple Silicon & Intel) and **Windows** (x64); **Linux** builds and runs from source.
+
+## Features
+
+- **Live Preview, Source Mode & Reading Mode** — Edit in a rendered view where inline delimiters (`**bold**`, `*italic*`, `` `code` ``, `[links](url)`) and block prefixes reveal only at the cursor or selection. Switch to raw Source Mode (`Cmd/Ctrl+E`) or read-only Reading Mode at any time.
+- **GitHub-compatible Dialect** — Supports CommonMark and GFM (tables, task lists, strikethrough, autolinks), plus GitHub alerts (`> [!NOTE]`), footnotes, and math (`$...$`, `$$...$$`). Anything outside the Dialect is preserved as literal text and never rewritten.
+- **Lossless save ([ADR-0002](docs/adr/0002-lossless-save-policy.md))** — The file's bytes are the Document; MarkAround edits text in place and never re-serializes from a syntax tree. Line endings, BOM, trailing whitespace, and final newlines stay intact so Git diffs contain only what you changed. Saving is explicit (`Cmd/Ctrl+S`), backed by a crash-recovery journal and a non-modal *Reload / Keep mine / Compare* banner when files change on disk.
+- **Word-like table editor** — GFM pipe tables render as an interactive grid with `Tab`/`Shift+Tab` cell navigation, row and column grips, reordering, rectangular multi-cell selection, TSV/CSV spreadsheet paste, and a contextual **Table Tools** Ribbon tab. A Cell Edit rewrites only its row; a Structural Table Edit formats the table cleanly and asks before dropping Overflow Cells.
+- **Keyboard-first Ribbon & navigation** — Home, Insert, View, and contextual Table Tools tabs in **Compact** (default), **Classic**, **Collapsed**, or **Hidden** display modes, with KeyTips. Includes tabs, split Panes, a live-watched Folder tree, collapsible Outline panel, Quick Switcher (`Cmd/Ctrl+O`), Command Palette (`Cmd/Ctrl+P`), and full-text Folder search (`Cmd/Ctrl+Shift+F`).
+- **Rich paste & privacy-respecting images** — Pastes HTML from browsers or editors as clean Markdown (`Cmd/Ctrl+Shift+V` for plain text), renders local images and drag-and-drop image attachments, and blocks remote images by default until you allow them (once, per file, per Folder, or always).
+- **Agent CLI (`markaround`)** — A lightweight companion CLI that lets coding agents (Claude Code, Codex, Gemini CLI, Cursor, and others) work directly with your open Documents ([ADR-0004](docs/adr/0004-agents-through-a-cli-into-the-live-document.md)).
+
+## Agent CLI (`markaround`)
+
+`markaround` talks to the running app over a per-user local socket (named pipe on Windows, never a TCP port). Agent Edits apply live to the open Document buffer as a single undo step, highlight briefly where they land, and never write to disk unless saved.
+
+```sh
+# See open Documents and which one is active
+markaround list
+
+# Open a file or Folder in the running app (launches MarkAround if needed)
+markaround open README.md
+
+# Read the active Document's current buffer, unsaved edits included
+markaround read active
+
+# Apply an exact-text replacement live in the window
+markaround edit active --old "teh" --new "the"
+
+# Inspect the caret and current selection
+markaround selection
+
+# Save losslessly (never opens a dialog; fails cleanly if Untitled/read-only/changed on disk)
+markaround save active
+```
+
+Every command supports `--json`, and `edit --stdin` accepts a batch of atomic JSON replacements. To teach your coding agent how to use it, install the bundled Agent Skill:
+
+```sh
+markaround skill install
+```
+
+On macOS, choose **Install Command-Line Tool…** from the app menu to link `markaround` onto your `PATH`. On Windows, the installer adds it to your user `PATH` automatically.
+
+## Building from source
+
+### Prerequisites
+
+- A stable [Rust](https://rustup.rs/) toolchain.
+- **Linux (Debian/Ubuntu):** install the system libraries GPUI requires:
+  ```sh
+  ./scripts/setup-linux-dev.sh
+  ```
+
+### Build and run
+
+```sh
+# Run the editor
+cargo run --release -p markaround-app
+
+# Build both the editor and the `markaround` CLI
+cargo build --release -p markaround-app -p markaround-cli
+```
+
+### Checks and tests
+
+Run the same checks CI runs (formatting, Clippy with `-D warnings`, workspace tests, licence checks, and `cargo-deny`):
+
+```sh
+./scripts/check
+# Or without cargo-deny installed:
+./scripts/check --no-deny
+```
+
+### Packaging and installers
+
+See [packaging/README.md](packaging/README.md) for building the macOS Universal `.dmg`, Windows NSIS `.exe` installer, Microsoft Store `.msix`, and local Linux `.desktop` setup. Pre-built installers will be published on the [GitHub Releases](https://github.com/mlperrott/mark-around/releases) page once tagged.
+
+## Architecture
+
+MarkAround separates its core editor crates from the UI shell ([ADR-0001](docs/adr/0001-gpui-kit-shell-custom-canvas.md)): only `markaround-app` depends on GPUI and `gpui-kit`, and its Document canvas uses core GPUI APIs only. Document structure comes from `pulldown-cmark` ([ADR-0003](docs/adr/0003-pulldown-cmark-for-structure.md)).
+
+| Crate | Responsibility | GPUI |
+| --- | --- | --- |
+| `markaround-text` | Rope buffer (`ropey`), edits, undo, crash-recovery journal, line endings & BOM | No |
+| `markaround-syntax` | `pulldown-cmark` Dialect parser wrapper and incremental block index | No |
+| `markaround-table` | GFM table grid model, Cell Edit and Structural Table Edit serialization | No |
+| `markaround-search` | Fuzzy matching (`nucleo`), Folder file index, and full-text search | No |
+| `markaround-html` | HTML-to-Markdown clipboard paste conversion | No |
+| `markaround-ipc` | Per-user socket / named-pipe transport and JSON-lines protocol | No |
+| `markaround-cli` | The `markaround` command-line tool and bundled Agent Skill | No |
+| `markaround-app` | Application shell (`gpui-kit`), Ribbon, and custom GPUI canvas | Yes |
+| `markaround-icons` | Build-time tool that generates platform icons from `assets/icon.svg` (not shipped) | No |
+
+### Documentation
+
+- [docs/PRD.md](docs/PRD.md) — Product requirements and roadmap
+- [GLOSSARY.md](GLOSSARY.md) — Project vocabulary
+- [CODING_STANDARDS.md](CODING_STANDARDS.md) — Engineering and review standards
+- [docs/adr/](docs/adr/) — Architecture Decision Records
+- [packaging/README.md](packaging/README.md) — Packaging, signing, icons, and third-party licences
+
+## Contributing
+
+Contributions are welcome! Before opening a pull request:
+
+1. Read [GLOSSARY.md](GLOSSARY.md), [CODING_STANDARDS.md](CODING_STANDARDS.md), and the [ADRs](docs/adr/) — in particular the lossless-save policy ([ADR-0002](docs/adr/0002-lossless-save-policy.md)) and crate boundaries ([ADR-0001](docs/adr/0001-gpui-kit-shell-custom-canvas.md)).
+2. Keep dependencies permissive or MPL-2.0 only (no GPL or AGPL; enforced via [deny.toml](deny.toml)). If `Cargo.lock` changes, regenerate the committed third-party licence list with `scripts/make-licenses`.
+3. Run `./scripts/check` and ensure everything passes.
 
 ## License
 
 Copyright 2026 Mark Perrott. Licensed under the [Apache License, Version 2.0](LICENSE).
 Redistributions must carry the attribution notices in [NOTICE](NOTICE), as section 4(d) of the licence describes.
+
+Created in [T3 Code](https://t3.codes).
