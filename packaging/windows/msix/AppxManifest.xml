@@ -4,7 +4,9 @@
   replaces @VERSION@ and lays this file out beside the executables and
   Assets\. Identity Name, Publisher and PublisherDisplayName are the
   product's identity in Partner Center (Product management > Product
-  identity): the Store rejects a package whose values differ.
+  identity): the Store rejects a package whose values differ. So does
+  Properties\DisplayName, which must be a name reserved for the product
+  (Product management > Product name): "mark-around".
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
@@ -18,7 +20,7 @@
     Version="@VERSION@"
     ProcessorArchitecture="x64" />
   <Properties>
-    <DisplayName>MarkAround</DisplayName>
+    <DisplayName>mark-around</DisplayName>
     <PublisherDisplayName>Pezzasoft</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
