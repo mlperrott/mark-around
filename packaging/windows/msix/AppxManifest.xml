@@ -49,20 +49,10 @@
             </uap:SupportedFileTypes>
           </uap:FileTypeAssociation>
         </uap:Extension>
-      </Extensions>
-    </Application>
-    <!-- The command-line tool Agents use (PRD 4.9). A package cannot edit
-         PATH, so the alias puts `markaround` on it instead. Not in the
-         Start menu. -->
-    <Application Id="MarkAroundCli" Executable="markaround.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements
-        DisplayName="MarkAround command line"
-        Description="The MarkAround command-line tool."
-        BackgroundColor="transparent"
-        Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png"
-        AppListEntry="none" />
-      <Extensions>
+        <!-- The command-line tool Agents use (PRD 4.9). A package cannot edit
+             PATH, so this alias puts `markaround` on it. It belongs to the
+             editor rather than to an application of its own: the Store
+             refuses a second, hidden (AppListEntry="none") one. -->
         <uap5:Extension Category="windows.appExecutionAlias" Executable="markaround.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
             <uap5:ExecutionAlias Alias="markaround.exe" />

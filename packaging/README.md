@@ -185,7 +185,7 @@ package whose values differ.
 
 What the package changes from the installer: a package cannot edit `PATH` or
 write registry keys, so `markaround` reaches `PATH` through an app execution
-alias (a second, unlisted `Application` for `markaround.exe`), and `.md` and
+alias on the editor's `Application` that runs `markaround.exe` (the Store refuses a second, hidden `Application`), and `.md` and
 `.markdown` use a file type association in the manifest instead of
 `markaround-md.reg`. Windows still lets the user choose the default app.
 
