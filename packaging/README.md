@@ -17,6 +17,7 @@ own window.
 |---|---|---|
 | `MarkAround-<version>-macos-universal.dmg` | `scripts/package-macos` | Developer ID, notarized; else ad-hoc |
 | `MarkAround-<version>-windows-x64-installer.exe` | `scripts/package-windows.ps1` | Authenticode certificate; else a throwaway self-signed one |
+| `MarkAround-<version>-windows-x64.msix` | `scripts/package-msix.ps1` | Unsigned: the Microsoft Store signs it |
 
 Both scripts write to `dist/`. The
 [release workflow](../.github/workflows/release.yml) runs them: by hand
@@ -164,6 +165,34 @@ requires accepting the Open Source Maintenance Fee terms; cargo-bundle's
 WiX-free `.msi` writer has no Registry table, so it cannot register the
 file types. An `.msi` for managed (Group Policy, Intune) deployment can be
 added later beside the `.exe`.
+
+### The Microsoft Store package
+
+`scripts/package-msix.ps1` (needs the Rust MSVC toolchain and the Windows
+SDK's `makeappx.exe`) packs the same two executables with
+[`windows/msix/AppxManifest.xml`](windows/msix/AppxManifest.xml) and the
+tile images in `windows/msix/Assets` (generated from `assets/icon.svg` by
+`scripts/make-icons`, like the icons) into
+`dist\MarkAround-<version>-windows-x64.msix`. The release workflow uploads it
+as the `windows-store` artifact, never to a GitHub Release.
+
+It is unsigned and needs no secret: the Store signs what you submit, so users
+get a trusted publisher without a certificate. Submit it by hand in Partner
+Center (the product's Submission > Packages). The manifest's `Identity` Name
+and Publisher and the `PublisherDisplayName` are the product identity from
+Partner Center (Product management > Product identity); the Store rejects a
+package whose values differ.
+
+What the package changes from the installer: a package cannot edit `PATH` or
+write registry keys, so `markaround` reaches `PATH` through an app execution
+alias (a second, unlisted `Application` for `markaround.exe`), and `.md` and
+`.markdown` use a file type association in the manifest instead of
+`markaround-md.reg`. Windows still lets the user choose the default app.
+
+The package version is the `Cargo.toml` version as `major.minor.patch.0`; the
+Store reserves the last number. `MSIX_VERSION` overrides it (the Store may
+refuse a major version of 0: set `MSIX_VERSION=1.0.0.0` for a first
+submission if it does, and keep later versions above it).
 
 ## Signing and the secrets
 
