@@ -16,6 +16,11 @@ name: release
 # macOS minutes bill at 10x, and these are uncached fat-LTO builds.
 on:
   workflow_dispatch:
+    inputs:
+      msix_version:
+        description: "Store package version, major.minor.patch.0 (default: the Cargo.toml version as w.x.y.0; e.g. 1.0.0.0 if the Store refuses a major of 0)"
+        required: false
+        default: ""
   push:
     tags: ["v*"]
 permissions:
@@ -104,6 +109,8 @@ jobs:
       - name: Build the Microsoft Store package
         shell: pwsh
         run: scripts/package-msix.ps1
+        env:
+          MSIX_VERSION: ${{ inputs.msix_version }}
       - uses: actions/upload-artifact@v4
         with:
           name: windows-store

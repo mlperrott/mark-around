@@ -36,13 +36,16 @@ fn run(
         (out_dir.join("markaround.ico"), icon.ico()?),
         (out_dir.join("markaround.icns"), icon.icns()?),
     ];
+    let mut dirs = vec![out_dir];
     if let Some(dir) = msix_dir {
         for (name, bytes) in icon.msix_assets()? {
             files.push((dir.join(name), bytes));
         }
-        std::fs::create_dir_all(dir)?;
+        dirs.push(dir);
     }
-    std::fs::create_dir_all(out_dir)?;
+    for dir in dirs {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     for (path, bytes) in files {
         std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         println!("wrote {}", path.display());

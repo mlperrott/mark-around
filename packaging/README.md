@@ -19,11 +19,12 @@ own window.
 | `MarkAround-<version>-windows-x64-installer.exe` | `scripts/package-windows.ps1` | Authenticode certificate; else a throwaway self-signed one |
 | `MarkAround-<version>-windows-x64.msix` | `scripts/package-msix.ps1` | Unsigned: the Microsoft Store signs it |
 
-Both scripts write to `dist/`. The
+The scripts write to `dist/`. The
 [release workflow](../.github/workflows/release.yml) runs them: by hand
 (Actions > release > Run workflow) for artifacts, or on a pushed tag
-`v<version>` (the `Cargo.toml` version) to also attach them, with
-`SHA256SUMS.txt`, to a draft GitHub Release. It never runs on PRs: macOS
+`v<version>` (the `Cargo.toml` version) to also attach the `.dmg` and the
+installer `.exe`, with `SHA256SUMS.txt`, to a draft GitHub Release. The
+`.msix` is only a workflow artifact. It never runs on PRs: macOS
 minutes bill at 10x.
 
 ## Icons
@@ -38,7 +39,8 @@ other apps in the Dock.
 The generated files are **committed**, not made in CI: `cargo bundle` and
 `build.rs` read them from disk, so every build, local ones included, works
 without an extra step. After changing the SVG, run `scripts/make-icons` and
-commit both files; `crates/markaround-icons/tests/fresh.rs` (part of
+commit what it writes (the icons and the Store package's images in
+`windows/msix/Assets`); `crates/markaround-icons/tests/fresh.rs` (part of
 `scripts/check`) fails while they are stale.
 
 The artwork is the Bouncy Hash Critter (PRD 4.8). `assets/icon-mono.svg`
@@ -180,8 +182,9 @@ It is unsigned and needs no secret: the Store signs what you submit, so users
 get a trusted publisher without a certificate. Submit it by hand in Partner
 Center (the product's Submission > Packages). The manifest's `Identity` Name
 and Publisher and the `PublisherDisplayName` are the product identity from
-Partner Center (Product management > Product identity); the Store rejects a
-package whose values differ.
+Partner Center (Product management > Product identity), and
+`Properties\DisplayName` is a name reserved there (Product management >
+Product name); the Store rejects a package whose values differ.
 
 What the package changes from the installer: a package cannot edit `PATH` or
 write registry keys, so `markaround` reaches `PATH` through an app execution
@@ -190,9 +193,10 @@ alias on the editor's `Application` that runs `markaround.exe` (the Store refuse
 `markaround-md.reg`. Windows still lets the user choose the default app.
 
 The package version is the `Cargo.toml` version as `major.minor.patch.0`; the
-Store reserves the last number. `MSIX_VERSION` overrides it (the Store may
-refuse a major version of 0: set `MSIX_VERSION=1.0.0.0` for a first
-submission if it does, and keep later versions above it).
+Store reserves the last number. `MSIX_VERSION` overrides it, as does the
+workflow's `msix_version` input (the Store may refuse a major version of 0:
+use `1.0.0.0` for a first submission if it does, and keep later versions
+above it).
 
 ## Signing and the secrets
 

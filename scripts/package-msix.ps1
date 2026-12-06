@@ -24,8 +24,14 @@ if (-not $match) { throw 'package-msix: no version in Cargo.toml' }
 $version = $match.Matches[0].Groups[1].Value
 # 1.2.3-beta.1 becomes 1.2.3.0.
 $version4 = if ($env:MSIX_VERSION) { $env:MSIX_VERSION } else { (($version -split '[-+]')[0]) + '.0' }
-if ($version4 -notmatch '^\d+\.\d+\.\d+\.0$') {
-  throw "package-msix: the package version $version4 is not major.minor.patch.0"
+# Each part 0 or a number without leading zeros, at most 65535 (the manifest's
+# version quad); the last is 0, which the Store reserves.
+if ($version4 -notmatch '^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.0$' -or
+    @($version4.Split('.')[0..2] | Where-Object { [int]$_ -gt 65535 }).Count -gt 0) {
+  throw "package-msix: the package version $version4 is not major.minor.patch.0 with each part up to 65535"
+}
+if ($version4.StartsWith('0.') -and $env:GITHUB_ACTIONS) {
+  Write-Host "::warning::package-msix: the package version $version4 has a major version of 0; set the msix_version input if the Store refuses it"
 }
 
 # Through the pipeline: under StrictMode, reading .Source off a missing
@@ -47,6 +53,11 @@ $exe = Join-Path $targetDir 'dist\markaround-app.exe'
 $cli = Join-Path $targetDir 'dist\markaround.exe'
 foreach ($file in @($exe, $cli)) {
   if (-not (Test-Path $file)) { throw "package-msix: cargo wrote no $file" }
+  # The Store signs the package, not what is in it: a signature on these
+  # (package-windows.ps1 signs copies, so only an older one's) would ship.
+  if ((Get-AuthenticodeSignature -FilePath $file).Status -ne 'NotSigned') {
+    throw "package-msix: $file is already Authenticode-signed: delete it and rebuild"
+  }
 }
 
 # 2. Lay the package out: the executables, the images and the manifest.
@@ -56,11 +67,15 @@ New-Item -ItemType Directory -Path $layout | Out-Null
 try {
   Copy-Item $exe, $cli -Destination $layout
   Copy-Item (Join-Path $source 'Assets') -Destination $layout -Recurse
-  $manifest = (Get-Content -Raw -Path (Join-Path $source 'AppxManifest.xml')).Replace('@VERSION@', $version4)
-  if ($manifest.Contains('@VERSION@')) { throw 'package-msix: unreplaced @VERSION@' }
-  # No BOM: makeappx reads UTF-8 either way, and this keeps the diff of a
-  # manifest change readable.
-  [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $manifest, (New-Object Text.UTF8Encoding($false)))
+  # The licence and its attribution notices travel with the binaries, as in
+  # the installer.
+  Copy-Item (Join-Path $root 'LICENSE'), (Join-Path $root 'NOTICE') -Destination $layout
+  $utf8 = New-Object Text.UTF8Encoding($false)
+  $template = [IO.File]::ReadAllText((Join-Path $source 'AppxManifest.xml'), $utf8)
+  if (-not $template.Contains('@VERSION@')) { throw 'package-msix: AppxManifest.xml has no @VERSION@' }
+  $manifest = $template.Replace('@VERSION@', $version4)
+  # No BOM: makeappx reads UTF-8 either way.
+  [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $manifest, $utf8)
 
   # 3. Pack. makeappx validates the manifest and that every file it names exists.
   New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
