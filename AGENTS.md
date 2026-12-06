@@ -28,6 +28,8 @@ MarkAround: a native Markdown editor in Rust on GPUI.
 
 ## Pull requests
 
+When a PR makes major changes (new user-facing features, CLI or platform changes, workspace crate changes, or build and packaging changes), update `README.md` to match.
+
 Before opening a PR that changes code, run the Neon review and fix what it finds, so Greptile only sees what Neon missed: [docs/neon-review.md](docs/neon-review.md). Pushing a branch is fine; opening the PR is what starts Greptile.
 
 Greptile reviews every open PR and comments on code quality. Verify each comment against the code: fix what holds up (a bug fix gets a regression test), reply with the reason for what doesn't, and resolve the thread. A PR is ready to merge when CI is green and every Greptile thread is resolved; merge only when asked.
