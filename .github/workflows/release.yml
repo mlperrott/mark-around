@@ -46,6 +46,8 @@ jobs:
     needs: version
     runs-on: macos-latest
     timeout-minutes: 120
+    outputs:
+      notarized: ${{ steps.sign-check.outputs.notarized }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
@@ -61,6 +63,20 @@ jobs:
       - name: Install cargo-bundle
         if: steps.cargo-bundle.outputs.cache-hit != 'true'
         run: cargo install cargo-bundle --locked --version 0.12.0
+      - name: Record signing mode
+        id: sign-check
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [[ -n "$MACOS_CERT_P12" && -n "$MACOS_CERT_PASSWORD" && -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+            echo "notarized=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Build, sign and notarize the .dmg
         run: scripts/package-macos
         env:
@@ -147,6 +163,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          MACOS_NOTARIZED: ${{ needs.macos.outputs.notarized }}
           WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
         run: |
           cd dist
@@ -156,22 +173,35 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
           else
             prerelease=()
-            [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease=(--prerelease)
-            notes=$(cat <<'EOF'
-          ### Install
-
-          - **macOS (Apple Silicon & Intel, macOS 11+):** signed and notarized universal `.dmg`, or install via Homebrew (also puts the `markaround` Agent CLI on your `PATH`):
-            ```sh
-            brew install --cask pezzasoft/tap/markaround
-            ```
-          - **Windows (x64):** per-user `.exe` installer (no administrator prompt; adds `markaround` to your user `PATH`).
-          - **Linux:** builds and runs from source (see `README.md`).
+            is_prerelease=false
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              prerelease=(--prerelease)
+              is_prerelease=true
+            fi
+            notes="### Install"$'\n\n'
+            if [[ "$MACOS_NOTARIZED" == "true" && "$is_prerelease" == "false" ]]; then
+              notes+="- **macOS (Apple Silicon & Intel, macOS 11+):** signed and notarized universal \`.dmg\`, or install via Homebrew (also puts the \`markaround\` Agent CLI on your \`PATH\`):"$'\n'
+              notes+='  ```sh'$'\n'
+              notes+='  brew install --cask pezzasoft/tap/markaround'$'\n'
+              notes+='  ```'$'\n'
+            elif [[ "$MACOS_NOTARIZED" == "true" ]]; then
+              notes+="- **macOS (Apple Silicon & Intel, macOS 11+):** signed and notarized universal \`.dmg\`."$'\n'
+            else
+              notes+="- **macOS (Apple Silicon & Intel, macOS 11+):** universal \`.dmg\` (not notarized; see Gatekeeper notice below)."$'\n'
+            fi
+            notes+="- **Windows (x64):** per-user \`.exe\` installer (no administrator prompt; adds \`markaround\` to your user \`PATH\`)."$'\n'
+            notes+="- **Linux:** builds and runs from source (see \`README.md\`)."
+            if [[ "$MACOS_NOTARIZED" != "true" ]]; then
+              notes+=$'\n\n'"$(cat <<'EOF'
+          > [!WARNING]
+          > **macOS Gatekeeper notice:** This macOS `.dmg` was built without full Developer ID signing and notarization, so macOS Gatekeeper may block it on first launch.
           EOF
-            )
+              )"
+            fi
             if [[ "$WINDOWS_SIGNED" != "true" ]]; then
               notes+=$'\n\n'"$(cat <<'EOF'
           > [!WARNING]
-          > **Windows SmartScreen notice:** This Windows installer is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Choose **More info → Run anyway** to install, or verify the download against `SHA256SUMS.txt`.
+          > **Windows SmartScreen notice:** This Windows installer is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Choose **More info → Run anyway** to install, or verify the file against `SHA256SUMS.txt`.
           EOF
               )"
             fi

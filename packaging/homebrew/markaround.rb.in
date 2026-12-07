@@ -2,8 +2,7 @@ cask "markaround" do
   version "@VERSION@"
   sha256 "@SHA256@"
 
-  url "https://github.com/mlperrott/mark-around/releases/download/v#{version}/MarkAround-#{version}-macos-universal.dmg",
-      verified: "github.com/mlperrott/mark-around/"
+  url "https://github.com/mlperrott/mark-around/releases/download/v#{version}/MarkAround-#{version}-macos-universal.dmg"
   name "MarkAround"
   desc "Fast native Markdown editor with lossless saves and an Agent CLI"
   homepage "https://mlperrott.github.io/mark-around/"
@@ -13,7 +12,7 @@ cask "markaround" do
     strategy :github_latest
   end
 
-  depends_on macos: ">= :big_sur"
+  depends_on :macos
 
   app "MarkAround.app"
   binary "#{appdir}/MarkAround.app/Contents/MacOS/markaround"

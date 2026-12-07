@@ -121,10 +121,11 @@ h1 .hl2 { background: linear-gradient(transparent 58%, var(--pop) 58%, var(--pop
 
 /* Download */
 .download { margin: 64px 0 0; }
-.dl-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 22px; }
+.dl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px; }
 .dl-card {
   background: var(--card); border: 3px solid var(--line); border-radius: 16px;
   padding: 24px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 14px;
+  min-width: 0;
 }
 .dl-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .dl-card h3 { margin: 0; font-size: 1.4rem; letter-spacing: -.02em; }
@@ -135,12 +136,12 @@ h1 .hl2 { background: linear-gradient(transparent 58%, var(--pop) 58%, var(--pop
 .dl-tag.warn { background: var(--pop); color: #15171c; }
 .dl-card p { margin: 0; color: var(--muted); font-size: .98rem; }
 .cmd {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  display: flex; align-items: center; gap: 10px;
   background: var(--code-bg); color: var(--code-ink); border: 2px solid var(--line);
   border-radius: 10px; padding: 10px 12px; font-family: var(--mono); font-size: .88rem;
-  overflow-x: auto;
+  min-width: 0;
 }
-.cmd code { white-space: nowrap; font-size: inherit; }
+.cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-size: inherit; }
 .cmd .p { color: var(--pop); user-select: none; margin-right: 6px; }
 button.copy {
   flex: none; font: 700 .82rem var(--sans); color: #15171c; background: var(--pop);
@@ -148,6 +149,10 @@ button.copy {
 }
 button.copy:active { transform: translateY(1px); }
 button.copy:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .notice {
   border: 2px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: .9rem;
   background: color-mix(in srgb, var(--pop) 22%, var(--card)); color: var(--ink);
@@ -246,7 +251,7 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
   .critter-stage { order: -1; }
   .critter { width: 190px; }
   .tiles { grid-template-columns: 1fr; }
-  .dl-grid { grid-template-columns: 1fr; }
+  .dl-grid { grid-template-columns: minmax(0, 1fr); }
   .page { padding: 20px; font-size: 1rem; }
 }
 </style>
@@ -352,6 +357,7 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
             <code><span class="p">$</span>brew install --cask pezzasoft/tap/markaround</code>
             <button class="copy" type="button" data-copy="brew install --cask pezzasoft/tap/markaround" aria-label="Copy Homebrew install command">Copy</button>
           </div>
+          <span class="sr-only" aria-live="polite" id="copy-status"></span>
           <div class="dl-actions">
             <a class="btn primary" href="https://github.com/mlperrott/mark-around/releases/latest">Download .dmg on GitHub Releases</a>
           </div>
@@ -414,15 +420,31 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
     const paused = demo.classList.toggle("paused");
     btn.setAttribute("aria-pressed", String(paused));
   });
+  const copyStatus = document.getElementById("copy-status");
   for (const copyBtn of document.querySelectorAll("button.copy")) {
+    let resetTimer = 0;
+    const setFeedback = (label, announcement) => {
+      clearTimeout(resetTimer);
+      copyBtn.textContent = label;
+      if (copyStatus) copyStatus.textContent = announcement;
+      resetTimer = setTimeout(() => {
+        copyBtn.textContent = "Copy";
+        if (copyStatus) copyStatus.textContent = "";
+      }, 1800);
+    };
     copyBtn.addEventListener("click", async () => {
       const text = copyBtn.dataset.copy;
-      if (!text || !navigator.clipboard) return;
+      if (!text) return;
+      if (!navigator.clipboard) {
+        setFeedback("Select text", "Clipboard unavailable; select and copy the command manually.");
+        return;
+      }
       try {
         await navigator.clipboard.writeText(text);
-        copyBtn.textContent = "Copied!";
-        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1800);
-      } catch {}
+        setFeedback("Copied!", "Copied Homebrew install command to clipboard.");
+      } catch {
+        setFeedback("Copy failed", "Could not copy command; select and copy it manually.");
+      }
     });
   }
 </script>
