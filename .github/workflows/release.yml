@@ -155,6 +155,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -166,6 +169,9 @@ jobs:
           MACOS_NOTARIZED: ${{ needs.macos.outputs.notarized }}
           WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
         run: |
+          repo_root="$PWD"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
           cd dist
           sha256sum -- *.dmg *.exe > SHA256SUMS.txt
           files=(*.dmg *.exe SHA256SUMS.txt)
@@ -175,57 +181,20 @@ jobs:
             prerelease=(--prerelease)
             is_prerelease=true
           fi
-          notes="<!-- markaround-install:start -->"$'\n'"### Install"$'\n\n'
-          if [[ "$MACOS_NOTARIZED" == "true" && "$is_prerelease" == "false" ]]; then
-            notes+="- **macOS (Apple Silicon & Intel, macOS 11+):** signed and notarized universal \`.dmg\`, or install via Homebrew (also puts the \`markaround\` Agent CLI on your \`PATH\`):"$'\n'
-            notes+='  ```sh'$'\n'
-            notes+='  brew install --cask pezzasoft/tap/markaround'$'\n'
-            notes+='  ```'$'\n'
-          elif [[ "$MACOS_NOTARIZED" == "true" ]]; then
-            notes+="- **macOS (Apple Silicon & Intel, macOS 11+):** signed and notarized universal \`.dmg\`."$'\n'
-          else
-            notes+="- **macOS (Apple Silicon & Intel, macOS 11+):** universal \`.dmg\` (not notarized; see Gatekeeper notice below)."$'\n'
-          fi
-          notes+="- **Windows (x64):** per-user \`.exe\` installer (no administrator prompt; adds \`markaround\` to your user \`PATH\`)."$'\n'
-          notes+="- **Linux:** builds and runs from source (see \`README.md\`)."
-          if [[ "$MACOS_NOTARIZED" != "true" ]]; then
-            notes+=$'\n\n'"$(cat <<'EOF'
-          > [!WARNING]
-          > **macOS Gatekeeper notice:** This macOS `.dmg` was built without full Developer ID signing and notarization, so macOS Gatekeeper may block it on first launch.
-          EOF
-            )"
-          fi
-          if [[ "$WINDOWS_SIGNED" != "true" ]]; then
-            notes+=$'\n\n'"$(cat <<'EOF'
-          > [!WARNING]
-          > **Windows SmartScreen notice:** This Windows installer is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Choose **More info → Run anyway** to install, or verify the file against `SHA256SUMS.txt`.
-          EOF
-            )"
-          fi
-          notes+=$'\n'"<!-- markaround-install:end -->"
+          note_args=(
+            --macos-notarized "${MACOS_NOTARIZED:-false}"
+            --windows-signed "${WINDOWS_SIGNED:-false}"
+            --prerelease "$is_prerelease"
+          )
           if existing_body=$(gh release view "$GITHUB_REF_NAME" --json body --jq '.body' 2>/dev/null); then
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
-            tmp=$(mktemp -d)
-            trap 'rm -rf "$tmp"' EXIT
             printf '%s' "$existing_body" > "$tmp/existing.md"
-            printf '%s' "$notes" > "$tmp/block.md"
-            python3 - "$tmp/existing.md" "$tmp/block.md" "$tmp/updated.md" <<'PY'
-          import pathlib, sys
-          existing = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-          block = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
-          start, end = "<!-- markaround-install:start -->", "<!-- markaround-install:end -->"
-          s = existing.find(start)
-          e = existing.find(end, s + len(start)) if s != -1 else -1
-          if s != -1 and e != -1:
-              updated = existing[:s] + block + existing[e + len(end):]
-          elif existing.strip():
-              updated = block + "\n\n" + existing
-          else:
-              updated = block
-          pathlib.Path(sys.argv[3]).write_text(updated, encoding="utf-8")
-          PY
+            python3 "$repo_root/scripts/release_notes.py" update \
+              --existing "$tmp/existing.md" --output "$tmp/updated.md" "${note_args[@]}"
             gh release edit "$GITHUB_REF_NAME" --notes-file "$tmp/updated.md"
           else
+            notes=$(python3 "$repo_root/scripts/release_notes.py" render "${note_args[@]}")
             gh release create "$GITHUB_REF_NAME" "${files[@]}" --draft --verify-tag \
-              --title "MarkAround ${GITHUB_REF_NAME#v}" --notes "$notes" --generate-notes "${prerelease[@]}"
+              --title "MarkAround ${GITHUB_REF_NAME#v}" --notes "$notes" \
+              --generate-notes "${prerelease[@]}"
           fi
