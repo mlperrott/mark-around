@@ -227,7 +227,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 - **Not running:** bare `markaround` and `open` launch the app. `list` reports no Documents. Every other command fails with "MarkAround is not running".
 - **Transport and security:**
   - The app listens on a per-user local socket and never on a TCP port. On macOS and Linux the socket is in a directory only the user can open. On Windows a named pipe is named for the user, opened only by the user's account, and closed to remote clients.
-  - It is on by default. A setting turns off Agent access: the app then refuses every request but `open`, so a second launch is still handed to the running app.
+  - It is on by default. A setting turns off Agent access: the app then refuses every request except `open` and `focus`, so a second launch and bare `markaround` still work.
   - A socket left behind by a crash is detected and replaced safely.
   - Messages are one JSON object per line, and each request carries a protocol version. The app refuses an incompatible version with a message saying which side to update.
   - `MARKAROUND_SOCKET` names another socket, so development and test runs leave the user's running app alone.

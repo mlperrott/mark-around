@@ -156,6 +156,7 @@ fn stand_in(socket: &Path) -> Arc<Mutex<Vec<Request>>> {
                     })
                     .collect(),
             })),
+            Command::Focus => Response::ok(Reply::Focus),
             Command::Open { paths, .. } => Response::ok(Reply::Open(
                 paths
                     .into_iter()
@@ -415,10 +416,7 @@ fn no_arguments_focuses_a_running_app_silently() {
     assert_eq!(stderr(&o), "");
     assert_eq!(
         seen.lock().unwrap().as_slice(),
-        [Request::new(Command::Open {
-            paths: vec![],
-            launch: false,
-        })]
+        [Request::new(Command::Focus)]
     );
 }
 
@@ -454,13 +452,15 @@ fn no_arguments_when_not_running_tries_to_start_the_app() {
     {
         use std::os::unix::fs::PermissionsExt;
         // A stand-in executable beside the CLI proves it is spawned with no
-        // arguments and a launch failure is reported.
+        // arguments and FOCUS_ON_LAUNCH_ENV set, and a launch failure is
+        // reported.
         let marker = d.path().join("args.txt");
         let fake_app = d.path().join("markaround-app");
         std::fs::write(
             &fake_app,
             format!(
-                "#!/bin/sh\nprintf '%s' \"$#\" > \"{}\"\nexit 7\n",
+                "#!/bin/sh\nprintf '%s:%s' \"$#\" \"${{{}}}\" > \"{}\"\nexit 7\n",
+                markaround_ipc::FOCUS_ON_LAUNCH_ENV,
                 marker.display()
             ),
         )
@@ -475,7 +475,7 @@ fn no_arguments_when_not_running_tries_to_start_the_app() {
             .unwrap();
         assert_eq!(o.status.code(), Some(1));
         assert!(stderr(&o).contains("before it was ready"), "{}", stderr(&o));
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "0");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "0:1");
     }
 }
 

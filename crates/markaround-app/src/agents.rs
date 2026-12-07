@@ -9,8 +9,8 @@
 //! Documents live (`serve`).
 //!
 //! The `agents = off` setting turns Agent access off: the app still
-//! listens, so a second launch is still forwarded, but refuses every
-//! request except `open`.
+//! listens, so a second launch and bare `markaround` are still forwarded,
+//! but refuses every request except `open` and `focus`.
 
 use crate::lifecycle::{canonical_path, editor_for};
 use crate::views::ViewId;
@@ -32,6 +32,21 @@ const SETTING: &str = "agents";
 /// How long a second launch waits for the running app to open its paths.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a second launch hands to the running app: open its paths, or
+/// focus the running app when bare `markaround` spawned it and lost a
+/// cold-start race (`FOCUS_ON_LAUNCH_ENV`), or open a new window for a
+/// direct relaunch of the app itself.
+fn forward_command(paths: Vec<PathBuf>, focus_existing: bool) -> Command {
+    if paths.is_empty() && focus_existing {
+        Command::Focus
+    } else {
+        Command::Open {
+            paths,
+            launch: true,
+        }
+    }
+}
+
 /// Take the Agent socket for this launch, before any window opens. If
 /// another MarkAround answers there, hand it `paths` and exit this
 /// process. `None` if this launch cannot listen (the reason is printed):
@@ -50,12 +65,12 @@ pub(crate) fn claim_at_launch(paths: &[PathBuf]) -> Option<Server> {
         .iter()
         .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
         .collect();
+    let focus_existing =
+        std::env::var_os(markaround_ipc::FOCUS_ON_LAUNCH_ENV).is_some_and(|v| v == "1");
     let mut client = client;
-    let req = Request::new(Command::Open {
-        paths,
-        launch: true,
-    });
+    let req = Request::new(forward_command(paths, focus_existing));
     match client.request(&req, FORWARD_TIMEOUT).map(|r| r.outcome) {
+        Ok(Outcome::Ok(Reply::Focus)) => std::process::exit(0),
         Ok(Outcome::Ok(Reply::Open(opened))) => {
             let mut failed = false;
             for o in opened {
@@ -109,7 +124,7 @@ fn enabled(cx: &App) -> bool {
 
 /// Answer one request.
 pub(crate) fn handle(command: Command, cx: &mut App) -> Response {
-    if !matches!(command, Command::Open { .. }) && !enabled(cx) {
+    if !matches!(command, Command::Open { .. } | Command::Focus) && !enabled(cx) {
         return Response::error(format!(
             "Agent access is turned off in MarkAround's settings ({SETTING} = off)."
         ));
@@ -117,6 +132,7 @@ pub(crate) fn handle(command: Command, cx: &mut App) -> Response {
     let reply = match command {
         Command::List => Ok(Reply::List(list(cx))),
         Command::Open { paths, launch } => open(paths, launch, cx).map(Reply::Open),
+        Command::Focus => focus(cx).map(|()| Reply::Focus),
         Command::Read { doc } => read(doc, cx),
         Command::Edit { doc, edits } => edit(doc, edits, cx),
         Command::Save { doc } => save(doc, cx),
@@ -154,7 +170,9 @@ pub(crate) fn track_window(window: &mut Window, cx: &mut Context<workspace::Work
 
 /// The live MarkAround window the user activated most recently, if any.
 fn most_recent_window(cx: &App) -> Option<(AnyWindowHandle, Entity<workspace::Workspace>)> {
-    let all = workspace::all(cx);
+    let live = cx.windows();
+    let mut all = workspace::all(cx);
+    all.retain(|(w, _)| live.contains(w));
     let order = cx.try_global::<WindowOrder>().map_or(&[][..], |o| &o.0[..]);
     order
         .iter()
@@ -282,24 +300,29 @@ fn list(cx: &mut App) -> Vec<DocInfo> {
     documents(cx).iter().map(|e| describe(e, cx)).collect()
 }
 
+/// Bring MarkAround to the front, focusing its most recently active live
+/// window, or opening an Untitled Document window when none is open.
+fn focus(cx: &mut App) -> Result<(), String> {
+    cx.activate(true);
+    let focused = most_recent_window(cx).is_some_and(|(handle, _)| {
+        handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    });
+    if !focused {
+        workspace::open_window(None, vec![], cx)
+            .map_err(|e| format!("Could not open a window: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Open `paths` as OS file open does; once they are open, describe each.
-/// With no paths: a second launch of the app (`launch`) opens a new window,
-/// as a first launch would; bare `markaround` (`!launch`) brings the most
-/// recently active window to the front, opening a new window only when none
-/// is open.
+/// A second launch with no paths opens a window, as a first launch would.
 fn open(paths: Vec<PathBuf>, launch: bool, cx: &mut App) -> Result<Vec<Opened>, String> {
-    if paths.is_empty() {
+    if launch && paths.is_empty() {
         cx.activate(true);
-        let focused = !launch
-            && most_recent_window(cx).is_some_and(|(handle, _)| {
-                handle
-                    .update(cx, |_, window, _| window.activate_window())
-                    .is_ok()
-            });
-        if !focused {
-            workspace::open_window(None, vec![], cx)
-                .map_err(|e| format!("Could not open a window: {e}"))?;
-        }
+        workspace::open_window(None, vec![], cx)
+            .map_err(|e| format!("Could not open a window: {e}"))?;
         return Ok(vec![]);
     }
     let results = crate::os_open::open_each(paths.clone(), cx);
@@ -469,11 +492,11 @@ fn selection(cx: &mut App) -> Result<Reply, String> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` would shadow the built-in one.
-    use super::{documents, handle, SETTING};
+    use super::{documents, forward_command, handle, SETTING};
     use crate::lifecycle::editor_for;
     use crate::workspace;
     use crate::Editor;
-    use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+    use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
     use markaround_ipc::protocol::{
         Command, DocInfo, DocRef, EditReply, LineEnding, Opened, Outcome, Replacement, Reply,
     };
@@ -915,14 +938,7 @@ mod tests {
         fs::write(&p, "a").unwrap();
         let opened = open_paths(cx, &[&p]);
         assert!(opened[0].doc.is_some());
-        let focused = ask(
-            cx,
-            Command::Open {
-                paths: vec![],
-                launch: false,
-            },
-        );
-        assert_eq!(focused, Ok(Reply::Open(vec![])));
+        assert_eq!(ask(cx, Command::Focus), Ok(Reply::Focus));
         assert_eq!(cx.update(|cx| workspace::all(cx).len()), 1);
         for c in [
             Command::List,
@@ -951,43 +967,74 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn bare_open_focuses_the_most_recent_window_or_opens_one_when_empty(cx: &mut TestAppContext) {
+    fn focus_activates_the_most_recent_window_or_opens_one_when_empty(cx: &mut TestAppContext) {
         let d = setup(cx);
         // No window open yet (e.g. macOS with all windows closed): opens one.
-        let r = ask(
-            cx,
-            Command::Open {
-                paths: vec![],
-                launch: false,
-            },
-        );
-        assert_eq!(r, Ok(Reply::Open(vec![])));
+        assert_eq!(ask(cx, Command::Focus), Ok(Reply::Focus));
         assert_eq!(cx.update(|cx| workspace::all(cx).len()), 1);
         assert_eq!(listed(cx)[0].id, "untitled:1");
 
-        // With windows open: focuses the most recently active one without
-        // opening another window.
+        // With windows open: deactivating the most recently active window
+        // and sending Focus activates it again without opening another.
         let (a, b) = (d.path().join("a.md"), d.path().join("b.md"));
         fs::write(&a, "a").unwrap();
         fs::write(&b, "b").unwrap();
         open_paths(cx, &[&a, &b]);
         assert_eq!(cx.update(|cx| workspace::all(cx).len()), 2);
-        let wa = window_of(cx, &a);
+        let (wa, wb) = (window_of(cx, &a), window_of(cx, &b));
         cx.update(|cx| wa.update(cx, |_, window, _| window.activate_window()))
             .unwrap();
         cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(wa));
+        VisualTestContext::from_window(wa, cx).deactivate_window();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), None);
+
+        assert_eq!(ask(cx, Command::Focus), Ok(Reply::Focus));
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(wa));
         assert_eq!(read_text(cx, DocRef::Active).unwrap(), "a");
 
-        let r = ask(
-            cx,
+        // Closing the most recent window (even while a strong handle keeps
+        // its Workspace entity alive) skips the closed handle and focuses
+        // the remaining live window without opening a new Untitled Document.
+        let _kept_wa = cx.update(|cx| {
+            workspace::all(cx)
+                .into_iter()
+                .find(|(h, _)| *h == wa)
+                .unwrap()
+                .1
+        });
+        VisualTestContext::from_window(wa, cx).deactivate_window();
+        cx.update(|cx| wa.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), None);
+        assert_eq!(ask(cx, Command::Focus), Ok(Reply::Focus));
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(wb));
+        assert_eq!(read_text(cx, DocRef::Active).unwrap(), "b");
+    }
+
+    #[test]
+    fn forward_command_uses_focus_when_bare_cli_loses_a_cold_start_race() {
+        assert_eq!(forward_command(vec![], true), Command::Focus);
+        assert_eq!(
+            forward_command(vec![], false),
             Command::Open {
                 paths: vec![],
-                launch: false,
-            },
+                launch: true,
+            }
         );
-        assert_eq!(r, Ok(Reply::Open(vec![])));
-        assert_eq!(cx.update(|cx| workspace::all(cx).len()), 2);
-        assert_eq!(read_text(cx, DocRef::Active).unwrap(), "a");
+        let p = std::path::PathBuf::from("/tmp/a.md");
+        assert_eq!(
+            forward_command(vec![p.clone()], true),
+            Command::Open {
+                paths: vec![p],
+                launch: true,
+            }
+        );
     }
 
     #[gpui_kit::test]

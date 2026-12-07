@@ -12,7 +12,7 @@ use markaround_ipc::protocol::{
     Command, DocInfo, DocRef, EditReply, Outcome, Replacement, Reply, Request, Response,
     SelectionReply,
 };
-use markaround_ipc::{Client, Endpoint, MAX_REQUEST};
+use markaround_ipc::{Client, Endpoint, FOCUS_ON_LAUNCH_ENV, MAX_REQUEST};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -258,13 +258,10 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
         Parsed::Launch => {
             let ep =
                 Endpoint::from_env().map_err(|e| fail(format!("cannot find MarkAround: {e}")))?;
-            let command = Command::Open {
-                paths: vec![],
-                launch: false,
-            };
+            let command = Command::Focus;
             let reply = match connect(&ep)? {
                 Some(c) => ask(c, &command)?,
-                None => launch_and_open(&ep, &[], &command)?,
+                None => launch_and_open(&ep, &[], &command, true)?,
             };
             return print_reply(&reply, false);
         }
@@ -336,7 +333,7 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
         None => match &command {
             // Nothing is open when nothing runs.
             Command::List => Reply::List(vec![]),
-            Command::Open { paths, .. } => launch_and_open(&ep, paths, &command)?,
+            Command::Open { paths, .. } => launch_and_open(&ep, paths, &command, false)?,
             _ => {
                 return Err(fail(format!(
                     "{NOT_RUNNING} (or its socket is not where this tool looks: {})",
@@ -536,15 +533,22 @@ fn ask(mut c: Client, command: &Command) -> Result<Reply, Failure> {
     }
 }
 
-/// Start MarkAround on `paths`, wait for it to answer, then ask it to open
-/// them, so the reply comes once they are open.
-fn launch_and_open(ep: &Endpoint, paths: &[PathBuf], command: &Command) -> Result<Reply, Failure> {
+/// Start MarkAround on `paths`, wait for it to answer, then send `command`,
+/// so the reply comes once the app is ready. When `focus_existing` is set,
+/// the spawned app forwards `Command::Focus` if another instance claims the
+/// socket first.
+fn launch_and_open(
+    ep: &Endpoint,
+    paths: &[PathBuf],
+    command: &Command,
+    focus_existing: bool,
+) -> Result<Reply, Failure> {
     let app = find_app().ok_or_else(|| {
         fail(format!(
             "{NOT_RUNNING}, and the app (markaround-app) was not found next to this tool or on PATH"
         ))
     })?;
-    let mut child = spawn_detached(&app, paths)
+    let mut child = spawn_detached(&app, paths, focus_existing)
         .map_err(|e| fail(format!("cannot start {}: {e}", app.display())))?;
     let start = Instant::now();
     loop {
@@ -599,13 +603,22 @@ fn find_app() -> Option<PathBuf> {
 /// Start the app on its own: no shared terminal input or output (an
 /// Agent's harness waits for this tool's output to close), and on its own
 /// process group, so this tool's Ctrl+C does not reach it.
-fn spawn_detached(app: &Path, paths: &[PathBuf]) -> io::Result<std::process::Child> {
+fn spawn_detached(
+    app: &Path,
+    paths: &[PathBuf],
+    focus_existing: bool,
+) -> io::Result<std::process::Child> {
     use std::process::Stdio;
     let mut cmd = std::process::Command::new(app);
     cmd.args(paths)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if focus_existing {
+        cmd.env(FOCUS_ON_LAUNCH_ENV, "1");
+    } else {
+        cmd.env_remove(FOCUS_ON_LAUNCH_ENV);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -627,6 +640,7 @@ fn print_reply(reply: &Reply, json: bool) -> Result<(), Failure> {
         let value = match reply {
             Reply::List(docs) => serde_json::to_value(docs),
             Reply::Open(opened) => serde_json::to_value(opened),
+            Reply::Focus => Ok(serde_json::json!({})),
             Reply::Read(r) => serde_json::to_value(r),
             Reply::Edit(r) => serde_json::to_value(r),
             Reply::Save(d) => serde_json::to_value(d),
@@ -700,6 +714,7 @@ fn print_plain(out: &mut impl Write, reply: &Reply) -> io::Result<()> {
                 }
             }
         }
+        Reply::Focus => {}
         // Exactly the text: no newline added.
         Reply::Read(r) => out.write_all(r.text.as_bytes())?,
         Reply::Edit(r) => print_edit(out, r)?,

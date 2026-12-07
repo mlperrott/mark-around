@@ -80,9 +80,7 @@ pub enum Command {
     /// The open Documents.
     List,
     /// Open paths (absolute) as OS file open does; the reply comes once
-    /// they are open. With no paths: if `launch` is set (a second launch
-    /// of the app), open a new window; otherwise (bare `markaround`),
-    /// bring the app to the front, opening a window only if none is open.
+    /// they are open.
     Open {
         paths: Vec<PathBuf>,
         /// Sent by a second launch of the app, not the CLI: with no paths
@@ -90,6 +88,9 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         launch: bool,
     },
+    /// Bring MarkAround to the front, focusing its most recently active
+    /// window, or opening an Untitled Document window if none is open.
+    Focus,
     /// A Document's current text.
     Read { doc: DocRef },
     /// One Agent Edit: every replacement applies, or none does.
@@ -109,6 +110,7 @@ impl Command {
         match self {
             Command::List => "list",
             Command::Open { .. } => "open",
+            Command::Focus => "focus",
             Command::Read { .. } => "read",
             Command::Edit { .. } => "edit",
             Command::Save { .. } => "save",
@@ -168,6 +170,7 @@ impl Response {
 pub enum Reply {
     List(Vec<DocInfo>),
     Open(Vec<Opened>),
+    Focus,
     Read(ReadReply),
     Edit(EditReply),
     Save(DocInfo),
@@ -324,7 +327,7 @@ pub fn parse_request(line: &str) -> Result<Request, String> {
 }
 
 /// Every command this build understands.
-const KNOWN: [&str; 6] = ["list", "open", "read", "edit", "save", "selection"];
+const KNOWN: [&str; 7] = ["list", "open", "focus", "read", "edit", "save", "selection"];
 
 /// Parse one reply line, refusing an incompatible version (the CLI's
 /// side of `parse_request`). An error from the app is passed on as it is,
@@ -377,6 +380,7 @@ mod tests {
     #[test]
     fn requests_round_trip() {
         round_trip_request(Request::new(Command::List));
+        round_trip_request(Request::new(Command::Focus));
         round_trip_request(Request::new(Command::Selection));
         round_trip_request(Request::new(Command::Open {
             paths: vec!["/a b/c.md".into(), "/d".into()],
@@ -440,6 +444,10 @@ mod tests {
             r#"{"v":1,"command":"edit","doc":"active","edits":[{"old":"a","new":"b"}]}"#
         );
         assert_eq!(
+            serde_json::to_string(&Request::new(Command::Focus)).unwrap(),
+            r#"{"v":1,"command":"focus"}"#
+        );
+        assert_eq!(
             serde_json::to_string(&Response::error("no")).unwrap(),
             r#"{"v":1,"error":"no"}"#
         );
@@ -455,6 +463,7 @@ mod tests {
         for reply in [
             Reply::List(vec![doc(), doc()]),
             Reply::List(vec![]),
+            Reply::Focus,
             Reply::Open(vec![
                 Opened {
                     path: "/tmp/a.md".into(),
