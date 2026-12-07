@@ -4213,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "markaround-app"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "accesskit_consumer",
  "async-channel",
@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "markaround-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "markaround-ipc",
  "serde",
@@ -4253,7 +4253,7 @@ dependencies = [
 
 [[package]]
 name = "markaround-html"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "html5ever",
  "markaround-syntax",
@@ -4265,14 +4265,14 @@ dependencies = [
 
 [[package]]
 name = "markaround-icons"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "resvg 0.46.0",
 ]
 
 [[package]]
 name = "markaround-ipc"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "interprocess",
  "libc",
@@ -4285,7 +4285,7 @@ dependencies = [
 
 [[package]]
 name = "markaround-search"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "grep-matcher",
  "grep-regex",
@@ -4297,7 +4297,7 @@ dependencies = [
 
 [[package]]
 name = "markaround-syntax"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "pulldown-cmark",
@@ -4305,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "markaround-table"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "markaround-syntax",
  "proptest",
@@ -4315,7 +4315,7 @@ dependencies = [
 
 [[package]]
 name = "markaround-text"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "ropey 1.6.1",

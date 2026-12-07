@@ -9,6 +9,14 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 scripts/check-licenses
+if python3 --version >/dev/null 2>&1; then
+  python3 -B -m unittest discover -s scripts -p 'test_*.py'
+elif python --version >/dev/null 2>&1; then
+  python -B -m unittest discover -s scripts -p 'test_*.py'
+else
+  echo "python3 is required to run scripts tests" >&2
+  exit 1
+fi
 
 if [[ "${1:-}" != "--no-deny" ]]; then
   if ! command -v cargo-deny >/dev/null; then

@@ -6,6 +6,18 @@
 <title>MarkAround: Markdown, minus the markup</title>
 <meta name="description" content="A native Markdown editor for macOS and Windows. Edit the rendered document; the syntax only shows up where your cursor is.">
 <meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://mlperrott.github.io/mark-around/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://mlperrott.github.io/mark-around/">
+<meta property="og:title" content="MarkAround: Markdown, minus the markup">
+<meta property="og:description" content="A fast native Markdown editor in Rust on GPUI. Edit the rendered document; untouched text saves byte for byte.">
+<meta property="og:image" content="https://mlperrott.github.io/mark-around/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="MarkAround: Markdown, minus the markup">
+<meta name="twitter:description" content="A fast native Markdown editor in Rust on GPUI. Edit the rendered document; untouched text saves byte for byte.">
+<meta name="twitter:image" content="https://mlperrott.github.io/mark-around/og.png">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230891b2'/%3E%3Cg transform='rotate(-8 32 32)' fill='none' stroke='%23fff' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M23.5 9 L20 48 Q19.6 53 24.5 53'/%3E%3Cpath d='M45.5 9 L42 48 Q41.6 53 46.5 53'/%3E%3Cpath d='M9.5 19.5 L55 19.5'/%3E%3Cpath d='M8.5 40.5 L54 40.5'/%3E%3C/g%3E%3C/svg%3E">
 <style>
 /* Space Grotesk, SIL OFL 1.1: see fonts/OFL.txt. Served from this site, so
@@ -67,8 +79,11 @@ header.top { display: flex; align-items: center; justify-content: space-between;
 .sticker {
   display: inline-block; background: var(--pop); color: #15171c; font-weight: 700;
   border: 2px solid var(--line); border-radius: 999px; padding: 6px 14px; font-size: .9rem;
-  box-shadow: 3px 3px 0 var(--line); transform: rotate(-2deg);
+  box-shadow: 3px 3px 0 var(--line); transform: rotate(-2deg); text-decoration: none;
+  transition: transform .12s;
 }
+.sticker:hover { transform: rotate(0) translateY(-2px); }
+.sticker:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 
 /* Hero */
 .hero { display: grid; grid-template-columns: 1.2fr .8fr; gap: 30px; align-items: center; padding: 30px 0 10px; }
@@ -91,6 +106,60 @@ h1 .hl2 { background: linear-gradient(transparent 58%, var(--pop) 58%, var(--pop
 }
 .chips { display: flex; gap: 10px; flex-wrap: wrap; margin: 0; padding: 0; list-style: none; }
 .chips li { border: 2px solid var(--line); border-radius: 999px; padding: 4px 12px; font-size: .9rem; background: var(--card); }
+.actions { display: flex; gap: 12px; flex-wrap: wrap; margin: 0 0 22px; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px; font: 700 1rem var(--sans);
+  text-decoration: none; border: 2px solid var(--line); border-radius: 12px;
+  padding: 10px 18px; box-shadow: 4px 4px 0 var(--line); cursor: pointer;
+  transition: transform .1s, box-shadow .1s;
+}
+.btn.primary { background: #0e7490; color: #ffffff; }
+.btn.secondary { background: var(--card); color: var(--ink); }
+.btn:hover { transform: translate(-1px, -1px); box-shadow: 5px 5px 0 var(--line); }
+.btn:active { transform: translate(2px, 2px); box-shadow: 2px 2px 0 var(--line); }
+.btn:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+
+/* Download */
+.download { margin: 64px 0 0; }
+.dl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px; }
+.dl-card {
+  background: var(--card); border: 3px solid var(--line); border-radius: 16px;
+  padding: 24px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 14px;
+  min-width: 0;
+}
+.dl-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.dl-card h3 { margin: 0; font-size: 1.4rem; letter-spacing: -.02em; }
+.dl-tag {
+  font-size: .8rem; font-weight: 700; border: 2px solid var(--line); border-radius: 999px;
+  padding: 2px 10px; background: color-mix(in srgb, var(--add) 35%, var(--card));
+}
+.dl-tag.warn { background: var(--pop); color: #15171c; }
+.dl-card p { margin: 0; color: var(--muted); font-size: .98rem; }
+.cmd {
+  display: flex; align-items: center; gap: 10px;
+  background: var(--code-bg); color: var(--code-ink); border: 2px solid var(--line);
+  border-radius: 10px; padding: 10px 12px; font-family: var(--mono); font-size: .88rem;
+  min-width: 0;
+}
+.cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-size: inherit; }
+.cmd .p { color: var(--pop); user-select: none; margin-right: 6px; }
+button.copy {
+  flex: none; font: 700 .82rem var(--sans); color: #15171c; background: var(--pop);
+  border: 2px solid var(--line); border-radius: 8px; padding: 4px 10px; cursor: pointer;
+}
+button.copy:active { transform: translateY(1px); }
+button.copy:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+.notice {
+  border: 2px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: .9rem;
+  background: color-mix(in srgb, var(--pop) 22%, var(--card)); color: var(--ink);
+}
+.notice strong { font-weight: 700; }
+.dl-actions { margin-top: auto; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.dl-linux { margin: 18px 0 0; color: var(--muted); font-size: .95rem; }
 
 /* Demo */
 .demo { margin: 44px 0 16px; }
@@ -182,6 +251,7 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
   .critter-stage { order: -1; }
   .critter { width: 190px; }
   .tiles { grid-template-columns: 1fr; }
+  .dl-grid { grid-template-columns: minmax(0, 1fr); }
   .page { padding: 20px; font-size: 1rem; }
 }
 </style>
@@ -207,7 +277,7 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
 <div class="wrap">
   <header class="top">
     <div class="brand"><svg aria-hidden="true"><use href="#critter"/></svg>MarkAround</div>
-    <span class="sticker">Coming soon to macOS &amp; Windows</span>
+    <a class="sticker" href="#download">v0.1.0 out now →</a>
   </header>
 
   <main>
@@ -215,6 +285,10 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
       <div>
         <h1><span class="hl">Markdown,</span> minus the <span class="hl2">markup.</span></h1>
         <p class="lede">A native Markdown editor for macOS and Windows, written in Rust. Double-click a <code>.md</code> and <strong>edit the rendered document</strong>: the <code>**</code> and <code>#</code> only show up where your cursor is. Built to open before you've finished blinking.</p>
+        <div class="actions">
+          <a class="btn primary" href="#download">Download v0.1.0</a>
+          <a class="btn secondary" href="https://github.com/mlperrott/mark-around">GitHub</a>
+        </div>
         <ul class="chips" aria-label="Highlights">
           <li>No Electron</li>
           <li>GitHub-flavoured</li>
@@ -270,6 +344,41 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
       </div>
     </section>
 
+    <section class="download" id="download" aria-labelledby="download-title">
+      <h2 id="download-title">Download MarkAround v0.1.0</h2>
+      <div class="dl-grid">
+        <article class="dl-card">
+          <div class="dl-head">
+            <h3>macOS</h3>
+            <span class="dl-tag">Signed &amp; notarized</span>
+          </div>
+          <p>Universal binary for Apple Silicon &amp; Intel (macOS 11+). Installing with Homebrew also puts the <code>markaround</code> Agent CLI on your <code>PATH</code>.</p>
+          <div class="cmd">
+            <code><span class="p">$</span>brew install --cask pezzasoft/tap/markaround</code>
+            <button class="copy" type="button" data-copy="brew install --cask pezzasoft/tap/markaround" aria-label="Copy Homebrew install command">Copy</button>
+          </div>
+          <span class="sr-only" aria-live="polite" id="copy-status"></span>
+          <div class="dl-actions">
+            <a class="btn primary" href="https://github.com/mlperrott/mark-around/releases/latest">Download .dmg on GitHub Releases</a>
+          </div>
+        </article>
+        <article class="dl-card">
+          <div class="dl-head">
+            <h3>Windows (x64)</h3>
+            <span class="dl-tag warn">Self-signed preview</span>
+          </div>
+          <p>Per-user installer (no admin prompt), registers <code>.md</code> files, and adds <code>markaround</code> to your user <code>PATH</code>.</p>
+          <div class="notice">
+            <strong>SmartScreen notice:</strong> v0.1.0 is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Choose <strong>More info → Run anyway</strong>, or verify against <code>SHA256SUMS.txt</code>.
+          </div>
+          <div class="dl-actions">
+            <a class="btn secondary" href="https://github.com/mlperrott/mark-around/releases/latest">Download .exe installer</a>
+          </div>
+        </article>
+      </div>
+      <p class="dl-linux">On <strong>Linux</strong>? MarkAround builds and runs from source — see <a href="https://github.com/mlperrott/mark-around#building-from-source">Building from source</a>.</p>
+    </section>
+
     <section aria-labelledby="tiles-title">
       <h2 id="tiles-title">Small app. Big opinions.</h2>
       <div class="tiles">
@@ -311,6 +420,33 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
     const paused = demo.classList.toggle("paused");
     btn.setAttribute("aria-pressed", String(paused));
   });
+  const copyStatus = document.getElementById("copy-status");
+  for (const copyBtn of document.querySelectorAll("button.copy")) {
+    let resetTimer = 0;
+    const setFeedback = (label, announcement) => {
+      clearTimeout(resetTimer);
+      copyBtn.textContent = label;
+      if (copyStatus) copyStatus.textContent = announcement;
+      resetTimer = setTimeout(() => {
+        copyBtn.textContent = "Copy";
+        if (copyStatus) copyStatus.textContent = "";
+      }, 1800);
+    };
+    copyBtn.addEventListener("click", async () => {
+      const text = copyBtn.dataset.copy;
+      if (!text) return;
+      if (!navigator.clipboard) {
+        setFeedback("Select text", "Clipboard unavailable; select and copy the command manually.");
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        setFeedback("Copied!", "Copied Homebrew install command to clipboard.");
+      } catch {
+        setFeedback("Copy failed", "Could not copy command; select and copy it manually.");
+      }
+    });
+  }
 </script>
 </body>
 </html>

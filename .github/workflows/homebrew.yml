@@ -1,0 +1,139 @@
+name: homebrew
+# Updates Casks/markaround.rb in pezzasoft/homebrew-tap whenever a
+# non-prerelease GitHub Release is published, or when run by hand.
+# Requires the HOMEBREW_TAP_TOKEN repository secret: a fine-grained PAT with
+# Contents (Read and write) on pezzasoft/homebrew-tap.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0; default: latest published release)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: homebrew
+  cancel-in-progress: false
+jobs:
+  update-tap:
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check tap token
+        id: token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ -n "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not set."
+            exit 1
+          else
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping pezzasoft/homebrew-tap update. Configure the secret and run this workflow manually."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve release metadata
+        id: meta
+        if: steps.token.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            tag="$RELEASE_TAG"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag=$(gh release view --json tagName --jq '.tagName')
+          fi
+
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Tag '$tag' is not a stable vX.Y.Z release tag."
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          dmg="MarkAround-${version}-macos-universal.dmg"
+
+          # Verify the release is published (not draft/prerelease) and contains the .dmg.
+          release_json=$(gh release view "$tag" --json isDraft,isPrerelease,assets)
+          if [[ "$(jq -r '.isDraft or .isPrerelease' <<<"$release_json")" == "true" ]]; then
+            echo "::error::Release $tag is a draft or prerelease; refusing to update Homebrew tap."
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            latest_tag=$(gh release view --json tagName --jq '.tagName')
+            if [[ "$tag" != "$latest_tag" ]]; then
+              echo "::notice::Release $tag is not the latest release ($latest_tag); skipping Homebrew tap update."
+              echo "should_update=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if ! jq -e --arg dmg "$dmg" '.assets[] | select(.name == $dmg)' <<<"$release_json" >/dev/null; then
+            echo "::error::Release $tag does not contain $dmg."
+            exit 1
+          fi
+
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          gh release download "$tag" -p SHA256SUMS.txt -D "$tmp"
+          sha256=$(awk -v f="$dmg" '{ sub(/\r$/, "") } ($2 == f || $2 == "*" f) { print tolower($1); exit }' "$tmp/SHA256SUMS.txt")
+          if [[ ! "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not find a valid SHA-256 for $dmg in SHA256SUMS.txt."
+            exit 1
+          fi
+
+          echo "should_update=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout mark-around at release tag
+        if: steps.token.outputs.ready == 'true' && steps.meta.outputs.should_update == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          path: repo
+          persist-credentials: false
+
+      - name: Checkout pezzasoft/homebrew-tap
+        if: steps.token.outputs.ready == 'true' && steps.meta.outputs.should_update == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pezzasoft/homebrew-tap
+          path: tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Update cask and push
+        if: steps.token.outputs.ready == 'true' && steps.meta.outputs.should_update == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHA256: ${{ steps.meta.outputs.sha256 }}
+        run: |
+          template="repo/packaging/homebrew/markaround.rb.in"
+          [[ -f "$template" ]] || { echo "::error::Missing $template"; exit 1; }
+          mkdir -p tap/Casks
+          sed -e "s/@VERSION@/${VERSION}/g" -e "s/@SHA256@/${SHA256}/g" \
+            "$template" > tap/Casks/markaround.rb
+          if grep -qE '@(VERSION|SHA256)@' tap/Casks/markaround.rb; then
+            echo "::error::Unreplaced placeholder in tap/Casks/markaround.rb"
+            exit 1
+          fi
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/markaround.rb
+          if git diff --cached --quiet; then
+            echo "Casks/markaround.rb is already up to date for $VERSION."
+            exit 0
+          fi
+          git commit -m "Update markaround to ${VERSION}"
+          git push origin HEAD

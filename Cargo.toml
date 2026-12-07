@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/markaround-text", "crates/markaround-syntax", "crates/markaround-table", "crates/markaround-search", "crates/markaround-html", "crates/markaround-app", "crates/markaround-ipc", "crates/markaround-cli", "crates/markaround-icons"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
