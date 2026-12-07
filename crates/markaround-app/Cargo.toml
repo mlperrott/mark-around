@@ -62,7 +62,7 @@ miniz_oxide = { version = "0.8", default-features = false, features = ["with-all
 # cargo-bundle 0.12+ (macOS .app; see packaging/README.md).
 [package.metadata.bundle]
 name = "MarkAround"
-identifier = "com.markaround.MarkAround"
+identifier = "com.pezzasoft.mark-around"
 category = "public.app-category.productivity"
 short_description = "A fast native Markdown editor"
 copyright = "Copyright 2026 Mark Perrott. Licensed under the Apache License 2.0."
