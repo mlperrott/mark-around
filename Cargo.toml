@@ -8,6 +8,8 @@ edition = "2021"
 publish = false
 license = "Apache-2.0"
 authors = ["Mark Perrott"]
+repository = "https://github.com/mlperrott/mark-around"
+homepage = "https://github.com/mlperrott/mark-around"
 
 # Panic paths are the recurring review finding (unchecked slicing, unwrap):
 # enforced mechanically here instead of by reviewers. CI runs clippy -D warnings.

@@ -110,7 +110,7 @@ MarkAround separates its core editor crates from the UI shell ([ADR-0001](docs/a
 
 ## Contributing
 
-Contributions are welcome! Before opening a pull request:
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md); report security problems privately as [SECURITY.md](SECURITY.md) describes. Before opening a pull request:
 
 1. Read [GLOSSARY.md](GLOSSARY.md), [CODING_STANDARDS.md](CODING_STANDARDS.md), and the [ADRs](docs/adr/) — in particular the lossless-save policy ([ADR-0002](docs/adr/0002-lossless-save-policy.md)) and crate boundaries ([ADR-0001](docs/adr/0001-gpui-kit-shell-custom-canvas.md)).
 2. Keep dependencies permissive or MPL-2.0 only (no GPL or AGPL; enforced via [deny.toml](deny.toml)). If `Cargo.lock` changes, regenerate the committed third-party licence list with `scripts/make-licenses`.

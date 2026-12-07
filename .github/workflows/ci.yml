@@ -1,5 +1,5 @@
 name: ci
-# Cost (the repo is private: macOS minutes bill at 10x, Windows at 2x):
+# Speed (macOS and Windows runners are slower and have fewer cached builds):
 # - PRs run on Ubuntu only. Add the `full-ci` label to a PR, or run this
 #   workflow by hand, to also test macOS and Windows. The weekly workflow
 #   runs all three on main.
@@ -19,6 +19,8 @@ on:
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: read
 jobs:
   test:
     # Adding any other label is not a reason to rebuild.
@@ -29,16 +31,17 @@ jobs:
         os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Linux system libraries (GPUI)
         if: runner.os == 'Linux'
         run: scripts/setup-linux-dev.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           components: clippy, rustfmt
       # Caches are saved from main only: PR branches read them but would
       # otherwise fill the 10 GB cache quota with one-off copies.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Same script as local runs; cargo-deny is its own job below.
@@ -48,5 +51,5 @@ jobs:
     if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
