@@ -6,7 +6,31 @@
 
 Double-click a `.md` file and edit the rendered Document directly: raw Markdown syntax appears only where your cursor is, tables edit like a spreadsheet grid, and **Untouched Text is saved byte for byte**. Plain `.md` files on disk — no Electron, no vault lock-in, no account, no cloud.
 
-> **Status:** MarkAround is in active pre-release development (`v0.0.1`). Target release platforms are **macOS** (Apple Silicon & Intel) and **Windows** (x64); **Linux** builds and runs from source.
+> **Release:** `v0.1.0` is available on [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest) and [mlperrott.github.io/mark-around](https://mlperrott.github.io/mark-around/) for **macOS** (Apple Silicon & Intel, signed and notarized) and **Windows** (x64, self-signed — see note below); **Linux** builds and runs from source.
+
+## Install
+
+### macOS (Homebrew — recommended)
+
+```sh
+brew install --cask pezzasoft/tap/markaround
+```
+
+Installs the signed, notarized universal `MarkAround.app` (Apple Silicon & Intel, macOS 11+) and puts the `markaround` Agent CLI on your `PATH`.
+
+### macOS (Direct download)
+
+Download `MarkAround-<version>-macos-universal.dmg` from [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest) and drag **MarkAround** into `/Applications`. Choose **Install Command-Line Tool…** from the app menu to link `markaround` onto your `PATH`.
+
+### Windows (x64)
+
+Download `MarkAround-<version>-windows-x64-installer.exe` from [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest). The installer is per-user (no administrator prompt) and adds `markaround` to your user `PATH`.
+
+> **Windows SmartScreen notice:** The `v0.1.0` Windows installer is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Choose **More info → Run anyway** to install, or verify the download against `SHA256SUMS.txt` on the release page.
+
+### Linux
+
+Linux builds and runs from source — see [Building from source](#building-from-source) and [packaging/README.md](packaging/README.md#linux-development-only-not-a-release-target).
 
 ## Features
 
@@ -48,7 +72,7 @@ Every command supports `--json`, and `edit --stdin` accepts a batch of atomic JS
 markaround skill install
 ```
 
-On macOS, choose **Install Command-Line Tool…** from the app menu to link `markaround` onto your `PATH`. On Windows, the installer adds it to your user `PATH` automatically.
+On macOS, Homebrew links `markaround` onto your `PATH` automatically; if you installed from the `.dmg`, choose **Install Command-Line Tool…** from the app menu. On Windows, the installer adds it to your user `PATH` automatically.
 
 ## Building from source
 
@@ -82,7 +106,7 @@ Run the same checks CI runs (formatting, Clippy with `-D warnings`, workspace te
 
 ### Packaging and installers
 
-See [packaging/README.md](packaging/README.md) for building the macOS Universal `.dmg`, Windows NSIS `.exe` installer, Microsoft Store `.msix`, and local Linux `.desktop` setup. Pre-built installers will be published on the [GitHub Releases](https://github.com/mlperrott/mark-around/releases) page once tagged.
+See [packaging/README.md](packaging/README.md) for building the macOS Universal `.dmg`, Homebrew Cask tap, Windows NSIS `.exe` installer, Microsoft Store `.msix`, and local Linux `.desktop` setup. Pre-built installers are published on [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest).
 
 ## Architecture
 

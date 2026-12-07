@@ -126,6 +126,28 @@ Store identity `Pezzasoft.mark-around`). Do not change it after release:
 macOS keys the user's settings, permissions and the notarization record to
 it, so changing it later strands them.
 
+### Homebrew Cask (`pezzasoft/homebrew-tap`)
+
+macOS users can install MarkAround via Homebrew from the Pezzasoft tap:
+
+```sh
+brew install --cask pezzasoft/tap/markaround
+```
+
+The canonical cask template lives in [`homebrew/markaround.rb.in`](homebrew/markaround.rb.in).
+It installs `MarkAround.app` and links `Contents/MacOS/markaround` onto
+Homebrew's `bin` directory so the Agent CLI works immediately without running
+*Install Command-Line Tool…* (`markaround` canonicalizes `current_exe()` to
+find `MarkAround.app`).
+
+The [Homebrew workflow](../.github/workflows/homebrew.yml) runs when a
+non-prerelease GitHub Release is published (or by hand via `workflow_dispatch`),
+reads the `.dmg` digest from `SHA256SUMS.txt`, renders
+`homebrew/markaround.rb.in`, and commits `Casks/markaround.rb` to
+`pezzasoft/homebrew-tap` using the `HOMEBREW_TAP_TOKEN` secret. Once the
+repository meets Homebrew's notability criteria for `homebrew/cask`, the same
+cask can be submitted upstream.
+
 ## Windows
 
 `scripts/package-windows.ps1` (PowerShell 7 or Windows PowerShell 5.1; needs
@@ -216,6 +238,7 @@ changes.
 | `WINDOWS_CERT_PFX` | An Authenticode code-signing certificate with its private key, `.pfx`, base64-encoded: `[Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))` |
 | `WINDOWS_CERT_PASSWORD` | The `.pfx` password |
 | `WINDOWS_TIMESTAMP_URL` | Optional: the CA's RFC 3161 timestamp server (default `http://timestamp.digicert.com`) |
+| `HOMEBREW_TAP_TOKEN` | Fine-grained PAT with Contents (Read and write) on `pezzasoft/homebrew-tap`, used by `.github/workflows/homebrew.yml` to update `Casks/markaround.rb` on release |
 
 How each platform degrades:
 

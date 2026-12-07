@@ -79,6 +79,8 @@ jobs:
     needs: version
     runs-on: windows-latest
     timeout-minutes: 90
+    outputs:
+      signed: ${{ steps.sign-check.outputs.signed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
@@ -95,6 +97,17 @@ jobs:
               -not (Test-Path $fallback)) {
             choco install nsis --yes --no-progress
             if (-not (Test-Path $fallback)) { throw "NSIS installed, but $fallback is missing" }
+          }
+      - name: Record signing mode
+        id: sign-check
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERT_PFX)) {
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
       - name: Build and sign the installer
         shell: pwsh
@@ -134,6 +147,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
         run: |
           cd dist
           sha256sum -- *.dmg *.exe > SHA256SUMS.txt
@@ -143,6 +157,24 @@ jobs:
           else
             prerelease=()
             [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease=(--prerelease)
+            notes=$(cat <<'EOF'
+          ### Install
+
+          - **macOS (Apple Silicon & Intel, macOS 11+):** signed and notarized universal `.dmg`, or install via Homebrew (also puts the `markaround` Agent CLI on your `PATH`):
+            ```sh
+            brew install --cask pezzasoft/tap/markaround
+            ```
+          - **Windows (x64):** per-user `.exe` installer (no administrator prompt; adds `markaround` to your user `PATH`).
+          - **Linux:** builds and runs from source (see `README.md`).
+          EOF
+            )
+            if [[ "$WINDOWS_SIGNED" != "true" ]]; then
+              notes+=$'\n\n'"$(cat <<'EOF'
+          > [!WARNING]
+          > **Windows SmartScreen notice:** This Windows installer is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Choose **More info → Run anyway** to install, or verify the download against `SHA256SUMS.txt`.
+          EOF
+              )"
+            fi
             gh release create "$GITHUB_REF_NAME" "${files[@]}" --draft --verify-tag \
-              --title "MarkAround ${GITHUB_REF_NAME#v}" --generate-notes "${prerelease[@]}"
+              --title "MarkAround ${GITHUB_REF_NAME#v}" --notes "$notes" --generate-notes "${prerelease[@]}"
           fi
