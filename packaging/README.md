@@ -121,10 +121,10 @@ Finder lists MarkAround under Open With, and the user can make it the
 default. Files opened while the app runs reach it through GPUI's open-URLs
 callback, not a new process.
 
-The bundle identifier `com.markaround.MarkAround` is a placeholder until the
-signing identity exists. Choose the real one before the first notarized
-release: macOS keys the user's settings, permissions and the notarization
-record to it, so changing it later strands them.
+The bundle identifier is `com.pezzasoft.mark-around` (matching the Windows
+Store identity `Pezzasoft.mark-around`). Do not change it after release:
+macOS keys the user's settings, permissions and the notarization record to
+it, so changing it later strands them.
 
 ## Windows
 
