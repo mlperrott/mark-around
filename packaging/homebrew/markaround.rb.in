@@ -5,7 +5,7 @@ cask "markaround" do
   url "https://github.com/mlperrott/mark-around/releases/download/v#{version}/MarkAround-#{version}-macos-universal.dmg"
   name "MarkAround"
   desc "Fast native Markdown editor with lossless saves and an Agent CLI"
-  homepage "https://mlperrott.github.io/mark-around/"
+  homepage "https://markaround.app/"
 
   livecheck do
     url :url
