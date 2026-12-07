@@ -80,7 +80,9 @@ pub enum Command {
     /// The open Documents.
     List,
     /// Open paths (absolute) as OS file open does; the reply comes once
-    /// they are open.
+    /// they are open. With no paths: if `launch` is set (a second launch
+    /// of the app), open a new window; otherwise (bare `markaround`),
+    /// bring the app to the front, opening a window only if none is open.
     Open {
         paths: Vec<PathBuf>,
         /// Sent by a second launch of the app, not the CLI: with no paths

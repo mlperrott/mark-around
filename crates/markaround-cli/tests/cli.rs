@@ -388,6 +388,10 @@ fn usage_errors_exit_2() {
         &["list", "x"],
         &["open"],
         &["list", "--nope"],
+        &["--json"],
+        &["--all"],
+        &["--project"],
+        &["--"],
     ] {
         let o = run(&s, d.path(), args);
         assert_eq!(o.status.code(), Some(2), "{args:?}");
@@ -395,6 +399,84 @@ fn usage_errors_exit_2() {
     let o = run(&s, d.path(), &["--help"]);
     assert!(o.status.success());
     assert!(stdout(&o).contains("selection"));
+    let o = run(&s, d.path(), &["--version"]);
+    assert!(o.status.success());
+    assert!(stdout(&o).starts_with("markaround "));
+}
+
+#[test]
+fn no_arguments_focuses_a_running_app_silently() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    let seen = stand_in(&s);
+    let o = run(&s, d.path(), &[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    assert_eq!(stderr(&o), "");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [Request::new(Command::Open {
+            paths: vec![],
+            launch: false,
+        })]
+    );
+}
+
+#[test]
+fn no_arguments_when_not_running_tries_to_start_the_app() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    // An isolated copy of the CLI, with no markaround-app beside it or on
+    // PATH, so the test never spawns a real window.
+    let bin = d
+        .path()
+        .join(format!("markaround{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_markaround"), &bin).unwrap();
+    let macos_installed = cfg!(target_os = "macos")
+        && Path::new("/Applications/MarkAround.app/Contents/MacOS/markaround-app").is_file();
+    if !macos_installed {
+        let o = std::process::Command::new(&bin)
+            .current_dir(d.path())
+            .env("MARKAROUND_SOCKET", &s)
+            .env("PATH", "")
+            .env("HOME", d.path())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            stderr(&o).contains("markaround-app") && stderr(&o).contains("not found"),
+            "{}",
+            stderr(&o)
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A stand-in executable beside the CLI proves it is spawned with no
+        // arguments and a launch failure is reported.
+        let marker = d.path().join("args.txt");
+        let fake_app = d.path().join("markaround-app");
+        std::fs::write(
+            &fake_app,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$#\" > \"{}\"\nexit 7\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let o = std::process::Command::new(&bin)
+            .current_dir(d.path())
+            .env("MARKAROUND_SOCKET", &s)
+            .env("PATH", "")
+            .env("HOME", d.path())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr(&o).contains("before it was ready"), "{}", stderr(&o));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "0");
+    }
 }
 
 /// `markaround skill ...` with `home` as the home folder.
