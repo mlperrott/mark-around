@@ -6,7 +6,7 @@
 
 Double-click a `.md` file and edit the rendered Document directly: raw Markdown syntax appears only where your cursor is, tables edit like a spreadsheet grid, and **Untouched Text is saved byte for byte**. Plain `.md` files on disk — no Electron, no vault lock-in, no account, no cloud.
 
-> **Release:** `v0.1.0` is available on [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest) and [mlperrott.github.io/mark-around](https://mlperrott.github.io/mark-around/) for **macOS** (Apple Silicon & Intel, signed and notarized) and **Windows** (x64, self-signed — see note below); **Linux** builds and runs from source.
+> **Release:** `v0.1.0` is available on [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest) and [markaround.app](https://markaround.app/) for **macOS** (Apple Silicon & Intel, signed and notarized) and **Windows** (x64, self-signed — see note below); **Linux** builds and runs from source.
 
 ## Install
 
