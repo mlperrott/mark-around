@@ -18,13 +18,15 @@ on:
 concurrency:
   group: size-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: read
 jobs:
   size-changed:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - id: check
@@ -57,15 +59,17 @@ jobs:
     if: needs.size-changed.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Linux system libraries (GPUI)
         run: scripts/setup-linux-dev.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
       # The dist profile shares nothing with ci.yml's debug build, so its own
       # cache, shared with weekly.yml's budget-size job (which keeps it warm).
       # Saved from main only: PR branches read it but would otherwise fill
       # the 10 GB cache quota with one-off copies.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: dist
           save-if: ${{ github.ref == 'refs/heads/main' }}

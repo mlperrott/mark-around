@@ -24,8 +24,8 @@ The scripts write to `dist/`. The
 (Actions > release > Run workflow) for artifacts, or on a pushed tag
 `v<version>` (the `Cargo.toml` version) to also attach the `.dmg` and the
 installer `.exe`, with `SHA256SUMS.txt`, to a draft GitHub Release. The
-`.msix` is only a workflow artifact. It never runs on PRs: macOS
-minutes bill at 10x.
+`.msix` is only a workflow artifact. It never runs on PRs: these are
+slow, uncached release builds.
 
 ## Icons
 
@@ -67,7 +67,7 @@ that use it. It writes two files, both **committed**, like the icons, so a
 build needs neither cargo-about nor the network:
 
 - `licenses/third-party-licenses.txt`, the list. `build.rs` deflates it
-  into the binary (about 500 KB of text, about 40 KB deflated: the 20 MB
+  into the binary (about 500 KB of text, about 40 KB deflated: the 30 MB
   budget has little room) and the dialog inflates it when first shown.
 - `licenses/not-shipped.txt`, every other package in `Cargo.lock`: test and
   build tools, and crates for other platforms.

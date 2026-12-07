@@ -1,0 +1,11 @@
+# Keeps the commit-pinned GitHub Actions up to date. Cargo dependencies are
+# updated by hand: a Cargo.lock change also needs scripts/make-licenses.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
