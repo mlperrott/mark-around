@@ -490,7 +490,7 @@ fn no_arguments_when_not_running_tries_to_start_the_app() {
         std::fs::write(
             &fake_app,
             format!(
-                "#!/bin/sh\nprintf '%s:%s' \"$#\" \"${{{}}}\" > \"{}\"\n: > \"{}\"\ni=0\nwhile [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do\n  sleep 0.05\n  i=$((i + 1))\ndone\n",
+                "#!/bin/sh\nPATH=/bin:/usr/bin\nprintf '%s:%s' \"$#\" \"${{{}}}\" > \"{}\"\n: > \"{}\"\ni=0\nwhile [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do\n  sleep 0.05\n  i=$((i + 1))\ndone\n",
                 markaround_ipc::FOCUS_ON_LAUNCH_ENV,
                 marker.display(),
                 spawned.display(),
