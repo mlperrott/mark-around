@@ -133,8 +133,8 @@ h1 .hl2 { background: linear-gradient(transparent 58%, var(--pop) 58%, var(--pop
   font-size: .8rem; font-weight: 700; border: 2px solid var(--line); border-radius: 999px;
   padding: 2px 10px; background: color-mix(in srgb, var(--add) 35%, var(--card));
 }
-.dl-tag.warn { background: var(--pop); color: #15171c; }
 .dl-card p { margin: 0; color: var(--muted); font-size: .98rem; }
+.dl-card p.dl-note { font-size: .88rem; }
 .cmd {
   display: flex; align-items: center; gap: 10px;
   background: var(--code-bg); color: var(--code-ink); border: 2px solid var(--line);
@@ -153,11 +153,6 @@ button.copy:focus-visible { outline: 3px solid var(--accent); outline-offset: 2p
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
 }
-.notice {
-  border: 2px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: .9rem;
-  background: color-mix(in srgb, var(--pop) 22%, var(--card)); color: var(--ink);
-}
-.notice strong { font-weight: 700; }
 .dl-actions { margin-top: auto; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .dl-linux { margin: 18px 0 0; color: var(--muted); font-size: .95rem; }
 
@@ -355,7 +350,7 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
           <p>Universal binary for Apple Silicon &amp; Intel (macOS 11+). Installing with Homebrew also puts the <code>markaround</code> Agent CLI on your <code>PATH</code>.</p>
           <div class="cmd">
             <code><span class="p">$</span>brew install --cask pezzasoft/tap/markaround</code>
-            <button class="copy" type="button" data-copy="brew install --cask pezzasoft/tap/markaround" aria-label="Copy Homebrew install command">Copy</button>
+            <button class="copy" type="button" data-copy="brew install --cask pezzasoft/tap/markaround" data-copy-label="Homebrew install command" aria-label="Copy Homebrew install command">Copy</button>
           </div>
           <span class="sr-only" aria-live="polite" id="copy-status"></span>
           <div class="dl-actions">
@@ -365,13 +360,16 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
         <article class="dl-card">
           <div class="dl-head">
             <h3>Windows (x64)</h3>
-            <span class="dl-tag warn">Self-signed preview</span>
+            <span class="dl-tag">Microsoft Store</span>
           </div>
-          <p>Per-user installer (no admin prompt), registers <code>.md</code> files, and adds <code>markaround</code> to your user <code>PATH</code>.</p>
-          <div class="notice">
-            <strong>SmartScreen notice:</strong> v0.1.0 is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Choose <strong>More info → Run anyway</strong>, or verify against <code>SHA256SUMS.txt</code>.
+          <p>Signed by Microsoft with automatic updates. Registers <code>.md</code> files and puts the <code>markaround</code> Agent CLI on your <code>PATH</code>.</p>
+          <div class="cmd">
+            <code><span class="p">&gt;</span>winget install 9PGJRJB4SJKF</code>
+            <button class="copy" type="button" data-copy="winget install 9PGJRJB4SJKF" data-copy-label="winget install command" aria-label="Copy winget install command">Copy</button>
           </div>
+          <p class="dl-note">Prefer a direct download? The per-user <code>.exe</code> installer is currently self-signed, so SmartScreen will warn (choose <strong>More info → Run anyway</strong>, or verify against <code>SHA256SUMS.txt</code>).</p>
           <div class="dl-actions">
+            <a class="btn primary" href="https://apps.microsoft.com/detail/9PGJRJB4SJKF">Get it from Microsoft Store</a>
             <a class="btn secondary" href="https://github.com/mlperrott/mark-around/releases/latest">Download .exe installer</a>
           </div>
         </article>
@@ -441,7 +439,8 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
       }
       try {
         await navigator.clipboard.writeText(text);
-        setFeedback("Copied!", "Copied Homebrew install command to clipboard.");
+        const copyLabel = copyBtn.dataset.copyLabel || "install command";
+        setFeedback("Copied!", `Copied ${copyLabel} to clipboard.`);
       } catch {
         setFeedback("Copy failed", "Could not copy command; select and copy it manually.");
       }

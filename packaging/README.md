@@ -192,6 +192,19 @@ added later beside the `.exe`.
 
 ### The Microsoft Store package
 
+MarkAround is live on the [Microsoft Store](https://apps.microsoft.com/detail/9PGJRJB4SJKF)
+(and via `winget install 9PGJRJB4SJKF`). Partner Center product identity:
+
+| Field | Value |
+|---|---|
+| Store ID | `9PGJRJB4SJKF` |
+| Package Family Name (PFN) | `Pezzasoft.mark-around_a01by14s40nkw` |
+| Identity Name | `Pezzasoft.mark-around` |
+| Publisher | `CN=02DE2F2B-A8D4-4A30-9F98-2AC43C3F1ED3` |
+| PublisherDisplayName | `Pezzasoft` |
+| Store URL | `https://apps.microsoft.com/detail/9PGJRJB4SJKF` |
+| Deep link | `ms-windows-store://pdp/?productid=9PGJRJB4SJKF` |
+
 `scripts/package-msix.ps1` (needs the Rust MSVC toolchain and the Windows
 SDK's `makeappx.exe`) packs the same two executables with
 [`windows/msix/AppxManifest.xml`](windows/msix/AppxManifest.xml) and the
@@ -200,25 +213,53 @@ tile images in `windows/msix/Assets` (generated from `assets/icon.svg` by
 `dist\MarkAround-<version>-windows-x64.msix`. The release workflow uploads it
 as the `windows-store` artifact, never to a GitHub Release.
 
-It is unsigned and needs no secret: the Store signs what you submit, so users
-get a trusted publisher without a certificate. Submit it by hand in Partner
-Center (the product's Submission > Packages). The manifest's `Identity` Name
-and Publisher and the `PublisherDisplayName` are the product identity from
-Partner Center (Product management > Product identity), and
-`Properties\DisplayName` is a name reserved there (Product management >
-Product name); the Store rejects a package whose values differ.
+It is unsigned and needs no signing certificate: the Store signs what you
+submit, so users get a trusted publisher without a certificate or SmartScreen
+warning. The manifest's `Identity` Name and Publisher and the
+`PublisherDisplayName` are the product identity from Partner Center (Product
+management > Product identity), and `Properties\DisplayName` is a name
+reserved there (`mark-around`); the Store rejects a package whose values
+differ.
 
 What the package changes from the installer: a package cannot edit `PATH` or
 write registry keys, so `markaround` reaches `PATH` through an app execution
-alias on the editor's `Application` that runs `markaround.exe` (the Store refuses a second, hidden `Application`), and `.md` and
-`.markdown` use a file type association in the manifest instead of
-`markaround-md.reg`. Windows still lets the user choose the default app.
+alias on the editor's `Application` that runs `markaround.exe` (the Store
+refuses a second, hidden `Application`), and `.md` and `.markdown` use a file
+type association in the manifest instead of `markaround-md.reg`. Windows
+still lets the user choose the default app.
 
 The package version is the `Cargo.toml` version as `major.minor.patch.0`; the
-Store reserves the last number. `MSIX_VERSION` overrides it, as does the
-workflow's `msix_version` input (the Store may refuse a major version of 0:
-use `1.0.0.0` for a first submission if it does, and keep later versions
-above it).
+Store reserves the last number. The Store accepted `0.1.0.0`, so `Cargo.toml`
+versions map directly; `MSIX_VERSION` and the workflow's `msix_version` input
+remain available as an override if needed (every Store submission must keep a
+strictly higher version than the last).
+
+#### Automated Store submission
+
+The [Microsoft Store workflow](../.github/workflows/microsoft-store.yml) runs
+when a non-prerelease GitHub Release is published (or by hand via
+`workflow_dispatch`). It reuses the `windows-store` `.msix` artifact built by
+the tag's `release` workflow on `ubuntu-latest` (falling back to building on
+`windows-latest` if the artifact expired or `msix_version` was overridden),
+authenticates with Microsoft's `msstore` CLI, and submits the package for
+certification. If the four `MSSTORE_*` secrets below are not configured yet,
+release-triggered runs skip cleanly with a warning and you can upload the
+`windows-store` artifact by hand in Partner Center (the product's Submission
+> Packages).
+
+To enable automated submissions once:
+
+1. In Partner Center (**Account settings > Tenants**), associate or create a
+   Microsoft Entra ID tenant, then sign back into Partner Center with that
+   Entra admin account.
+2. In the Microsoft Entra admin center (**App registrations**), register an
+   app and create a client secret (note the **Tenant ID**, **Client ID**, and
+   **Client Secret**).
+3. In Partner Center (**Account settings > User management > Microsoft Entra
+   applications**), add that app with the **Manager** role, and copy your
+   **Seller ID** from **Account settings > Legal info / Organization profile**.
+4. Add `MSSTORE_TENANT_ID`, `MSSTORE_SELLER_ID`, `MSSTORE_CLIENT_ID`, and
+   `MSSTORE_CLIENT_SECRET` as GitHub repository secrets.
 
 ## Signing and the secrets
 
@@ -239,6 +280,10 @@ changes.
 | `WINDOWS_CERT_PASSWORD` | The `.pfx` password |
 | `WINDOWS_TIMESTAMP_URL` | Optional: the CA's RFC 3161 timestamp server (default `http://timestamp.digicert.com`) |
 | `HOMEBREW_TAP_TOKEN` | Fine-grained PAT with Contents (Read and write) on `pezzasoft/homebrew-tap`, used by `.github/workflows/homebrew.yml` to update `Casks/markaround.rb` on release |
+| `MSSTORE_TENANT_ID` | Microsoft Entra ID Tenant ID linked to Partner Center, used by `.github/workflows/microsoft-store.yml` |
+| `MSSTORE_SELLER_ID` | Partner Center Seller ID for `msstore reconfigure` |
+| `MSSTORE_CLIENT_ID` | Application (client) ID of the Entra app registered with the Manager role in Partner Center |
+| `MSSTORE_CLIENT_SECRET` | Client secret for that Entra app |
 
 How each platform degrades:
 
@@ -271,8 +316,9 @@ app next to itself, so `open` can start it.
   may write there, else into `~/.local/bin` (created), and says which, and
   how to add that folder to `PATH` when it is not there. A link, so it
   always runs the installed app's own version.
-- **Windows:** `markaround.exe` beside the app, its folder on the user's
-  `PATH` (above).
+- **Windows:** `markaround.exe` beside the app — placed on `PATH` through an
+  app execution alias in the Microsoft Store package, or added to the user's
+  `PATH` by the `.exe` installer (above).
 - **Linux:** see below.
 
 `markaround skill install` then writes the bundled Agent Skill where the

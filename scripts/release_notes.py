@@ -9,6 +9,8 @@ import sys
 
 START_MARKER = "<!-- markaround-install:start -->"
 END_MARKER = "<!-- markaround-install:end -->"
+MICROSOFT_STORE_ID = "9PGJRJB4SJKF"
+MICROSOFT_STORE_URL = f"https://apps.microsoft.com/detail/{MICROSOFT_STORE_ID}"
 
 
 def render_install_block(
@@ -34,9 +36,19 @@ def render_install_block(
             "- **macOS (Apple Silicon & Intel, macOS 11+):** universal `.dmg` (not notarized; see Gatekeeper notice below)."
         )
 
-    lines.append(
-        "- **Windows (x64):** per-user `.exe` installer (no administrator prompt; adds `markaround` to your user `PATH`)."
-    )
+    if not prerelease:
+        lines.extend(
+            [
+                f"- **Windows (x64):** install from the [Microsoft Store]({MICROSOFT_STORE_URL}) (Microsoft-signed, automatic updates, adds `markaround` to your `PATH`), via WinGet, or with the per-user `.exe` installer below:",
+                "  ```powershell",
+                f"  winget install {MICROSOFT_STORE_ID}",
+                "  ```",
+            ]
+        )
+    else:
+        lines.append(
+            "- **Windows (x64):** per-user `.exe` installer (no administrator prompt; adds `markaround` to your user `PATH`)."
+        )
     lines.append("- **Linux:** builds and runs from source (see `README.md`).")
 
     if not macos_notarized:
@@ -49,11 +61,21 @@ def render_install_block(
         )
 
     if not windows_signed:
+        if not prerelease:
+            smartscreen_tail = (
+                f"Install from the [Microsoft Store]({MICROSOFT_STORE_URL}) to avoid SmartScreen, "
+                "or choose **More info → Run anyway** and verify the file against `SHA256SUMS.txt`."
+            )
+        else:
+            smartscreen_tail = (
+                "Choose **More info → Run anyway** to install, "
+                "or verify the file against `SHA256SUMS.txt`."
+            )
         lines.extend(
             [
                 "",
                 "> [!WARNING]",
-                "> **Windows SmartScreen notice:** This Windows installer is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Choose **More info → Run anyway** to install, or verify the file against `SHA256SUMS.txt`.",
+                f"> **Windows SmartScreen notice:** The direct `.exe` installer is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. {smartscreen_tail}",
             ]
         )
 
