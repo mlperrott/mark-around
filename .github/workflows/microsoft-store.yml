@@ -1,0 +1,232 @@
+name: microsoft-store
+# Submits the Windows MSIX package to the Microsoft Store (Store ID 9PGJRJB4SJKF)
+# whenever a non-prerelease GitHub Release is published, or when run by hand.
+# Requires four repository secrets for a Microsoft Entra ID app assigned the
+# Manager role in Partner Center (see packaging/README.md):
+#   MSSTORE_TENANT_ID, MSSTORE_SELLER_ID, MSSTORE_CLIENT_ID, MSSTORE_CLIENT_SECRET
+# Without them, release-triggered runs skip cleanly with a warning (mirroring
+# homebrew.yml); manual runs fail with an error.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0; default: latest published release)"
+        required: false
+        default: ""
+      msix_version:
+        description: "Optional Store package version override (major.minor.patch.0; forces a fresh Windows build)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: microsoft-store
+  cancel-in-progress: false
+jobs:
+  resolve:
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
+    runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      artifact_run_id: ${{ steps.meta.outputs.artifact_run_id }}
+    steps:
+      - name: Check Partner Center secrets
+        id: secrets
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          missing=()
+          [[ -n "$MSSTORE_TENANT_ID" ]] || missing+=(MSSTORE_TENANT_ID)
+          [[ -n "$MSSTORE_SELLER_ID" ]] || missing+=(MSSTORE_SELLER_ID)
+          [[ -n "$MSSTORE_CLIENT_ID" ]] || missing+=(MSSTORE_CLIENT_ID)
+          [[ -n "$MSSTORE_CLIENT_SECRET" ]] || missing+=(MSSTORE_CLIENT_SECRET)
+          if [[ "${#missing[@]}" -eq 0 ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "::error::Missing Microsoft Store secret(s): ${missing[*]}."
+            exit 1
+          else
+            echo "::warning::Missing Microsoft Store secret(s) (${missing[*]}); skipping Microsoft Store submission. Configure them and run this workflow manually."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve release metadata and Store artifact
+        id: meta
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MSIX_VERSION: ${{ inputs.msix_version }}
+        run: |
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            tag="$RELEASE_TAG"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag=$(gh release view --json tagName --jq '.tagName')
+          fi
+
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Tag '$tag' is not a stable vX.Y.Z release tag."
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+
+          release_json=$(gh release view "$tag" --json isDraft,isPrerelease)
+          if [[ "$(jq -r '.isDraft or .isPrerelease' <<<"$release_json")" == "true" ]]; then
+            echo "::error::Release $tag is a draft or prerelease; refusing to submit to the Microsoft Store."
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            latest_tag=$(gh release view --json tagName --jq '.tagName')
+            if [[ "$tag" != "$latest_tag" ]]; then
+              echo "::notice::Release $tag is not the latest release ($latest_tag); skipping Microsoft Store submission."
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if [[ -n "$INPUT_MSIX_VERSION" ]]; then
+            if [[ ! "$INPUT_MSIX_VERSION" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.0$ ]] \
+              || (( BASH_REMATCH[1] > 65535 || BASH_REMATCH[2] > 65535 || BASH_REMATCH[3] > 65535 )); then
+              echo "::error::msix_version '$INPUT_MSIX_VERSION' is not major.minor.patch.0 with each part up to 65535."
+              exit 1
+            fi
+          fi
+
+          artifact_run_id=""
+          if [[ -z "$INPUT_MSIX_VERSION" ]]; then
+            tag_sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq '.sha')
+            run_ids=$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?event=push&status=success&head_sha=${tag_sha}&per_page=20" \
+              | jq -r --arg tag "$tag" --arg sha "$tag_sha" \
+                '.workflow_runs[] | select(.event == "push" and .head_branch == $tag and .head_sha == $sha) | .id')
+            while IFS= read -r run_id; do
+              [[ -n "$run_id" ]] || continue
+              has_artifact=$(gh api "repos/$GH_REPO/actions/runs/$run_id/artifacts" \
+                | jq -r '[.artifacts[] | select(.name == "windows-store" and (.expired | not))] | length')
+              if [[ "$has_artifact" -gt 0 ]]; then
+                artifact_run_id="$run_id"
+                echo "Reusing windows-store artifact from release.yml run $artifact_run_id."
+                break
+              fi
+            done <<<"$run_ids"
+          fi
+
+          if [[ -z "$artifact_run_id" ]]; then
+            echo "::notice::No reusable windows-store artifact found for $tag; falling back to building the MSIX on windows-latest."
+          fi
+
+          echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "artifact_run_id=$artifact_run_id" >> "$GITHUB_OUTPUT"
+
+  build-fallback:
+    needs: resolve
+    if: needs.resolve.outputs.should_publish == 'true' && needs.resolve.outputs.artifact_run_id == ''
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - name: Build the Microsoft Store package
+        shell: pwsh
+        run: scripts/package-msix.ps1
+        env:
+          MSIX_VERSION: ${{ inputs.msix_version }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-store-fallback
+          path: dist/MarkAround-${{ needs.resolve.outputs.version }}-windows-x64.msix
+          if-no-files-found: error
+
+  # Runs on windows-latest so msstore-cli uses Windows Credential Manager
+  # natively (Linux requires D-Bus + an unlocked gnome-keyring Secret Service).
+  publish:
+    needs: [resolve, build-fallback]
+    if: ${{ !cancelled() && needs.resolve.outputs.should_publish == 'true' && (needs.build-fallback.result == 'skipped' || needs.build-fallback.result == 'success') }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download MSIX from release.yml artifact
+        if: needs.resolve.outputs.artifact_run_id != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ARTIFACT_RUN_ID: ${{ needs.resolve.outputs.artifact_run_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          gh run download $env:ARTIFACT_RUN_ID --name windows-store --dir dist
+
+      - name: Download MSIX from fallback build
+        if: needs.resolve.outputs.artifact_run_id == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-store-fallback
+          path: dist
+
+      - name: Verify MSIX file
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msix = Join-Path 'dist' "MarkAround-$($env:VERSION)-windows-x64.msix"
+          if (-not (Test-Path -LiteralPath $msix -PathType Leaf)) {
+            Write-Host "::error::Expected $msix in downloaded artifact."
+            Get-ChildItem -Force dist
+            exit 1
+          }
+
+      - name: Setup Microsoft Store Developer CLI
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+        with:
+          version: v0.4.5
+
+      - name: Configure Partner Center credentials
+        shell: pwsh
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Use --option=value so values starting with '-' (possible in Entra
+          # client secrets) are never parsed as flags by System.CommandLine.
+          msstore reconfigure `
+            "--tenantId=$($env:MSSTORE_TENANT_ID)" `
+            "--sellerId=$($env:MSSTORE_SELLER_ID)" `
+            "--clientId=$($env:MSSTORE_CLIENT_ID)" `
+            "--clientSecret=$($env:MSSTORE_CLIENT_SECRET)"
+
+      - name: Publish MSIX to Microsoft Store
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $msix = Join-Path 'dist' "MarkAround-$($env:VERSION)-windows-x64.msix"
+          msstore publish $msix --appId=9PGJRJB4SJKF --replacePackages

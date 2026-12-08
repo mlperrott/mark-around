@@ -6,7 +6,7 @@
 
 Double-click a `.md` file and edit the rendered Document directly: raw Markdown syntax appears only where your cursor is, tables edit like a spreadsheet grid, and **Untouched Text is saved byte for byte**. Plain `.md` files on disk — no Electron, no vault lock-in, no account, no cloud.
 
-> **Release:** `v0.1.0` is available on [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest) and [markaround.app](https://markaround.app/) for **macOS** (Apple Silicon & Intel, signed and notarized) and **Windows** (x64, self-signed — see note below); **Linux** builds and runs from source.
+> **Release:** `v0.1.0` is available on the [Microsoft Store](https://apps.microsoft.com/detail/9PGJRJB4SJKF), [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest), and [markaround.app](https://markaround.app/) for **macOS** (Apple Silicon & Intel, signed and notarized) and **Windows** (x64, Microsoft Store & direct installer); **Linux** builds and runs from source.
 
 ## Install
 
@@ -22,11 +22,21 @@ Installs the signed, notarized universal `MarkAround.app` (Apple Silicon & Intel
 
 Download `MarkAround-<version>-macos-universal.dmg` from [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest) and drag **MarkAround** into `/Applications`. Choose **Install Command-Line Tool…** from the app menu to link `markaround` onto your `PATH`.
 
-### Windows (x64)
+### Windows (Microsoft Store — recommended)
+
+Install from the [Microsoft Store](https://apps.microsoft.com/detail/9PGJRJB4SJKF) or with WinGet:
+
+```powershell
+winget install 9PGJRJB4SJKF
+```
+
+Installs the Microsoft-signed Windows (x64) package with automatic updates, registers `.md` and `.markdown` files, and puts the `markaround` Agent CLI on your `PATH`.
+
+### Windows (Direct download)
 
 Download `MarkAround-<version>-windows-x64-installer.exe` from [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest). The installer is per-user (no administrator prompt) and adds `markaround` to your user `PATH`.
 
-> **Windows SmartScreen notice:** The `v0.1.0` Windows installer is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Choose **More info → Run anyway** to install, or verify the download against `SHA256SUMS.txt` on the release page.
+> **Windows SmartScreen notice:** The direct `v0.1.0` `.exe` installer is signed with a temporary self-signed development certificate, so Windows Defender SmartScreen will warn that the publisher is unknown. Install from the [Microsoft Store](https://apps.microsoft.com/detail/9PGJRJB4SJKF) to avoid SmartScreen, or choose **More info → Run anyway** and verify the download against `SHA256SUMS.txt` on the release page.
 
 ### Linux
 
@@ -75,7 +85,7 @@ Every command supports `--json`, and `edit --stdin` accepts a batch of atomic JS
 markaround skill install
 ```
 
-On macOS, Homebrew links `markaround` onto your `PATH` automatically; if you installed from the `.dmg`, choose **Install Command-Line Tool…** from the app menu. On Windows, the installer adds it to your user `PATH` automatically.
+On macOS, Homebrew links `markaround` onto your `PATH` automatically; if you installed from the `.dmg`, choose **Install Command-Line Tool…** from the app menu. On Windows, both the Microsoft Store package (via an app execution alias) and the `.exe` installer put it on your `PATH` automatically.
 
 ## Building from source
 

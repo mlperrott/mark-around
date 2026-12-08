@@ -30,9 +30,8 @@ if ($version4 -notmatch '^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.
     @($version4.Split('.')[0..2] | Where-Object { [int]$_ -gt 65535 }).Count -gt 0) {
   throw "package-msix: the package version $version4 is not major.minor.patch.0 with each part up to 65535"
 }
-if ($version4.StartsWith('0.') -and $env:GITHUB_ACTIONS) {
-  Write-Host "::warning::package-msix: the package version $version4 has a major version of 0; set the msix_version input if the Store refuses it"
-}
+# The Store accepts major version 0 (v0.1.0 shipped as 0.1.0.0); MSIX_VERSION
+# remains available if a submission ever needs a manual override.
 
 # Through the pipeline: under StrictMode, reading .Source off a missing
 # command's $null throws before the fallback runs.

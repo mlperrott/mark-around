@@ -19,7 +19,10 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertTrue(block.endswith(release_notes.END_MARKER))
         self.assertIn("signed and notarized universal `.dmg`", block)
         self.assertIn("brew install --cask pezzasoft/tap/markaround", block)
+        self.assertIn("https://apps.microsoft.com/detail/9PGJRJB4SJKF", block)
+        self.assertIn("winget install 9PGJRJB4SJKF", block)
         self.assertIn("Windows SmartScreen notice", block)
+        self.assertIn("to avoid SmartScreen", block)
         self.assertNotIn("macOS Gatekeeper notice", block)
 
     def test_stable_both_signed_has_no_warnings(self) -> None:
@@ -27,16 +30,21 @@ class ReleaseNotesTests(unittest.TestCase):
             macos_notarized=True, windows_signed=True, prerelease=False
         )
         self.assertIn("brew install --cask pezzasoft/tap/markaround", block)
+        self.assertIn("https://apps.microsoft.com/detail/9PGJRJB4SJKF", block)
+        self.assertIn("winget install 9PGJRJB4SJKF", block)
         self.assertNotIn("Windows SmartScreen notice", block)
         self.assertNotIn("macOS Gatekeeper notice", block)
 
-    def test_prerelease_omits_homebrew_snippet(self) -> None:
+    def test_prerelease_omits_homebrew_and_store_snippets(self) -> None:
         block = release_notes.render_install_block(
             macos_notarized=True, windows_signed=False, prerelease=True
         )
         self.assertIn("signed and notarized universal `.dmg`", block)
         self.assertNotIn("brew install --cask", block)
+        self.assertNotIn("winget install", block)
+        self.assertNotIn("apps.microsoft.com", block)
         self.assertIn("Windows SmartScreen notice", block)
+        self.assertNotIn("to avoid SmartScreen", block)
 
     def test_unnotarized_macos_warns_and_omits_homebrew(self) -> None:
         block = release_notes.render_install_block(
