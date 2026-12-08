@@ -238,14 +238,14 @@ strictly higher version than the last).
 
 The [Microsoft Store workflow](../.github/workflows/microsoft-store.yml) runs
 when a non-prerelease GitHub Release is published (or by hand via
-`workflow_dispatch`). It reuses the `windows-store` `.msix` artifact built by
-the tag's `release` workflow on `ubuntu-latest` (falling back to building on
-`windows-latest` if the artifact expired or `msix_version` was overridden),
-authenticates with Microsoft's `msstore` CLI, and submits the package for
-certification. If the four `MSSTORE_*` secrets below are not configured yet,
-release-triggered runs skip cleanly with a warning and you can upload the
-`windows-store` artifact by hand in Partner Center (the product's Submission
-> Packages).
+`workflow_dispatch`). It resolves the tag on `ubuntu-latest`, reuses the
+`windows-store` `.msix` artifact built by the tag's `release` workflow
+(falling back to building on `windows-latest` only if the artifact expired or
+`msix_version` was overridden), then authenticates with Microsoft's `msstore`
+CLI on `windows-latest` and submits the package for certification. If the four
+`MSSTORE_*` secrets below are not configured yet, release-triggered runs skip
+cleanly with a warning and you can upload the `windows-store` artifact by hand
+in Partner Center (the product's Submission > Packages).
 
 To enable automated submissions once:
 

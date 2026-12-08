@@ -352,7 +352,6 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
             <code><span class="p">$</span>brew install --cask pezzasoft/tap/markaround</code>
             <button class="copy" type="button" data-copy="brew install --cask pezzasoft/tap/markaround" data-copy-label="Homebrew install command" aria-label="Copy Homebrew install command">Copy</button>
           </div>
-          <span class="sr-only" aria-live="polite" id="copy-status"></span>
           <div class="dl-actions">
             <a class="btn primary" href="https://github.com/mlperrott/mark-around/releases/latest">Download .dmg on GitHub Releases</a>
           </div>
@@ -374,6 +373,7 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
           </div>
         </article>
       </div>
+      <span class="sr-only" aria-live="polite" id="copy-status"></span>
       <p class="dl-linux">On <strong>Linux</strong>? MarkAround builds and runs from source — see <a href="https://github.com/mlperrott/mark-around#building-from-source">Building from source</a>.</p>
     </section>
 
@@ -419,16 +419,22 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
     btn.setAttribute("aria-pressed", String(paused));
   });
   const copyStatus = document.getElementById("copy-status");
+  let statusResetTimer = 0;
   for (const copyBtn of document.querySelectorAll("button.copy")) {
     let resetTimer = 0;
     const setFeedback = (label, announcement) => {
       clearTimeout(resetTimer);
       copyBtn.textContent = label;
-      if (copyStatus) copyStatus.textContent = announcement;
       resetTimer = setTimeout(() => {
         copyBtn.textContent = "Copy";
-        if (copyStatus) copyStatus.textContent = "";
       }, 1800);
+      if (copyStatus) {
+        clearTimeout(statusResetTimer);
+        copyStatus.textContent = announcement;
+        statusResetTimer = setTimeout(() => {
+          copyStatus.textContent = "";
+        }, 1800);
+      }
     };
     copyBtn.addEventListener("click", async () => {
       const text = copyBtn.dataset.copy;
