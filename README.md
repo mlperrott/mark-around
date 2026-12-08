@@ -47,6 +47,9 @@ Linux builds and runs from source — see [Building from source](#building-from-
 `markaround` talks to the running app over a per-user local socket (named pipe on Windows, never a TCP port). Agent Edits apply live to the open Document buffer as a single undo step, highlight briefly where they land, and never write to disk unless saved.
 
 ```sh
+# Open MarkAround (or bring it to the front)
+markaround
+
 # See open Documents and which one is active
 markaround list
 

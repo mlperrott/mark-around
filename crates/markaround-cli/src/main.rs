@@ -1,6 +1,7 @@
 //! `markaround`: the command line an Agent uses to work with the Documents
 //! open in MarkAround (PRD 4.9, ADR-0004). It talks to the running app over
-//! its per-user socket (`markaround-ipc`), and starts the app for `open`.
+//! its per-user socket (`markaround-ipc`), and starts the app for `open` or
+//! when invoked with no arguments.
 //!
 //! A console binary of its own, free of GPUI: a Windows GUI build has no
 //! console, and an Agent runs this many times.
@@ -11,7 +12,7 @@ use markaround_ipc::protocol::{
     Command, DocInfo, DocRef, EditReply, Outcome, Replacement, Reply, Request, Response,
     SelectionReply,
 };
-use markaround_ipc::{Client, Endpoint, MAX_REQUEST};
+use markaround_ipc::{Client, Endpoint, FOCUS_ON_LAUNCH_ENV, MAX_REQUEST};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,10 +20,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-Usage: markaround <command> [--json] [arguments]
+Usage: markaround [<command> [--json] [arguments]]
 
 Work with the Documents open in MarkAround: what an Agent reads and
-changes is the open Document, unsaved changes included.
+changes is the open Document, unsaved changes included. With no
+arguments, opens MarkAround (or brings it to the front).
 
 Commands:
   list              The open Documents, and which is the Active Document.
@@ -99,6 +101,15 @@ fn main() -> ExitCode {
     }
 }
 
+/// What `parse` found on the command line.
+enum Parsed {
+    Help,
+    Version,
+    /// Invoked with no arguments: open or focus MarkAround.
+    Launch,
+    Command(Invocation),
+}
+
 /// A parsed command line.
 struct Invocation {
     command: String,
@@ -152,7 +163,10 @@ fn option_text(
 /// The options that take a text, as `--x text` or `--x=text`.
 const TEXT_OPTIONS: [&str; 3] = ["--old", "--new", "--target"];
 
-fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
+fn parse(args: Vec<OsString>) -> Result<Parsed, Failure> {
+    if args.is_empty() {
+        return Ok(Parsed::Launch);
+    }
     let mut json = false;
     let mut rest = vec![];
     let mut operands_only = false;
@@ -206,11 +220,8 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
             "--stdin" => edit.stdin = true,
             "--" => operands_only = true,
             "--json" => json = true,
-            "-h" | "--help" => return Ok(None),
-            "-V" | "--version" => {
-                println!("markaround {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
-            }
+            "-h" | "--help" => return Ok(Parsed::Help),
+            "-V" | "--version" => return Ok(Parsed::Version),
             s if s.starts_with('-') && s.len() > 1 => {
                 return Err(usage(format!("unknown option `{s}`")))
             }
@@ -218,13 +229,13 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
         }
     }
     if rest.is_empty() {
-        return Ok(None);
+        return Err(usage("missing command"));
     }
     let command = rest.remove(0);
     let command = command
         .into_string()
         .map_err(|c| usage(format!("unknown command `{}`", c.to_string_lossy())))?;
-    Ok(Some(Invocation {
+    Ok(Parsed::Command(Invocation {
         command,
         json,
         operands: rest,
@@ -235,9 +246,26 @@ fn parse(args: Vec<OsString>) -> Result<Option<Invocation>, Failure> {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Failure> {
-    let Some(inv) = parse(args)? else {
-        println!("{USAGE}");
-        return Ok(());
+    let inv = match parse(args)? {
+        Parsed::Help => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Parsed::Version => {
+            println!("markaround {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Parsed::Launch => {
+            let ep =
+                Endpoint::from_env().map_err(|e| fail(format!("cannot find MarkAround: {e}")))?;
+            let command = Command::Focus;
+            let reply = match connect(&ep)? {
+                Some(c) => ask(c, &command)?,
+                None => launch_and_open(&ep, &[], &command, true)?,
+            };
+            return print_reply(&reply, false);
+        }
+        Parsed::Command(inv) => inv,
     };
     let cwd = std::env::current_dir()
         .map_err(|e| fail(format!("cannot read the working directory: {e}")))?;
@@ -305,7 +333,7 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
         None => match &command {
             // Nothing is open when nothing runs.
             Command::List => Reply::List(vec![]),
-            Command::Open { paths, .. } => launch_and_open(&ep, paths, &command)?,
+            Command::Open { paths, .. } => launch_and_open(&ep, paths, &command, false)?,
             _ => {
                 return Err(fail(format!(
                     "{NOT_RUNNING} (or its socket is not where this tool looks: {})",
@@ -505,15 +533,22 @@ fn ask(mut c: Client, command: &Command) -> Result<Reply, Failure> {
     }
 }
 
-/// Start MarkAround on `paths`, wait for it to answer, then ask it to open
-/// them, so the reply comes once they are open.
-fn launch_and_open(ep: &Endpoint, paths: &[PathBuf], command: &Command) -> Result<Reply, Failure> {
+/// Start MarkAround on `paths`, wait for it to answer, then send `command`,
+/// so the reply comes once the app is ready. When `focus_existing` is set,
+/// the spawned app forwards `Command::Focus` if another instance claims the
+/// socket first.
+fn launch_and_open(
+    ep: &Endpoint,
+    paths: &[PathBuf],
+    command: &Command,
+    focus_existing: bool,
+) -> Result<Reply, Failure> {
     let app = find_app().ok_or_else(|| {
         fail(format!(
             "{NOT_RUNNING}, and the app (markaround-app) was not found next to this tool or on PATH"
         ))
     })?;
-    let mut child = spawn_detached(&app, paths)
+    let mut child = spawn_detached(&app, paths, focus_existing)
         .map_err(|e| fail(format!("cannot start {}: {e}", app.display())))?;
     let start = Instant::now();
     loop {
@@ -568,13 +603,22 @@ fn find_app() -> Option<PathBuf> {
 /// Start the app on its own: no shared terminal input or output (an
 /// Agent's harness waits for this tool's output to close), and on its own
 /// process group, so this tool's Ctrl+C does not reach it.
-fn spawn_detached(app: &Path, paths: &[PathBuf]) -> io::Result<std::process::Child> {
+fn spawn_detached(
+    app: &Path,
+    paths: &[PathBuf],
+    focus_existing: bool,
+) -> io::Result<std::process::Child> {
     use std::process::Stdio;
     let mut cmd = std::process::Command::new(app);
     cmd.args(paths)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if focus_existing {
+        cmd.env(FOCUS_ON_LAUNCH_ENV, "1");
+    } else {
+        cmd.env_remove(FOCUS_ON_LAUNCH_ENV);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -596,6 +640,7 @@ fn print_reply(reply: &Reply, json: bool) -> Result<(), Failure> {
         let value = match reply {
             Reply::List(docs) => serde_json::to_value(docs),
             Reply::Open(opened) => serde_json::to_value(opened),
+            Reply::Focus => Ok(serde_json::json!({})),
             Reply::Read(r) => serde_json::to_value(r),
             Reply::Edit(r) => serde_json::to_value(r),
             Reply::Save(d) => serde_json::to_value(d),
@@ -669,6 +714,7 @@ fn print_plain(out: &mut impl Write, reply: &Reply) -> io::Result<()> {
                 }
             }
         }
+        Reply::Focus => {}
         // Exactly the text: no newline added.
         Reply::Read(r) => out.write_all(r.text.as_bytes())?,
         Reply::Edit(r) => print_edit(out, r)?,
@@ -743,5 +789,26 @@ mod tests {
         assert!(e.message.contains("too large"), "{}", e.message);
         let ok = br#"{"edits": [{"old": "a", "new": "b"}]}"#;
         assert_eq!(edits(&a, &ok[..]).ok().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bare_invocation_launches_while_stray_flags_fail() {
+        assert!(matches!(parse(vec![]), Ok(Parsed::Launch)));
+        assert!(matches!(parse(vec!["-h".into()]), Ok(Parsed::Help)));
+        assert!(matches!(parse(vec!["--help".into()]), Ok(Parsed::Help)));
+        assert!(matches!(parse(vec!["-V".into()]), Ok(Parsed::Version)));
+        assert!(matches!(
+            parse(vec!["--version".into()]),
+            Ok(Parsed::Version)
+        ));
+        for args in [
+            vec!["--json".into()],
+            vec!["--all".into()],
+            vec!["--".into()],
+        ] {
+            let e = parse(args).err().unwrap();
+            assert_eq!(e.code, 2);
+            assert!(e.message.contains("missing command"), "{}", e.message);
+        }
     }
 }

@@ -156,6 +156,7 @@ fn stand_in(socket: &Path) -> Arc<Mutex<Vec<Request>>> {
                     })
                     .collect(),
             })),
+            Command::Focus => Response::ok(Reply::Focus),
             Command::Open { paths, .. } => Response::ok(Reply::Open(
                 paths
                     .into_iter()
@@ -388,6 +389,10 @@ fn usage_errors_exit_2() {
         &["list", "x"],
         &["open"],
         &["list", "--nope"],
+        &["--json"],
+        &["--all"],
+        &["--project"],
+        &["--"],
     ] {
         let o = run(&s, d.path(), args);
         assert_eq!(o.status.code(), Some(2), "{args:?}");
@@ -395,6 +400,144 @@ fn usage_errors_exit_2() {
     let o = run(&s, d.path(), &["--help"]);
     assert!(o.status.success());
     assert!(stdout(&o).contains("selection"));
+    let o = run(&s, d.path(), &["--version"]);
+    assert!(o.status.success());
+    assert!(stdout(&o).starts_with("markaround "));
+}
+
+#[test]
+fn no_arguments_focuses_a_running_app_silently() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    let seen = stand_in(&s);
+    let o = run(&s, d.path(), &[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    assert_eq!(stderr(&o), "");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [Request::new(Command::Focus)]
+    );
+}
+
+/// Place a copy of the CLI binary in `dir` so `find_app()` looks beside it
+/// rather than in Cargo's target directory. Prefer a hard link so Linux's
+/// parallel fork/exec never sees a writable fd (`ETXTBSY`).
+fn isolated_cli(dir: &Path) -> PathBuf {
+    let bin = dir.join(format!("markaround{}", std::env::consts::EXE_SUFFIX));
+    let src = Path::new(env!("CARGO_BIN_EXE_markaround"));
+    if std::fs::hard_link(src, &bin).is_err() {
+        std::fs::copy(src, &bin).unwrap();
+    }
+    bin
+}
+
+/// Run an isolated CLI binary with an empty `PATH` and `HOME = cwd`,
+/// retrying briefly if a sibling test's `fork()` held a newly written
+/// executable open on Linux (`ETXTBSY`).
+fn run_isolated(bin: &Path, cwd: &Path, socket: &Path) -> Output {
+    for _ in 0..20 {
+        match std::process::Command::new(bin)
+            .current_dir(cwd)
+            .env("MARKAROUND_SOCKET", socket)
+            .env("PATH", "")
+            .env("HOME", cwd)
+            .output()
+        {
+            Ok(o) if stderr(&o).contains("Text file busy") => {}
+            Ok(o) => return o,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {}
+            Err(e) => panic!("failed to run {}: {e}", bin.display()),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    std::process::Command::new(bin)
+        .current_dir(cwd)
+        .env("MARKAROUND_SOCKET", socket)
+        .env("PATH", "")
+        .env("HOME", cwd)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn no_arguments_when_not_running_tries_to_start_the_app() {
+    let d = tempfile::tempdir().unwrap();
+    let s = endpoint(&d);
+    let bin = isolated_cli(d.path());
+    let macos_installed = cfg!(target_os = "macos")
+        && Path::new("/Applications/MarkAround.app/Contents/MacOS/markaround-app").is_file();
+    if !macos_installed {
+        let o = run_isolated(&bin, d.path(), &s);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            stderr(&o).contains("markaround-app") && stderr(&o).contains("not found"),
+            "{}",
+            stderr(&o)
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 1. Cold-start success: the socket does not exist until after the
+        //    CLI spawns the stand-in app, which then answers Command::Focus
+        //    with Reply::Focus.
+        let marker = d.path().join("args.txt");
+        let spawned = d.path().join("spawned");
+        let done = d.path().join("done");
+        let fake_app = d.path().join("markaround-app");
+        std::fs::write(
+            &fake_app,
+            format!(
+                "#!/bin/sh\nPATH=/bin:/usr/bin\nprintf '%s:%s' \"$#\" \"${{{}}}\" > \"{}\"\n: > \"{}\"\ni=0\nwhile [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do\n  sleep 0.05\n  i=$((i + 1))\ndone\n",
+                markaround_ipc::FOCUS_ON_LAUNCH_ENV,
+                marker.display(),
+                spawned.display(),
+                done.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let s_bg = s.clone();
+        let spawned_bg = spawned.clone();
+        let listener = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !spawned_bg.exists() {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(10),
+                    "stand-in app was never spawned"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            stand_in(&s_bg)
+        });
+
+        let o = run_isolated(&bin, d.path(), &s);
+        let _ = std::fs::write(&done, "");
+        let seen = listener.join().unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert_eq!(stdout(&o), "");
+        assert_eq!(stderr(&o), "");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [Request::new(Command::Focus)]
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "0:1");
+
+        // 2. Cold-start failure: a stand-in app that exits before listening
+        //    fails with exit code 1.
+        let d2 = tempfile::tempdir().unwrap();
+        let s2 = endpoint(&d2);
+        let bin2 = isolated_cli(d2.path());
+        let fake_fail = d2.path().join("markaround-app");
+        std::fs::write(&fake_fail, "#!/bin/sh\nexit 7\n").unwrap();
+        std::fs::set_permissions(&fake_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let o = run_isolated(&bin2, d2.path(), &s2);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr(&o).contains("before it was ready"), "{}", stderr(&o));
+    }
 }
 
 /// `markaround skill ...` with `home` as the home folder.

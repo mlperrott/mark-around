@@ -200,6 +200,7 @@ Most files these users open belong to other tools and people, often under Git. U
 An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) works with the Documents open in MarkAround through the `markaround` command-line tool. Edits appear live in the user's window.
 
 - **Commands:**
+  - *(no arguments)*: opens MarkAround, or brings its most recently active window to the front (opening a new Untitled Document window only if none is open).
   - `list`: the open Documents, with path, Dirty state and the Active Document. It exits 0 when MarkAround is not running, printing nothing, or `[]` with `--json`.
   - `open <path>...`: opens the paths as OS file open does, starting MarkAround if it is not running. It returns once they are open, so the next command finds them, and reports each path that failed.
   - `read <doc>`: the Document's current text, unsaved changes included, exactly as it is, without a BOM.
@@ -223,10 +224,10 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
   - The replaced text gets a tinted background, in every View of the Document, that fades over about 2 s. The tint moves with later edits.
 - **Active Document:** the focused Pane's tab in the MarkAround window the user activated most recently, frontmost or not. When that window has no tab, a command for `active` fails rather than choosing another window.
 - **Single instance:** a second launch of MarkAround itself, from a double-click, the OS or the command line, hands its paths to the running app and exits. The CLI's `open` uses the same route.
-- **Not running:** `open` launches the app. `list` reports no Documents. Every other command fails with "MarkAround is not running".
+- **Not running:** bare `markaround` and `open` launch the app. `list` reports no Documents. Every other command fails with "MarkAround is not running".
 - **Transport and security:**
   - The app listens on a per-user local socket and never on a TCP port. On macOS and Linux the socket is in a directory only the user can open. On Windows a named pipe is named for the user, opened only by the user's account, and closed to remote clients.
-  - It is on by default. A setting turns off Agent access: the app then refuses every request but `open`, so a second launch is still handed to the running app.
+  - It is on by default. A setting turns off Agent access: the app then refuses every request except `open` and `focus`, so a second launch and bare `markaround` still work.
   - A socket left behind by a crash is detected and replaced safely.
   - Messages are one JSON object per line, and each request carries a protocol version. The app refuses an incompatible version with a message saying which side to update.
   - `MARKAROUND_SOCKET` names another socket, so development and test runs leave the user's running app alone.
