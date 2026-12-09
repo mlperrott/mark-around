@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page not found · MarkAround</title>
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<style>
+/* GitHub Pages serves this for any missing path, so links are absolute. */
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/fonts/space-grotesk.woff2") format("woff2");
+  font-weight: 300 700;
+  font-display: swap;
+}
+:root { --bg: #fff8ec; --ink: #15171c; --muted: #555b66; --accent: #0e7490; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #12141a; --ink: #f3efe6; --muted: #a8adb8; --accent: #67e8f9; }
+}
+body {
+  box-sizing: border-box; margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px;
+  background: var(--bg); color: var(--ink);
+  font: 18px/1.55 "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 32em; text-align: center; }
+h1 { font-size: clamp(2rem, 8vw, 3.2rem); letter-spacing: -.04em; margin: 0 0 12px; }
+p { color: var(--muted); margin: 0 0 20px; }
+a { color: var(--accent); font-weight: 700; }
+</style>
+</head>
+<body>
+<main>
+  <h1># 404</h1>
+  <p>That page isn't here. The whole site is one page, so it can't have gone far.</p>
+  <a href="/">Back to MarkAround</a>
+</main>
+</body>
+</html>
