@@ -25,6 +25,10 @@ pub(crate) const APP_ID: &str = "markaround";
 /// may be no window yet to show them in. Done once every new window has
 /// opened.
 pub(crate) fn open(paths: Vec<PathBuf>, cx: &mut App) -> Task<()> {
+    if paths.is_empty() {
+        // No turn of the foreground spent on nothing (a bare cold start).
+        return Task::ready(());
+    }
     let opening = open_each(paths.clone(), cx);
     cx.spawn(async move |_| {
         for (p, r) in paths.into_iter().zip(opening.await) {
@@ -46,6 +50,9 @@ pub(crate) fn open_in_turn(paths: Vec<PathBuf>, cx: &mut App) {
 /// there. Each path waits for the window the one before it opened, so
 /// it can open there.
 pub(crate) fn open_each(paths: Vec<PathBuf>, cx: &mut App) -> Task<Vec<Result<()>>> {
+    if paths.is_empty() {
+        return Task::ready(vec![]);
+    }
     let mut order: Vec<usize> = (0..paths.len()).collect();
     // Stable: Folders first, otherwise as given.
     order.sort_by_key(|&i| !paths[i].is_dir());
@@ -200,7 +207,7 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{open, open_in_turn, path_from_url};
+    use super::{open, open_each, open_in_turn, path_from_url};
     use crate::workspace;
     use gpui_kit::TestAppContext;
     use std::fs;
@@ -296,6 +303,13 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(windows(cx), [["a.md"]]);
+    }
+
+    #[gpui_kit::test]
+    fn nothing_to_open_takes_no_turn(cx: &mut TestAppContext) {
+        setup(cx);
+        assert!(cx.update(|cx| open(vec![], cx)).is_ready());
+        assert!(cx.update(|cx| open_each(vec![], cx)).is_ready());
     }
 
     #[gpui_kit::test]
