@@ -175,7 +175,7 @@ impl Editor {
                 self.live
                     .lens
                     .edited(&self.buffer, start, &removed, p.text.len());
-                self.live.note_edit(start, removed, p.text.len());
+                self.live.note_edit(start, removed, &p.text);
             }
             _ => self.live.reset(),
         }

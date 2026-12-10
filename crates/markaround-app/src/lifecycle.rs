@@ -506,7 +506,11 @@ impl Editor {
         self.live
             .lens
             .edited(&self.buffer, r.start, &r.removed, r.inserted_len);
-        self.live.note_edit(r.start, r.removed, r.inserted_len);
+        let inserted = self
+            .buffer
+            .slice(r.start..r.start + r.inserted_len)
+            .unwrap_or_default();
+        self.live.note_edit(r.start, r.removed, &inserted);
         self.caret = self.clamp_caret(self.caret);
         self.anchor = self.clamp_caret(self.anchor);
     }

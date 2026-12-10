@@ -556,6 +556,25 @@ pub(crate) fn cell_index_for_x(
     None
 }
 
+/// The colour of text drawn in style `st`, in the Appearance drawn now.
+fn run_color(st: RunStyle) -> Rgba {
+    if st.image {
+        pal().quote_text
+    } else if let Some(kind) = st.alert {
+        alert_color(kind)
+    } else if st.dim {
+        pal().faint
+    } else if st.link {
+        pal().link
+    } else if let Some(role) = st.syntax {
+        pal().syntax.of(role)
+    } else if st.quote {
+        pal().quote_text
+    } else {
+        pal().text
+    }
+}
+
 /// Shape `text` with style `runs` (covering it) at font `size`.
 fn shape_runs(
     text: &str,
@@ -584,19 +603,7 @@ fn shape_runs(
             if st.italic {
                 f = f.italic();
             }
-            let color = if st.image {
-                pal().quote_text
-            } else if let Some(kind) = st.alert {
-                alert_color(kind)
-            } else if st.dim {
-                pal().faint
-            } else if st.link {
-                pal().link
-            } else if st.quote {
-                pal().quote_text
-            } else {
-                pal().text
-            };
+            let color = run_color(st);
             TextRun {
                 len,
                 font: f,
@@ -1427,6 +1434,8 @@ impl Element for EditorCanvas {
                     }
                 }
                 let total = px(g.y_of(n_lines) + 2.0 * PAD);
+                // Code the lines drawn asked to have highlighted.
+                e.spawn_highlights(cx);
                 Prepaint {
                     lines,
                     under,
@@ -3461,13 +3470,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));
-        // In Source Mode, with no block index, then with one kept for
-        // assistive technology.
+        // In Source Mode, whose block index is kept without assistive
+        // technology, to highlight the code, then with it.
         w.update(&mut vcx, |e, _, _| {
             e.toggle_view_mode();
             e.drop_a11y_index();
             assert!(e.caret_in_fenced_code());
-            assert!(e.live.blocks().blocks().is_empty(), "no index kept");
+            assert!(!e.live.blocks().blocks().is_empty(), "kept for the fence");
         })
         .unwrap();
         assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));
@@ -3514,6 +3523,62 @@ mod tests {
             vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("fn a() {}\r\n")
         );
+    }
+
+    /// A fenced block in a known language is painted in its syntax
+    /// colours, in Live Preview and in Source Mode, inside a quote too;
+    /// the colours are the drawn Appearance's.
+    #[gpui_kit::test]
+    fn fenced_code_is_painted_in_syntax_colours(cx: &mut TestAppContext) {
+        use crate::appearance::{Appearance, DARK, LIGHT};
+        use super::{run_color, RunStyle};
+        use crate::live::ViewMode;
+        use markaround_highlight::Role;
+        let doc = "# T\n\n> ```python\n> def f():\n>     return 'a'\n> ```\n\nend\n";
+        let (w, mut vcx) = painted(cx, doc);
+        for mode in [ViewMode::Live, ViewMode::Source] {
+            w.update(&mut vcx, |e, _, cx| {
+                e.set_view_mode(mode);
+                cx.notify();
+            })
+            .unwrap();
+            // The grammar may load in the background first.
+            vcx.run_until_parked();
+            w.update(&mut vcx, |e, _, _| {
+                let l = e.layout.as_ref().expect("painted");
+                let roles = |line: usize| -> Vec<(String, Role)> {
+                    let pl = l.lines.iter().find(|pl| pl.line == line).expect("line");
+                    let mut at = 0;
+                    let mut out = vec![];
+                    for (len, st) in &pl.view.runs {
+                        if let Some(r) = st.syntax {
+                            out.push((pl.view.display[at..at + len].to_string(), r));
+                        }
+                        at += len;
+                    }
+                    out
+                };
+                let def = roles(3);
+                assert!(def.contains(&("def".into(), Role::Keyword)), "{mode:?}: {def:?}");
+                assert!(def.contains(&("f".into(), Role::Function)), "{mode:?}: {def:?}");
+                let ret = roles(4);
+                assert!(ret.contains(&("'a'".into(), Role::String)), "{mode:?}: {ret:?}");
+                // No colour on the quote markers or the fences.
+                assert!(def.iter().all(|(t, _)| !t.contains('>')), "{mode:?}: {def:?}");
+                assert!(roles(2).is_empty() && roles(5).is_empty(), "{mode:?}");
+            })
+            .unwrap();
+        }
+        let st = RunStyle {
+            syntax: Some(Role::Keyword),
+            ..RunStyle::default()
+        };
+        crate::appearance::set_for_tests(Appearance::Dark);
+        assert_eq!(run_color(st), DARK.syntax.keyword);
+        crate::appearance::set_for_tests(Appearance::Light);
+        assert_eq!(run_color(st), LIGHT.syntax.keyword);
+        // Dimmed syntax stays dim.
+        assert_eq!(run_color(RunStyle { dim: true, ..st }), LIGHT.faint);
     }
 
     #[gpui_kit::test]

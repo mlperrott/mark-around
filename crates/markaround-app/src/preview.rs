@@ -4,6 +4,7 @@
 //! drawn as it is. Pure logic, so it is tested without a window.
 
 use crate::tables::TableRow;
+use markaround_highlight::Role;
 use markaround_syntax::decorate::{Alert, Decorations, Glyph, Mark, Reveal, Span, Style};
 use std::ops::Range;
 
@@ -26,6 +27,8 @@ pub(crate) struct RunStyle {
     pub alert: Option<Alert>,
     /// An inline image's chip: its picture sign and alt text.
     pub image: bool,
+    /// Highlighted code's role, for its colour.
+    pub syntax: Option<Role>,
 }
 
 /// What a task checkbox's `[ ]` is drawn as: a box over a placeholder.
@@ -345,6 +348,68 @@ impl LineView {
             v.push(a, b, text.get(a..b).unwrap_or(""), st, false);
         }
         v
+    }
+
+    /// Colour the code at line ranges `hl` (sorted, disjoint) with their
+    /// roles. Text drawn as a glyph, or hidden, keeps its look; ranges past
+    /// the line or off char boundaries are ignored.
+    pub(crate) fn apply_syntax(&mut self, hl: &[(Range<usize>, Role)]) {
+        // Each highlight's display ranges, from the segments it covers.
+        let mut disp: Vec<(Range<usize>, Role)> = vec![];
+        for (r, role) in hl {
+            if r.end > self.buf_len {
+                continue;
+            }
+            for s in self.segs.iter().filter(|s| !s.glyph) {
+                let (a, b) = (r.start.max(s.buf), r.end.min(s.buf + s.len));
+                if a < b {
+                    let d = s.disp + (a - s.buf)..s.disp + (b - s.buf);
+                    if self.display.is_char_boundary(d.start) && self.display.is_char_boundary(d.end)
+                    {
+                        disp.push((d, *role));
+                    }
+                }
+            }
+        }
+        if disp.is_empty() {
+            return;
+        }
+        disp.sort_by_key(|d| d.0.start);
+        let mut runs: Vec<(usize, RunStyle)> = Vec::with_capacity(self.runs.len() + 2 * disp.len());
+        let mut push = |len: usize, st: RunStyle| match runs.last_mut() {
+            Some((l, last)) if *last == st => *l += len,
+            _ if len > 0 => runs.push((len, st)),
+            _ => {}
+        };
+        let mut at = 0;
+        let mut h = disp.iter().peekable();
+        for &(len, st) in &self.runs {
+            let end = at + len;
+            let mut pos = at;
+            while pos < end {
+                // Highlights that end before here are done.
+                while h.peek().is_some_and(|(r, _)| r.end <= pos) {
+                    h.next();
+                }
+                match h.peek() {
+                    Some((r, role)) if r.start <= pos => {
+                        let to = r.end.min(end);
+                        push(to - pos, RunStyle { syntax: Some(*role), ..st });
+                        pos = to;
+                    }
+                    Some((r, _)) if r.start < end => {
+                        push(r.start - pos, st);
+                        pos = r.start;
+                    }
+                    _ => {
+                        push(end - pos, st);
+                        pos = end;
+                    }
+                }
+            }
+            at = end;
+        }
+        self.runs = runs;
     }
 
     /// Draw line bytes `a..b` as `shown`, a glyph or the bytes themselves.
