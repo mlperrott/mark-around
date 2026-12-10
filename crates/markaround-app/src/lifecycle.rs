@@ -19,41 +19,76 @@ const POLL: Duration = Duration::from_secs(1);
 /// status bar, and the name Save As suggests.
 const UNTITLED: &str = "Untitled.md";
 
-/// The user's home directory: `%USERPROFILE%` on Windows, else `$HOME`.
-fn home_dir() -> Option<PathBuf> {
-    let key = if cfg!(target_os = "windows") {
-        "USERPROFILE"
-    } else {
-        "HOME"
+/// The user's home directory (`%USERPROFILE%` on Windows, else `$HOME`)
+/// as set, and its canonical form when that differs: a linked home, or
+/// on Windows the case and verbatim form canonical Document paths have.
+/// Read once.
+fn homes() -> &'static [PathBuf] {
+    static HOMES: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    HOMES.get_or_init(|| {
+        let key = if cfg!(target_os = "windows") {
+            "USERPROFILE"
+        } else {
+            "HOME"
+        };
+        let Some(home) = std::env::var_os(key).filter(|v| !v.is_empty()) else {
+            return Vec::new();
+        };
+        let home = PathBuf::from(home);
+        let canon = std::fs::canonicalize(&home).ok().filter(|c| *c != home);
+        std::iter::once(home).chain(canon).collect()
+    })
+}
+
+/// `p` without a Windows verbatim prefix, which canonical paths there
+/// carry: `\\?\C:\x` is `C:\x`, and `\\?\UNC\host\share\x` is
+/// `\\host\share\x`. Other paths, on every platform, are unchanged.
+fn unverbatim(p: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::borrow::Cow;
+    let Some(s) = p.to_str() else {
+        return Cow::Borrowed(p);
     };
-    std::env::var_os(key)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return Cow::Owned(PathBuf::from(format!(r"\\{rest}")));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        let drive = b.first().is_some_and(u8::is_ascii_alphabetic)
+            && b.get(1) == Some(&b':')
+            && b.get(2).is_none_or(|&c| c == b'\\');
+        if drive {
+            return Cow::Borrowed(Path::new(rest));
+        }
+    }
+    Cow::Borrowed(p)
 }
 
 /// `path` strictly inside `base`, as the names between them: none when it
 /// is not, or when the remainder steps out again with `..` (`strip_prefix`
 /// is lexical, so `notes/../other/b.md` would pass as "inside" `notes`).
-fn below<'a>(path: &'a Path, base: &Path) -> Option<&'a Path> {
-    let rest = path.strip_prefix(base).ok()?;
+fn below(path: &Path, base: &Path) -> Option<PathBuf> {
+    let (path, base) = (unverbatim(path), unverbatim(base));
+    let rest = path.strip_prefix(&*base).ok()?;
     let mut parts = rest.components().peekable();
-    let named = parts.peek().is_some()
-        && parts.all(|c| matches!(c, std::path::Component::Normal(_)));
-    named.then_some(rest)
+    let named =
+        parts.peek().is_some() && parts.all(|c| matches!(c, std::path::Component::Normal(_)));
+    named.then(|| rest.to_path_buf())
 }
 
 /// A Document's path as its status bar shows it, without the user's name
 /// where it can be left out: relative to the window's Folder when the
-/// Document is inside it, else with `home` shortened to `~`, else in full.
+/// Document is inside it, else with a home shortened to `~`, else in full.
 /// `path` is the path it was opened by, `canon` its canonical form; the
 /// Folder is canonical, so it is compared with `canon`. A relative `path`,
-/// or one with `.` or `..`, is shown by `canon`. Joined with `sep`, the
+/// or one with `.` or `..`, is shown by `canon`. `homes` are compared with
+/// both, so a linked home or one spelt in another case still matches.
+/// Windows verbatim prefixes are never shown. Joined with `sep`, the
 /// platform's separator.
 pub(crate) fn status_path(
     path: &Path,
     canon: &Path,
     folder: Option<&Path>,
-    home: Option<&Path>,
+    homes: &[PathBuf],
     sep: char,
 ) -> String {
     let join = |rest: &Path| {
@@ -63,7 +98,7 @@ pub(crate) fn status_path(
             .join(&sep.to_string())
     };
     if let Some(rest) = folder.and_then(|f| below(canon, f)) {
-        return join(rest);
+        return join(&rest);
     }
     let plain = path.is_absolute()
         && path.components().all(|c| {
@@ -73,10 +108,12 @@ pub(crate) fn status_path(
             )
         });
     let shown = if plain { path } else { canon };
-    if let Some(rest) = home.and_then(|h| below(shown, h)) {
-        return format!("~{sep}{}", join(rest));
+    for p in [shown, canon] {
+        if let Some(rest) = homes.iter().find_map(|h| below(p, h)) {
+            return format!("~{sep}{}", join(&rest));
+        }
     }
-    shown.display().to_string()
+    unverbatim(shown).display().to_string()
 }
 
 /// What a cheap `stat` says about the file, to skip re-reading it unchanged.
@@ -583,7 +620,7 @@ impl Editor {
             &path,
             &canon,
             self.images.folder.as_deref(),
-            home_dir().as_deref(),
+            homes(),
             std::path::MAIN_SEPARATOR,
         )
     }
@@ -780,32 +817,33 @@ mod tests {
     #[test]
     fn status_paths_leave_out_the_folder_and_home() {
         use super::status_path;
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
         let p = Path::new("/home/ann/notes/sub/a.md");
-        let (folder, home) = (Path::new("/home/ann/notes"), Path::new("/home/ann"));
+        let folder = Path::new("/home/ann/notes");
+        let home = [PathBuf::from("/home/ann")];
         // Inside the Folder: relative to it.
-        assert_eq!(status_path(p, p, Some(folder), Some(home), '/'), "sub/a.md");
+        assert_eq!(status_path(p, p, Some(folder), &home, '/'), "sub/a.md");
         // A Loose Document under home, or one outside the Folder.
-        assert_eq!(status_path(p, p, None, Some(home), '/'), "~/notes/sub/a.md");
+        assert_eq!(status_path(p, p, None, &home, '/'), "~/notes/sub/a.md");
         let other = Path::new("/home/ann/work");
         assert_eq!(
-            status_path(p, p, Some(other), Some(home), '/'),
+            status_path(p, p, Some(other), &home, '/'),
             "~/notes/sub/a.md"
         );
         // A sibling whose name starts with the Folder's is not inside it.
         let q = Path::new("/home/ann/notes2/a.md");
-        assert_eq!(
-            status_path(q, q, Some(folder), Some(home), '/'),
-            "~/notes2/a.md"
-        );
+        assert_eq!(status_path(q, q, Some(folder), &home, '/'), "~/notes2/a.md");
         // Outside home, or no home known: in full.
         let tmp = Path::new("/tmp/a.md");
-        assert_eq!(status_path(tmp, tmp, None, Some(home), '/'), "/tmp/a.md");
-        assert_eq!(status_path(p, p, None, None, '/'), "/home/ann/notes/sub/a.md");
+        assert_eq!(status_path(tmp, tmp, None, &home, '/'), "/tmp/a.md");
+        assert_eq!(
+            status_path(p, p, None, &[], '/'),
+            "/home/ann/notes/sub/a.md"
+        );
         // Windows joins with backslashes: `~\Documents\x.md`.
         let w = Path::new("/home/ann/Documents/x.md");
-        assert_eq!(status_path(w, w, None, Some(home), '\\'), "~\\Documents\\x.md");
-        assert_eq!(status_path(p, p, Some(folder), None, '\\'), "sub\\a.md");
+        assert_eq!(status_path(w, w, None, &home, '\\'), "~\\Documents\\x.md");
+        assert_eq!(status_path(p, p, Some(folder), &[], '\\'), "sub\\a.md");
     }
 
     /// Neon: `strip_prefix` is lexical, so a path that steps out of the
@@ -814,27 +852,28 @@ mod tests {
     #[test]
     fn status_paths_never_step_out_with_dot_dot() {
         use super::status_path;
-        use std::path::Path;
-        let (folder, home) = (Path::new("/home/ann/notes"), Path::new("/home/ann"));
+        use std::path::{Path, PathBuf};
+        let folder = Path::new("/home/ann/notes");
+        let home = [PathBuf::from("/home/ann")];
         // A followed link `../other/b.md` from the Folder.
         let raw = Path::new("/home/ann/notes/../other/b.md");
         let canon = Path::new("/home/ann/other/b.md");
-        let s = status_path(raw, canon, Some(folder), Some(home), '/');
+        let s = status_path(raw, canon, Some(folder), &home, '/');
         assert_eq!(s, "~/other/b.md");
         // Out of home altogether.
         let raw = Path::new("/home/ann/notes/../../../tmp/x.md");
         let canon = Path::new("/tmp/x.md");
-        assert_eq!(status_path(raw, canon, None, Some(home), '/'), "/tmp/x.md");
+        assert_eq!(status_path(raw, canon, None, &home, '/'), "/tmp/x.md");
         // The Folder's own path is not inside it.
         assert_eq!(
-            status_path(folder, folder, Some(folder), None, '/'),
+            status_path(folder, folder, Some(folder), &[], '/'),
             "/home/ann/notes"
         );
         // A Loose Document opened as `a.md` shows where it is.
         let canon = Path::new("/home/ann/a.md");
-        let s = status_path(Path::new("a.md"), canon, None, Some(home), '/');
+        let s = status_path(Path::new("a.md"), canon, None, &home, '/');
         assert_eq!(s, "~/a.md");
-        let s = status_path(Path::new("./a.md"), canon, None, None, '/');
+        let s = status_path(Path::new("./a.md"), canon, None, &[], '/');
         assert_eq!(s, "/home/ann/a.md");
     }
 
@@ -843,14 +882,54 @@ mod tests {
     #[test]
     fn status_paths_on_windows() {
         use super::status_path;
-        use std::path::Path;
-        let home = Path::new(r"C:\Users\ann");
+        use std::path::{Path, PathBuf};
+        let home = [PathBuf::from(r"C:\Users\ann")];
         let p = Path::new(r"C:\Users\ann\Documents\x.md");
-        assert_eq!(status_path(p, p, None, Some(home), '\\'), r"~\Documents\x.md");
+        assert_eq!(status_path(p, p, None, &home, '\\'), r"~\Documents\x.md");
         let folder = Path::new(r"C:\Users\ann\Documents");
-        assert_eq!(status_path(p, p, Some(folder), Some(home), '\\'), "x.md");
+        assert_eq!(status_path(p, p, Some(folder), &home, '\\'), "x.md");
         let d = Path::new(r"D:\x.md");
-        assert_eq!(status_path(d, d, None, Some(home), '\\'), r"D:\x.md");
+        assert_eq!(status_path(d, d, None, &home, '\\'), r"D:\x.md");
+        // Neon: a Folder's Documents carry its canonical, verbatim path.
+        let v = Path::new(r"\\?\C:\Users\ann\Documents\x.md");
+        assert_eq!(status_path(v, v, None, &home, '\\'), r"~\Documents\x.md");
+        let vf = Path::new(r"\\?\C:\Users\ann\Documents");
+        assert_eq!(status_path(v, v, Some(vf), &home, '\\'), "x.md");
+        let u = Path::new(r"\\?\UNC\srv\share\x.md");
+        assert_eq!(status_path(u, u, None, &home, '\\'), r"\\srv\share\x.md");
+    }
+
+    /// Neon: canonical paths on Windows carry a verbatim prefix, which the
+    /// status bar must neither show nor let stop a home or Folder matching.
+    #[test]
+    fn verbatim_prefixes_are_left_out() {
+        use super::unverbatim;
+        use std::path::Path;
+        let u = |s: &str| unverbatim(Path::new(s)).to_string_lossy().into_owned();
+        assert_eq!(u(r"\\?\C:\Users\ann"), r"C:\Users\ann");
+        assert_eq!(u(r"\\?\c:"), r"c:");
+        assert_eq!(u(r"\\?\UNC\srv\share\x.md"), r"\\srv\share\x.md");
+        // Not a drive: left as it is.
+        assert_eq!(u(r"\\?\Volume{1}\x.md"), r"\\?\Volume{1}\x.md");
+        assert_eq!(u("/home/ann/a.md"), "/home/ann/a.md");
+        assert_eq!(u(r"C:\x.md"), r"C:\x.md");
+    }
+
+    /// Neon: a linked home (or, on Windows, one spelt in another case) does
+    /// not prefix canonical paths; its canonical form is compared too.
+    #[test]
+    fn a_linked_home_still_shortens_to_a_tilde() {
+        use super::status_path;
+        use std::path::{Path, PathBuf};
+        let homes = [PathBuf::from("/home/ann"), PathBuf::from("/data/ann")];
+        let canon = Path::new("/data/ann/notes/a.md");
+        assert_eq!(status_path(canon, canon, None, &homes, '/'), "~/notes/a.md");
+        // Opened through the link: shown as opened.
+        let raw = Path::new("/home/ann/notes/a.md");
+        assert_eq!(status_path(raw, canon, None, &homes, '/'), "~/notes/a.md");
+        // A link elsewhere into home: the canonical path still matches.
+        let raw = Path::new("/mnt/link/a.md");
+        assert_eq!(status_path(raw, canon, None, &homes, '/'), "~/notes/a.md");
     }
 
     fn with<R>(
