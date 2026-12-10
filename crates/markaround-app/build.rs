@@ -1,6 +1,6 @@
 //! Compresses the third-party licence list into the binary (the About
 //! dialog; `about.rs`): as text it is half a megabyte, over the room left
-//! in the 30 MB budget (PRD 3); deflated it is about 40 KB.
+//! in the 80 MB budget (PRD 3); deflated it is about 40 KB.
 //!
 //! On Windows targets, also embeds the app icon as icon resource 1 (the
 //! taskbar, the window and Explorer read it from there) and the version

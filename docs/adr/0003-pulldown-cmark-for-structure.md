@@ -1,6 +1,6 @@
 # pulldown-cmark defines document structure; tree-sitter only highlights code
 
-The Dialect is "what GitHub renders" (GFM plus alerts, footnotes and math). Live Preview must agree with GitHub, so document structure comes from pulldown-cmark, which is spec-compliant, covers the whole Dialect, and reports a byte range for every element. It is not incremental, so we reparse from the edited top-level block to the next stable block boundary, with a full reparse in the background as a safety net. tree-sitter is used only to highlight fenced code blocks, with grammars loaded lazily.
+The Dialect is "what GitHub renders" (GFM plus alerts, footnotes and math). Live Preview must agree with GitHub, so document structure comes from pulldown-cmark, which is spec-compliant, covers the whole Dialect, and reports a byte range for every element. It is not incremental, so we reparse from the edited top-level block to the next stable block boundary, with a full reparse in the background as a safety net. tree-sitter is used only to highlight fenced code blocks. Its grammars are compiled into the binary (no downloads at run time), and each language's parser and highlight configuration is built only the first time a block in that language is seen.
 
 ## Considered Options
 

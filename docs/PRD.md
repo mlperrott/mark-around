@@ -54,7 +54,7 @@ Most files these users open belong to other tools and people, often under Git. U
 | Idle memory | < 40 MB RSS, one Document open | CI gate (headless) |
 | Folder responsiveness | Tree stays responsive with 5,000 files | CI gate (headless) |
 | Incremental parse and layout | Per-edit and per-frame budgets (defined in Phase 1) | CI gate (headless benchmarks) |
-| Binary size | < 30 MB uncompressed | CI gate |
+| Binary size | < 80 MB uncompressed (raised from 30 MB for the compiled-in code grammars: 25.6 MB before, 69.9 MB after on Linux x86_64) | CI gate |
 | Fidelity | Untouched Text is byte-identical on save | CI gate (property and round-trip tests) |
 
 ## 4. Functional requirements
@@ -119,6 +119,7 @@ Most files these users open belong to other tools and people, often under Git. U
   - Clickable task checkboxes, which toggle the character in the text.
   - Fenced code blocks with a language badge, a copy button and highlighting. Away from the caret both fences are hidden: the opening fence's row becomes the block's header, showing the first word of the info string as a small badge (none without an info string), and the closing fence's row is padding; line heights never change. With the caret or a selection anywhere in the block, both fences show dimmed, so the info string can be edited. Reading Mode always shows the header. Indented code blocks have no fences and no header.
   - Hovering a fenced block shows a **Copy** button on its header row; it and the *Copy Code Block* command (Command Palette, Edit menu) copy the code between the fences exactly as the file has it, line endings included. Copying never moves the caret or changes the Document.
+  - A fenced block's code is syntax-highlighted in Live Preview, Reading Mode and Source Mode, when the first word of its info string names one of the compiled-in languages or a common alias (`rs`, `py`, `sh`, `yml`, `c++`, ...), in any case. Indented code blocks and unknown languages stay plain monospace. Each syntax role's colour comes from the Appearance's Theme, with WCAG AA contrast (4.5:1, comments 3:1) on the code block's background. Highlighting never holds up typing: a block is highlighted again only when its own code changes, and only while it is in view; a long block, or the first in a language, is highlighted in the background and drawn plain until done; code over 512 KB stays plain.
   - Blockquotes, alerts, horizontal rules, footnotes and math.
 - **Links:**
   - In Live Preview, a click places the cursor and **Cmd/Ctrl+Click** follows the link, with a tooltip saying so.
@@ -250,7 +251,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 - **Structure ([ADR-0003](./adr/0003-pulldown-cmark-for-structure.md)):**
   - pulldown-cmark provides byte ranges.
   - It reparses from the edited top-level block to the next stable boundary, and a full reparse runs in the background as a safety net.
-  - tree-sitter highlights code blocks only, with grammars loaded lazily.
+  - tree-sitter highlights code blocks only. The grammars are compiled into the binary; each language's parser and highlight configuration is built only the first time a block in that language is seen.
 - **Layout:**
   - Block layout is virtualized over a sum tree of line heights (a Fenwick tree). A line's height is its visual lines (soft wrapping) times its text's height. Off-screen lines use rows estimated from their length; only the lines in view are shaped and measured, so a resize costs the same in a long Document as in a short one. The line at the top of the view holds its place while lines above it change height.
   - A two-way `byte offset ↔ visual point` mapping accounts for hidden syntax, for caret movement and hit-testing.
@@ -269,6 +270,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 | --- | --- | --- |
 | `markaround-text` | Buffer, edits, undo, line endings and BOM | No |
 | `markaround-syntax` | Dialect parser wrapper, block index | No |
+| `markaround-highlight` | Fenced code blocks' syntax highlighting (tree-sitter) | No |
 | `markaround-table` | Grid model, row and whole-table serialization | No |
 | `markaround-ipc` | The Agent CLI's protocol, socket path and transport (section 4.9) | No |
 | `markaround-cli` | The `markaround` command-line tool | No |

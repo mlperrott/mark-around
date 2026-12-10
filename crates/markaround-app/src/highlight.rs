@@ -29,7 +29,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 /// Code up to this long is highlighted on the UI thread once its grammar
-/// is built: well under a millisecond in a release build.
+/// is built: about a millisecond in the shipped build (3.5-4.5 MB/s,
+/// measured with markaround-highlight's speed example).
 pub(crate) const SYNC_BYTES: usize = 4 * 1024;
 /// Longer code is not highlighted: it would take most of a second.
 pub(crate) const MAX_BYTES: usize = 512 * 1024;

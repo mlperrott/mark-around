@@ -3526,7 +3526,7 @@ mod tests {
     }
 
     /// A fenced block in a known language is painted in its syntax
-    /// colours, in Live Preview and in Source Mode, inside a quote too;
+    /// colours, in every View Mode, inside a quote too;
     /// the colours are the drawn Appearance's.
     #[gpui_kit::test]
     fn fenced_code_is_painted_in_syntax_colours(cx: &mut TestAppContext) {
@@ -3536,7 +3536,7 @@ mod tests {
         use markaround_highlight::Role;
         let doc = "# T\n\n> ```python\n> def f():\n>     return 'a'\n> ```\n\nend\n";
         let (w, mut vcx) = painted(cx, doc);
-        for mode in [ViewMode::Live, ViewMode::Source] {
+        for mode in [ViewMode::Live, ViewMode::Source, ViewMode::Reading] {
             w.update(&mut vcx, |e, _, cx| {
                 e.set_view_mode(mode);
                 cx.notify();

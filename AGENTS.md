@@ -12,7 +12,7 @@ MarkAround: a native Markdown editor in Rust on GPUI.
 ## Rules
 
 - **Lossless save (ADR-0002).** Untouched Text is saved byte for byte. Never re-serialize a document from a parsed tree; tables are the one exception.
-- **Crate boundaries.** `markaround-text`, `-syntax`, `-table`, `-search`, `-html`, `-ipc`, `-cli` and `-icons` never depend on GPUI or gpui-kit. Only `markaround-app` does, and its canvas uses core GPUI only (ADR-0001).
+- **Crate boundaries.** `markaround-text`, `-syntax`, `-highlight`, `-table`, `-search`, `-html`, `-ipc`, `-cli` and `-icons` never depend on GPUI or gpui-kit. Only `markaround-app` does, and its canvas uses core GPUI only (ADR-0001).
 - **Structure comes from pulldown-cmark** (ADR-0003). tree-sitter only highlights code.
 - **Licensing.** MarkAround is Apache-2.0 with attribution to Mark Perrott in `NOTICE`: keep both files intact. Dependencies must be permissive or MPL-2.0; never GPL or AGPL. `deny.toml` is the list cargo-deny enforces; `packaging/licenses/about.toml` repeats it.
 
