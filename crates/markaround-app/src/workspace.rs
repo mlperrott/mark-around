@@ -133,6 +133,9 @@ pub(crate) struct Workspace {
     notice: Option<String>,
     /// The Folder open in this window, if any.
     folder: Option<FolderTree>,
+    /// The file the window was last said to represent (macOS shows it on
+    /// Cmd-click of the title), so it is set only when it changes.
+    document_path: Option<PathBuf>,
     /// Re-reads the Folder; dropping it stops.
     folder_poll: Option<Task<()>>,
     /// The Folder tree panel.
@@ -392,6 +395,7 @@ impl Workspace {
             notice: None,
             folder: None,
             folder_poll: None,
+            document_path: None,
             tree: tree::TreePanel::new(cx),
             focus: cx.focus_handle(),
             loading: false,
@@ -1311,10 +1315,18 @@ impl Render for Workspace {
                 Some(f) => format!("{} — MarkAround", f.name()),
                 None => "MarkAround".into(),
             };
-            window.set_window_title(&title);
+            crate::title_window(window, &title, cx);
         }
         self.follow_focus(window, cx);
         self.title_panes(cx);
+        // The focused pane's Document; none for an Untitled one or no tab.
+        // Its canonical path: AppKit needs an absolute one, and the path it
+        // was opened by may be relative or hold `..`.
+        let doc = self.tabs.get(self.active).and_then(|t| t.key.as_deref());
+        if doc != self.document_path.as_deref() {
+            window.set_document_path(doc);
+            self.document_path = doc.map(Path::to_path_buf);
+        }
         crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), window, cx);
         if window.is_window_active() {
             let state = self.menu_state(cx);
@@ -1826,6 +1838,57 @@ mod tests {
             assert!(!ws.is_pristine(cx));
         })
         .unwrap();
+    }
+
+    /// Issue #66: the window title names the focused Document's file, the
+    /// status bar shows its path within the Folder, and the window
+    /// represents its file (the macOS title's Cmd-click menu).
+    #[gpui_kit::test]
+    fn the_window_names_the_focused_file_without_its_folders(cx: &mut TestAppContext) {
+        use gpui_kit::{AppContext as _, Entity, VisualTestContext};
+        let (d, _) = files(&[("a.md", "a")]);
+        // Opened by a path with `..` (a followed link): the window still
+        // represents the file by its absolute, canonical path (Neon).
+        fs::create_dir(d.path().join("sub")).unwrap();
+        let p = vec![d.path().join("sub").join("..").join("a.md")];
+        crate::ribbon::init_for_tests(cx);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let dir = d.path().to_path_buf();
+        let w = cx.add_window(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(Some(dir), p, window, cx));
+            *keep.borrow_mut() = Some(ws.clone());
+            gpui_kit::base::Root::new(ws, window, cx)
+        });
+        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
+        let mut cx = VisualTestContext::from_window(w.into(), cx);
+        cx.run_until_parked();
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        let file = fs::canonicalize(d.path().join("a.md")).unwrap();
+        assert_eq!(cx.window_title().as_deref(), Some("a.md — MarkAround"));
+        assert_eq!(cx.document_path(), Some(file));
+        assert_eq!(e.update(&mut cx, |e, _| e.status_path()), "a.md");
+        e.update(&mut cx, |e, cx| {
+            e.insert("x", true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.window_title().as_deref(), Some("a.md • — MarkAround"));
+        // The title is set only when it changes: on macOS each set moves
+        // the traffic lights (Neon).
+        cx.update(|window, cx| {
+            assert!(!crate::title_window(window, "a.md • — MarkAround", cx));
+            assert!(crate::title_window(window, "b.md — MarkAround", cx));
+            assert!(crate::title_window(window, "a.md • — MarkAround", cx));
+        });
+        // An Untitled Document represents no file.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.add_tab(None, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.window_title().as_deref(),
+            Some("Untitled.md — MarkAround")
+        );
+        assert_eq!(cx.document_path(), None);
     }
 
     #[gpui_kit::test]

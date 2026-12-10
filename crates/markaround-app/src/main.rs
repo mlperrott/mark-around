@@ -874,6 +874,34 @@ impl Render for Editor {
     }
 }
 
+/// Each window's title as last set.
+#[derive(Default)]
+struct WindowTitles(std::collections::HashMap<WindowId, String>);
+
+impl Global for WindowTitles {}
+
+/// Give `window` the title `title`, unless it has it already: views ask on
+/// every frame, and on macOS setting it moves the traffic lights. Returns
+/// whether it changed. Closed windows' titles are dropped whenever one
+/// changes, so the map holds only open windows.
+pub(crate) fn title_window(window: &mut Window, title: &str, cx: &mut App) -> bool {
+    let id = window.window_handle().window_id();
+    if cx
+        .default_global::<WindowTitles>()
+        .0
+        .get(&id)
+        .is_some_and(|t| t == title)
+    {
+        return false;
+    }
+    let open: Vec<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
+    let titles = &mut cx.default_global::<WindowTitles>().0;
+    titles.retain(|k, _| *k == id || open.contains(k));
+    titles.insert(id, title.to_owned());
+    window.set_window_title(title);
+    true
+}
+
 impl Editor {
     /// The resident view: its status line, banners and canvas. `titled`:
     /// it names the window (it is the focused pane's).
@@ -883,15 +911,11 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name = self.display_name();
-        let title = format!(
-            "{}{} — MarkAround",
-            name,
-            if self.buffer.is_dirty() { " •" } else { "" }
-        );
         if titled {
-            window.set_window_title(&title);
+            title_window(window, &self.window_title(), cx);
         }
+        let name = self.file_name();
+        let status_path = self.status_path();
         let view = self.view;
         let canvas = canvas::EditorCanvas::new(cx.entity(), view);
         // The document node for assistive technology (`a11y.rs`). Focus
@@ -998,7 +1022,7 @@ impl Editor {
             .text_size(px(14.0))
             .children(self.banner(cx))
             .child(document)
-            .child(self.status_bar(&name, cx))
+            .child(self.status_bar(&status_path, cx))
             .into_any_element()
     }
 }

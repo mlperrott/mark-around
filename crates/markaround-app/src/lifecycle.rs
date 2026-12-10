@@ -19,6 +19,103 @@ const POLL: Duration = Duration::from_secs(1);
 /// status bar, and the name Save As suggests.
 const UNTITLED: &str = "Untitled.md";
 
+/// The user's home directory (`%USERPROFILE%` on Windows, else `$HOME`)
+/// as set, and its canonical form when that differs: a linked home, or
+/// on Windows the case and verbatim form canonical Document paths have.
+/// Read once.
+fn homes() -> &'static [PathBuf] {
+    static HOMES: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    HOMES.get_or_init(|| {
+        let key = if cfg!(target_os = "windows") {
+            "USERPROFILE"
+        } else {
+            "HOME"
+        };
+        let Some(home) = std::env::var_os(key).filter(|v| !v.is_empty()) else {
+            return Vec::new();
+        };
+        let home = PathBuf::from(home);
+        let canon = std::fs::canonicalize(&home).ok().filter(|c| *c != home);
+        std::iter::once(home).chain(canon).collect()
+    })
+}
+
+/// `p` without a Windows verbatim prefix, which canonical paths there
+/// carry: `\\?\C:\x` is `C:\x`, and `\\?\UNC\host\share\x` is
+/// `\\host\share\x`. Other paths, on every platform, are unchanged.
+fn unverbatim(p: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::borrow::Cow;
+    let Some(s) = p.to_str() else {
+        return Cow::Borrowed(p);
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return Cow::Owned(PathBuf::from(format!(r"\\{rest}")));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        let drive = b.first().is_some_and(u8::is_ascii_alphabetic)
+            && b.get(1) == Some(&b':')
+            && b.get(2).is_none_or(|&c| c == b'\\');
+        if drive {
+            return Cow::Borrowed(Path::new(rest));
+        }
+    }
+    Cow::Borrowed(p)
+}
+
+/// `path` strictly inside `base`, as the names between them: none when it
+/// is not, or when the remainder steps out again with `..` (`strip_prefix`
+/// is lexical, so `notes/../other/b.md` would pass as "inside" `notes`).
+fn below(path: &Path, base: &Path) -> Option<PathBuf> {
+    let (path, base) = (unverbatim(path), unverbatim(base));
+    let rest = path.strip_prefix(&*base).ok()?;
+    let mut parts = rest.components().peekable();
+    let named =
+        parts.peek().is_some() && parts.all(|c| matches!(c, std::path::Component::Normal(_)));
+    named.then(|| rest.to_path_buf())
+}
+
+/// A Document's path as its status bar shows it, without the user's name
+/// where it can be left out: relative to the window's Folder when the
+/// Document is inside it, else with a home shortened to `~`, else in full.
+/// `path` is the path it was opened by, `canon` its canonical form; the
+/// Folder is canonical, so it is compared with `canon`. A relative `path`,
+/// or one with `.` or `..`, is shown by `canon`. `homes` are compared with
+/// both, so a linked home or one spelt in another case still matches.
+/// Windows verbatim prefixes are never shown. Joined with `sep`, the
+/// platform's separator.
+pub(crate) fn status_path(
+    path: &Path,
+    canon: &Path,
+    folder: Option<&Path>,
+    homes: &[PathBuf],
+    sep: char,
+) -> String {
+    let join = |rest: &Path| {
+        rest.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(&sep.to_string())
+    };
+    if let Some(rest) = folder.and_then(|f| below(canon, f)) {
+        return join(&rest);
+    }
+    let plain = path.is_absolute()
+        && path.components().all(|c| {
+            !matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        });
+    let shown = if plain { path } else { canon };
+    for p in [shown, canon] {
+        if let Some(rest) = homes.iter().find_map(|h| below(p, h)) {
+            return format!("~{sep}{}", join(&rest));
+        }
+    }
+    unverbatim(shown).display().to_string()
+}
+
 /// What a cheap `stat` says about the file, to skip re-reading it unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DiskStamp {
@@ -275,7 +372,10 @@ impl Editor {
                 true
             }
             Probe::Read { stamp, hash, bytes } => {
-                self.disk = Some(stamp);
+                if self.disk.replace(stamp).is_none() {
+                    // Back after being deleted: maybe as a link elsewhere.
+                    self.images.forget_canon();
+                }
                 if hash == self.base_hash {
                     // Touched, or changed back: nothing to reconcile.
                     let was = self.external.take();
@@ -382,6 +482,8 @@ impl Editor {
         self.base_hash = content_hash(bytes);
         self.external = None;
         self.status = None;
+        // The path may be a link retargeted to another file.
+        self.images.forget_canon();
         self.after_edit();
         true
     }
@@ -496,7 +598,7 @@ impl Editor {
         self.journal = Some(Journal::new(&journal_dir(), &key));
         self.path = Some(path.to_path_buf());
         // The file exists now: its canonical path may differ.
-        self.images.canon = None;
+        self.images.forget_canon();
     }
 
     pub(crate) fn file_name(&self) -> String {
@@ -507,13 +609,36 @@ impl Editor {
             .unwrap_or_else(|| UNTITLED.into())
     }
 
-    /// The Document's name in the window title and status bar: its path,
-    /// or for an Untitled Document the name its tab shows.
-    pub(crate) fn display_name(&self) -> String {
-        self.path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| self.file_name())
+    /// The window title while this Document's View names the window: its
+    /// file name and Dirty marker, never its folders (issue #66).
+    pub(crate) fn window_title(&self) -> String {
+        let dirty = if self.buffer.is_dirty() { " •" } else { "" };
+        format!("{}{dirty} — MarkAround", self.file_name())
+    }
+
+    /// Where the Document is, for its status bar: see [`status_path`].
+    /// Drawn every frame, so kept until the path or the Folder changes
+    /// (or the canonical path is dropped: `forget_canon`).
+    pub(crate) fn status_path(&mut self) -> SharedString {
+        if let Some((path, folder, shown)) = &self.images.status_path {
+            if *path == self.path && *folder == self.images.folder {
+                return shown.clone();
+            }
+        }
+        let shown: SharedString = match (self.path.clone(), self.canonical_path()) {
+            (Some(path), Some(canon)) => status_path(
+                &path,
+                &canon,
+                self.images.folder.as_deref(),
+                homes(),
+                std::path::MAIN_SEPARATOR,
+            )
+            .into(),
+            _ => self.file_name().into(),
+        };
+        let (path, folder) = (self.path.clone(), self.images.folder.clone());
+        self.images.status_path = Some((path, folder, shown.clone()));
+        shown
     }
 
     /// The Document's tab wants to close. A clean Document closes at once; a
@@ -680,14 +805,299 @@ mod tests {
         let w = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
         w.update(cx, |e, _, _| {
             assert_eq!(e.file_name(), "Untitled.md");
-            assert_eq!(e.display_name(), e.file_name());
+            assert_eq!(e.window_title(), "Untitled.md — MarkAround");
+            assert_eq!(e.status_path(), "Untitled.md");
         })
         .unwrap();
+    }
+
+    /// The window title names the file, never its folders; the status bar
+    /// shows the path relative to the window's Folder (issue #66).
+    #[gpui_kit::test]
+    fn the_title_names_the_file_and_the_status_bar_its_folder_path(cx: &mut TestAppContext) {
         let d = open(cx, b"x");
         with(cx, &d, |e, _, _| {
             assert_eq!(e.file_name(), "doc.md");
-            assert_eq!(e.display_name(), d.path.display().to_string());
+            assert_eq!(e.window_title(), "doc.md — MarkAround");
+            type_at_end(e, "y");
+            assert_eq!(e.window_title(), "doc.md • — MarkAround");
+            let folder = fs::canonicalize(d.path.parent().unwrap()).unwrap();
+            e.images.folder = Some(folder.join("nope"));
+            assert!(e.status_path().ends_with("doc.md"));
+            assert_ne!(e.status_path(), "doc.md");
+            e.images.folder = Some(folder);
+            assert_eq!(e.status_path(), "doc.md");
         });
+    }
+
+    /// Neon: a link retargeted to another file, then reloaded, kept the
+    /// canonical path of the old one (remote image consent, the status
+    /// bar). So did a deleted file that comes back as a link.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_retargeted_link_is_canonicalized_anew(cx: &mut TestAppContext) {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(d.path()).unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        fs::create_dir(root.join("b")).unwrap();
+        fs::write(root.join("a/x.md"), b"a").unwrap();
+        // Lengths differ, so the stamps do however coarse the clock.
+        fs::write(root.join("b/x.md"), b"bb").unwrap();
+        let link = root.join("doc.md");
+        symlink(root.join("a/x.md"), &link).unwrap();
+        let p = link.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        let retarget = |to: &str| {
+            fs::remove_file(&link).unwrap();
+            symlink(root.join(to), &link).unwrap();
+        };
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.canonical_path(), Some(root.join("a/x.md")));
+            // Retargeted: the reload follows it.
+            retarget("b/x.md");
+            assert!(e.check_disk());
+            assert_eq!(e.buffer.text(), "bb");
+            assert_eq!(e.canonical_path(), Some(root.join("b/x.md")));
+            // Deleted, then back as a link to a file with the same text.
+            fs::remove_file(&link).unwrap();
+            assert!(e.check_disk());
+            fs::write(root.join("a/x.md"), b"bb").unwrap();
+            symlink(root.join("a/x.md"), &link).unwrap();
+            e.check_disk();
+            assert_eq!(e.canonical_path(), Some(root.join("a/x.md")));
+        })
+        .unwrap();
+    }
+
+    /// Neon: the status path is drawn every frame, so it is kept until
+    /// the path or the Folder changes, not worked out again each time.
+    #[gpui_kit::test]
+    fn the_status_path_is_kept_until_its_inputs_change(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        with(cx, &d, |e, _, _| {
+            let folder = fs::canonicalize(d.path.parent().unwrap()).unwrap();
+            e.images.folder = Some(folder.clone());
+            assert_eq!(e.status_path(), "doc.md");
+            // Kept: a stand-in left in the cache is what comes back.
+            let kept = e.images.status_path.as_mut().unwrap();
+            kept.2 = "kept".into();
+            assert_eq!(e.status_path(), "kept");
+            // A new Folder, or a dropped canonical path, works it out anew.
+            e.images.folder = Some(folder.join("nope"));
+            assert_ne!(e.status_path(), "kept");
+            e.images.folder = Some(folder);
+            assert_eq!(e.status_path(), "doc.md");
+            e.images.status_path.as_mut().unwrap().2 = "kept".into();
+            e.images.forget_canon();
+            assert_eq!(e.status_path(), "doc.md");
+        });
+    }
+
+    /// Greptile: a closed window's title is not kept for the app's life.
+    #[gpui_kit::test]
+    fn closed_windows_leave_no_title_behind(cx: &mut TestAppContext) {
+        let a = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        let b = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        let count = |cx: &mut TestAppContext| {
+            cx.update(|cx| cx.default_global::<crate::WindowTitles>().0.len())
+        };
+        a.update(cx, |_, window, cx| crate::title_window(window, "a", cx))
+            .unwrap();
+        b.update(cx, |_, window, cx| crate::title_window(window, "b", cx))
+            .unwrap();
+        assert_eq!(count(cx), 2);
+        a.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        b.update(cx, |_, window, cx| crate::title_window(window, "b2", cx))
+            .unwrap();
+        assert_eq!(count(cx), 1);
+    }
+
+    /// Greptile: the kept status path always equals the one worked out
+    /// from scratch, whatever the order the path, the Folder and the
+    /// canonical path change in.
+    #[gpui_kit::test]
+    fn the_kept_status_path_matches_a_fresh_one(cx: &mut TestAppContext) {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        #[derive(Clone, Debug)]
+        enum Op {
+            Path(usize),
+            Folder(usize),
+            Forget,
+        }
+        let d = open(cx, b"x");
+        let root = fs::canonicalize(d.path.parent().unwrap()).unwrap();
+        for sub in ["a", "b"] {
+            fs::create_dir(root.join(sub)).unwrap();
+            fs::write(root.join(sub).join("y.md"), b"y").unwrap();
+        }
+        let paths: Vec<Option<PathBuf>> = vec![
+            None,
+            Some(root.join("doc.md")),
+            Some(root.join("a/y.md")),
+            Some(root.join("a/../b/y.md")),
+            Some(root.join("b/new.md")),
+        ];
+        let folders: Vec<Option<PathBuf>> = vec![
+            None,
+            Some(root.clone()),
+            Some(root.join("a")),
+            Some(root.join("b")),
+        ];
+        let op = prop_oneof![
+            (0..paths.len()).prop_map(Op::Path),
+            (0..folders.len()).prop_map(Op::Folder),
+            Just(Op::Forget),
+        ];
+        let mut runner = TestRunner::new(Config::with_cases(64));
+        with(cx, &d, |e, _, _| {
+            let e = std::cell::RefCell::new(e);
+            runner
+                .run(&proptest::collection::vec(op, 1..24), |ops| {
+                    let mut e = e.borrow_mut();
+                    for op in ops {
+                        match op {
+                            Op::Path(i) => e.path = paths[i].clone(),
+                            Op::Folder(i) => e.images.folder = folders[i].clone(),
+                            Op::Forget => e.images.forget_canon(),
+                        }
+                        let kept = e.status_path();
+                        let fresh: String = match &e.path {
+                            Some(p) => super::status_path(
+                                p,
+                                &super::canonical_path(p),
+                                e.images.folder.as_deref(),
+                                super::homes(),
+                                std::path::MAIN_SEPARATOR,
+                            ),
+                            None => e.file_name(),
+                        };
+                        prop_assert_eq!(kept.to_string(), fresh);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn status_paths_leave_out_the_folder_and_home() {
+        use super::status_path;
+        use std::path::{Path, PathBuf};
+        let p = Path::new("/home/ann/notes/sub/a.md");
+        let folder = Path::new("/home/ann/notes");
+        let home = [PathBuf::from("/home/ann")];
+        // Inside the Folder: relative to it.
+        assert_eq!(status_path(p, p, Some(folder), &home, '/'), "sub/a.md");
+        // A Loose Document under home, or one outside the Folder.
+        assert_eq!(status_path(p, p, None, &home, '/'), "~/notes/sub/a.md");
+        let other = Path::new("/home/ann/work");
+        assert_eq!(
+            status_path(p, p, Some(other), &home, '/'),
+            "~/notes/sub/a.md"
+        );
+        // A sibling whose name starts with the Folder's is not inside it.
+        let q = Path::new("/home/ann/notes2/a.md");
+        assert_eq!(status_path(q, q, Some(folder), &home, '/'), "~/notes2/a.md");
+        // Outside home, or no home known: in full.
+        let tmp = Path::new("/tmp/a.md");
+        assert_eq!(status_path(tmp, tmp, None, &home, '/'), "/tmp/a.md");
+        assert_eq!(
+            status_path(p, p, None, &[], '/'),
+            "/home/ann/notes/sub/a.md"
+        );
+        // Windows joins with backslashes: `~\Documents\x.md`.
+        let w = Path::new("/home/ann/Documents/x.md");
+        assert_eq!(status_path(w, w, None, &home, '\\'), "~\\Documents\\x.md");
+        assert_eq!(status_path(p, p, Some(folder), &[], '\\'), "sub\\a.md");
+    }
+
+    /// Neon: `strip_prefix` is lexical, so a path that steps out of the
+    /// Folder or home with `..` was shown as `../other/b.md`. Such a path,
+    /// or a relative one, is shown by its canonical form.
+    #[test]
+    fn status_paths_never_step_out_with_dot_dot() {
+        use super::status_path;
+        use std::path::{Path, PathBuf};
+        let folder = Path::new("/home/ann/notes");
+        let home = [PathBuf::from("/home/ann")];
+        // A followed link `../other/b.md` from the Folder.
+        let raw = Path::new("/home/ann/notes/../other/b.md");
+        let canon = Path::new("/home/ann/other/b.md");
+        let s = status_path(raw, canon, Some(folder), &home, '/');
+        assert_eq!(s, "~/other/b.md");
+        // Out of home altogether.
+        let raw = Path::new("/home/ann/notes/../../../tmp/x.md");
+        let canon = Path::new("/tmp/x.md");
+        assert_eq!(status_path(raw, canon, None, &home, '/'), "/tmp/x.md");
+        // The Folder's own path is not inside it.
+        assert_eq!(
+            status_path(folder, folder, Some(folder), &[], '/'),
+            "/home/ann/notes"
+        );
+        // A Loose Document opened as `a.md` shows where it is.
+        let canon = Path::new("/home/ann/a.md");
+        let s = status_path(Path::new("a.md"), canon, None, &home, '/');
+        assert_eq!(s, "~/a.md");
+        let s = status_path(Path::new("./a.md"), canon, None, &[], '/');
+        assert_eq!(s, "/home/ann/a.md");
+    }
+
+    /// Real Windows paths, drive letters and all.
+    #[cfg(windows)]
+    #[test]
+    fn status_paths_on_windows() {
+        use super::status_path;
+        use std::path::{Path, PathBuf};
+        let home = [PathBuf::from(r"C:\Users\ann")];
+        let p = Path::new(r"C:\Users\ann\Documents\x.md");
+        assert_eq!(status_path(p, p, None, &home, '\\'), r"~\Documents\x.md");
+        let folder = Path::new(r"C:\Users\ann\Documents");
+        assert_eq!(status_path(p, p, Some(folder), &home, '\\'), "x.md");
+        let d = Path::new(r"D:\x.md");
+        assert_eq!(status_path(d, d, None, &home, '\\'), r"D:\x.md");
+        // Neon: a Folder's Documents carry its canonical, verbatim path.
+        let v = Path::new(r"\\?\C:\Users\ann\Documents\x.md");
+        assert_eq!(status_path(v, v, None, &home, '\\'), r"~\Documents\x.md");
+        let vf = Path::new(r"\\?\C:\Users\ann\Documents");
+        assert_eq!(status_path(v, v, Some(vf), &home, '\\'), "x.md");
+        let u = Path::new(r"\\?\UNC\srv\share\x.md");
+        assert_eq!(status_path(u, u, None, &home, '\\'), r"\\srv\share\x.md");
+    }
+
+    /// Neon: canonical paths on Windows carry a verbatim prefix, which the
+    /// status bar must neither show nor let stop a home or Folder matching.
+    #[test]
+    fn verbatim_prefixes_are_left_out() {
+        use super::unverbatim;
+        use std::path::Path;
+        let u = |s: &str| unverbatim(Path::new(s)).to_string_lossy().into_owned();
+        assert_eq!(u(r"\\?\C:\Users\ann"), r"C:\Users\ann");
+        assert_eq!(u(r"\\?\c:"), r"c:");
+        assert_eq!(u(r"\\?\UNC\srv\share\x.md"), r"\\srv\share\x.md");
+        // Not a drive: left as it is.
+        assert_eq!(u(r"\\?\Volume{1}\x.md"), r"\\?\Volume{1}\x.md");
+        assert_eq!(u("/home/ann/a.md"), "/home/ann/a.md");
+        assert_eq!(u(r"C:\x.md"), r"C:\x.md");
+    }
+
+    /// Neon: a linked home (or, on Windows, one spelt in another case) does
+    /// not prefix canonical paths; its canonical form is compared too.
+    #[test]
+    fn a_linked_home_still_shortens_to_a_tilde() {
+        use super::status_path;
+        use std::path::{Path, PathBuf};
+        let homes = [PathBuf::from("/home/ann"), PathBuf::from("/data/ann")];
+        let canon = Path::new("/data/ann/notes/a.md");
+        assert_eq!(status_path(canon, canon, None, &homes, '/'), "~/notes/a.md");
+        // Opened through the link: shown as opened.
+        let raw = Path::new("/home/ann/notes/a.md");
+        assert_eq!(status_path(raw, canon, None, &homes, '/'), "~/notes/a.md");
+        // A link elsewhere into home: the canonical path still matches.
+        let raw = Path::new("/mnt/link/a.md");
+        assert_eq!(status_path(raw, canon, None, &homes, '/'), "~/notes/a.md");
     }
 
     fn with<R>(
