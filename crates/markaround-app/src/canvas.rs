@@ -238,6 +238,32 @@ impl TableBox {
     }
 }
 
+/// A fenced code block as painted (Live Preview, Reading Mode), in window
+/// coordinates: while the pointer is over it, its copy button shows at the
+/// right of its header row. Kept for hit-testing.
+pub(crate) struct CodeBox {
+    /// The block, fences included, in document offsets.
+    pub block: Range<usize>,
+    pub left: Pixels,
+    pub right: Pixels,
+    pub top: Pixels,
+    pub bottom: Pixels,
+    /// The copy button, when the header row is painted and the pane is
+    /// wide enough for it. Laid out whether shown or not, so a click that
+    /// beats the hover repaint still lands.
+    pub button: Option<Bounds<Pixels>>,
+}
+
+impl CodeBox {
+    fn contains(&self, p: Point<Pixels>) -> bool {
+        self.left <= p.x && p.x < self.right && self.top <= p.y && p.y < self.bottom
+    }
+}
+
+/// The copy button's height, and its padding either side of its label.
+const COPY_H: f32 = 18.0;
+const COPY_PAD: f32 = 6.0;
+
 /// What the last paint produced, kept for mouse hit-testing. It is dropped
 /// whenever the text changes, because it no longer matches the buffer.
 pub(crate) struct CanvasLayout {
@@ -255,6 +281,8 @@ pub(crate) struct CanvasLayout {
     pub(crate) tables: Vec<TableBox>,
     /// The placeholders of blocked remote images: a click loads them.
     pub(crate) remote_buttons: Vec<Bounds<Pixels>>,
+    /// The fenced code blocks painted.
+    pub(crate) code_boxes: Vec<CodeBox>,
     /// The canvas's hitbox: hovered unless something is over it.
     pub(crate) hitbox: Hitbox,
     /// The window x where the text column starts.
@@ -608,6 +636,8 @@ pub(crate) struct Prepaint {
     quads: Vec<PaintQuad>,
     /// Over the text: fades where lines that don't wrap are cut off.
     over: Vec<PaintQuad>,
+    /// Code blocks' copy buttons, over the fades: a box and its label.
+    buttons: Vec<(PaintQuad, TextRow)>,
     /// Check marks in ticked task checkboxes, drawn over the text.
     checks: Vec<Path>,
     caret: Option<PaintQuad>,
@@ -710,7 +740,7 @@ impl Element for EditorCanvas {
                 let cut_right = bounds.right() - px(SCROLLBAR_HIT);
                 // The last frame's layout holds the geometry it was painted
                 // with: let it go, so measuring changes this one in place.
-                e.layout = None;
+                let painted_at = e.layout.take().map(|l| l.scroll_y);
                 drop(e.geometry_rc());
                 let scroll_before = e.scroll_y;
                 let n_lines = e.buffer.len_lines();
@@ -821,6 +851,12 @@ impl Element for EditorCanvas {
                 let lit = e.focus_lines();
                 let mut dim: Vec<Bounds<Pixels>> = vec![];
                 let scroll_y = e.scroll_y;
+                if painted_at.is_some_and(|y| y != scroll_y) {
+                    // Scrolled by the keyboard, the scrollbar or the caret:
+                    // the block under the pointer moved with the text; the
+                    // next mouse move finds it again.
+                    e.code_hover = None;
+                }
 
                 let (first, last) = painted_range(g, scroll_y, view_h, n_lines);
                 e.scroll_anchor = Some(ScrollAnchor {
@@ -863,6 +899,9 @@ impl Element for EditorCanvas {
                 let mut checks = vec![];
                 let mut images = vec![];
                 let mut remote_buttons = vec![];
+                // The rows of fenced code blocks: (block, header row, top,
+                // bottom, left).
+                let mut code_rows: Vec<(Range<usize>, bool, Pixels, Pixels, Pixels)> = vec![];
                 let mut painted = vec![];
                 // Where the text of lines outside grid tables is drawn, from
                 // the text area's left edge (bullets, checkboxes and quote bars
@@ -1106,6 +1145,21 @@ impl Element for EditorCanvas {
                             pal().code_block_bg,
                         ));
                     }
+                    if let Some(f) = &view.fence {
+                        let left = origin.x - px(6.0);
+                        code_rows.push((
+                            f.block.clone(),
+                            f.header,
+                            origin.y,
+                            origin.y + text_h,
+                            left,
+                        ));
+                        // The badge, where the hidden fence was.
+                        if let Some(badge) = &f.badge {
+                            let shaped = shape_small(badge, pal().muted, window);
+                            lines.push((at(end), row_h, shaped, Some(col_right)));
+                        }
+                    }
                     block_quads(
                         &view,
                         &rows,
@@ -1220,6 +1274,60 @@ impl Element for EditorCanvas {
                         cells: vec![],
                     });
                 }
+                // Each fenced block's box, and its copy button while the
+                // pointer is over it or its code was just copied.
+                let mut code_boxes: Vec<CodeBox> = vec![];
+                let mut buttons = vec![];
+                // The button fits its wider label; shaped only when a block
+                // is in view.
+                let copy_w = if code_rows.is_empty() {
+                    px(0.)
+                } else {
+                    shape_small("Copied", pal().muted, window).width + px(2. * COPY_PAD)
+                };
+                for (block, header, top, bottom, left) in code_rows {
+                    match code_boxes.last_mut() {
+                        Some(b) if b.block == block => b.bottom = bottom,
+                        _ => code_boxes.push(CodeBox {
+                            block,
+                            left,
+                            right: col_right,
+                            top,
+                            bottom,
+                            button: None,
+                        }),
+                    }
+                    if let Some(b) = code_boxes.last_mut().filter(|_| header) {
+                        let y = top + (bottom - top - px(COPY_H)) / 2.;
+                        let x = col_right - px(COPY_PAD) - copy_w;
+                        // In a pane too narrow for it, no button: one
+                        // sticking out of the block would be cut off.
+                        b.button = (x >= b.left)
+                            .then(|| Bounds::new(point(x, y), size(copy_w, px(COPY_H))));
+                    }
+                }
+                for b in &code_boxes {
+                    let Some(r) = b.button else { continue };
+                    let copied = e.code_copied.as_ref().is_some_and(|c| c.0 == b.block.start);
+                    let hover = e.code_hover.filter(|h| h.0 == b.block.start);
+                    if hover.is_none() && !copied {
+                        continue;
+                    }
+                    let hot = hover.is_some_and(|h| h.1);
+                    let label = if copied { "Copied" } else { "Copy" };
+                    let ink = if hot { pal().text } else { pal().muted };
+                    let shaped = shape_small(label, ink, window);
+                    let x = r.left() + (r.size.width - shaped.width) / 2.;
+                    let bg = if hot {
+                        pal().surface_hover
+                    } else {
+                        pal().surface
+                    };
+                    buttons.push((
+                        quad(r, px(4.), bg, px(1.), pal().border, BorderStyle::Solid),
+                        (point(x, r.top()), r.size.height, shaped, None),
+                    ));
+                }
                 // A tint in view keeps fading: the next frame repaints it.
                 if tint_shown {
                     window.request_animation_frame();
@@ -1324,6 +1432,7 @@ impl Element for EditorCanvas {
                     under,
                     quads,
                     over,
+                    buttons,
                     checks,
                     caret,
                     drop_caret,
@@ -1339,6 +1448,7 @@ impl Element for EditorCanvas {
                         page_lines: ((view_h / line_h).floor() as usize).max(1),
                         tables: boxes,
                         remote_buttons,
+                        code_boxes,
                         hitbox: hitbox.clone(),
                         text_left,
                         scrollbar: Scrollbar::new(bounds, total, scroll_y, max_scroll),
@@ -1373,6 +1483,7 @@ impl Element for EditorCanvas {
                 page_lines: 1,
                 tables: vec![],
                 remote_buttons: vec![],
+                code_boxes: vec![],
                 hitbox,
                 text_left: bounds.left(),
                 scrollbar: None,
@@ -1427,6 +1538,10 @@ impl Element for EditorCanvas {
             for q in prepaint.over.drain(..) {
                 window.paint_quad(q);
             }
+            for (q, (origin, h, label, _)) in prepaint.buttons.drain(..) {
+                window.paint_quad(q);
+                let _ = label.paint(origin, h, TextAlign::Left, None, window, cx);
+            }
             for p in prepaint.checks.drain(..) {
                 window.paint_path(p, pal().on_link);
             }
@@ -1479,6 +1594,13 @@ impl Element for EditorCanvas {
                         return;
                     }
                     let plain = ev.click_count == 1 && !ev.modifiers.shift;
+                    // A code block's copy button copies its code, in Live
+                    // Preview and Reading Mode alike; the caret stays.
+                    if let Some((start, true)) = e.code_hover_at(ev.position).filter(|_| plain) {
+                        e.copy_code_block(start, cx);
+                        cx.notify();
+                        return;
+                    }
                     // In Reading Mode a click follows a link (PRD 4.3);
                     // checkboxes and table chrome are locked.
                     if plain && e.live.mode == crate::live::ViewMode::Reading {
@@ -1555,9 +1677,11 @@ impl Element for EditorCanvas {
                         e.grip_drag = None;
                         let hover = e.table_hover_at(ev.position);
                         let chrome = e.chrome_at(ev.position).map(|(ls, _, c)| (ls, c));
-                        if (hover, chrome) != (e.table_hover, e.chrome_hover) {
+                        let code = e.code_hover_at(ev.position);
+                        if (hover, chrome, code) != (e.table_hover, e.chrome_hover, e.code_hover) {
                             e.table_hover = hover;
                             e.chrome_hover = chrome;
+                            e.code_hover = code;
                             cx.notify();
                         }
                     } else if e.scrollbar_drag.is_some_and(|d| d.view == view) {
@@ -1608,6 +1732,7 @@ impl Element for EditorCanvas {
                             // the next mouse move finds it again.
                             e.table_hover = None;
                             e.chrome_hover = None;
+                            e.code_hover = None;
                             cx.notify();
                         }
                     })
@@ -1672,6 +1797,22 @@ fn block_image(
         }
     }
     None
+}
+
+/// `text` in one colour, in the prose font, at the size of a code block's
+/// language badge and copy button.
+fn shape_small(text: &str, color: Rgba, window: &Window) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font(prose_family(window)),
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.to_string().into(), px(FONT_SIZE - 2.0), &[run], None)
 }
 
 /// `text` in one colour, in the prose font, at chip size.
@@ -2221,6 +2362,14 @@ impl Editor {
                 .find(|(_, r)| r.dilate(px(2.)).contains(&p))
                 .map(|(c, _)| (b.lines.start, b.span_start, *c))
         })
+    }
+
+    /// The fenced code block painted at window position `p`, by its start,
+    /// and whether `p` is on its copy button.
+    pub(crate) fn code_hover_at(&self, p: Point<Pixels>) -> Option<(usize, bool)> {
+        let l = self.layout.as_ref()?;
+        let b = l.code_boxes.iter().find(|b| b.contains(p))?;
+        Some((b.block.start, b.button.is_some_and(|r| r.contains(&p))))
     }
 
     /// The first line of the grid table at or near window position `p`.
@@ -3173,6 +3322,227 @@ mod tests {
     /// Reading Mode: a plain click follows a link (with the opener the
     /// test platform's stub), a checkbox click changes nothing, and
     /// tables show no grips or `+` buttons.
+    const CODE: &str = "intro\n\n```rust\r\nfn a() {}\r\n```\r\n\nend\n";
+
+    /// Hover over the fenced block in CODE and return its copy button.
+    fn copy_button(w: WindowHandle<Editor>, vcx: &mut VisualTestContext) -> Point<Pixels> {
+        redraw(w, vcx);
+        let over = w.update(vcx, |e, _, _| at(e, 3, None, 4.0)).unwrap();
+        vcx.simulate_mouse_move(over, None, Modifiers::none());
+        vcx.run_until_parked();
+        w.update(vcx, |e, _, _| {
+            assert_eq!(e.code_hover, Some((CODE.find("```").unwrap(), false)));
+            let l = e.layout.as_ref().unwrap();
+            assert_eq!(l.code_boxes.len(), 1);
+            l.code_boxes[0]
+                .button
+                .expect("the header row is painted")
+                .center()
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn the_copy_button_copies_the_code_and_leaves_the_document(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, CODE);
+        let (rev, caret) = w
+            .update(&mut vcx, |e, _, _| {
+                // Away from the caret the header row hides its fence and
+                // shows the badge; the closing fence's row is padding.
+                let head = e.line_view(2);
+                assert_eq!(head.display, "");
+                assert_eq!(head.fence.unwrap().badge.as_deref(), Some("rust"));
+                assert_eq!(e.line_view(4).display, "");
+                (e.buffer.revision(), e.caret)
+            })
+            .unwrap();
+        let button = copy_button(w, &mut vcx);
+        vcx.simulate_click(button, Modifiers::none());
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("fn a() {}\r\n"),
+            "the code between the fences, line endings as in the file"
+        );
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(e.caret, caret, "the caret stays");
+            assert_eq!(e.buffer.revision(), rev);
+            assert_eq!(e.buffer.text(), CODE);
+            assert!(!e.buffer.is_dirty());
+            assert!(e.code_copied.is_some(), "the button says Copied");
+            // Assistive technology reads the Document's own text.
+            let text: String = e
+                .a11y_tree()
+                .runs
+                .runs
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect();
+            assert!(text.contains("```rust"), "{text:?}");
+        })
+        .unwrap();
+        // "Copied" goes after a moment.
+        vcx.executor()
+            .advance_clock(super::super::edit::COPIED_FOR * 2);
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| assert!(e.code_copied.is_none()))
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn code_hover_and_copied_go_on_edit_and_scroll(cx: &mut TestAppContext) {
+        // Neon: they name offsets and painted positions, which an edit or
+        // a scroll the mouse did not make leaves stale.
+        let doc = format!("{CODE}{}", "line\n".repeat(200));
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false))
+            .unwrap();
+        copy_button(w, &mut vcx);
+        // Scrolled as the keyboard or scrollbar scrolls: no hover.
+        w.update(&mut vcx, |e, _, _| e.scroll_y = px(30.)).unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| assert_eq!(e.code_hover, None))
+            .unwrap();
+        w.update(&mut vcx, |e, _, _| e.scroll_y = px(0.)).unwrap();
+        let button = copy_button(w, &mut vcx);
+        vcx.simulate_click(button, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            assert!(e.code_hover.is_some() && e.code_copied.is_some());
+            e.insert("x", true);
+            assert!(e.code_hover.is_none(), "an edit drops the hover");
+            assert!(e.code_copied.is_none(), "and the Copied label");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_earlier_copy_s_timer_leaves_a_later_label(cx: &mut TestAppContext) {
+        // Neon: a copy whose label an edit dropped must not clear the
+        // label of the next copy when its own time is up.
+        let (w, mut vcx) = painted(cx, CODE);
+        let code = CODE.find("fn a").unwrap();
+        let half = super::super::edit::COPIED_FOR * 2 / 3;
+        w.update(&mut vcx, |e, _, cx| {
+            assert!(e.copy_code_block(code, cx));
+            e.insert("x", true);
+        })
+        .unwrap();
+        vcx.executor().advance_clock(half);
+        w.update(&mut vcx, |e, _, cx| assert!(e.copy_code_block(code, cx)))
+            .unwrap();
+        // The first copy's time is up; the second's is not.
+        vcx.executor().advance_clock(half);
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| assert!(e.code_copied.is_some()))
+            .unwrap();
+        vcx.executor().advance_clock(half);
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| assert!(e.code_copied.is_none()))
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_indented_list_item_block_copies_from_its_first_column(cx: &mut TestAppContext) {
+        // Neon: the caret before the backticks is in the block, and the
+        // code keeps the columns of a tab past the item's indent.
+        let doc = "- ```c\n\tx;\n  ```\n\nend\n";
+        let (w, mut vcx) = painted(cx, doc);
+        let copied = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+            w.update(vcx, |e, _, cx| assert!(e.copy_code_block(e.caret, cx)))
+                .unwrap();
+            vcx.read_from_clipboard().and_then(|c| c.text())
+        };
+        w.update(&mut vcx, |e, _, _| {
+            assert!(!e.line_view(0).display.contains("```"), "hidden away");
+            e.move_to(0, false, false);
+            assert!(e.caret_in_fenced_code());
+            let head = e.line_view(0);
+            assert!(head.display.ends_with("```c"), "{:?}", head.display);
+            assert!(head.fence.unwrap().badge.is_none());
+        })
+        .unwrap();
+        assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));
+        // In Source Mode, with no block index, then with one kept for
+        // assistive technology.
+        w.update(&mut vcx, |e, _, _| {
+            e.toggle_view_mode();
+            e.drop_a11y_index();
+            assert!(e.caret_in_fenced_code());
+            assert!(e.live.blocks().blocks().is_empty(), "no index kept");
+        })
+        .unwrap();
+        assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));
+        w.update(&mut vcx, |e, _, _| {
+            e.a11y_tree();
+            e.insert("", true);
+            assert!(e.caret_in_fenced_code());
+            assert!(!e.live.blocks().blocks().is_empty());
+        })
+        .unwrap();
+        assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_too_narrow_for_the_copy_button_has_none(cx: &mut TestAppContext) {
+        // Neon: a button sticking out left of the block was cut off.
+        let (w, mut vcx) = painted(cx, CODE);
+        for (width, fits) in [(800., true), (70., false)] {
+            vcx.simulate_resize(gpui_kit::size(px(width), px(600.)));
+            vcx.run_until_parked();
+            w.update(&mut vcx, |e, _, _| {
+                let l = e.layout.as_ref().unwrap();
+                let b = &l.code_boxes[0];
+                assert_eq!(b.button.is_some(), fits, "at {width}");
+                assert!(b.button.is_none_or(|r| r.left() >= b.left));
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn reading_mode_draws_the_header_and_copies_too(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, CODE);
+        w.update(&mut vcx, |e, _, _| {
+            e.toggle_reading_mode();
+            // Even with the caret in the block, nothing is revealed.
+            e.move_to(CODE.find("fn a").unwrap(), false, false);
+            assert_eq!(e.line_view(2).display, "");
+        })
+        .unwrap();
+        let button = copy_button(w, &mut vcx);
+        vcx.simulate_click(button, Modifiers::none());
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("fn a() {}\r\n")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_code_block_copies_the_block_at_the_caret(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, CODE);
+        w.update(&mut vcx, |e, _, cx| {
+            // At the end, outside the block: nothing to copy.
+            assert!(!e.caret_in_fenced_code());
+            assert!(!e.copy_code_block(e.caret, cx));
+            // On the closing fence, in Live Preview: both fences show.
+            e.move_to(CODE.find("```\r\n\n").unwrap() + 3, false, false);
+            assert_eq!(e.line_view(2).display, "```rust");
+            assert_eq!(e.line_view(4).display, "```");
+            assert!(e.caret_in_fenced_code());
+            // In Source Mode too.
+            e.toggle_view_mode();
+            assert!(e.caret_in_fenced_code());
+        })
+        .unwrap();
+        w.update(&mut vcx, |e, _, cx| assert!(e.copy_code_block(e.caret, cx)))
+            .unwrap();
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("fn a() {}\r\n")
+        );
+        w.update(&mut vcx, |e, _, _| assert_eq!(e.buffer.text(), CODE))
+            .unwrap();
+    }
+
     #[gpui_kit::test]
     fn reading_mode_follows_links_and_locks_checkboxes(cx: &mut TestAppContext) {
         let doc = "[site](https://e.com) text\n\n- [ ] task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";

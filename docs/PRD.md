@@ -117,7 +117,8 @@ Most files these users open belong to other tools and people, often under Git. U
 - **Block rendering:**
   - Headings H1–H6 at variable heights.
   - Clickable task checkboxes, which toggle the character in the text.
-  - Fenced code blocks with a language badge, a copy button and highlighting.
+  - Fenced code blocks with a language badge, a copy button and highlighting. Away from the caret both fences are hidden: the opening fence's row becomes the block's header, showing the first word of the info string as a small badge (none without an info string), and the closing fence's row is padding; line heights never change. With the caret or a selection anywhere in the block, both fences show dimmed, so the info string can be edited. Reading Mode always shows the header. Indented code blocks have no fences and no header.
+  - Hovering a fenced block shows a **Copy** button on its header row; it and the *Copy Code Block* command (Command Palette, Edit menu) copy the code between the fences exactly as the file has it, line endings included. Copying never moves the caret or changes the Document.
   - Blockquotes, alerts, horizontal rules, footnotes and math.
 - **Links:**
   - In Live Preview, a click places the cursor and **Cmd/Ctrl+Click** follows the link, with a tooltip saying so.

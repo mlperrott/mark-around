@@ -95,6 +95,22 @@ pub(crate) struct LineView {
     /// A line of a table drawn as a grid (Live Preview, away from the
     /// caret): its cells, in display offsets.
     pub table: Option<TableRow>,
+    /// The line is in a fenced code block (Live Preview, Reading Mode).
+    pub fence: Option<FenceRow>,
+}
+
+/// A line of a fenced code block, fences included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FenceRow {
+    /// The block, from its opening fence to the end of its closing one,
+    /// in document offsets.
+    pub block: Range<usize>,
+    /// The line holds the opening fence: it is the block's header row,
+    /// where its copy button is.
+    pub header: bool,
+    /// The language badge drawn on the header row in place of the hidden
+    /// fence: the first word of the info string.
+    pub badge: Option<String>,
 }
 
 /// The caret and selection, for deciding which syntax to reveal.
@@ -129,6 +145,7 @@ impl LineView {
             rule: false,
             tasks: vec![],
             table: None,
+            fence: None,
         }
     }
 
@@ -142,13 +159,25 @@ impl LineView {
         // crosses it (so a selected prefix is visibly selected).
         let revealed = |m: &Mark| match &m.reveal {
             Reveal::Line => on_line || selected(&m.range),
-            Reveal::Token(t) => (cur.caret >= t.start && cur.caret <= t.end) || selected(t),
+            Reveal::Token(t) | Reveal::Block(t) => {
+                (cur.caret >= t.start && cur.caret <= t.end) || selected(t)
+            }
         };
         let overlaps = |r: &Range<usize>| r.start < end && r.end > start;
         let covers = |r: &Range<usize>| overlaps(r) || (r.start <= start && r.end >= end);
         let mut spans: Vec<&Span> = vec![];
         let mut marks: Vec<(Range<usize>, Show)> = vec![];
+        let mut fence = None;
         for d in decos {
+            if let Some(f) = d.fences.iter().find(|f| covers(&f.range)) {
+                let header = f.open.start >= start && f.open.start <= end;
+                let shown = f.holds(cur.caret, &cur.sel);
+                fence = Some(FenceRow {
+                    block: f.range.clone(),
+                    header,
+                    badge: f.lang.clone().filter(|_| header && !shown),
+                });
+            }
             // Inline spans are short: binary-search the ones that can
             // reach this line. Block spans are few and may be long.
             let lo = d
@@ -233,6 +262,7 @@ impl LineView {
             rule,
             tasks: vec![],
             table: None,
+            fence,
         };
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
@@ -674,6 +704,75 @@ mod tests {
     }
 
     #[test]
+    fn fences_become_a_header_row_away_from_the_caret() {
+        let doc = "a\n\n```rust\nlet x;\n```\n\nb\n";
+        // The caret on `a`, then on the `b` after the block: hidden.
+        for caret in [0, doc.len() - 2] {
+            let head = line_of(doc, 2, caret);
+            assert_eq!(head.display, "", "{caret}");
+            assert!(head.code_block);
+            let f = head.fence.clone().unwrap();
+            assert!(f.header);
+            assert_eq!(f.badge.as_deref(), Some("rust"));
+            assert_eq!(doc.get(f.block), Some("```rust\nlet x;\n```"));
+            let code = line_of(doc, 3, caret);
+            assert_eq!(code.display, "let x;");
+            assert!(!code.fence.unwrap().header);
+            let close = line_of(doc, 4, caret);
+            assert_eq!(close.display, "");
+            assert!(close.code_block);
+            assert!(close.fence.unwrap().badge.is_none());
+        }
+        // The caret on either fence or in the code: both fences show
+        // dimmed, with no badge.
+        for caret in [3, 10, 14, 18, 21] {
+            let head = line_of(doc, 2, caret);
+            assert_eq!(head.display, "```rust", "{caret}");
+            assert!(head.runs.iter().all(|(_, s)| s.dim));
+            assert!(head.fence.unwrap().badge.is_none());
+            assert_eq!(line_of(doc, 4, caret).display, "```", "{caret}");
+        }
+        // A selection reaching into the block reveals it too.
+        let d = decorate(doc, 0);
+        let v = LineView::live(
+            "```rust",
+            3,
+            &[&d],
+            &Cursor {
+                caret: 0,
+                sel: 0..15,
+            },
+        );
+        assert_eq!(v.display, "```rust");
+    }
+
+    #[test]
+    fn an_unclosed_fence_shows_with_the_caret_on_the_last_empty_line() {
+        // Neon: after Enter at the end of an unclosed block, the caret is
+        // on the Document's empty last line: still in the block.
+        let doc = "```py\nx\n";
+        assert_eq!(line_of(doc, 0, doc.len()).display, "```py");
+        assert_eq!(line_of("```py\n", 0, 6).display, "```py");
+    }
+
+    #[test]
+    fn a_fence_with_no_info_string_has_no_badge() {
+        let doc = "```\nx\n```\n\nb\n";
+        let head = line_of(doc, 0, doc.len());
+        assert_eq!(head.display, "");
+        let f = head.fence.unwrap();
+        assert!(f.header && f.badge.is_none());
+    }
+
+    #[test]
+    fn indented_code_has_no_header_row() {
+        let doc = "    x\n\nb\n";
+        let v = line_of(doc, 0, doc.len());
+        assert_eq!(v.display, "    x");
+        assert!(v.code_block && v.fence.is_none());
+    }
+
+    #[test]
     fn a_revealed_link_shows_the_escapes_in_its_url() {
         let doc = "| [a](x\\|y) |\n|---|\n";
         let line = doc.lines().next().unwrap();
@@ -749,6 +848,7 @@ mod tests {
             "~~",
             "`",
             "```\n",
+            "~~~rust\n",
             "[",
             "](u)",
             "<",

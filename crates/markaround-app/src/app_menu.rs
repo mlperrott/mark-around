@@ -20,7 +20,7 @@
 
 use crate::about::About;
 use crate::appearance::AppearanceSetting;
-use crate::edit::{Copy, Cut, Redo, Save, SaveAs, SelectAll, Undo};
+use crate::edit::{Copy, CopyCodeBlock, Cut, Redo, Save, SaveAs, SelectAll, Undo};
 use crate::live::ViewMode;
 use crate::ribbon::{self, DisplayMode};
 use crate::workspace::{self as ws, Quit};
@@ -153,6 +153,7 @@ fn edit_menu() -> Menu {
         MenuItem::separator(),
         os("Cut", Cut, OsAction::Cut),
         os("Copy", Copy, OsAction::Copy),
+        item("Copy Code Block", Box::new(CopyCodeBlock)),
         os("Paste", crate::Paste, OsAction::Paste),
         item("Paste as Plain Text", Box::new(crate::PasteAsPlainText)),
         os("Select All", SelectAll, OsAction::SelectAll),

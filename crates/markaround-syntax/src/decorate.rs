@@ -78,6 +78,9 @@ pub enum Reveal {
     Token(Range<usize>),
     /// When the caret is on the mark's line (block prefixes).
     Line,
+    /// When the caret is anywhere in this block (or at either end of it),
+    /// or a selection overlaps it: a fenced code block's fences.
+    Block(Range<usize>),
 }
 
 /// Markdown syntax that Live Preview hides or dims.
@@ -129,6 +132,84 @@ pub struct Decorations {
     pub links: Vec<Link>,
     /// Sorted by start.
     pub images: Vec<Image>,
+    /// Sorted by start.
+    pub fences: Vec<FencedCode>,
+}
+
+/// A fenced code block: where its fences and code are, so Live Preview can
+/// draw its opening fence as a header row with a language badge, and its
+/// code can be copied without the fences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FencedCode {
+    /// From the start of the opening fence's line (any indent, list marker
+    /// or quote marker before the fence included) to the end of the
+    /// closing fence. Unclosed, to the end of the block's last line, or at
+    /// the top level to the end of the Document, so a caret on the empty
+    /// last line is still in it. Its fences are revealed while the caret
+    /// is in it.
+    pub range: Range<usize>,
+    /// The opening fence, info string included, to the end of its line
+    /// (no line break).
+    pub open: Range<usize>,
+    /// The closing fence, to the end of its line; None when unclosed.
+    pub close: Option<Range<usize>>,
+    /// The first word of the info string, as written: the language badge.
+    pub lang: Option<String>,
+    /// The code: each line's text without the prefixes of the quotes or
+    /// list items holding it, with its line ending as in the file. Empty
+    /// for an empty block.
+    pub code: Vec<CodePiece>,
+}
+
+/// A piece of a fenced code block's code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodePiece {
+    /// Text of the Document, as written.
+    Slice(Range<usize>),
+    /// Spaces the file has as part of a tab: the rest of a tab whose first
+    /// columns are the indent of the fence, list item or quote holding
+    /// the code. Written out, as the code's own indent.
+    Spaces(usize),
+}
+
+impl CodePiece {
+    /// The Document text, for a [`CodePiece::Slice`].
+    pub fn slice(&self) -> Option<&Range<usize>> {
+        match self {
+            CodePiece::Slice(r) => Some(r),
+            CodePiece::Spaces(_) => None,
+        }
+    }
+}
+
+impl FencedCode {
+    /// The caret is in the block (fences included, either end too), or the
+    /// selection overlaps it: its fences show as text.
+    pub fn holds(&self, caret: usize, sel: &Range<usize>) -> bool {
+        let r = &self.range;
+        (r.start <= caret && caret <= r.end) || (sel.start < r.end && sel.end > r.start)
+    }
+
+    /// The code as one string, reading the Document's text with `slice`;
+    /// None if it fails for any piece.
+    pub fn code_with<S: AsRef<str>>(
+        &self,
+        mut slice: impl FnMut(Range<usize>) -> Option<S>,
+    ) -> Option<String> {
+        let mut code = String::new();
+        for p in &self.code {
+            match p {
+                CodePiece::Slice(r) => code.push_str(slice(r.clone())?.as_ref()),
+                CodePiece::Spaces(n) => code.extend(std::iter::repeat_n(' ', *n)),
+            }
+        }
+        Some(code)
+    }
+
+    /// The code as one string, from the text the decorations were made of.
+    pub fn code_in(&self, text: &str) -> String {
+        self.code_with(|r| text.get(r)).unwrap_or_default()
+    }
 }
 
 impl Style {
@@ -216,6 +297,8 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
     // The open links (range, destination) and images (destination, alt).
     let mut links: Vec<(Range<usize>, String)> = vec![];
     let mut images: Vec<(String, String)> = vec![];
+    // The text of the open fenced code block, line by line.
+    let mut code: Vec<CodePiece> = vec![];
     let inline = |d: &mut Decorations, range: Range<usize>, token: &Range<usize>| {
         push_split(text, d, range, Reveal::Token(token.clone()), true);
     };
@@ -344,9 +427,9 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                         style,
                     });
                 }
-                if matches!(end, TagEnd::CodeBlock) && f.fenced && f.inner.is_none() {
-                    // An empty fenced block: both lines are fences.
-                    line_mark(&mut d, trim_newlines(text, r.clone()), false);
+                if matches!(end, TagEnd::CodeBlock) && f.fenced {
+                    let code = std::mem::take(&mut code);
+                    fence_marks(text, &r, code, !f.nested, &mut d);
                 }
                 let Some(inner) = f.inner else { continue };
                 match end {
@@ -361,15 +444,21 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
                         let after = trim_newlines(text, inner.end..r.end);
                         line_mark(&mut d, after, !is_setext(text, &inner, &r));
                     }
-                    TagEnd::CodeBlock => {
-                        // Dim the fence lines of a fenced block.
-                        if f.fenced {
-                            line_mark(&mut d, trim_newlines(text, r.start..inner.start), false);
-                            line_mark(&mut d, trim_newlines(text, inner.end..r.end), false);
-                        }
-                    }
                     _ => {}
                 }
+            }
+            Event::Text(t) if stack.last().is_some_and(|f| f.fenced) => {
+                if r.is_empty() {
+                    // The columns of a tab past the indent the container
+                    // takes come as spaces that are not in the text.
+                    if t.bytes().all(|b| b == b' ') && !t.is_empty() {
+                        code.push(CodePiece::Spaces(t.len()));
+                    }
+                    continue;
+                }
+                // A CRLF line ending comes as its `\n` alone: keep the `\r`.
+                let crlf = r.start > 0 && text.get(r.start - 1..r.start + 1) == Some("\r\n");
+                code.push(CodePiece::Slice(if crlf { r.start - 1..r.end } else { r }));
             }
             // An image's alt text is plain text, whatever its syntax.
             Event::Text(t) | Event::Code(t) | Event::InlineMath(t) if !images.is_empty() => {
@@ -437,7 +526,7 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
     }
     for m in &mut d.marks {
         m.range = m.range.start + base..m.range.end + base;
-        if let Reveal::Token(t) = &mut m.reveal {
+        if let Reveal::Token(t) | Reveal::Block(t) = &mut m.reveal {
             *t = t.start + base..t.end + base;
         }
     }
@@ -446,6 +535,17 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
     }
     for i in &mut d.images {
         i.range = i.range.start + base..i.range.end + base;
+    }
+    let shift = |r: &mut Range<usize>| *r = r.start + base..r.end + base;
+    for f in &mut d.fences {
+        shift(&mut f.range);
+        shift(&mut f.open);
+        f.close.iter_mut().for_each(shift);
+        for p in &mut f.code {
+            if let CodePiece::Slice(r) = p {
+                shift(r);
+            }
+        }
     }
     d.images.sort_by_key(|i| i.range.start);
     d.marks.sort_by_key(|m| m.range.start);
@@ -487,6 +587,94 @@ fn push_split(text: &str, d: &mut Decorations, range: Range<usize>, reveal: Reve
         }
         at += piece.len() + 1;
     }
+}
+
+/// A fenced code block's fences, at `r` (its range from pulldown-cmark),
+/// whose code is `code`; `top` when no list or quote holds it. Away from
+/// the caret both fences are hidden: the opening one's row becomes the
+/// block's header, with a language badge; the closing one's is padding.
+/// Their rows stay, so line heights never change.
+fn fence_marks(text: &str, r: &Range<usize>, code: Vec<CodePiece>, top: bool, d: &mut Decorations) {
+    let Some(f) = fenced_code(text, r, code, top) else {
+        return;
+    };
+    let reveal = Reveal::Block(f.range.clone());
+    for fence in std::iter::once(&f.open).chain(&f.close) {
+        d.marks.push(Mark {
+            range: fence.clone(),
+            reveal: reveal.clone(),
+            hide: true,
+            glyph: None,
+        });
+    }
+    d.fences.push(f);
+}
+
+/// `r` without the line breaks at its end.
+fn trim_end_newlines(text: &str, r: Range<usize>) -> Range<usize> {
+    let s = text.get(r.clone()).unwrap_or("");
+    r.start..r.start + s.trim_end_matches(['\r', '\n']).len()
+}
+
+/// Where the fences, info string and code of the fenced block at `r` are;
+/// `top` when no list or quote holds it.
+fn fenced_code(
+    text: &str,
+    r: &Range<usize>,
+    code: Vec<CodePiece>,
+    top: bool,
+) -> Option<FencedCode> {
+    let block = trim_newlines(text, r.clone());
+    let s = text.get(block.clone())?;
+    let open_start = block.start + s.len() - s.trim_start_matches([' ', '\t']).len();
+    let rest = text.get(open_start..block.end)?;
+    let ch = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = rest.len() - rest.trim_start_matches(ch).len();
+    let open_end = open_start + rest.find(['\r', '\n']).unwrap_or(rest.len());
+    let lang = text
+        .get(open_start + run..open_end)?
+        .split_whitespace()
+        .next()
+        .map(str::to_owned);
+    // The opening line, from its start: a caret before the fence, on its
+    // indent or on the markers of a list item or quote, is in the block.
+    let line_start = text
+        .get(..open_start)?
+        .rfind(['\r', '\n'])
+        .map_or(0, |i| i + 1);
+    let last_code = code.iter().rev().find_map(CodePiece::slice);
+    // The block's last line closes it if it is not the opening line, holds
+    // no code, and is a fence of the same character, at least as long.
+    let last = s.rfind(['\r', '\n']).map(|i| block.start + i + 1);
+    let close = last
+        .filter(|&l| l > open_end && last_code.is_none_or(|c| c.end <= l))
+        .and_then(|l| {
+            let line = text.get(l..block.end)?;
+            let at = line.find(ch)?;
+            let fence = line.get(at..)?;
+            let n = fence.len() - fence.trim_start_matches(ch).len();
+            let closes = n >= run && fence.get(n..).is_some_and(|t| t.trim().is_empty());
+            closes.then_some(l + at..block.end)
+        });
+    let end = if close.is_none() && top {
+        // Unclosed at the top level, it runs to the end of the Document:
+        // the empty line after its last line break is in it.
+        r.end
+    } else {
+        // An unclosed block's code runs to the end of its container, blank
+        // lines included: the block reaches the last of them, but not the
+        // line break after it, which may lead out of the container.
+        last_code.map_or(block.end, |c| {
+            block.end.max(trim_end_newlines(text, c.clone()).end)
+        })
+    };
+    Some(FencedCode {
+        range: line_start..end,
+        open: open_start..open_end,
+        close,
+        lang,
+        code,
+    })
 }
 
 /// An image's marks. A block image (see [`Image::block`]) hides its whole
@@ -798,17 +986,208 @@ mod tests {
     }
 
     #[test]
-    fn code_fences_are_dimmed() {
+    fn code_fences_hide_until_the_caret_is_in_the_block() {
         let t = "```rust\nlet x = 1;\n```\n";
         let d = decorate(t, 0);
         let m: Vec<_> = d.marks.iter().map(|m| &t[m.range.clone()]).collect();
         assert_eq!(m, ["```rust", "```"]);
+        let block = Reveal::Block(0..t.len() - 1);
+        assert!(d.marks.iter().all(|m| m.hide && m.reveal == block));
         assert_eq!(d.spans[0].style, Style::CodeBlock);
         // Delimiters inside code are text, not syntax.
         assert!(decorate("```\n**x**\n```\n", 0)
             .spans
             .iter()
             .all(|s| s.style == Style::CodeBlock));
+    }
+
+    /// The one fenced block in `t`, decorated at `base`, as text: (open
+    /// fence, close fence, lang, code).
+    fn fence(t: &str) -> (String, Option<String>, Option<String>, String) {
+        let base = 7;
+        let d = decorate(t, base);
+        assert_eq!(d.fences.len(), 1, "{t:?}: {d:?}");
+        let f = &d.fences[0];
+        let doc = format!("{}{t}", " ".repeat(base));
+        let at = |r: &Range<usize>| doc[r.clone()].to_string();
+        (
+            at(&f.open),
+            f.close.as_ref().map(at),
+            f.lang.clone(),
+            f.code_in(&doc),
+        )
+    }
+
+    fn s(x: &str) -> Option<String> {
+        Some(x.to_string())
+    }
+
+    #[test]
+    fn fenced_code_finds_its_fences_badge_and_code() {
+        let cases = [
+            // Attributes stay in the badge as written: its first word.
+            (
+                "```rust,ignore\nfn a() {}\n```\n",
+                "```rust,ignore",
+                s("```"),
+                s("rust,ignore"),
+                "fn a() {}\n",
+            ),
+            (
+                "``` {.python} x\nprint()\n```\n",
+                "``` {.python} x",
+                s("```"),
+                s("{.python}"),
+                "print()\n",
+            ),
+            // Tilde fences, and longer fences closed by a longer one.
+            ("~~~ sh\nls\n~~~\n", "~~~ sh", s("~~~"), s("sh"), "ls\n"),
+            (
+                "````md\n```\nx\n```\n`````\n",
+                "````md",
+                s("`````"),
+                s("md"),
+                "```\nx\n```\n",
+            ),
+            // CRLF line endings are kept in the copied code.
+            (
+                "```js\r\na;\r\nb;\r\n```\r\n",
+                "```js",
+                s("```"),
+                s("js"),
+                "a;\r\nb;\r\n",
+            ),
+            // No info string: no badge.
+            ("```\nx\n```", "```", s("```"), None, "x\n"),
+            // Unclosed: no closing fence.
+            ("```py\nx = 1\n", "```py", None, s("py"), "x = 1\n"),
+            (
+                "```py\nx = 1\n```not a fence\n",
+                "```py",
+                None,
+                s("py"),
+                "x = 1\n```not a fence\n",
+            ),
+            // Empty, closed and unclosed.
+            ("```rust\n```\n", "```rust", s("```"), s("rust"), ""),
+            ("```rust\n", "```rust", None, s("rust"), ""),
+            // In a list item or a quote: the code without their prefixes.
+            (
+                "- ```c\n  int a;\n    b;\n  ```\n",
+                "```c",
+                s("```"),
+                s("c"),
+                "int a;\n  b;\n",
+            ),
+            (
+                "> ```c\n> int a;\n> ```\n",
+                "```c",
+                s("```"),
+                s("c"),
+                "int a;\n",
+            ),
+        ];
+        for (t, open, close, lang, code) in cases {
+            assert_eq!(
+                fence(t),
+                (open.to_string(), close, lang, code.to_string()),
+                "{t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fenced_block_holds_the_caret_on_either_fence() {
+        let t = "a\n\n```rust\nx\n```\n\nb\n";
+        let d = decorate(&t[3..], 3);
+        let f = &d.fences[0];
+        assert_eq!(&t[f.range.clone()], "```rust\nx\n```");
+        let none = usize::MAX..usize::MAX;
+        // Each end of each fence, and the code between.
+        for caret in [3, 10, 11, 13, 16] {
+            assert!(f.holds(caret, &none), "{caret}");
+        }
+        // The blank lines around it are outside.
+        assert!(!f.holds(2, &none));
+        assert!(!f.holds(17, &none));
+        // A selection reaching into it reveals it; one ending at its start
+        // does not.
+        assert!(f.holds(0, &(0..4)));
+        assert!(!f.holds(0, &(0..3)));
+    }
+
+    #[test]
+    fn a_tab_s_columns_past_the_container_s_indent_are_copied() {
+        // Neon: a tab whose first columns are the indent of the list item,
+        // quote or fence comes from pulldown-cmark as spaces that are not
+        // in the text; they are the code's own indent.
+        for (t, code) in [
+            ("- ```\n\tx\n  ```\n", "  x\n"),
+            ("  ```\n\tx\n  ```\n", "  x\n"),
+            ("> ```\n>\tx\n> ```\n", "  x\n"),
+            ("- ```\n\t\tx\n  ```\n", "  \tx\n"),
+        ] {
+            assert_eq!(fence(t).3, code, "{t:?}");
+        }
+    }
+
+    /// The text of the one fenced block's range in `t`.
+    fn fence_range(t: &str) -> &str {
+        let d = decorate(t, 0);
+        assert_eq!(d.fences.len(), 1, "{t:?}");
+        &t[d.fences[0].range.clone()]
+    }
+
+    #[test]
+    fn an_unclosed_top_level_block_runs_to_the_end_of_the_document() {
+        // Neon: the caret on the empty last line after Enter is in it, so
+        // its fence does not flicker hidden as each line is begun.
+        let t = "```py\nx\n";
+        assert_eq!(fence_range(t), t);
+        assert!(decorate(t, 0).fences[0].holds(t.len(), &(0..0)));
+        assert_eq!(fence_range("```py\n"), "```py\n");
+        // A closed one stops at its closing fence.
+        assert_eq!(fence_range("```py\nx\n```\n"), "```py\nx\n```");
+    }
+
+    #[test]
+    fn an_unclosed_nested_block_stays_in_its_container() {
+        // Neon: a blank last line of code ends the block on that line, not
+        // past its line break, outside the quote or on the next item.
+        assert_eq!(fence_range("> ```\n> x\n>\n\nout\n"), "> ```\n> x\n>");
+        assert_eq!(fence_range("- ```\n  x\n\n- b\n"), "- ```\n  x");
+    }
+
+    #[test]
+    fn a_fenced_block_starts_at_its_opening_line() {
+        // Neon: a caret before the backticks, on the indent or the list or
+        // quote markers, is in the block; the fence itself is unchanged.
+        for (t, open) in [
+            ("- ```c\n  x\n  ```\n", "```c"),
+            ("> ```c\n> x\n> ```\n", "```c"),
+            ("  ```c\nx\n  ```\n", "```c"),
+        ] {
+            let d = decorate(t, 0);
+            let f = &d.fences[0];
+            assert_eq!(f.range.start, 0, "{t:?}");
+            assert_eq!(&t[f.open.clone()], open);
+            assert!(f.holds(0, &(0..0)));
+        }
+    }
+
+    #[test]
+    fn fences_in_a_list_or_quote_hide_only_the_fence() {
+        let t = "- ```c\n  x\n  ```\n";
+        let d = decorate(t, 0);
+        let fences: Vec<_> = d
+            .marks
+            .iter()
+            .filter(|m| matches!(m.reveal, Reveal::Block(_)))
+            .map(|m| &t[m.range.clone()])
+            .collect();
+        assert_eq!(fences, ["```c", "```"]);
+        // The bullet is still a glyph.
+        assert!(d.marks.iter().any(|m| m.glyph == Some(Glyph::Bullet)));
     }
 
     #[test]
@@ -849,11 +1228,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_fenced_block_dims_its_fences() {
+    fn empty_fenced_block_hides_its_fences() {
         let t = "```rust\n```\n";
         let d = decorate(t, 0);
         let m: Vec<_> = d.marks.iter().map(|m| &t[m.range.clone()]).collect();
         assert_eq!(m, ["```rust", "```"]);
+    }
+
+    #[test]
+    fn indented_code_has_no_fences() {
+        assert!(decorate("    x\n", 0).fences.is_empty());
     }
 
     #[test]
@@ -866,8 +1250,9 @@ mod tests {
             .filter(|m| !m.hide)
             .map(|m| &t[m.range.clone()])
             .collect();
-        assert!(m.contains(&"> "));
         assert!(!m.contains(&"> > "), "{m:?}");
+        // The literal `>` is code: no quote marker covers it.
+        assert!(d.marks.iter().all(|m| !t[m.range.clone()].contains("> >")));
         let t = "- a\n  - > q1\n    > q2\n";
         let d = decorate(t, 0);
         let m: Vec<_> = d
@@ -952,7 +1337,8 @@ mod tests {
     fn quote_markers_follow_each_lines_depth() {
         // Neon: a `>` in quoted code after a nested quote stays text.
         let t = "> > nested\n>\n> ```\n> > literal\n> ```\n";
-        assert_eq!(hidden(t), ["> > ", ">", "> ", "> ", "> "]);
+        // (The fences are hidden too, away from the caret.)
+        assert_eq!(hidden(t), ["> > ", ">", "> ", "```", "> ", "> ", "```"]);
         // An indented quote hides its indent on every line.
         assert_eq!(hidden("  > a\n  > b\n"), ["  > ", "  > "]);
         // Inside a list item the indent before `>` belongs to the item.
@@ -1166,6 +1552,24 @@ mod tests {
             }
             for l in &d.links {
                 prop_assert!(ok(&l.range), "link {:?} in {:?}", l, t);
+            }
+            // A fenced block's fences and code lie inside it, in order;
+            // its fences never span a line break.
+            for f in &d.fences {
+                prop_assert!(ok(&f.range), "fence {:?} in {:?}", f, t);
+                let inside = |r: &Range<usize>| ok(r) && f.range.start <= r.start && r.end <= f.range.end;
+                prop_assert!(inside(&f.open));
+                prop_assert!(f.close.as_ref().is_none_or(|c| inside(c) && c.start >= f.open.end));
+                // The block starts at its opening line's start.
+                prop_assert!(f.range.start == base || t[..f.range.start - base].ends_with(['\n', '\r']));
+                // The last line of code may end in a line break past the block.
+                let code: Vec<_> = f.code.iter().filter_map(CodePiece::slice).collect();
+                let code_end = code.last().map_or(0, |c| trim_end_newlines(&t, c.start - base..c.end - base).end);
+                prop_assert!(code.iter().all(|c| ok(c) && c.start >= f.open.end));
+                prop_assert!(code.is_empty() || code_end + base <= f.range.end, "{:?} in {:?}", f, t);
+                let mut fences = std::iter::once(&f.open).chain(&f.close);
+                prop_assert!(fences.all(|r| !t[r.start - base..r.end - base].contains(['\n', '\r'])));
+                prop_assert!(code.windows(2).all(|w| w[0].end <= w[1].start));
             }
         }
     }

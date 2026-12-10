@@ -518,11 +518,15 @@ impl Workspace {
         let writable = editor
             .as_ref()
             .is_some_and(|e| e.read(cx).read_only.is_none());
+        let in_code = editor
+            .as_ref()
+            .is_some_and(|e| e.update(cx, |e, _| e.caret_in_fenced_code()));
         let edit = crate::edit::edit_commands()
             .into_iter()
             .map(move |(label, action)| {
                 let on = match label {
                     "Copy" | "Select All" => has_editor,
+                    "Copy Code Block" => in_code,
                     "Undo" | "Redo" => writable,
                     _ => editable,
                 };
@@ -1011,7 +1015,8 @@ mod tests {
         // Block Remote Images, a rare undo of a setting, and About
         // MarkAround have none either.
         // Nor do the Display Modes by name: a shortcut cycles them; nor
-        // the Appearances, a setting chosen once.
+        // the Appearances, a setting chosen once; nor Copy Code Block,
+        // whose button is on the block.
         assert_eq!(
             missing,
             [
@@ -1024,6 +1029,7 @@ mod tests {
                 "Collapsed Ribbon",
                 "Hide Ribbon",
                 "About MarkAround",
+                "Copy Code Block",
                 "Block Remote Images"
             ]
         );
