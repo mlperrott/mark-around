@@ -8,10 +8,12 @@
 //!   highlighted again.
 //! - Blocks are highlighted when a line of theirs is drawn: those in view,
 //!   and the few lines around them that are measured.
-//! - A small block whose grammar is built is highlighted at once; a larger
-//!   one, or one whose grammar is not yet built, on a background thread,
-//!   and drawn plain until it is done. A block over [`MAX_BYTES`] stays
-//!   plain.
+//! - A small block whose grammar is built is highlighted at once, up to
+//!   [`FRAME_SYNC_BYTES`] of code in a frame; a larger one, one whose
+//!   grammar is not yet built, or one past that budget, on a background
+//!   thread, and drawn plain until it is done. A block over [`MAX_BYTES`]
+//!   stays plain. Background highlights of code no longer in view, or of
+//!   a block's earlier code, are stopped.
 //!
 //! What is drawn comes from the current text: the highlights of the code
 //! as it is now, mapped to Document offsets through the block's current
@@ -37,11 +39,15 @@ use std::time::{Duration, Instant};
 /// is built: about a millisecond in the shipped build (3.5-4.5 MB/s,
 /// measured with markaround-highlight's speed example).
 pub(crate) const SYNC_BYTES: usize = 4 * 1024;
+/// At most this much code is highlighted on the UI thread in one frame
+/// (about 2 ms); the rest of the blocks in view go to background threads.
+const FRAME_SYNC_BYTES: usize = 8 * 1024;
 /// Longer code is not highlighted: it would take most of a second.
 pub(crate) const MAX_BYTES: usize = 512 * 1024;
 /// A highlight on the UI thread that takes longer than this (pathological
-/// code) is stopped, and done on a background thread instead.
-const SYNC_TIME: Duration = Duration::from_millis(4);
+/// code) is stopped, and done on a background thread instead. A debug
+/// build is about ten times slower.
+const SYNC_TIME: Duration = Duration::from_millis(if cfg!(debug_assertions) { 40 } else { 4 });
 /// A background highlight that takes longer than this is stopped, and the
 /// code left plain.
 const BACKGROUND_TIME: Duration = Duration::from_secs(5);
@@ -114,6 +120,8 @@ pub(crate) struct CodeHighlights {
     frame: u64,
     /// The frame each key's code was last drawn in.
     seen: HashMap<u64, u64>,
+    /// The code highlighted on the UI thread in this frame.
+    sync_bytes: usize,
     /// Code waiting to be highlighted on a background thread, with the
     /// start of the block it is from.
     wanted: Vec<(u64, usize, Lang, String)>,
@@ -217,6 +225,7 @@ impl CodeHighlights {
     /// stopped.
     fn end_frame(&mut self) {
         self.frame += 1;
+        self.sync_bytes = 0;
         let frame = self.frame;
         self.seen.retain(|_, f| *f + KEEP_FRAMES > frame);
         let gone: Vec<u64> = self
@@ -379,7 +388,11 @@ impl Editor {
         if let Some(spans) = c.cached(key, &code) {
             return (Some(key), to_document(f, &code, spans));
         }
-        if code.len() <= SYNC_BYTES && is_loaded(lang, &code) {
+        if code.len() <= SYNC_BYTES
+            && c.sync_bytes + code.len() <= FRAME_SYNC_BYTES
+            && is_loaded(lang, &code)
+        {
+            c.sync_bytes += code.len();
             let limits = Limits {
                 cancel: None,
                 deadline: Some(Instant::now() + SYNC_TIME),
@@ -848,6 +861,41 @@ mod tests {
             e.line_view(0);
             assert_eq!(e.live.fence_scans, 1);
             assert!(!e.live.blocks().blocks().is_empty());
+        })
+        .unwrap();
+    }
+
+    /// Many small blocks in view are highlighted on the UI thread only up
+    /// to a budget for the frame; the rest in the background.
+    #[gpui_kit::test]
+    fn a_frame_highlights_only_so_much_code_at_once(cx: &mut TestAppContext) {
+        highlight(Lang::Rust, "");
+        let body = |i| format!("let x = {i};\n").repeat(3 * 1024 / 11);
+        let doc: String = (0..4)
+            .map(|i| format!("```rust\n{}```\n\n", body(i)))
+            .collect();
+        let w = editor(cx, &doc);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let lets = |v: &[LineView]| {
+            v.iter()
+                .filter(|l| coloured(l, Role::Keyword) == ["let"])
+                .count()
+        };
+        let per_block = body(0).lines().count();
+        w.update(&mut vcx, |e, _, cx| {
+            // As if none were drawn yet (opening the window drew some).
+            e.live.code = CodeHighlights::default();
+            let v = draw_all(e);
+            assert_eq!(e.live.code.runs, 2, "two blocks fit the frame");
+            assert_eq!(lets(&v), 2 * per_block);
+            assert_eq!(e.live.code.wanted.len(), 2);
+            e.spawn_highlights(cx);
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(e.live.code.runs, 4);
+            assert_eq!(lets(&draw_all(e)), 4 * per_block);
         })
         .unwrap();
     }
