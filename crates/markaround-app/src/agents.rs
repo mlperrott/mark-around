@@ -109,7 +109,7 @@ pub(crate) fn serve(server: Server, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         while let Ok((req, reply)) = rx.recv().await {
-            let answer = cx.update(|cx| handle(req.command, cx));
+            let answer = cx.update(|cx| handle_in_turn(req.command, cx)).await;
             // Fails only if the CLI went away meanwhile: nobody to tell.
             reply.send(answer).ok();
         }
@@ -117,31 +117,59 @@ pub(crate) fn serve(server: Server, cx: &mut App) {
     .detach();
 }
 
+/// Answer one request in its turn in the window queue, after any window
+/// opening before it (startup's among them) has opened.
+pub(crate) fn handle_in_turn(command: Command, cx: &mut App) -> Task<Response> {
+    let answering = crate::window_queue::queued(cx, move |cx| handle(command, cx));
+    cx.spawn(async move |_| {
+        answering
+            .await
+            .unwrap_or_else(|| Response::error("MarkAround is quitting"))
+    })
+}
+
 /// Agent access is on (the default).
 fn enabled(cx: &App) -> bool {
     crate::settings::get(cx, SETTING).as_deref() != Some("off")
 }
 
-/// Answer one request.
-pub(crate) fn handle(command: Command, cx: &mut App) -> Response {
+/// Answer one request. Opening a window takes a later turn of the
+/// foreground, so Open and Focus answer once theirs has opened.
+pub(crate) fn handle(command: Command, cx: &mut App) -> Task<Response> {
     if !matches!(command, Command::Open { .. } | Command::Focus) && !enabled(cx) {
-        return Response::error(format!(
+        return Task::ready(Response::error(format!(
             "Agent access is turned off in MarkAround's settings ({SETTING} = off)."
-        ));
+        )));
     }
     let reply = match command {
         Command::List => Ok(Reply::List(list(cx))),
-        Command::Open { paths, launch } => open(paths, launch, cx).map(Reply::Open),
-        Command::Focus => focus(cx).map(|()| Reply::Focus),
+        Command::Open { paths, launch } => return open(paths, launch, cx),
+        Command::Focus => return focus(cx),
         Command::Read { doc } => read(doc, cx),
         Command::Edit { doc, edits } => edit(doc, edits, cx),
         Command::Save { doc } => save(doc, cx),
         Command::Selection => selection(cx),
     };
+    Task::ready(respond(reply))
+}
+
+fn respond(reply: Result<Reply, String>) -> Response {
     match reply {
         Ok(r) => Response::ok(r),
         Err(e) => Response::error(e),
     }
+}
+
+/// Answer `reply` once a new window has opened, or say why it could not.
+fn once_open(opening: Task<Result<AnyWindowHandle>>, reply: Reply, cx: &mut App) -> Task<Response> {
+    cx.spawn(async move |_| {
+        respond(
+            opening
+                .await
+                .map(|_| reply)
+                .map_err(|e| format!("Could not open a window: {e}")),
+        )
+    })
 }
 
 /// The MarkAround windows, the one the user activated most recently last.
@@ -302,31 +330,38 @@ fn list(cx: &mut App) -> Vec<DocInfo> {
 
 /// Bring MarkAround to the front, focusing its most recently active live
 /// window, or opening an Untitled Document window when none is open.
-fn focus(cx: &mut App) -> Result<(), String> {
+fn focus(cx: &mut App) -> Task<Response> {
     cx.activate(true);
     let focused = most_recent_window(cx).is_some_and(|(handle, _)| {
         handle
             .update(cx, |_, window, _| window.activate_window())
             .is_ok()
     });
-    if !focused {
-        workspace::open_window(None, vec![], cx)
-            .map_err(|e| format!("Could not open a window: {e}"))?;
+    if focused {
+        return Task::ready(Response::ok(Reply::Focus));
     }
-    Ok(())
+    let opening = workspace::open_window(None, vec![], cx);
+    once_open(opening, Reply::Focus, cx)
 }
 
 /// Open `paths` as OS file open does; once they are open, describe each.
 /// A second launch with no paths opens a window, as a first launch would.
-fn open(paths: Vec<PathBuf>, launch: bool, cx: &mut App) -> Result<Vec<Opened>, String> {
+fn open(paths: Vec<PathBuf>, launch: bool, cx: &mut App) -> Task<Response> {
     if launch && paths.is_empty() {
         cx.activate(true);
-        workspace::open_window(None, vec![], cx)
-            .map_err(|e| format!("Could not open a window: {e}"))?;
-        return Ok(vec![]);
+        let opening = workspace::open_window(None, vec![], cx);
+        return once_open(opening, Reply::Open(vec![]), cx);
     }
-    let results = crate::os_open::open_each(paths.clone(), cx);
-    Ok(paths
+    let opening = crate::os_open::open_each(paths.clone(), cx);
+    cx.spawn(async move |cx| {
+        let results = opening.await;
+        cx.update(|cx| Response::ok(Reply::Open(describe_opened(paths, results, cx))))
+    })
+}
+
+/// How opening each of `paths` went, and the Document each now is.
+fn describe_opened(paths: Vec<PathBuf>, results: Vec<Result<()>>, cx: &mut App) -> Vec<Opened> {
+    paths
         .into_iter()
         .zip(results)
         .map(|(path, r)| match r {
@@ -345,7 +380,7 @@ fn open(paths: Vec<PathBuf>, launch: bool, cx: &mut App) -> Result<Vec<Opened>, 
                 }
             }
         })
-        .collect())
+        .collect()
 }
 
 fn read(doc: DocRef, cx: &mut App) -> Result<Reply, String> {
@@ -499,6 +534,7 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
     use markaround_ipc::protocol::{
         Command, DocInfo, DocRef, EditReply, LineEnding, Opened, Outcome, Replacement, Reply,
+        Response,
     };
     use std::fs;
     use std::path::Path;
@@ -508,9 +544,15 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    fn ask(cx: &mut TestAppContext, command: Command) -> Result<Reply, String> {
-        let r = cx.update(|cx| handle(command, cx));
+    /// Answer `command`, letting any window it opens open first.
+    fn answer(cx: &mut TestAppContext, command: Command) -> Response {
+        let answering = cx.update(|cx| handle(command, cx));
         cx.run_until_parked();
+        cx.foreground_executor().block_test(answering)
+    }
+
+    fn ask(cx: &mut TestAppContext, command: Command) -> Result<Reply, String> {
+        let r = answer(cx, command);
         match r.outcome {
             Outcome::Ok(r) => Ok(r),
             Outcome::Error(e) => Err(e),
@@ -668,7 +710,8 @@ mod tests {
     #[gpui_kit::test]
     fn an_untitled_id_stops_naming_a_document_once_saved(cx: &mut TestAppContext) {
         let d = setup(cx);
-        cx.update(|cx| workspace::open_window(None, vec![], cx).unwrap());
+        cx.update(|cx| workspace::open_window(None, vec![], cx))
+            .detach();
         cx.run_until_parked();
         assert_eq!(listed(cx)[0].id, "untitled:1");
         let editor = cx.update(|cx| documents(cx).remove(0));
@@ -726,9 +769,10 @@ mod tests {
         fs::write(&bad, "b").unwrap();
         open_paths(cx, &[&good]);
         // Opened as the OS would (JSON cannot carry this path).
-        cx.update(|cx| crate::os_open::open(vec![bad.clone()], cx));
+        cx.update(|cx| crate::os_open::open(vec![bad.clone()], cx))
+            .detach();
         cx.run_until_parked();
-        let r = cx.update(|cx| handle(Command::List, cx));
+        let r = answer(cx, Command::List);
         let Outcome::Ok(Reply::List(docs)) = r.outcome else {
             panic!("{r:?}")
         };
@@ -766,7 +810,8 @@ mod tests {
     #[gpui_kit::test]
     fn untitled_and_read_only_documents_are_not_saved(cx: &mut TestAppContext) {
         let d = setup(cx);
-        cx.update(|cx| workspace::open_window(None, vec![], cx).unwrap());
+        cx.update(|cx| workspace::open_window(None, vec![], cx))
+            .detach();
         cx.run_until_parked();
         let docs = listed(cx);
         assert_eq!(docs.len(), 1);
@@ -982,9 +1027,14 @@ mod tests {
         open_paths(cx, &[&a, &b]);
         assert_eq!(cx.update(|cx| workspace::all(cx).len()), 2);
         let (wa, wb) = (window_of(cx, &a), window_of(cx, &b));
-        cx.update(|cx| wa.update(cx, |_, window, _| window.activate_window()))
-            .unwrap();
-        cx.run_until_parked();
+        // The test platform leaves a new window inactive, where a desktop
+        // brings it to the front: bring b's forward first, so activating
+        // a's is a change the app sees.
+        for w in [wb, wa] {
+            cx.update(|cx| w.update(cx, |_, window, _| window.activate_window()))
+                .unwrap();
+            cx.run_until_parked();
+        }
         assert_eq!(cx.update(|cx| cx.active_window()), Some(wa));
         VisualTestContext::from_window(wa, cx).deactivate_window();
         cx.run_until_parked();

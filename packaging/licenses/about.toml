@@ -13,6 +13,9 @@ accepted = [
     "CC0-1.0",
     "0BSD",
     "MPL-2.0",
+    # Permissive (Boost). Only xxhash-rust, reached through notify,
+    # gpui-kit's file watcher.
+    "BSL-1.0",
 ]
 # What ships: the release platforms and Linux (development), without the
 # test and build tools.

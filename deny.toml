@@ -4,7 +4,9 @@
 private = { ignore = true }
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0", "0BSD", "MPL-2.0",
   # Permissive (BSD-style). Only libfuzzer-sys, reached through the GPUI test-support dev-dependency.
-  "NCSA"]
+  "NCSA",
+  # Permissive (Boost). Only xxhash-rust, reached through notify, gpui-kit's file watcher.
+  "BSL-1.0"]
 
 [bans]
 multiple-versions = "warn"

@@ -22,30 +22,53 @@ use std::path::{Path, PathBuf};
 pub(crate) const APP_ID: &str = "markaround";
 
 /// Open each path as the OS asked. Failures are reported on stderr: there
-/// may be no window yet to show them in.
-pub(crate) fn open(paths: Vec<PathBuf>, cx: &mut App) {
-    for (p, r) in paths.clone().into_iter().zip(open_each(paths, cx)) {
-        if let Err(e) = r {
-            eprintln!("markaround: could not open {}: {e}", p.display());
-        }
+/// may be no window yet to show them in. Done once every new window has
+/// opened.
+pub(crate) fn open(paths: Vec<PathBuf>, cx: &mut App) -> Task<()> {
+    if paths.is_empty() {
+        // No turn of the foreground spent on nothing (a bare cold start).
+        return Task::ready(());
     }
+    let opening = open_each(paths.clone(), cx);
+    cx.spawn(async move |_| {
+        for (p, r) in paths.into_iter().zip(opening.await) {
+            if let Err(e) = r {
+                eprintln!("markaround: could not open {}: {e}", p.display());
+            }
+        }
+    })
+}
+
+/// [`open`] in its turn in the window queue, after any window still
+/// opening: a file finds the window of a Folder opened just before it.
+pub(crate) fn open_in_turn(paths: Vec<PathBuf>, cx: &mut App) {
+    crate::window_queue::queued(cx, |cx| open(paths, cx)).detach();
 }
 
 /// Open each path as the OS asked, and say how each went, in the order
 /// given. Folders open first, so a file named alongside its Folder opens
-/// there.
-pub(crate) fn open_each(paths: Vec<PathBuf>, cx: &mut App) -> Vec<Result<()>> {
+/// there. Each path waits for the window the one before it opened, so
+/// it can open there.
+pub(crate) fn open_each(paths: Vec<PathBuf>, cx: &mut App) -> Task<Vec<Result<()>>> {
+    if paths.is_empty() {
+        return Task::ready(vec![]);
+    }
     let mut order: Vec<usize> = (0..paths.len()).collect();
     // Stable: Folders first, otherwise as given.
     order.sort_by_key(|&i| !paths[i].is_dir());
-    let mut results: Vec<Option<Result<()>>> = paths.iter().map(|_| None).collect();
-    for i in order {
-        results[i] = Some(open_one(paths[i].clone(), cx));
-    }
-    results.into_iter().map(|r| r.unwrap_or(Ok(()))).collect()
+    cx.spawn(async move |cx| {
+        let mut results: Vec<Option<Result<()>>> = paths.iter().map(|_| None).collect();
+        for i in order {
+            let path = paths[i].clone();
+            let opening = cx.update(|cx| open_one(path, cx));
+            results[i] = Some(opening.await);
+        }
+        results.into_iter().map(|r| r.unwrap_or(Ok(()))).collect()
+    })
 }
 
-fn open_one(path: PathBuf, cx: &mut App) -> Result<()> {
+/// Open one path; a new window has opened once the task is done.
+fn open_one(path: PathBuf, cx: &mut App) -> Task<Result<()>> {
     let windows = workspace::all(cx);
     if path.is_dir() {
         let root = canonical_path(&path);
@@ -53,35 +76,40 @@ fn open_one(path: PathBuf, cx: &mut App) -> Result<()> {
             .iter()
             .find(|(_, ws)| ws.read(cx).folder_root() == Some(root.as_path()));
         if let Some((h, _)) = open {
-            return h.update(cx, |_, window, _| window.activate_window());
+            return Task::ready(h.update(cx, |_, window, _| window.activate_window()));
         }
         // A pristine window takes the Folder, as Open Folder would.
         return match pristine_loose_window(&windows, cx) {
-            Some((h, ws)) => h.update(cx, |_, window, cx| {
+            Some((h, ws)) => Task::ready(h.update(cx, |_, window, cx| {
                 ws.update(cx, |ws, cx| {
                     // Dismiss, then act: no overlay stays up over the change.
                     ws.close_overlay(window, cx);
                     ws.set_folder(&path, cx);
                 });
                 window.activate_window();
-            }),
-            None => workspace::open_window(Some(path), vec![], cx),
+            })),
+            None => opened(workspace::open_window(Some(path), vec![], cx), cx),
         };
     }
     if let Some(id) = editor_for(&path, cx) {
         if workspace::reveal(id, cx) {
-            return Ok(());
+            return Task::ready(Ok(()));
         }
     }
     let home =
         folder_window_for(&path, &windows, cx).or_else(|| pristine_loose_window(&windows, cx));
     match home {
-        Some((h, ws)) => h.update(cx, |_, window, cx| {
+        Some((h, ws)) => Task::ready(h.update(cx, |_, window, cx| {
             ws.update(cx, |ws, cx| ws.open_path(path, window, cx));
             window.activate_window();
-        }),
-        None => workspace::open_window(None, vec![path], cx),
+        })),
+        None => opened(workspace::open_window(None, vec![path], cx), cx),
     }
+}
+
+/// Done once the window `opening` has opened.
+fn opened(opening: Task<Result<AnyWindowHandle>>, cx: &mut App) -> Task<Result<()>> {
+    cx.spawn(async move |_| opening.await.map(|_| ()))
 }
 
 /// A window with no Folder and nothing but an untitled tab nobody typed in.
@@ -179,7 +207,7 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{open, path_from_url};
+    use super::{open, open_each, open_in_turn, path_from_url};
     use crate::workspace;
     use gpui_kit::TestAppContext;
     use std::fs;
@@ -219,7 +247,7 @@ mod tests {
 
     fn os_open(cx: &mut TestAppContext, paths: &[PathBuf]) {
         let paths = paths.to_vec();
-        cx.update(|cx| open(paths, cx));
+        cx.update(|cx| open(paths, cx)).detach();
         cx.run_until_parked();
     }
 
@@ -264,9 +292,53 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_file_asked_for_while_its_folder_opens_joins_it(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let (docs, a) = (d.path().join("docs"), d.path().join("docs/a.md"));
+        // Two sources in one turn (a Finder open, then an Open dialog's):
+        // the second sees the first's window, though it opens later.
+        cx.update(|cx| {
+            open_in_turn(vec![docs], cx);
+            open_in_turn(vec![a], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(windows(cx), [["a.md"]]);
+    }
+
+    #[gpui_kit::test]
+    fn a_file_opened_elsewhere_while_its_window_opens_leaves_no_window(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let (l1, l2) = (d.path().join("loose1.md"), d.path().join("loose2.md"));
+        os_open(cx, &[l1]);
+        // A new window starts opening for loose2.md; before it exists, a
+        // drop opens loose2.md in the first window.
+        cx.update(|cx| {
+            let opening = workspace::open_window(None, vec![l2.clone()], cx);
+            let (h, ws) = workspace::all(cx)[0].clone();
+            h.update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| ws.open_path(l2, window, cx));
+            })
+            .unwrap();
+            opening.detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(windows(cx), [["loose1.md", "loose2.md"]]);
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    }
+
+    #[gpui_kit::test]
+    fn nothing_to_open_takes_no_turn(cx: &mut TestAppContext) {
+        setup(cx);
+        assert!(cx.update(|cx| open(vec![], cx)).is_ready());
+        assert!(cx.update(|cx| open_each(vec![], cx)).is_ready());
+    }
+
+    #[gpui_kit::test]
     fn a_pristine_untitled_window_gives_way(cx: &mut TestAppContext) {
         let d = setup(cx);
-        cx.update(|cx| workspace::open_window(None, vec![], cx).unwrap());
+        cx.update(|cx| workspace::open_window(None, vec![], cx))
+            .detach();
+        cx.run_until_parked();
         assert_eq!(windows(cx), [["Untitled.md"]]);
         os_open(cx, &[d.path().join("loose1.md")]);
         assert_eq!(windows(cx), [["loose1.md"]]);
@@ -296,7 +368,9 @@ mod tests {
     #[gpui_kit::test]
     fn a_pristine_untitled_window_takes_a_folder(cx: &mut TestAppContext) {
         let d = setup(cx);
-        cx.update(|cx| workspace::open_window(None, vec![], cx).unwrap());
+        cx.update(|cx| workspace::open_window(None, vec![], cx))
+            .detach();
+        cx.run_until_parked();
         os_open(cx, &[d.path().join("docs")]);
         let docs = d.path().join("docs").canonicalize().unwrap();
         assert_eq!(folders(cx), [Some(docs)]);
