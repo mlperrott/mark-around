@@ -882,13 +882,21 @@ impl Global for WindowTitles {}
 
 /// Give `window` the title `title`, unless it has it already: views ask on
 /// every frame, and on macOS setting it moves the traffic lights. Returns
-/// whether it changed.
+/// whether it changed. Closed windows' titles are dropped whenever one
+/// changes, so the map holds only open windows.
 pub(crate) fn title_window(window: &mut Window, title: &str, cx: &mut App) -> bool {
     let id = window.window_handle().window_id();
-    let titles = &mut cx.default_global::<WindowTitles>().0;
-    if titles.get(&id).is_some_and(|t| t == title) {
+    if cx
+        .default_global::<WindowTitles>()
+        .0
+        .get(&id)
+        .is_some_and(|t| t == title)
+    {
         return false;
     }
+    let open: Vec<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
+    let titles = &mut cx.default_global::<WindowTitles>().0;
+    titles.retain(|k, _| *k == id || open.contains(k));
     titles.insert(id, title.to_owned());
     window.set_window_title(title);
     true

@@ -894,6 +894,94 @@ mod tests {
         });
     }
 
+    /// Greptile: a closed window's title is not kept for the app's life.
+    #[gpui_kit::test]
+    fn closed_windows_leave_no_title_behind(cx: &mut TestAppContext) {
+        let a = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        let b = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        let count = |cx: &mut TestAppContext| {
+            cx.update(|cx| cx.default_global::<crate::WindowTitles>().0.len())
+        };
+        a.update(cx, |_, window, cx| crate::title_window(window, "a", cx))
+            .unwrap();
+        b.update(cx, |_, window, cx| crate::title_window(window, "b", cx))
+            .unwrap();
+        assert_eq!(count(cx), 2);
+        a.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        b.update(cx, |_, window, cx| crate::title_window(window, "b2", cx))
+            .unwrap();
+        assert_eq!(count(cx), 1);
+    }
+
+    /// Greptile: the kept status path always equals the one worked out
+    /// from scratch, whatever the order the path, the Folder and the
+    /// canonical path change in.
+    #[gpui_kit::test]
+    fn the_kept_status_path_matches_a_fresh_one(cx: &mut TestAppContext) {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        #[derive(Clone, Debug)]
+        enum Op {
+            Path(usize),
+            Folder(usize),
+            Forget,
+        }
+        let d = open(cx, b"x");
+        let root = fs::canonicalize(d.path.parent().unwrap()).unwrap();
+        for sub in ["a", "b"] {
+            fs::create_dir(root.join(sub)).unwrap();
+            fs::write(root.join(sub).join("y.md"), b"y").unwrap();
+        }
+        let paths: Vec<Option<PathBuf>> = vec![
+            None,
+            Some(root.join("doc.md")),
+            Some(root.join("a/y.md")),
+            Some(root.join("a/../b/y.md")),
+            Some(root.join("b/new.md")),
+        ];
+        let folders: Vec<Option<PathBuf>> = vec![
+            None,
+            Some(root.clone()),
+            Some(root.join("a")),
+            Some(root.join("b")),
+        ];
+        let op = prop_oneof![
+            (0..paths.len()).prop_map(Op::Path),
+            (0..folders.len()).prop_map(Op::Folder),
+            Just(Op::Forget),
+        ];
+        let mut runner = TestRunner::new(Config::with_cases(64));
+        with(cx, &d, |e, _, _| {
+            let e = std::cell::RefCell::new(e);
+            runner
+                .run(&proptest::collection::vec(op, 1..24), |ops| {
+                    let mut e = e.borrow_mut();
+                    for op in ops {
+                        match op {
+                            Op::Path(i) => e.path = paths[i].clone(),
+                            Op::Folder(i) => e.images.folder = folders[i].clone(),
+                            Op::Forget => e.images.forget_canon(),
+                        }
+                        let kept = e.status_path();
+                        let fresh: String = match &e.path {
+                            Some(p) => super::status_path(
+                                p,
+                                &super::canonical_path(p),
+                                e.images.folder.as_deref(),
+                                super::homes(),
+                                std::path::MAIN_SEPARATOR,
+                            ),
+                            None => e.file_name(),
+                        };
+                        prop_assert_eq!(kept.to_string(), fresh);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        });
+    }
+
     #[test]
     fn status_paths_leave_out_the_folder_and_home() {
         use super::status_path;
