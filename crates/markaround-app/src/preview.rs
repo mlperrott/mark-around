@@ -714,7 +714,7 @@ mod tests {
             let f = head.fence.clone().unwrap();
             assert!(f.header);
             assert_eq!(f.badge.as_deref(), Some("rust"));
-            assert_eq!(&doc[f.block], "```rust\nlet x;\n```");
+            assert_eq!(doc.get(f.block), Some("```rust\nlet x;\n```"));
             let code = line_of(doc, 3, caret);
             assert_eq!(code.display, "let x;");
             assert!(!code.fence.unwrap().header);
@@ -839,6 +839,7 @@ mod tests {
             "~~",
             "`",
             "```\n",
+            "~~~rust\n",
             "[",
             "](u)",
             "<",

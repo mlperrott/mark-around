@@ -587,8 +587,13 @@ fn fenced_code(text: &str, r: &Range<usize>, code: Vec<Range<usize>>) -> Option<
             let closes = n >= run && fence.get(n..).is_some_and(|t| t.trim().is_empty());
             closes.then_some(l + at..block.end)
         });
+    // An unclosed block's code runs to the end of its container, blank
+    // lines included: the block reaches the last of them.
+    let end = code.last().map_or(block.end, |c| {
+        block.end.max(trim_newlines(text, c.clone()).end)
+    });
     Some(FencedCode {
-        range: open_start..block.end,
+        range: open_start..end,
         open: open_start..open_end,
         close,
         lang,
@@ -1412,6 +1417,21 @@ mod tests {
             }
             for l in &d.links {
                 prop_assert!(ok(&l.range), "link {:?} in {:?}", l, t);
+            }
+            // A fenced block's fences and code lie inside it, in order;
+            // its fences never span a line break.
+            for f in &d.fences {
+                prop_assert!(ok(&f.range), "fence {:?} in {:?}", f, t);
+                let inside = |r: &Range<usize>| ok(r) && f.range.start <= r.start && r.end <= f.range.end;
+                prop_assert!(inside(&f.open));
+                prop_assert!(f.close.as_ref().is_none_or(|c| inside(c) && c.start >= f.open.end));
+                // The last line of code may end in a line break past the block.
+                let code_end = trim_newlines(&t, f.code.last().map_or(0..0, |c| c.start - base..c.end - base)).end;
+                prop_assert!(f.code.iter().all(|c| ok(c) && c.start >= f.open.end));
+                prop_assert!(f.code.is_empty() || code_end + base <= f.range.end, "{:?} in {:?}", f, t);
+                let mut fences = std::iter::once(&f.open).chain(&f.close);
+                prop_assert!(fences.all(|r| !t[r.start - base..r.end - base].contains(['\n', '\r'])));
+                prop_assert!(f.code.windows(2).all(|w| w[0].end <= w[1].start));
             }
         }
     }

@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc e27454864c63fd5e70208ff3d2708fbbe190a35eee8e8d619b47659ee459a0e3 # shrinks to parts = ["text", "- ", "\n", "===\n"], base = 0
+cc 97dee9f5bdee3f079a7597d91a0c09f8fee999b01ccec8046ee9cd683b219280 # shrinks to parts = ["```\n", "\n"], base = 0
