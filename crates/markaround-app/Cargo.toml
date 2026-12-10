@@ -28,11 +28,15 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # too, so they add no crates.
 resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 # Remote images, only once the user allows them (images/fetch.rs): no
-# cookies, no compression; rustls with ring and the OS trust store
-# (rustls-native-certs; the platform verifier needs CDLA-licensed roots).
-ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider"] }
+# cookies, no compression; rustls with aws-lc-rs (rustls's default
+# provider, with post-quantum key exchange; ring's is deprecated) and the
+# OS trust store (rustls-native-certs; the platform verifier needs
+# CDLA-licensed roots). aws-lc-sys builds with the C compiler alone on our
+# release targets: pregenerated bindings, and rustls's feature brings
+# prebuilt NASM for Windows x86_64 (Windows ARM64 would need clang-cl).
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
 rustls-native-certs = "0.8"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # Inflates the third-party licence list (about.rs, build.rs); already in
 # GPUI's tree, at this version, through image's decoders.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
