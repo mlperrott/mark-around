@@ -3732,7 +3732,7 @@ MIT License
 
 Used by:
   - atomic-waker 1.1.2
-  - futures-lite 2.6.1
+  - futures-lite 2.7.0
 
 ===============================================================================
 
@@ -4616,7 +4616,7 @@ Used by:
   - unicode-bidi 0.3.18
   - unicode-id 0.3.7
   - unicode-properties 0.1.5
-  - unicode-segmentation 1.13.3
+  - unicode-segmentation 1.14.0
   - unicode-width 0.2.3
 
 Copyright (c) 2015 The Rust Project Developers
@@ -4757,7 +4757,7 @@ THE SOFTWARE.
 MIT License
 
 Used by:
-  - which 8.0.6
+  - which 8.0.7
 
 Copyright (c) 2015 fangyuanziti
 
@@ -4818,9 +4818,10 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-  - schannel 0.1.30
+  - schannel 0.1.31
 
 Copyright (c) 2015 steffengy
+Portions of `src/link.rs` copyright (c) Microsoft Corporation.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -5069,7 +5070,7 @@ MIT License
 
 Used by:
   - rustls-native-certs 0.8.5
-  - rustls 0.23.46
+  - rustls 0.23.47
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -5335,7 +5336,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-  - sha2 0.11.2
+  - sha2 0.11.3
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
@@ -5653,7 +5654,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-  - http 1.5.0
+  - http 1.6.0
 
 Copyright (c) 2017 http-rs authors
 
@@ -5686,7 +5687,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-  - signal-hook-registry 1.4.8
+  - signal-hook-registry 1.4.9
 
 Copyright (c) 2017 tokio-jsonrpc developers
 
@@ -5986,7 +5987,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-  - ahash 0.8.14
+  - ahash 0.8.16
 
 Copyright (c) 2018 Tom Kaitchuck
 
@@ -6208,7 +6209,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-  - block-buffer 0.12.1
+  - block-buffer 0.12.2
 
 Copyright (c) 2018-2025 The RustCrypto Project Developers
 
@@ -6308,7 +6309,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-  - getrandom 0.4.3
+  - getrandom 0.4.4
 
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
@@ -6991,7 +6992,7 @@ MIT License
 
 Used by:
   - const-oid 0.10.3
-  - cpufeatures 0.3.1
+  - cpufeatures 0.3.2
 
 Copyright (c) 2020-2026 The RustCrypto Project Developers
 
@@ -7287,7 +7288,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-  - hybrid-array 0.4.15
+  - hybrid-array 0.4.16
 
 Copyright (c) 2022-2026 The RustCrypto Project Developers
 
@@ -7380,7 +7381,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-  - calloop-wayland-source 0.4.1
+  - calloop-wayland-source 0.4.2
 
 Copyright (c) 2023 Kirill Chibisov
 
@@ -7500,11 +7501,11 @@ MIT License
 
 Used by:
   - zbus 5.19.0
-  - zbus 6.5.0
+  - zbus 6.6.0
   - zbus_macros 5.19.0
-  - zbus_macros 6.5.0
+  - zbus_macros 6.6.0
   - zbus_names 4.3.5
-  - zbus_utils 6.1.0
+  - zbus_utils 6.2.0
   - zbus_xml 5.2.1
   - zvariant 5.15.1
   - zvariant_derive 5.15.1
@@ -7646,7 +7647,7 @@ MIT License
 
 Used by:
   - annotate-snippets 0.12.18
-  - anstyle 1.0.14
+  - anstyle 1.0.15
   - serde_spanned 0.6.9
   - toml 0.8.23
   - toml_datetime 0.6.11
@@ -7802,7 +7803,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-  - arrayvec 0.7.8
+  - arrayvec 0.7.9
 
 Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
 
@@ -8061,7 +8062,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 MIT License
 
 Used by:
-  - ureq-proto 0.7.1
+  - ureq-proto 0.7.2
 
 Copyright 2022 Martin Algesten
 
@@ -8661,7 +8662,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-  - xcursor 0.3.11
+  - xcursor 0.3.12
 
 MIT License
 
@@ -8753,6 +8754,35 @@ Used by:
 MIT License
 
 Copyright (c) 2021 Longbridge
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+MIT License
+
+Used by:
+  - fontconfig-parser 0.5.9
+
+MIT License
+
+Copyright (c) 2021 Riey
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -9030,7 +9060,7 @@ Used by:
   - libm 0.2.16
   - lyon_geom 1.0.20
   - lyon_path 1.0.19
-  - mac-notification-sys 0.6.15
+  - mac-notification-sys 0.6.16
   - mac 0.1.1
   - objc-sys 0.3.5
   - objc2-app-kit 0.2.2
@@ -9071,6 +9101,7 @@ Used by:
   - windows-implement 0.60.2
   - windows-interface 0.58.0
   - windows-interface 0.59.3
+  - windows-link 0.101.0
   - windows-link 0.2.1
   - windows-numerics 0.3.1
   - windows-registry 0.6.1
@@ -9078,6 +9109,7 @@ Used by:
   - windows-result 0.4.1
   - windows-strings 0.1.0
   - windows-strings 0.5.1
+  - windows-sys 0.101.0
   - windows-sys 0.48.0
   - windows-sys 0.52.0
   - windows-sys 0.61.2
@@ -9152,7 +9184,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-  - zune-core 0.5.3
+  - zune-core 0.5.4
   - zune-jpeg 0.5.15
 
 MIT License
@@ -9250,7 +9282,7 @@ MIT License
 
 Used by:
   - fdeflate 0.3.7
-  - image-webp 0.2.4
+  - image-webp 0.2.5
   - image 0.25.10
 
 MIT License
@@ -9405,35 +9437,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 
 Used by:
-  - fontconfig-parser 0.5.8
-
-MIT License
-
-Copyright (c) 2021 Riey
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-================================================================================
-MIT License
-
-Used by:
   - fluent-uri 0.1.4
 
 MIT License
@@ -9490,7 +9493,7 @@ MIT License
 
 Used by:
   - flume 0.12.0
-  - rustc-hash 2.1.3
+  - rustc-hash 2.1.4
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -9524,13 +9527,13 @@ Used by:
   - anyhow 1.0.105
   - async-channel 2.5.0
   - async-executor 1.14.1
-  - async-fs 2.2.0
+  - async-fs 2.3.0
   - async-io 2.6.0
   - async-lock 3.5.0
   - async-net 2.0.0
-  - async-process 2.5.0
-  - async-signal 0.2.14
-  - async-task 4.7.1
+  - async-process 2.6.0
+  - async-signal 0.2.15
+  - async-task 4.8.0
   - async-trait 0.1.92
   - atomic-waker 1.1.2
   - blocking 1.7.0
@@ -9542,7 +9545,7 @@ Used by:
   - event-listener-strategy 0.5.4
   - event-listener 5.4.2
   - fastrand 2.5.0
-  - futures-lite 2.6.1
+  - futures-lite 2.7.0
   - inventory 0.3.25
   - itoa 1.0.19
   - khronos-egl 6.0.0
@@ -9553,10 +9556,10 @@ Used by:
   - parking 2.2.1
   - paste 1.0.15
   - pin-project-internal 1.2.0
-  - pin-project-lite 0.2.18
+  - pin-project-lite 0.2.19
   - pin-project 1.2.0
   - piper 0.2.5
-  - polling 3.11.0
+  - polling 3.12.0
   - proc-macro-crate 3.5.0
   - proc-macro2 1.0.107
   - quote 1.0.47
@@ -9567,10 +9570,10 @@ Used by:
   - rustversion 1.0.23
   - semver 1.0.28
   - serde-saphyr 1.3.0
-  - serde 1.0.229
+  - serde 1.0.230
   - serde_bytes 0.11.19
-  - serde_core 1.0.229
-  - serde_derive 1.0.229
+  - serde_core 1.0.230
+  - serde_derive 1.0.230
   - serde_derive_internals 0.30.0
   - serde_json 1.0.157
   - serde_repr 0.1.21
@@ -9973,18 +9976,18 @@ MIT License
 Used by:
   - aho-corasick 1.1.5
   - byteorder-lite 0.1.0
-  - byteorder 1.5.0
+  - byteorder 1.5.1
   - encoding_rs_io 0.1.8
   - globset 0.4.22
   - grep-matcher 0.1.10
   - grep-regex 0.1.15
   - grep-searcher 0.1.18
   - ignore 0.4.35
-  - jiff-core 1.0.2
+  - jiff-core 1.1.1
   - jiff-tzdb-platform 1.0.0
   - jiff-tzdb 1.0.0
-  - jiff 1.0.3
-  - memchr 2.8.3
+  - jiff 1.1.1
+  - memchr 2.8.4
   - walkdir 2.5.1
 
 The MIT License (MIT)
