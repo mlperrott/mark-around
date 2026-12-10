@@ -375,7 +375,7 @@ impl Editor {
                 .gap_2()
                 .px_3()
                 .py(px(2.))
-                .bg(rgb(0xeef4ff))
+                .bg(crate::appearance::current().info_bg)
                 .text_size(px(12.0))
                 .child(div().flex_shrink_0().child(text))
                 // The answers: in a narrow pane the last are cut off,

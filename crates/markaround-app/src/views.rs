@@ -55,7 +55,12 @@ pub(crate) struct ViewSlot {
     drag_unit: Option<(usize, std::ops::Range<usize>)>,
     layout: Option<crate::canvas::CanvasLayout>,
     marked: Option<std::ops::Range<usize>>,
-    ime_line: Option<(crate::preview::LineView, Option<Pixels>, crate::wrap::Rows)>,
+    ime_line: Option<(
+        crate::preview::LineView,
+        Option<Pixels>,
+        crate::appearance::Appearance,
+        crate::wrap::Rows,
+    )>,
     format_cache: crate::ribbon::FormatCache,
     a11y_runs: Option<((u64, usize), std::rc::Rc<crate::a11y::DocumentTree>)>,
     a11y_ids: crate::a11y::RunIds,

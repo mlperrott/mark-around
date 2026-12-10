@@ -27,9 +27,6 @@ pub(crate) const CRITTER_PATH: &str = "markaround/critter.svg";
 /// The monochrome Critter: the app icon's drawing without its tile.
 pub(crate) const CRITTER_SVG: &[u8] = include_bytes!("../../../assets/icon-mono.svg");
 
-/// The app icon's tile colour (`assets/icon.svg`).
-const TILE: u32 = 0x0891b2;
-const DIM: u32 = 0x57606a;
 const NOTICE: &str = include_str!("../../../NOTICE");
 const LICENSE: &str = include_str!("../../../LICENSE");
 /// `packaging/licenses/third-party-licenses.txt`, deflated by `build.rs`.
@@ -57,7 +54,7 @@ fn app_icon(size: f32) -> Div {
         .size(px(size))
         .flex_none()
         .rounded(px(size * 14. / 64.))
-        .bg(rgb(TILE))
+        .bg(crate::appearance::current().brand)
         .child(critter(px(size), white()))
 }
 
@@ -99,14 +96,14 @@ pub(crate) fn empty_state(
         .justify_center()
         .gap_2()
         .p_4()
-        .text_color(rgb(DIM))
-        .child(critter(px(96.), rgb(0x8c959f)))
+        .text_color(crate::appearance::current().muted)
+        .child(critter(px(96.), crate::appearance::current().faint))
         .child(
             div()
                 .mt_2()
                 .text_size(px(16.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x1f2328))
+                .text_color(crate::appearance::current().text)
                 .child(title),
         )
         .child(div().text_size(px(13.)).text_center().child(hint))
@@ -260,7 +257,7 @@ impl AboutView {
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(DIM))
+                                    .text_color(crate::appearance::current().muted)
                                     .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
                             )
                             .child("A fast native editor for Markdown files."),
@@ -271,7 +268,7 @@ impl AboutView {
                     .id("about-notice")
                     .p_3()
                     .rounded_md()
-                    .bg(rgb(0xf6f8fa))
+                    .bg(crate::appearance::current().surface)
                     .text_size(px(12.))
                     .children(notice),
             )
@@ -334,7 +331,11 @@ impl AboutView {
                             .track_focus(&self.back_focus)
                             .on_click(cx.listener(|v, _, w, cx| v.show(Page::Main, w, cx))),
                     )
-                    .child(div().text_color(rgb(DIM)).child(title)),
+                    .child(
+                        div()
+                            .text_color(crate::appearance::current().muted)
+                            .child(title),
+                    ),
             )
             .child(
                 div()
@@ -346,8 +347,8 @@ impl AboutView {
                     .p_2()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(0xd0d7de))
-                    .bg(rgb(0xf6f8fa))
+                    .border_color(crate::appearance::current().border)
+                    .bg(crate::appearance::current().surface)
                     .text_size(px(12.))
                     .line_height(px(LINE_H))
                     .relative()

@@ -138,7 +138,7 @@ impl UserSettings {
     /// `key` changed in it, so what others wrote meanwhile is kept (and
     /// read in). A file that exists but cannot be read is left alone, and
     /// the error returned; the value still holds in memory.
-    fn set_and_save(&mut self, key: &str, value: &str) -> std::io::Result<()> {
+    pub(crate) fn set_and_save(&mut self, key: &str, value: &str) -> std::io::Result<()> {
         self.settings.set(key, value);
         let Some(path) = &self.path else {
             return Ok(());

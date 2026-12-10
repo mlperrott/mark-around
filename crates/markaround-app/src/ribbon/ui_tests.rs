@@ -533,11 +533,12 @@ fn every_ribbon_button_has_a_keytip(cx: &mut TestAppContext) {
         }
         let labels = w.bar_buttons();
         let n = labels.len();
-        // The heading dropdown is one button for seven KeyTips.
-        let want = if *tab == RibbonTab::Home {
-            ids.len() - 6
-        } else {
-            ids.len()
+        // The heading dropdown is one button for seven KeyTips, the
+        // Appearance dropdown one for three.
+        let want = match tab {
+            RibbonTab::Home => ids.len() - 6,
+            RibbonTab::View => ids.len() - 2,
+            _ => ids.len(),
         };
         assert_eq!(n, want, "{tab:?}: {labels:?}");
     }
@@ -909,4 +910,45 @@ fn keytip_badges_leave_labels_clear(cx: &mut TestAppContext) {
     clear(&mut w, "ribbon-tab-Insert", "N");
     w.keys("h");
     clear(&mut w, "face-Bold", "B");
+}
+
+/// The View tab's Appearance KeyTips (W, then A and S, L or D) run the
+/// same Actions as its menu and the Command Palette: the choice is saved,
+/// drawn at once, and survives a restart. A pick wins over the system's
+/// Appearance; System follows it again.
+#[gpui_kit::test]
+fn appearance_keytips_choose_and_save_the_appearance(cx: &mut TestAppContext) {
+    use crate::appearance::{self, Appearance, AppearanceSetting};
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("settings.conf");
+    cx.update(|cx| cx.set_global(UserSettings::load(Some(path.clone()))));
+    let (_d, mut w) = window(cx, "word\n");
+    let dark = |w: &mut Win| {
+        w.vcx
+            .update(|_, cx| gpui_kit::component::Theme::global(cx).is_dark())
+    };
+    // The test window is Light.
+    assert_eq!(appearance::appearance(), Appearance::Light);
+    w.keys(shortcut());
+    w.keys("w");
+    assert!(w.badge("A"));
+    w.keys("a");
+    assert!(w.badge("S L D"));
+    w.keys("d");
+    assert!(w.keytips().is_off());
+    assert_eq!(appearance::appearance(), Appearance::Dark);
+    assert!(dark(&mut w));
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("appearance = dark"));
+    // The Action, as the menu and the Command Palette run it.
+    w.vcx
+        .update(|window, cx| window.dispatch_action(AppearanceSetting::System.action(), cx));
+    w.vcx.run_until_parked();
+    assert_eq!(appearance::appearance(), Appearance::Light);
+    assert!(!dark(&mut w));
+    w.keys(shortcut());
+    w.keys("w a l");
+    let back = UserSettings::load(Some(path));
+    assert_eq!(back.settings.get(appearance::SETTING), Some("light"));
 }

@@ -414,6 +414,8 @@ impl Workspace {
         all.push(me);
         // For the Active Document an Agent asks about.
         crate::agents::track_window(window, cx);
+        // The system's Appearance, as this window sees it.
+        crate::appearance::watch(window, cx);
         if let Some(f) = folder {
             ws.set_folder(&f, cx);
         }
@@ -1107,8 +1109,12 @@ impl Workspace {
                 .px_3()
                 .py_1()
                 .border_r_1()
-                .border_color(rgb(0xd0d7de))
-                .bg(if active { rgb(0xffffff) } else { rgb(0xeaeef2) })
+                .border_color(crate::appearance::current().border)
+                .bg(if active {
+                    crate::appearance::current().background
+                } else {
+                    crate::appearance::current().surface_hover
+                })
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -1132,7 +1138,7 @@ impl Workspace {
                                 .update(cx, |ws, cx| ws.close_from_strip(second, id, window, cx));
                         })
                         .w(px(14.))
-                        .text_color(rgb(0x57606a))
+                        .text_color(crate::appearance::current().muted)
                         .cursor_pointer()
                         // The Dirty dot sits where the close button is, as
                         // in most editors; both close the tab.
@@ -1166,10 +1172,10 @@ impl Workspace {
             .flex()
             .items_center()
             .overflow_x_scroll()
-            .bg(rgb(0xeaeef2))
+            .bg(crate::appearance::current().surface_hover)
             .text_size(px(12.0))
             .border_b_1()
-            .border_color(rgb(0xd0d7de))
+            .border_color(crate::appearance::current().border)
             .children(tabs)
             .child(div().px_1().flex_shrink_0().child(new_tab))
     }
@@ -1264,9 +1270,9 @@ impl Workspace {
                 // The focused pane's tabs are underlined.
                 .border_t_2()
                 .border_color(if focused {
-                    rgb(0x0969da)
+                    crate::appearance::current().accent
                 } else {
-                    rgb(0xeaeef2)
+                    crate::appearance::current().surface_hover
                 })
                 // Markdown files dropped on this pane's tabs open here.
                 .on_drop::<ExternalPaths>(cx.listener(
@@ -1341,7 +1347,7 @@ impl Render for Workspace {
                 .aria_label(n.clone())
                 .px_3()
                 .py_1()
-                .bg(rgb(0xfee2e2))
+                .bg(crate::appearance::current().error_bg)
                 .text_size(px(12.0))
                 .child(n)
         });
@@ -1375,7 +1381,8 @@ impl Render for Workspace {
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(0xffffff))
+            .bg(crate::appearance::current().background)
+            .text_color(crate::appearance::current().text)
             // A click anywhere acts on the pane keyboard focus is in,
             // even before the frame that reports a focus change.
             .capture_any_mouse_down(cx.listener(|ws, _, window, cx| ws.sync_focus(window, cx)))

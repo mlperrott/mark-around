@@ -196,17 +196,21 @@ impl Workspace {
                             .pr_2()
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .when(current, |d| d.bg(rgb(0xddf4ff)))
+                            .when(current, |d| d.bg(crate::appearance::current().selected_bg))
                             // The focus ring: always a border, so the
                             // row does not shift when it gets one.
                             .border_1()
                             .border_color(if is_cursor && focused {
-                                rgb(0x0969da)
+                                crate::appearance::current().accent
                             } else {
-                                rgba(0x00000000)
+                                transparent_black().into()
                             })
                             // Every file is listed; only Markdown opens.
-                            .text_color(if opens { rgb(0x1f2328) } else { rgb(0x8c959f) })
+                            .text_color(if opens {
+                                crate::appearance::current().text
+                            } else {
+                                crate::appearance::current().faint
+                            })
                             .when(opens, |d| d.cursor_pointer())
                             .child(div().w(px(10.)).child(marker))
                             .child(label)
@@ -233,8 +237,8 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .border_r_1()
-                .border_color(rgb(0xd0d7de))
-                .bg(rgb(0xf6f8fa))
+                .border_color(crate::appearance::current().border)
+                .bg(crate::appearance::current().surface)
                 .text_size(px(13.0))
                 .child(
                     div()
@@ -243,10 +247,18 @@ impl Workspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name.clone()),
                 )
-                .children(root_error.map(|e| div().px_2().text_color(rgb(0xb91c1c)).child(e)))
-                .children(
-                    empty.then(|| div().px_2().text_color(rgb(0x57606a)).child("No files yet")),
-                )
+                .children(root_error.map(|e| {
+                    div()
+                        .px_2()
+                        .text_color(crate::appearance::current().error)
+                        .child(e)
+                }))
+                .children(empty.then(|| {
+                    div()
+                        .px_2()
+                        .text_color(crate::appearance::current().muted)
+                        .child("No files yet")
+                }))
                 .child(
                     div()
                         .id("folder-tree")

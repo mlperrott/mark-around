@@ -285,9 +285,12 @@ impl Workspace {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .cursor_pointer()
-                            .when(current == Some(ix), |d| d.bg(rgb(0xddf4ff)))
+                            .when(current == Some(ix), |d| {
+                                d.bg(crate::appearance::current().selected_bg)
+                            })
                             .when(is_cursor && focused, |d| {
-                                d.border_1().border_color(rgb(0x0969da))
+                                d.border_1()
+                                    .border_color(crate::appearance::current().accent)
                             })
                             .when(row.depth == 0, |d| d.font_weight(FontWeight::SEMIBOLD))
                             .child(
@@ -325,8 +328,8 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .border_l_1()
-                .border_color(rgb(0xd0d7de))
-                .bg(rgb(0xf6f8fa))
+                .border_color(crate::appearance::current().border)
+                .bg(crate::appearance::current().surface)
                 .text_size(px(13.0))
                 .child(
                     div()
@@ -349,7 +352,12 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .when(empty, |d| {
-                            d.child(div().px_2().text_color(rgb(0x57606a)).child("No headings"))
+                            d.child(
+                                div()
+                                    .px_2()
+                                    .text_color(crate::appearance::current().muted)
+                                    .child("No headings"),
+                            )
                         })
                         .child(list),
                 )

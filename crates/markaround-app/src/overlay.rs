@@ -446,7 +446,7 @@ impl Overlay {
             .px_3()
             .py_1()
             .border_t_1()
-            .border_color(rgb(0xd0d7de))
+            .border_color(crate::appearance::current().border)
             .child(case)
             .child(regex)
     }
@@ -702,7 +702,7 @@ impl Overlay {
                         .min_w(px(28.))
                         .text_right()
                         .text_size(px(11.))
-                        .text_color(rgb(0x57606a))
+                        .text_color(crate::appearance::current().muted)
                         .child(number.clone()),
                 )
                 .child(
@@ -711,8 +711,8 @@ impl Overlay {
                         .min_w(px(0.))
                         .overflow_hidden()
                         .text_ellipsis()
-                        .text_color(rgb(0x1f2328))
-                        .child(line.clone().render(rgb(0x0969da))),
+                        .text_color(crate::appearance::current().text)
+                        .child(line.clone().render(crate::appearance::current().accent)),
                 )
         })
     }
@@ -730,9 +730,11 @@ impl Overlay {
             .disabled(!enabled)
             .child(move |_, _| {
                 let (fg, dim, mark) = if enabled {
-                    (rgb(0x1f2328), rgb(0x57606a), rgb(0x0969da))
+                    let p = crate::appearance::current();
+                    (p.text, p.muted, p.accent)
                 } else {
-                    (rgb(0x8c959f), rgb(0xaab1b9), rgb(0x8c959f))
+                    let p = crate::appearance::current();
+                    (p.faint, p.disabled, p.faint)
                 };
                 div()
                     .id(("overlay-row", row))
@@ -764,7 +766,7 @@ impl Overlay {
                             .px_1()
                             .rounded(px(3.))
                             .border_1()
-                            .border_color(rgb(0xd0d7de))
+                            .border_color(crate::appearance::current().border)
                             .text_size(px(11.))
                             .text_color(dim)
                             .child(k)
@@ -921,8 +923,11 @@ impl Render for Overlay {
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .text_color(rgb(0x57606a))
-                    .child(crate::about::critter(px(40.), rgb(0x8c959f)))
+                    .text_color(crate::appearance::current().muted)
+                    .child(crate::about::critter(
+                        px(40.),
+                        crate::appearance::current().faint,
+                    ))
                     .child(empty)
             });
         let options = (self.kind == Kind::Search).then(|| self.option_bar(cx));
@@ -936,7 +941,7 @@ impl Render for Overlay {
             .flex_col()
             .items_center()
             .pt(px(64.))
-            .bg(hsla(0., 0., 0., 0.12))
+            .bg(crate::appearance::current().scrim)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.emit(OverlayEvent::Dismiss)),
@@ -964,9 +969,9 @@ impl Render for Overlay {
                     .max_w(relative(0.9))
                     .flex()
                     .flex_col()
-                    .bg(rgb(0xffffff))
+                    .bg(crate::appearance::current().background)
                     .border_1()
-                    .border_color(rgb(0xd0d7de))
+                    .border_color(crate::appearance::current().border)
                     .rounded(px(8.))
                     .shadow_lg()
                     .overflow_hidden()
@@ -982,10 +987,10 @@ impl Render for Overlay {
                             .px_3()
                             .py_1()
                             .border_t_1()
-                            .border_color(rgb(0xd0d7de))
-                            .bg(rgb(0xf6f8fa))
+                            .border_color(crate::appearance::current().border)
+                            .bg(crate::appearance::current().surface)
                             .text_size(px(11.))
-                            .text_color(rgb(0x57606a))
+                            .text_color(crate::appearance::current().muted)
                             .child(footer),
                     )
                     .focus_trap("overlay-trap", &self.focus),
