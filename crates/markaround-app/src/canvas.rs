@@ -4,12 +4,13 @@
 //! Lines wrap into rows at the view's text column (`wrap.rs`); the geometry
 //! holds each line's rows, estimated until the line is first painted.
 
+use crate::code_font::code_family;
 use crate::geometry::Geometry;
 use crate::live::heading_scale;
 use crate::preview::{LineView, RunStyle};
 use crate::tables::{CellView, RowKind, TableRow};
 use crate::wrap::{Column, Rows};
-use crate::{Editor, FONT_FAMILY, FONT_SIZE, LINE_H, PAD};
+use crate::{Editor, FONT_SIZE, LINE_H, PAD};
 use gpui_kit::*;
 use markaround_syntax::decorate::Alert;
 use markaround_table::Align;
@@ -564,13 +565,14 @@ fn shape_runs(
         return ShapedLine::default();
     }
     let prose = prose_family(window);
+    let code = code_family(window.text_system());
     let runs: Vec<TextRun> = runs
         .iter()
         .map(|&(len, st)| {
             let family: SharedString = if prose_text && !st.code && !st.mono {
                 prose.clone()
             } else {
-                FONT_FAMILY.into()
+                code.clone()
             };
             let mut f = font(family);
             if st.bold {

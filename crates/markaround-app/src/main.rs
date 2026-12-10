@@ -18,7 +18,6 @@ pub(crate) const LINE_H: f32 = 22.0;
 /// The margin around the text: room for table grips at the left.
 pub(crate) const PAD: f32 = 24.0;
 pub(crate) const FONT_SIZE: f32 = 14.0;
-pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
 mod a11y;
 mod about;
@@ -30,6 +29,7 @@ mod canvas;
 mod cells;
 mod cli_install;
 mod clipboard_html;
+mod code_font;
 mod edit;
 mod geometry;
 mod images;
@@ -1018,7 +1018,6 @@ impl Editor {
             .flex_col()
             .bg(rgb(0xffffff))
             .text_color(rgb(0x1f2328))
-            .font_family("DejaVu Sans Mono")
             .text_size(px(14.0))
             .children(self.banner(cx))
             .child(document)
