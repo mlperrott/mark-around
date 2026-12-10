@@ -49,8 +49,8 @@
   "description": "The markaround Agent CLI lets coding agents like Claude Code, Codex and Gemini CLI read and edit the Markdown open in MarkAround, live and undoable.",
   "url": "https://markaround.app/agent-cli/",
   "image": "https://markaround.app/og.png",
-  "datePublished": "2026-12-10",
-  "dateModified": "2026-12-10",
+  "datePublished": "2026-12-10T00:00:00+11:00",
+  "dateModified": "2026-12-10T00:00:00+11:00",
   "inLanguage": "en",
   "author": {
     "@type": "Person",
@@ -62,7 +62,8 @@
     "name": "MarkAround",
     "url": "https://markaround.app/",
     "applicationCategory": "DeveloperApplication",
-    "operatingSystem": "macOS, Windows"
+    "operatingSystem": "macOS, Windows",
+    "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
   }
 }
 </script>
@@ -140,7 +141,7 @@
 
 <span class="c"># Save without a dialog</span>
 <span class="p">$ </span>markaround save active</code></pre>
-      <p>A Document is named by its path, by <code>active</code> for the one you were last looking at, or by the id <code>list</code> gives an Untitled Document. Every command takes <code>--json</code>. For several replacements at once, <code>edit --stdin</code> takes a JSON list: all of them apply, or none do.</p>
+      <p>A Document is named by its path, by <code>active</code> for the one you were last looking at, or by the id <code>list</code> gives an Untitled Document. Every subcommand takes <code>--json</code>. For several replacements at once, <code>edit --stdin</code> takes a JSON object, <code>{"edits": [...]}</code>: all of them apply, or none do.</p>
       <h3>Edits that cannot go wrong quietly</h3>
       <p>Each old text must match exactly once in the current Document, unless the agent asks for every occurrence. If it matches zero or several times, the edit fails, changes nothing, and reports the match count, so the agent reads again and retries. No lock is needed, and you can keep typing while the agent works. <code>save</code> also fails rather than guess: on an Untitled Document, a read-only one, or a file that changed on disk.</p>
 
@@ -149,7 +150,7 @@
       <p>The Homebrew cask, the Microsoft Store package and the Windows installer all do this for you. If you installed the macOS <code>.dmg</code>, choose <strong>Install Command-Line Tool…</strong> from the app menu.</p>
       <h3>2. Teach your agent</h3>
       <pre class="term"><code><span class="p">$ </span>markaround skill install</code></pre>
-      <p>This writes a short Agent Skill where your harness looks for skills: <code>~/.claude/skills</code> for Claude Code, or <code>~/.agents/skills</code> for Codex, Gemini CLI, Cursor and others. Use <code>--project</code> to put it in the current repo instead. The skill costs the agent almost no context until it is needed.</p>
+      <p>This writes a short Agent Skill where your harness looks for skills: <code>~/.claude/skills</code> for Claude Code and <code>~/.agents/skills</code> for Codex, Gemini CLI, Cursor and others; both, if you have both. <code>--target claude</code> or <code>--target agents</code> picks one, and <code>--project</code> writes under the current directory instead. The skill costs the agent almost no context until it is needed.</p>
       <h3>3. Ask</h3>
       <p>Open a Document in MarkAround and tell your agent something like “tidy up the table in the doc I have open” or “rewrite the selected paragraph”. It reads the selection or the active Document, edits it, and you watch.</p>
 

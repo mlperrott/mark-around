@@ -93,7 +93,7 @@
             <tr><th scope="row">Built with</th><td>Rust on GPUI, drawn on the GPU; no Electron</td><td>Electron (v45 as of MarkText 0.24)</td></tr>
             <tr><th scope="row">Platforms</th><td>macOS 11+ (Apple Silicon and Intel), Windows 10 and 11 (x64); Linux from source only</td><td>macOS, Windows and Linux, on x64 and ARM; AppImage, .deb, .rpm and Snap</td></tr>
             <tr><th scope="row">macOS signing</th><td>Signed and notarized; Homebrew cask</td><td>Unsigned: you clear the quarantine flag once after installing</td></tr>
-            <tr><th scope="row">Windows install</th><td>Microsoft Store and winget, or a direct installer</td><td>Direct installer or zip from GitHub</td></tr>
+            <tr><th scope="row">Windows install</th><td>Microsoft Store and winget, or a direct installer</td><td>Direct installer or zip from GitHub, or winget or Chocolatey</td></tr>
             <tr><th scope="row">Editing</th><td>Live Preview, Source Mode, Reading Mode</td><td>Live preview with syntax revealed while editing, source code mode, Reading Mode</td></tr>
             <tr><th scope="row">Saving</th><td>Text is edited in place; Untouched Text is saved byte for byte</td><td>Markdown is written out from the editor's document model</td></tr>
             <tr><th scope="row">Export</th><td>None yet; HTML export is planned for v1.0</td><td>HTML and PDF</td></tr>
@@ -127,7 +127,7 @@
           <ul>
             <li>you want a native app rather than Electron;</li>
             <li>you edit files under Git and want minimal diffs;</li>
-            <li>you want signed installers on macOS and Windows;</li>
+            <li>you want a signed, notarized Mac app, or a Microsoft Store install on Windows;</li>
             <li>you work alongside a coding agent.</li>
           </ul>
         </section>

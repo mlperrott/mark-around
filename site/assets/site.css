@@ -151,7 +151,8 @@ footer nav a { margin: 0 2px; }
    the table). */
 @media (max-width: 600px) {
   table.compare { min-width: 0; }
-  table.compare thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+  table.compare, table.compare tbody { display: block; }
+  table.compare thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); }
   table.compare tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-bottom: 2px solid color-mix(in srgb, var(--line) 18%, transparent); }
   table.compare tr:last-child { border-bottom: 0; }
   table.compare th, table.compare td { border-bottom: 0; padding: 8px 12px; }

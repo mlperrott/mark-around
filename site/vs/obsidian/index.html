@@ -82,7 +82,7 @@
         <a class="btn primary" href="/#download">Download MarkAround</a>
         <a class="btn secondary" href="https://github.com/mlperrott/mark-around">Source on GitHub</a>
       </div>
-      <p class="checked">Obsidian facts are from obsidian.md (pricing, licence, terms, help and changelog), checked on 10 December 2026, when the current desktop version was 1.16.1. Corrections are welcome on <a href="https://github.com/mlperrott/mark-around/issues">GitHub</a>.</p>
+      <p class="checked">Obsidian facts are from obsidian.md (pricing, licence, terms, help and changelog), checked on 10 December 2026, when the current public desktop version was 1.15.1 (1.16.1 was in Catalyst early access). Corrections are welcome on <a href="https://github.com/mlperrott/mark-around/issues">GitHub</a>.</p>
 
       <h2>MarkAround vs Obsidian at a glance</h2>
       <div class="table-box">
@@ -91,9 +91,9 @@
           <tbody>
             <tr><th scope="row">Price</th><td>Free</td><td>Free for personal and commercial use; optional Sync ($4/user/month billed yearly), Publish ($8/site/month billed yearly) and commercial licence ($50/user/year)</td></tr>
             <tr><th scope="row">Source code</th><td>Open source, Apache-2.0</td><td>Closed source</td></tr>
-            <tr><th scope="row">Built with</th><td>Rust on GPUI; no Electron</td><td>Electron</td></tr>
+            <tr><th scope="row">Built with</th><td>Rust on GPUI; no Electron</td><td>Electron (desktop)</td></tr>
             <tr><th scope="row">Platforms</th><td>macOS 11+ and Windows 10/11 (x64); Linux from source only; no mobile</td><td>macOS, Windows, Linux, iOS and Android</td></tr>
-            <tr><th scope="row">What you open</th><td>Any Markdown file, or a Folder; nothing is added to either</td><td>A vault: a folder of notes, with Obsidian's settings in a <code>.obsidian</code> folder inside it</td></tr>
+            <tr><th scope="row">What you open</th><td>Any Markdown file, or a Folder; nothing is added to either</td><td>Mainly a vault: a folder of notes, with Obsidian's settings in a <code>.obsidian</code> folder inside it. Since 1.14 it can also open a single <code>.md</code> from outside a vault</td></tr>
             <tr><th scope="row">Markdown</th><td>What GitHub renders: CommonMark, GFM, alerts, footnotes, math</td><td>Its own flavour on top: wikilinks, embeds, callouts, highlights, comments</td></tr>
             <tr><th scope="row">Linking</th><td>Ordinary Markdown links only</td><td>Wikilinks, backlinks, graph view, Canvas</td></tr>
             <tr><th scope="row">Extensions</th><td>None; no plugin system is planned</td><td>Thousands of community plugins and themes</td></tr>
@@ -105,7 +105,7 @@
 
       <h2>Why use MarkAround next to, or instead of, Obsidian</h2>
       <h3>For files that aren't notes</h3>
-      <p>A README in a repo, a docs folder, a changelog someone sent you: these do not belong in a vault. MarkAround opens any <code>.md</code> on its own, as a Loose Document in its own window, or a whole Folder with a file tree, tabs and full-text search. It writes no settings or metadata into the Folder.</p>
+      <p>A README in a repo, a docs folder, a changelog someone sent you: these do not belong in a vault. Obsidian 1.14 can open a single file from outside a vault, but opening a whole folder still means making it a vault. MarkAround opens any <code>.md</code> on its own, as a Loose Document in its own window, or a whole Folder with a file tree, tabs and full-text search. It writes no settings or metadata into the Folder.</p>
       <h3>It saves only what you changed</h3>
       <p>MarkAround edits text in place, so every part of the file you did not touch is saved byte for byte, line endings and all. Syntax outside GitHub's Markdown, such as <code>[[wikilinks]]</code>, <code>==highlights==</code> or <code>%%comments%%</code>, is kept as literal text and never rewritten. That means you can open a vault folder in MarkAround for a quick edit without disturbing anything Obsidian relies on, although those links will not be clickable.</p>
       <h3>A small native app</h3>
