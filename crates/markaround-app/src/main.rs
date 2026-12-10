@@ -994,7 +994,6 @@ impl Editor {
             .flex_col()
             .bg(rgb(0xffffff))
             .text_color(rgb(0x1f2328))
-            .font_family(code_font::code_family(cx.text_system()))
             .text_size(px(14.0))
             .children(self.banner(cx))
             .child(document)

@@ -1,11 +1,14 @@
 //! The monospace family for code: Source mode, code spans and code blocks.
 //!
 //! No one family is installed everywhere, and a missing family falls back
-//! to a proportional face, so the family is chosen once from the fonts the
-//! platform reports. GPUI's `FontFallbacks` only supplies glyphs a found
-//! font lacks; it does not stand in for a missing family.
+//! to a proportional face, so the family is chosen once by asking the
+//! platform for each candidate in turn. Listing every installed family
+//! instead costs hundreds of milliseconds on macOS and Windows, which the
+//! cold-start budget (PRD §3) cannot afford. GPUI's `FontFallbacks` only
+//! supplies glyphs a found font lacks; it does not stand in for a missing
+//! family.
 
-use gpui_kit::{SharedString, TextSystem};
+use gpui_kit::{font, SharedString, TextSystem};
 use std::sync::OnceLock;
 
 /// The platforms whose monospace families differ.
@@ -25,8 +28,7 @@ impl Platform {
         Platform::Linux
     };
 
-    /// Monospace families in order of preference; the last is the one to
-    /// name when none is reported installed.
+    /// Monospace families in order of preference.
     fn candidates(self) -> &'static [&'static str] {
         match self {
             // Menlo ships with every supported macOS. SF Mono is not
@@ -43,28 +45,43 @@ impl Platform {
             ],
         }
     }
+
+    /// The family to name when no candidate is found installed.
+    fn default_family(self) -> &'static str {
+        match self {
+            Platform::MacOs => "Menlo",
+            // Consolas is always there, even when a probe misses it.
+            Platform::Windows => "Consolas",
+            Platform::Linux => "DejaVu Sans Mono",
+        }
+    }
 }
 
-/// The first of `platform`'s candidates in `available`, else its default.
-fn choose(platform: Platform, available: &[String]) -> &'static str {
-    let candidates = platform.candidates();
-    candidates
+/// The first of `platform`'s candidates that is `installed`, else its
+/// default. Stops asking at the first one found.
+fn choose(platform: Platform, mut installed: impl FnMut(&str) -> bool) -> &'static str {
+    platform
+        .candidates()
         .iter()
         .copied()
-        .find(|c| available.iter().any(|n| n == c))
-        .or_else(|| match platform {
-            // Consolas is always there, even when the list misses it.
-            Platform::Windows => candidates.last().copied(),
-            Platform::MacOs | Platform::Linux => candidates.first().copied(),
-        })
-        .unwrap_or("monospace")
+        .find(|c| installed(c))
+        .unwrap_or_else(|| platform.default_family())
+}
+
+/// Whether `family` is installed: GPUI resolves a missing family to one of
+/// its fallbacks, whose cached font names a different family.
+fn installed(text_system: &TextSystem, family: &str) -> bool {
+    let id = text_system.resolve_font(&font(SharedString::from(family.to_string())));
+    text_system
+        .get_font_for_id(id)
+        .is_some_and(|f| f.family.as_ref() == family)
 }
 
 /// The monospace family for code on this platform, chosen on first use.
 pub(crate) fn code_family(text_system: &TextSystem) -> SharedString {
     static FAMILY: OnceLock<SharedString> = OnceLock::new();
     FAMILY
-        .get_or_init(|| choose(Platform::CURRENT, &text_system.all_font_names()).into())
+        .get_or_init(|| choose(Platform::CURRENT, |f| installed(text_system, f)).into())
         .clone()
 }
 
@@ -72,41 +89,64 @@ pub(crate) fn code_family(text_system: &TextSystem) -> SharedString {
 mod tests {
     use super::*;
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    /// The family chosen when exactly the families in `fonts` are installed.
+    fn pick(platform: Platform, fonts: &[&str]) -> &'static str {
+        choose(platform, |f| fonts.contains(&f))
     }
 
     #[test]
     fn macos_prefers_menlo() {
-        let fonts = names(&["Helvetica", "Menlo", "Monaco", "SF Mono"]);
-        assert_eq!(choose(Platform::MacOs, &fonts), "Menlo");
-        assert_eq!(choose(Platform::MacOs, &names(&["Monaco"])), "Monaco");
-        assert_eq!(choose(Platform::MacOs, &[]), "Menlo");
+        let fonts = ["Helvetica", "Menlo", "Monaco", "SF Mono"];
+        assert_eq!(pick(Platform::MacOs, &fonts), "Menlo");
+        assert_eq!(pick(Platform::MacOs, &["Monaco"]), "Monaco");
+        assert_eq!(pick(Platform::MacOs, &[]), "Menlo");
     }
 
     #[test]
     fn windows_prefers_cascadia_then_consolas() {
-        let win11 = names(&["Arial", "Cascadia Mono", "Consolas"]);
-        assert_eq!(choose(Platform::Windows, &win11), "Cascadia Mono");
-        let win10 = names(&["Arial", "Consolas", "Courier New"]);
-        assert_eq!(choose(Platform::Windows, &win10), "Consolas");
-        assert_eq!(choose(Platform::Windows, &[]), "Consolas");
+        let win11 = ["Arial", "Cascadia Mono", "Consolas"];
+        assert_eq!(pick(Platform::Windows, &win11), "Cascadia Mono");
+        let win10 = ["Arial", "Consolas", "Courier New"];
+        assert_eq!(pick(Platform::Windows, &win10), "Consolas");
+        assert_eq!(pick(Platform::Windows, &[]), "Consolas");
     }
 
     #[test]
     fn linux_prefers_dejavu_then_other_monospace() {
-        let fonts = names(&["DejaVu Sans", "DejaVu Sans Mono", "Noto Sans Mono"]);
-        assert_eq!(choose(Platform::Linux, &fonts), "DejaVu Sans Mono");
-        let fonts = names(&["Noto Sans", "Liberation Mono"]);
-        assert_eq!(choose(Platform::Linux, &fonts), "Liberation Mono");
-        assert_eq!(choose(Platform::Linux, &[]), "DejaVu Sans Mono");
+        let fonts = ["DejaVu Sans", "DejaVu Sans Mono", "Noto Sans Mono"];
+        assert_eq!(pick(Platform::Linux, &fonts), "DejaVu Sans Mono");
+        let fonts = ["Noto Sans", "Liberation Mono"];
+        assert_eq!(pick(Platform::Linux, &fonts), "Liberation Mono");
+        assert_eq!(pick(Platform::Linux, &[]), "DejaVu Sans Mono");
     }
 
     #[test]
     fn a_proportional_family_is_never_chosen() {
-        let fonts = names(&["DejaVu Sans", "Helvetica", "Arial", "Noto Sans"]);
+        let fonts = ["DejaVu Sans", "Helvetica", "Arial", "Noto Sans"];
         for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
-            assert!(platform.candidates().contains(&choose(platform, &fonts)));
+            assert!(platform.candidates().contains(&pick(platform, &fonts)));
         }
+    }
+
+    /// The default is named explicitly, not taken from a slice end, so
+    /// adding a candidate cannot move it.
+    #[test]
+    fn each_default_is_a_candidate() {
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+            assert!(platform.candidates().contains(&platform.default_family()));
+        }
+    }
+
+    /// Each probe is a platform font lookup: stop at the first found
+    /// rather than listing every installed family (PRD §3 cold start).
+    #[test]
+    fn probing_stops_at_the_first_installed_candidate() {
+        let mut asked = Vec::new();
+        let chosen = choose(Platform::Linux, |f| {
+            asked.push(f.to_string());
+            f == "Noto Sans Mono"
+        });
+        assert_eq!(chosen, "Noto Sans Mono");
+        assert_eq!(asked, ["DejaVu Sans Mono", "Noto Sans Mono"]);
     }
 }
