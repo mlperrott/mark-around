@@ -103,24 +103,22 @@ impl Editor {
         let Some(f) = self.fenced_code_at(at) else {
             return false;
         };
-        let Some(code) = self.fenced_code_text(at) else {
+        let Some(code) = self.fenced_code_text(&f) else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(code));
-        let n = self.code_copied.map_or(0, |c| c.1) + 1;
-        self.code_copied = Some((f.range.start, n));
-        self.a11y_notice = Some((self.caret, "Code copied".to_string()));
-        cx.spawn(async move |e, cx| {
+        // Replacing the timer of an earlier copy drops it: only this one
+        // clears the label.
+        let timer = cx.spawn(async move |e, cx| {
             cx.background_executor().timer(COPIED_FOR).await;
             e.update(cx, |e, cx| {
-                if e.code_copied.is_some_and(|c| c.1 == n) {
-                    e.code_copied = None;
-                    cx.notify();
-                }
+                e.code_copied = None;
+                cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
+        self.code_copied = Some((f.range.start, timer));
+        self.a11y_notice = Some((self.caret, "Code copied".to_string()));
         true
     }
 

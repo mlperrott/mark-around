@@ -248,8 +248,9 @@ pub(crate) struct CodeBox {
     pub right: Pixels,
     pub top: Pixels,
     pub bottom: Pixels,
-    /// The copy button, when the header row is painted. Laid out whether
-    /// shown or not, so a click that beats the hover repaint still lands.
+    /// The copy button, when the header row is painted and the pane is
+    /// wide enough for it. Laid out whether shown or not, so a click that
+    /// beats the hover repaint still lands.
     pub button: Option<Bounds<Pixels>>,
 }
 
@@ -739,7 +740,7 @@ impl Element for EditorCanvas {
                 let cut_right = bounds.right() - px(SCROLLBAR_HIT);
                 // The last frame's layout holds the geometry it was painted
                 // with: let it go, so measuring changes this one in place.
-                e.layout = None;
+                let painted_at = e.layout.take().map(|l| l.scroll_y);
                 drop(e.geometry_rc());
                 let scroll_before = e.scroll_y;
                 let n_lines = e.buffer.len_lines();
@@ -850,6 +851,12 @@ impl Element for EditorCanvas {
                 let lit = e.focus_lines();
                 let mut dim: Vec<Bounds<Pixels>> = vec![];
                 let scroll_y = e.scroll_y;
+                if painted_at.is_some_and(|y| y != scroll_y) {
+                    // Scrolled by the keyboard, the scrollbar or the caret:
+                    // the block under the pointer moved with the text; the
+                    // next mouse move finds it again.
+                    e.code_hover = None;
+                }
 
                 let (first, last) = painted_range(g, scroll_y, view_h, n_lines);
                 e.scroll_anchor = Some(ScrollAnchor {
@@ -1271,7 +1278,13 @@ impl Element for EditorCanvas {
                 // pointer is over it or its code was just copied.
                 let mut code_boxes: Vec<CodeBox> = vec![];
                 let mut buttons = vec![];
-                let copy_w = shape_small("Copied", pal().muted, window).width + px(2. * COPY_PAD);
+                // The button fits its wider label; shaped only when a block
+                // is in view.
+                let copy_w = if code_rows.is_empty() {
+                    px(0.)
+                } else {
+                    shape_small("Copied", pal().muted, window).width + px(2. * COPY_PAD)
+                };
                 for (block, header, top, bottom, left) in code_rows {
                     match code_boxes.last_mut() {
                         Some(b) if b.block == block => b.bottom = bottom,
@@ -1287,12 +1300,15 @@ impl Element for EditorCanvas {
                     if let Some(b) = code_boxes.last_mut().filter(|_| header) {
                         let y = top + (bottom - top - px(COPY_H)) / 2.;
                         let x = col_right - px(COPY_PAD) - copy_w;
-                        b.button = Some(Bounds::new(point(x, y), size(copy_w, px(COPY_H))));
+                        // In a pane too narrow for it, no button: one
+                        // sticking out of the block would be cut off.
+                        b.button = (x >= b.left)
+                            .then(|| Bounds::new(point(x, y), size(copy_w, px(COPY_H))));
                     }
                 }
                 for b in &code_boxes {
                     let Some(r) = b.button else { continue };
-                    let copied = e.code_copied.is_some_and(|c| c.0 == b.block.start);
+                    let copied = e.code_copied.as_ref().is_some_and(|c| c.0 == b.block.start);
                     let hover = e.code_hover.filter(|h| h.0 == b.block.start);
                     if hover.is_none() && !copied {
                         continue;
@@ -3370,6 +3386,116 @@ mod tests {
         vcx.run_until_parked();
         w.update(&mut vcx, |e, _, _| assert!(e.code_copied.is_none()))
             .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn code_hover_and_copied_go_on_edit_and_scroll(cx: &mut TestAppContext) {
+        // Neon: they name offsets and painted positions, which an edit or
+        // a scroll the mouse did not make leaves stale.
+        let doc = format!("{CODE}{}", "line\n".repeat(200));
+        let (w, mut vcx) = painted(cx, &doc);
+        w.update(&mut vcx, |e, _, _| e.move_to(0, false, false))
+            .unwrap();
+        copy_button(w, &mut vcx);
+        // Scrolled as the keyboard or scrollbar scrolls: no hover.
+        w.update(&mut vcx, |e, _, _| e.scroll_y = px(30.)).unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| assert_eq!(e.code_hover, None))
+            .unwrap();
+        w.update(&mut vcx, |e, _, _| e.scroll_y = px(0.)).unwrap();
+        let button = copy_button(w, &mut vcx);
+        vcx.simulate_click(button, Modifiers::none());
+        w.update(&mut vcx, |e, _, _| {
+            assert!(e.code_hover.is_some() && e.code_copied.is_some());
+            e.insert("x", true);
+            assert!(e.code_hover.is_none(), "an edit drops the hover");
+            assert!(e.code_copied.is_none(), "and the Copied label");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_earlier_copy_s_timer_leaves_a_later_label(cx: &mut TestAppContext) {
+        // Neon: a copy whose label an edit dropped must not clear the
+        // label of the next copy when its own time is up.
+        let (w, mut vcx) = painted(cx, CODE);
+        let code = CODE.find("fn a").unwrap();
+        let half = super::super::edit::COPIED_FOR * 2 / 3;
+        w.update(&mut vcx, |e, _, cx| {
+            assert!(e.copy_code_block(code, cx));
+            e.insert("x", true);
+        })
+        .unwrap();
+        vcx.executor().advance_clock(half);
+        w.update(&mut vcx, |e, _, cx| assert!(e.copy_code_block(code, cx)))
+            .unwrap();
+        // The first copy's time is up; the second's is not.
+        vcx.executor().advance_clock(half);
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| assert!(e.code_copied.is_some()))
+            .unwrap();
+        vcx.executor().advance_clock(half);
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| assert!(e.code_copied.is_none()))
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_indented_list_item_block_copies_from_its_first_column(cx: &mut TestAppContext) {
+        // Neon: the caret before the backticks is in the block, and the
+        // code keeps the columns of a tab past the item's indent.
+        let doc = "- ```c\n\tx;\n  ```\n\nend\n";
+        let (w, mut vcx) = painted(cx, doc);
+        let copied = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+            w.update(vcx, |e, _, cx| assert!(e.copy_code_block(e.caret, cx)))
+                .unwrap();
+            vcx.read_from_clipboard().and_then(|c| c.text())
+        };
+        w.update(&mut vcx, |e, _, _| {
+            assert!(!e.line_view(0).display.contains("```"), "hidden away");
+            e.move_to(0, false, false);
+            assert!(e.caret_in_fenced_code());
+            let head = e.line_view(0);
+            assert!(head.display.ends_with("```c"), "{:?}", head.display);
+            assert!(head.fence.unwrap().badge.is_none());
+        })
+        .unwrap();
+        assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));
+        // In Source Mode, with no block index, then with one kept for
+        // assistive technology.
+        w.update(&mut vcx, |e, _, _| {
+            e.toggle_view_mode();
+            e.drop_a11y_index();
+            assert!(e.caret_in_fenced_code());
+            assert!(e.live.blocks().blocks().is_empty(), "no index kept");
+        })
+        .unwrap();
+        assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));
+        w.update(&mut vcx, |e, _, _| {
+            e.a11y_tree();
+            e.insert("", true);
+            assert!(e.caret_in_fenced_code());
+            assert!(!e.live.blocks().blocks().is_empty());
+        })
+        .unwrap();
+        assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_too_narrow_for_the_copy_button_has_none(cx: &mut TestAppContext) {
+        // Neon: a button sticking out left of the block was cut off.
+        let (w, mut vcx) = painted(cx, CODE);
+        for (width, fits) in [(800., true), (70., false)] {
+            vcx.simulate_resize(gpui_kit::size(px(width), px(600.)));
+            vcx.run_until_parked();
+            w.update(&mut vcx, |e, _, _| {
+                let l = e.layout.as_ref().unwrap();
+                let b = &l.code_boxes[0];
+                assert_eq!(b.button.is_some(), fits, "at {width}");
+                assert!(b.button.is_none_or(|r| r.left() >= b.left));
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]

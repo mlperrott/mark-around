@@ -747,6 +747,15 @@ mod tests {
     }
 
     #[test]
+    fn an_unclosed_fence_shows_with_the_caret_on_the_last_empty_line() {
+        // Neon: after Enter at the end of an unclosed block, the caret is
+        // on the Document's empty last line: still in the block.
+        let doc = "```py\nx\n";
+        assert_eq!(line_of(doc, 0, doc.len()).display, "```py");
+        assert_eq!(line_of("```py\n", 0, 6).display, "```py");
+    }
+
+    #[test]
     fn a_fence_with_no_info_string_has_no_badge() {
         let doc = "```\nx\n```\n\nb\n";
         let head = line_of(doc, 0, doc.len());
