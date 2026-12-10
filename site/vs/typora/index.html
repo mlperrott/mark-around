@@ -97,7 +97,7 @@
             <tr><th scope="row">Tables</th><td>Grid editing: Tab between cells, row and column grips, paste from spreadsheets; saves a GitHub pipe table</td><td>Visual table editing</td></tr>
             <tr><th scope="row">Export</th><td>None yet. HTML copy and export is planned for v1.0; PDF and Word are not planned</td><td>PDF and HTML, plus Word, LaTeX, EPUB and more through Pandoc</td></tr>
             <tr><th scope="row">Diagrams</th><td>Not rendered</td><td>Mermaid and other diagrams</td></tr>
-            <tr><th scope="row">Saving</th><td>Untouched Text is saved byte for byte, tested in CI</td><td>Not a stated guarantee</td></tr>
+            <tr><th scope="row">Saving</th><td>Untouched Text is saved byte for byte, tested in CI; table edits rewrite the row or table</td><td>Not a stated guarantee</td></tr>
             <tr><th scope="row">Coding agents</th><td>Built-in Agent CLI: agents edit the open Document live</td><td>No command line for external agents documented (Typora 2.0, in early access, adds built-in AI chat and extensions)</td></tr>
             <tr><th scope="row">Maturity</th><td>v0.1.2, first released in 2026</td><td>Years of releases; 1.14 series in 2026, 2.0 in early access</td></tr>
           </tbody>
@@ -108,7 +108,7 @@
       <h3>Native, not a web view</h3>
       <p>MarkAround is written in Rust and drawn on the GPU with GPUI, the toolkit behind the Zed editor. It is designed to reach an interactive cursor in under 150&nbsp;ms. That is a design target, not a published benchmark, so judge the speed on your own machine.</p>
       <h3>It leaves your bytes alone</h3>
-      <p>MarkAround edits a file's text in place and never rebuilds it from a parsed tree. Line endings, a BOM, trailing spaces and the final newline stay as they were, so a Git diff shows only what you changed. This matters most when the file belongs to someone else: a README, a docs folder, a repo.</p>
+      <p>MarkAround edits a file's text in place and never rebuilds it from a parsed tree. Line endings, a BOM, trailing spaces and the final newline stay as they were, so a Git diff shows only what you changed. Tables are the exception: editing a cell rewrites that cell's row, and adding, moving or deleting a row or column, or changing alignment, rewrites the whole table in tidy padded form. This matters most when the file belongs to someone else: a README, a docs folder, a repo.</p>
       <h3>Tables and the Ribbon</h3>
       <p>Pipe tables become a grid you edit like a word processor, and the file still gets a plain GitHub table. Formatting lives in a Word-style Ribbon with keyboard shortcuts and KeyTips, and it collapses to one row or hides completely.</p>
       <h3>Agents can work in the open Document</h3>

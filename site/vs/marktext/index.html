@@ -95,7 +95,7 @@
             <tr><th scope="row">macOS signing</th><td>Signed and notarized; Homebrew cask</td><td>Unsigned: you clear the quarantine flag once after installing</td></tr>
             <tr><th scope="row">Windows install</th><td>Microsoft Store and winget, or a direct installer</td><td>Direct installer or zip from GitHub, or winget or Chocolatey</td></tr>
             <tr><th scope="row">Editing</th><td>Live Preview, Source Mode, Reading Mode</td><td>Live preview with syntax revealed while editing, source code mode, Reading Mode</td></tr>
-            <tr><th scope="row">Saving</th><td>Text is edited in place; Untouched Text is saved byte for byte</td><td>Markdown is written out from the editor's document model</td></tr>
+            <tr><th scope="row">Saving</th><td>Text is edited in place; Untouched Text is saved byte for byte, except that table edits rewrite the row or table</td><td>Markdown is written out from the editor's document model</td></tr>
             <tr><th scope="row">Export</th><td>None yet; HTML export is planned for v1.0</td><td>HTML and PDF</td></tr>
             <tr><th scope="row">Diagrams</th><td>Not rendered</td><td>Mermaid and other diagrams</td></tr>
             <tr><th scope="row">Coding agents</th><td>Built-in <a href="/agent-cli/">Agent CLI</a></td><td>No agent interface documented</td></tr>
@@ -108,7 +108,7 @@
       <h3>No Electron</h3>
       <p>MarkAround is a native app written in Rust and drawn on the GPU with GPUI. It is designed for a cold start under 150&nbsp;ms and smooth scrolling through very large files. Those are design targets, not published benchmarks, so try it on your own files.</p>
       <h3>Saves exactly what you changed</h3>
-      <p>MarkText's editor holds the document in its own model and writes Markdown back out from it; its 0.24 release notes list fixes to how links, emphasis and heading styles survive that round trip. MarkAround never rebuilds a file from a parsed tree. It edits the text in place, so Untouched Text, line endings, a BOM and trailing spaces come back byte for byte. Tables are the one exception: after a Structural Table Edit, the table is rewritten in tidy padded form.</p>
+      <p>MarkText's editor holds the document in its own model and writes Markdown back out from it; its 0.24 release notes list fixes to how links, emphasis and heading styles survive that round trip. MarkAround never rebuilds a file from a parsed tree. It edits the text in place, so Untouched Text, line endings, a BOM and trailing spaces come back byte for byte. Tables are the exception: editing a cell rewrites that cell's row, and adding, moving or deleting a row or column, or changing alignment, rewrites the whole table in tidy padded form.</p>
       <h3>Tables, Ribbon and agents</h3>
       <p>MarkAround edits pipe tables as a grid, with Tab between cells, row and column grips, and spreadsheet paste. Formatting sits in a Word-style Ribbon with KeyTips. And through the <a href="/agent-cli/">Agent CLI</a>, coding agents such as Claude Code and Codex can edit the Document you have open, one undo step at a time.</p>
 
