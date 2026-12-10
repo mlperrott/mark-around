@@ -39,8 +39,8 @@ other apps in the Dock.
 The generated files are **committed**, not made in CI: `cargo bundle` and
 `build.rs` read them from disk, so every build, local ones included, works
 without an extra step. After changing the SVG, run `scripts/make-icons` and
-commit what it writes (the icons and the Store package's images in
-`windows/msix/Assets`); `crates/markaround-icons/tests/fresh.rs` (part of
+commit what it writes (the icons, the Store package's images in
+`windows/msix/Assets`, and the website's favicons in `site/`); `crates/markaround-icons/tests/fresh.rs` (part of
 `scripts/check`) fails while they are stale.
 
 The artwork is the Bouncy Hash Critter (PRD 4.8). `assets/icon-mono.svg`

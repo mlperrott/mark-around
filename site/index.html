@@ -3,21 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MarkAround: Markdown, minus the markup</title>
-<meta name="description" content="A native Markdown editor for macOS and Windows. Edit the rendered document; the syntax only shows up where your cursor is.">
+<title>MarkAround — Free native Markdown editor for Mac &amp; Windows</title>
+<meta name="description" content="MarkAround is a free, open-source Markdown editor for macOS and Windows. Edit the rendered document; syntax shows only at your cursor. No Electron.">
 <meta name="color-scheme" content="light dark">
 <link rel="canonical" href="https://markaround.app/">
 <meta property="og:type" content="website">
+<meta property="og:site_name" content="MarkAround">
 <meta property="og:url" content="https://markaround.app/">
-<meta property="og:title" content="MarkAround: Markdown, minus the markup">
+<meta property="og:title" content="MarkAround — Free native Markdown editor for Mac &amp; Windows">
 <meta property="og:description" content="A fast native Markdown editor in Rust on GPUI. Edit the rendered document; untouched text saves byte for byte.">
 <meta property="og:image" content="https://markaround.app/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="MarkAround, the Markdown editor: the Bouncy Hash Critter mascot beside the slogan Markdown, minus the markup">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="MarkAround: Markdown, minus the markup">
+<meta name="twitter:title" content="MarkAround — Free native Markdown editor for Mac &amp; Windows">
 <meta name="twitter:description" content="A fast native Markdown editor in Rust on GPUI. Edit the rendered document; untouched text saves byte for byte.">
 <meta name="twitter:image" content="https://markaround.app/og.png">
+<meta name="twitter:image:alt" content="MarkAround, the Markdown editor: the Bouncy Hash Critter mascot beside the slogan Markdown, minus the markup">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -30,13 +33,32 @@
   "softwareVersion": "0.1.2",
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "image": "https://markaround.app/og.png",
+  "screenshot": "https://markaround.app/screenshots/markaround-live-preview-light.png",
   "downloadUrl": "https://github.com/mlperrott/mark-around/releases/latest",
   "installUrl": "https://apps.microsoft.com/detail/9PGJRJB4SJKF",
-  "author": {"@type": "Person", "name": "Mark Perrott"},
+  "softwareRequirements": "macOS 11 or later (Apple Silicon or Intel), or Windows 10 or 11 (x64)",
+  "releaseNotes": "https://github.com/mlperrott/mark-around/releases/latest",
+  "sameAs": [
+    "https://github.com/mlperrott/mark-around",
+    "https://apps.microsoft.com/detail/9PGJRJB4SJKF"
+  ],
+  "author": {"@type": "Person", "name": "Mark Perrott", "url": "https://github.com/mlperrott"},
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230891b2'/%3E%3Cg transform='rotate(-8 32 32)' fill='none' stroke='%23fff' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M23.5 9 L20 48 Q19.6 53 24.5 53'/%3E%3Cpath d='M45.5 9 L42 48 Q41.6 53 46.5 53'/%3E%3Cpath d='M9.5 19.5 L55 19.5'/%3E%3Cpath d='M8.5 40.5 L54 40.5'/%3E%3C/g%3E%3C/svg%3E">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  "name": "MarkAround",
+  "url": "https://markaround.app/"
+}
+</script>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon-96x96.png" type="image/png" sizes="96x96">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <style>
 /* Space Grotesk, SIL OFL 1.1: see fonts/OFL.txt. Served from this site, so
    visitors make no third-party requests. */
@@ -45,6 +67,17 @@
   src: url("fonts/space-grotesk.woff2") format("woff2");
   font-weight: 300 700;
   font-display: swap;
+}
+/* Arial (Liberation Sans on Linux) scaled to Space Grotesk's width and line
+   metrics, so the page does not shift when the web font swaps in. Measured
+   with fontTools on the subset in fonts/. */
+@font-face {
+  font-family: "Space Grotesk Fallback";
+  src: local("Arial"), local("Liberation Sans"), local("Helvetica");
+  size-adjust: 107.2%;
+  ascent-override: 91.7%;
+  descent-override: 27.2%;
+  line-gap-override: 0%;
 }
 :root {
   --bg: #fff8ec;
@@ -60,7 +93,7 @@
   --code-ink: #e8e6df;
   --add: #7ee2a8;
   --shadow: 5px 5px 0 var(--line);
-  --sans: "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --sans: "Space Grotesk", "Space Grotesk Fallback", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -92,7 +125,7 @@ code, kbd { font-family: var(--mono); font-size: .88em; }
 
 /* Header */
 header.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 22px 0; flex-wrap: wrap; }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.3rem; letter-spacing: -.02em; }
+.brand { color: inherit; text-decoration: none; display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.3rem; letter-spacing: -.02em; }
 .brand svg { width: 38px; height: 38px; }
 .sticker {
   display: inline-block; background: var(--pop); color: #15171c; font-weight: 700;
@@ -106,6 +139,7 @@ header.top { display: flex; align-items: center; justify-content: space-between;
 /* Hero */
 .hero { display: grid; grid-template-columns: 1.2fr .8fr; gap: 30px; align-items: center; padding: 30px 0 10px; }
 h1 { font-size: clamp(2.5rem, 6.4vw, 4.6rem); line-height: .98; letter-spacing: -.045em; margin: 0 0 20px; }
+h1 .eyebrow { display: block; font-size: clamp(1rem, 2.2vw, 1.25rem); line-height: 1.3; letter-spacing: -.01em; color: var(--muted); margin: 0 0 14px; }
 h1 .hl { background: linear-gradient(transparent 58%, var(--pink) 58%, var(--pink) 90%, transparent 90%); }
 h1 .hl2 { background: linear-gradient(transparent 58%, var(--pop) 58%, var(--pop) 90%, transparent 90%); }
 @media (prefers-color-scheme: dark) {
@@ -176,6 +210,9 @@ button.copy:focus-visible { outline: 3px solid var(--accent); outline-offset: 2p
 
 /* Demo */
 .demo { margin: 44px 0 16px; }
+.shot { margin: 28px 0 0; }
+.shot img { display: block; width: 100%; height: auto; border: 3px solid var(--line); border-radius: 16px; box-shadow: 9px 9px 0 var(--line); background: #fff; }
+.shot figcaption { color: var(--muted); font-size: .95rem; margin-top: 14px; }
 .window { background: var(--card); border: 3px solid var(--line); border-radius: 16px; box-shadow: 9px 9px 0 var(--line); overflow: hidden; }
 .titlebar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 3px solid var(--line); background: color-mix(in srgb, var(--brand) 18%, var(--card)); }
 .dot { width: 13px; height: 13px; border-radius: 50%; border: 2px solid var(--line); }
@@ -289,15 +326,15 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
 
 <div class="wrap">
   <header class="top">
-    <div class="brand"><svg aria-hidden="true"><use href="#critter"/></svg>MarkAround</div>
+    <a class="brand" href="/"><svg aria-hidden="true"><use href="#critter"/></svg>MarkAround</a>
     <a class="sticker" href="#download">v0.1.2 out now →</a>
   </header>
 
   <main>
     <section class="hero">
       <div>
-        <h1><span class="hl">Markdown,</span> minus the <span class="hl2">markup.</span></h1>
-        <p class="lede">A native Markdown editor for macOS and Windows, written in Rust. Double-click a <code>.md</code> and <strong>edit the rendered document</strong>: the <code>**</code> and <code>#</code> only show up where your cursor is. Built to open before you've finished blinking.</p>
+        <h1><span class="eyebrow">The free, native Markdown editor for macOS &amp; Windows</span><span class="sr-only">: </span><span class="hl">Markdown,</span> minus the <span class="hl2">markup.</span></h1>
+        <p class="lede">Double-click a <code>.md</code> and <strong>edit the rendered document</strong>: the <code>**</code> and <code>#</code> only show up where your cursor is. Written in Rust and built to open before you've finished blinking.</p>
         <div class="actions">
           <a class="btn primary" href="#download">Download v0.1.2</a>
           <a class="btn secondary" href="https://github.com/mlperrott/mark-around">GitHub</a>
@@ -316,9 +353,9 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
     </section>
 
     <section class="demo" id="demo" aria-labelledby="demo-title">
-      <h2 id="demo-title" style="margin-top:20px">Syntax when you need it. Gone when you don't.</h2>
+      <h2 id="demo-title" style="margin-top:20px">Live Preview: syntax when you need it, gone when you don't.</h2>
       <p class="lede">In this demo, the cursor visits a heading, a bold word and a table. The Markdown appears only under the cursor, and pressing Tab in the last cell adds a row.</p>
-      <div class="window" aria-hidden="true">
+      <div class="window" aria-hidden="true" data-nosnippet>
         <div class="titlebar">
           <span class="dot"></span><span class="dot"></span><span class="dot"></span>
           <span class="name">release-notes.md</span>
@@ -355,6 +392,13 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
         <p>That's Live Preview. No split pane, no toggle.</p>
         <button class="pause" type="button" aria-pressed="false">Pause demo</button>
       </div>
+      <figure class="shot">
+        <picture>
+          <source type="image/webp" srcset="screenshots/markaround-live-preview-light.webp">
+          <img src="screenshots/markaround-live-preview-light.png" width="1600" height="1025" loading="lazy" decoding="async" alt="MarkAround on macOS editing release-notes.md in Live Preview: the Ribbon's Home tab, a rendered heading, a NOTE alert, a task list, a table and a Rust code block, with Markdown asterisks visible only around the word under the cursor.">
+        </picture>
+        <figcaption>The real thing: MarkAround 0.1.2 on macOS. Only the word under the cursor shows its <code>*</code>.</figcaption>
+      </figure>
     </section>
 
     <section class="download" id="download" aria-labelledby="download-title">
@@ -396,7 +440,7 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
     </section>
 
     <section aria-labelledby="tiles-title">
-      <h2 id="tiles-title">Small app. Big opinions.</h2>
+      <h2 id="tiles-title">Small app. Big opinions: native speed, real tables, agent-ready.</h2>
       <div class="tiles">
         <article class="tile">
           <div class="art sp" aria-hidden="true"><span>&lt;150ms<small>target</small></span></div>
@@ -407,12 +451,12 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
           <div class="art tb" aria-hidden="true">
             <table><tr><th>Critter</th><th>Bounce</th></tr><tr><td>#</td><td class="sel">∞</td></tr></table>
           </div>
-          <h3>Tables like Word</h3>
+          <h3>Markdown tables that edit like Word</h3>
           <p>Tab between cells, add rows and columns, and never hand-align a pipe again. It all saves as a plain GitHub pipe table.</p>
         </article>
         <article class="tile">
           <div class="art ag" aria-hidden="true"><div><span class="p">$</span> markaround edit active \<br>&nbsp;&nbsp;--old "teh" --new "the"<br>✓ 1 replacement</div></div>
-          <h3>Agents welcome</h3>
+          <h3>Agents welcome: the Agent CLI</h3>
           <p>Claude Code, Codex and Gemini CLI can edit the open document through the Agent CLI, and you watch it happen. Each edit is one undo step, and nothing reaches disk until someone saves.</p>
         </article>
       </div>

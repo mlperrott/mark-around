@@ -39,6 +39,15 @@ pub const MSIX_ASSETS: [(&str, u32); 3] = [
     ("StoreLogo.png", 50),
 ];
 
+/// Sizes in the website's `favicon.ico`: browser tabs at 100% and 200%, and
+/// the 48 px Google Search asks for at least.
+pub const FAVICON_ICO_SIZES: [u32; 3] = [16, 32, 48];
+
+/// The website's icons (`site/`): file name and pixel size. Google Search
+/// reads `favicon.ico` and the 96 px PNG; iOS and Google read the opaque
+/// `apple-touch-icon.png`. `favicon.svg` is a copy of `assets/icon.svg`.
+pub const SITE_PNGS: [(&str, u32); 2] = [("favicon-96x96.png", 96), ("apple-touch-icon.png", 180)];
+
 /// An `.icns` entry's four-character type code, such as `ic10`.
 pub type OsType = [u8; 4];
 
@@ -97,15 +106,69 @@ impl Icon {
         Ok(pixmap)
     }
 
+    /// Renders like [`Icon::render`] at full size, over a square of the
+    /// tile's colour, sampled at the top centre (`size / 2`, `size / 8`), so
+    /// no pixel is transparent: iOS draws transparent touch-icon pixels black.
+    /// Fails if that sample is not fully opaque, rather than fill the corners
+    /// with a wrong colour.
+    pub fn render_opaque(&self, size: u32) -> Result<Pixmap, Error> {
+        let art = self.render(size, 1.0)?;
+        let mid = size / 2;
+        let sample = art
+            .pixel(mid, size / 8)
+            .ok_or_else(|| err(format!("bad icon size {size}")))?;
+        if sample.alpha() != 255 {
+            return Err(err(format!(
+                "the icon is not opaque at ({mid}, {}), where the tile colour is sampled",
+                size / 8
+            )));
+        }
+        let fill = sample.demultiply();
+        let mut pixmap =
+            Pixmap::new(size, size).ok_or_else(|| err(format!("bad icon size {size}")))?;
+        pixmap.fill(resvg::tiny_skia::Color::from_rgba8(
+            fill.red(),
+            fill.green(),
+            fill.blue(),
+            255,
+        ));
+        pixmap.draw_pixmap(
+            0,
+            0,
+            art.as_ref(),
+            &resvg::tiny_skia::PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        Ok(pixmap)
+    }
+
     fn png(&self, size: u32, body: f32) -> Result<Vec<u8>, Error> {
-        self.render(size, body)?
-            .encode_png()
-            .map_err(|e| err(format!("cannot encode a {size} px PNG: {e}")))
+        encode(&self.render(size, body)?)
     }
 
     /// The Windows `.ico`: one PNG image per size in [`ICO_SIZES`].
     pub fn ico(&self) -> Result<Vec<u8>, Error> {
-        let images = ICO_SIZES
+        self.ico_of(&ICO_SIZES)
+    }
+
+    /// The website's files, as [`SITE_PNGS`] and [`FAVICON_ICO_SIZES`] list
+    /// them: `favicon.ico`, then each PNG. The touch icon is opaque.
+    pub fn site_assets(&self) -> Result<Vec<(&'static str, Vec<u8>)>, Error> {
+        let mut files = vec![("favicon.ico", self.ico_of(&FAVICON_ICO_SIZES)?)];
+        for (name, size) in SITE_PNGS {
+            let pixmap = if name == "apple-touch-icon.png" {
+                self.render_opaque(size)?
+            } else {
+                self.render(size, 1.0)?
+            };
+            files.push((name, encode(&pixmap)?));
+        }
+        Ok(files)
+    }
+
+    fn ico_of(&self, sizes: &[u32]) -> Result<Vec<u8>, Error> {
+        let images = sizes
             .iter()
             .map(|&size| Ok((size, self.png(size, 1.0)?)))
             .collect::<Result<Vec<_>, Error>>()?;
@@ -166,6 +229,12 @@ impl Icon {
         out.extend_from_slice(&body);
         Ok(out)
     }
+}
+
+fn encode(pixmap: &Pixmap) -> Result<Vec<u8>, Error> {
+    pixmap
+        .encode_png()
+        .map_err(|e| err(format!("cannot encode a {} px PNG: {e}", pixmap.width())))
 }
 
 fn read<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], Error> {
@@ -272,6 +341,47 @@ mod tests {
         assert_eq!(pixmap.pixel(512, 512).unwrap().alpha(), 255);
         let full = icon.render(64, 1.0).unwrap();
         assert_eq!(full.pixel(32, 1).unwrap().alpha(), 255);
+    }
+
+    #[test]
+    fn touch_icon_has_no_transparent_pixels_and_keeps_the_brand_corners() {
+        let icon = Icon::parse(SVG).unwrap();
+        let opaque = icon.render_opaque(180).unwrap();
+        assert!(opaque.pixels().iter().all(|p| p.alpha() == 255));
+        // The corner, transparent in the plain render, takes the tile colour.
+        let corner = opaque.pixel(0, 0).unwrap();
+        let tile = icon.render(180, 1.0).unwrap().pixel(90, 2).unwrap();
+        assert_eq!(
+            (corner.red(), corner.green(), corner.blue()),
+            (tile.red(), tile.green(), tile.blue())
+        );
+    }
+
+    #[test]
+    fn touch_icon_refuses_a_transparent_tile() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="40" r="10"/></svg>"#;
+        assert!(Icon::parse(svg).unwrap().render_opaque(180).is_err());
+    }
+
+    #[test]
+    fn site_assets_are_named_and_sized() {
+        let icon = Icon::parse(SVG).unwrap();
+        let files = icon.site_assets().unwrap();
+        let names: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            ["favicon.ico", "favicon-96x96.png", "apple-touch-icon.png"]
+        );
+        let sizes: Vec<u32> = ico_images(&files[0].1)
+            .unwrap()
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(sizes, FAVICON_ICO_SIZES);
+        for ((_, png), (_, size)) in files[1..].iter().zip(SITE_PNGS) {
+            let pixmap = Pixmap::decode_png(png).unwrap();
+            assert_eq!((pixmap.width(), pixmap.height()), (size, size));
+        }
     }
 
     #[test]
