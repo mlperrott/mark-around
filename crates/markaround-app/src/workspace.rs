@@ -413,6 +413,7 @@ impl Workspace {
         if let Some(f) = folder {
             ws.set_folder(&f, cx);
         }
+        let asked_for_files = !paths.is_empty();
         for p in paths {
             ws.open_path(p, window, cx);
         }
@@ -421,6 +422,12 @@ impl Workspace {
                 ws.focus.focus(window, cx);
             } else {
                 ws.add_tab(None, window, cx);
+                if asked_for_files {
+                    // Each file opened in another window while this one
+                    // was opening (a drop or a followed link there), which
+                    // now shows it: this window has nothing to show.
+                    window.defer(cx, |window, _| window.remove_window());
+                }
             }
         }
         ws

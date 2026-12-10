@@ -306,6 +306,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_file_opened_elsewhere_while_its_window_opens_leaves_no_window(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let (l1, l2) = (d.path().join("loose1.md"), d.path().join("loose2.md"));
+        os_open(cx, &[l1]);
+        // A new window starts opening for loose2.md; before it exists, a
+        // drop opens loose2.md in the first window.
+        cx.update(|cx| {
+            let opening = workspace::open_window(None, vec![l2.clone()], cx);
+            let (h, ws) = workspace::all(cx)[0].clone();
+            h.update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| ws.open_path(l2, window, cx));
+            })
+            .unwrap();
+            opening.detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(windows(cx), [["loose1.md", "loose2.md"]]);
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    }
+
+    #[gpui_kit::test]
     fn nothing_to_open_takes_no_turn(cx: &mut TestAppContext) {
         setup(cx);
         assert!(cx.update(|cx| open(vec![], cx)).is_ready());
