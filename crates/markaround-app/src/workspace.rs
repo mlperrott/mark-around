@@ -1320,10 +1320,12 @@ impl Render for Workspace {
         self.follow_focus(window, cx);
         self.title_panes(cx);
         // The focused pane's Document; none for an Untitled one or no tab.
-        let doc = self.tabs.get(self.active).and_then(|t| t.path.clone());
-        if doc != self.document_path {
-            window.set_document_path(doc.as_deref());
-            self.document_path = doc;
+        // Its canonical path: AppKit needs an absolute one, and the path it
+        // was opened by may be relative or hold `..`.
+        let doc = self.tabs.get(self.active).and_then(|t| t.key.as_deref());
+        if doc != self.document_path.as_deref() {
+            window.set_document_path(doc);
+            self.document_path = doc.map(Path::to_path_buf);
         }
         crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), window, cx);
         if window.is_window_active() {
@@ -1844,7 +1846,11 @@ mod tests {
     #[gpui_kit::test]
     fn the_window_names_the_focused_file_without_its_folders(cx: &mut TestAppContext) {
         use gpui_kit::{AppContext as _, Entity, VisualTestContext};
-        let (d, p) = files(&[("a.md", "a")]);
+        let (d, _) = files(&[("a.md", "a")]);
+        // Opened by a path with `..` (a followed link): the window still
+        // represents the file by its absolute, canonical path (Neon).
+        fs::create_dir(d.path().join("sub")).unwrap();
+        let p = vec![d.path().join("sub").join("..").join("a.md")];
         crate::ribbon::init_for_tests(cx);
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = slot.clone();
@@ -1858,7 +1864,7 @@ mod tests {
         let mut cx = VisualTestContext::from_window(w.into(), cx);
         cx.run_until_parked();
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let file = e.read_with(&cx, |e, _| e.path.clone().unwrap());
+        let file = fs::canonicalize(d.path().join("a.md")).unwrap();
         assert_eq!(cx.window_title().as_deref(), Some("a.md — MarkAround"));
         assert_eq!(cx.document_path(), Some(file));
         assert_eq!(e.update(&mut cx, |e, _| e.status_path()), "a.md");
