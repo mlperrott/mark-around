@@ -89,3 +89,37 @@ fn committed_msix_assets_match_the_svg() {
         assert_close(name, &png, &icon.render(size, 1.0).unwrap());
     }
 }
+
+#[test]
+fn committed_site_icons_match_the_svg() {
+    use markaround_icons::{FAVICON_ICO_SIZES, SITE_PNGS};
+    let icon = Icon::parse(SVG).unwrap();
+    let site = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site");
+    let read = |name: &str| {
+        std::fs::read(site.join(name))
+            .unwrap_or_else(|e| panic!("site/{name}: {e}; run scripts/make-icons"))
+    };
+    assert_eq!(
+        read("favicon.svg"),
+        SVG,
+        "site/favicon.svg: run scripts/make-icons"
+    );
+    let images = ico_images(&read("favicon.ico")).unwrap();
+    let sizes: Vec<u32> = images.iter().map(|(s, _)| *s).collect();
+    assert_eq!(sizes, FAVICON_ICO_SIZES, "run scripts/make-icons");
+    for (size, png) in images {
+        assert_close(
+            &format!("site/favicon.ico {size} px"),
+            &png,
+            &icon.render(size, 1.0).unwrap(),
+        );
+    }
+    for (name, size) in SITE_PNGS {
+        let fresh = if name == "apple-touch-icon.png" {
+            icon.render_opaque(size).unwrap()
+        } else {
+            icon.render(size, 1.0).unwrap()
+        };
+        assert_close(&format!("site/{name}"), &read(name), &fresh);
+    }
+}
