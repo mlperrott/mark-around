@@ -107,15 +107,23 @@ impl Icon {
     }
 
     /// Renders like [`Icon::render`] at full size, over a square of the
-    /// colour of the top-left inside the corner radius, so no pixel is
-    /// transparent: iOS draws transparent touch-icon pixels black.
+    /// tile's colour, sampled at the top centre (`size / 2`, `size / 8`), so
+    /// no pixel is transparent: iOS draws transparent touch-icon pixels black.
+    /// Fails if that sample is not fully opaque, rather than fill the corners
+    /// with a wrong colour.
     pub fn render_opaque(&self, size: u32) -> Result<Pixmap, Error> {
         let art = self.render(size, 1.0)?;
         let mid = size / 2;
-        let fill = art
+        let sample = art
             .pixel(mid, size / 8)
-            .ok_or_else(|| err(format!("bad icon size {size}")))?
-            .demultiply();
+            .ok_or_else(|| err(format!("bad icon size {size}")))?;
+        if sample.alpha() != 255 {
+            return Err(err(format!(
+                "the icon is not opaque at ({mid}, {}), where the tile colour is sampled",
+                size / 8
+            )));
+        }
+        let fill = sample.demultiply();
         let mut pixmap =
             Pixmap::new(size, size).ok_or_else(|| err(format!("bad icon size {size}")))?;
         pixmap.fill(resvg::tiny_skia::Color::from_rgba8(
@@ -347,6 +355,12 @@ mod tests {
             (corner.red(), corner.green(), corner.blue()),
             (tile.red(), tile.green(), tile.blue())
         );
+    }
+
+    #[test]
+    fn touch_icon_refuses_a_transparent_tile() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="40" r="10"/></svg>"#;
+        assert!(Icon::parse(svg).unwrap().render_opaque(180).is_err());
     }
 
     #[test]
