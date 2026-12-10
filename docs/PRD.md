@@ -161,7 +161,7 @@ Most files these users open belong to other tools and people, often under Git. U
 - **Tabs:**
   - **Home:** Bold, Italic, Strikethrough, Inline Code and Clear Formatting; a heading dropdown; Blockquote; Alert; bulleted, numbered and task lists; Indent and Outdent.
   - **Insert:** a table grid picker; CSV/TSV to table (it acts on text that is not yet a table, so it cannot live on Table Tools); Link; Image; Horizontal Rule; Footnote; Code Block (with a language picker); inline and block Math.
-  - **View:** View Modes; file tree; Outline; Focus mode; Split pane.
+  - **View:** View Modes; file tree; Outline; Focus mode; Split pane; Appearance (System, Light or Dark).
   - **Table Tools (Contextual Tab):** insert or delete rows and columns, delete the table, alignment and sorting. It is the last tab, so the tabs before it never move, and no space is kept for it while no table is at the cursor.
 - **Ribbon Display Modes:** **Compact (default)**, Classic, Collapsed and Hidden. Hidden takes no height: KeyTips show the tab strip as Collapsed does, a tab's KeyTip opens its commands as an overlay, and the Ribbon hides again when they end (it stays shown while the File menu is open). The mode is chosen from the switcher, the cycling shortcut or a Command Palette entry per mode, and remembered per user.
 - **Live state:** buttons show the formatting at the cursor in the same frame. The Ribbon re-renders only when that state changes.
@@ -173,7 +173,7 @@ Most files these users open belong to other tools and people, often under Git. U
 - Native text shaping (Core Text, DirectWrite) and IME, including CJK input, macOS press-and-hold accents and the Windows emoji picker.
 - Rich HTML paste converts to Markdown as minimal text inserts. `Cmd/Ctrl+Shift+V` pastes plain text. Code, tables and Source Mode always take plain text. On Linux it needs X11: under Wayland, GPUI keeps the clipboard and pastes are plain text.
 - Dropping an image copies it to a configurable attachments folder and inserts a link.
-- The app follows the system's light and dark appearance, and supports themes.
+- **Appearance:** the app follows the system's light and dark appearance live, in every window: the Document, the Ribbon, tabs, panels, dialogs and status bar together. The user can pick Light or Dark instead (System is the default) from the View tab's Appearance menu, its KeyTips, the View menu or the Command Palette; the choice is remembered per user and applies to every window. MarkAround ships one Theme per Appearance; more themes are later work.
 - MarkAround registers as a handler for `.md` files.
 - **macOS menu bar:** the app menu, File, Edit, Format, Insert, View, Window and Help. Every item dispatches the Action its shortcut, Ribbon button and Command Palette entry run, so the menus hold no command logic; the Edit menu's items also work in text fields. Window has Minimize (`Cmd+M`) and Zoom.
 

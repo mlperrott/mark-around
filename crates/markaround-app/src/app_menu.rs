@@ -68,6 +68,8 @@ pub(crate) struct MenuState {
     /// The File Tree is shown (a window without a Folder has none).
     pub(crate) tree: bool,
     pub(crate) outline: bool,
+    /// The user's Appearance; `None` with no window to say.
+    pub(crate) appearance: Option<crate::appearance::AppearanceSetting>,
 }
 
 /// The state the menu bar was last built with.
@@ -206,9 +208,10 @@ fn insert_menu() -> Menu {
 }
 
 /// View: the View tab's commands, the panes', the Ribbon's Display Modes
-/// and KeyTips, and the overlays. Each View Mode item shows that mode
-/// (staying in it when already there) and is checked while it is on;
-/// the panes' and Focus Mode's toggles are checked while shown or on.
+/// and KeyTips, the Appearance, and the overlays. Each View Mode item
+/// shows that mode (staying in it when already there) and is checked
+/// while it is on; the panes' and Focus Mode's toggles are checked while
+/// shown or on, and the user's Appearance is checked.
 fn view_menu(state: &MenuState) -> Menu {
     let mode = |name: &str, action: Box<dyn Action>, m: ViewMode| {
         item(name, action).checked(state.mode == Some(m))
@@ -225,6 +228,10 @@ fn view_menu(state: &MenuState) -> Menu {
         MenuItem::separator(),
         item("Show KeyTips", Box::new(ribbon::ShowKeyTips)),
     ]);
+    let appearance: Vec<MenuItem> = crate::appearance::AppearanceSetting::ALL
+        .iter()
+        .map(|a| item(a.label(), a.action()).checked(state.appearance == Some(*a)))
+        .collect();
     Menu::new("View").items([
         mode(
             "Live Preview",
@@ -254,6 +261,7 @@ fn view_menu(state: &MenuState) -> Menu {
         item("Move Tab to Other Pane", Box::new(ws::MoveTabToOtherPane)),
         MenuItem::separator(),
         MenuItem::submenu(Menu::new("Ribbon").items(display)),
+        MenuItem::submenu(Menu::new("Appearance").items(appearance)),
         MenuItem::separator(),
         item("Command Palette…", Box::new(crate::overlay::CommandPalette)),
         item("Go to File…", Box::new(crate::overlay::QuickSwitcher)),
@@ -386,6 +394,9 @@ mod tests {
             "CloseSplit",
             "RibbonHidden",
             "ShowKeyTips",
+            "AppearanceSystem",
+            "AppearanceLight",
+            "AppearanceDark",
             "CommandPalette",
             "Quit",
             "About",
@@ -465,10 +476,11 @@ mod tests {
             focus_mode: true,
             tree: true,
             outline: true,
+            appearance: Some(crate::appearance::AppearanceSetting::Dark),
         };
         assert_eq!(
             checked(&state),
-            ["Source Mode", "File Tree", "Outline", "Focus Mode"]
+            ["Source Mode", "File Tree", "Outline", "Focus Mode", "Dark"]
         );
     }
 

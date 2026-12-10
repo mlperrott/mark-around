@@ -1,5 +1,6 @@
 //! The per-user settings file: choices that follow the user across
-//! launches and windows (the Ribbon Display Mode, the KeyTips shortcut).
+//! launches and windows (the Ribbon Display Mode, the KeyTips shortcut,
+//! the Appearance).
 //!
 //! The file is plain `key = value` lines in the platform's config
 //! directory (`settings_path`). Lines this version does not know, and

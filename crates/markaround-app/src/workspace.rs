@@ -661,6 +661,7 @@ impl Workspace {
             focus_mode: editor.is_some_and(|e| e.focus_mode),
             tree: self.folder.is_some() && !self.tree.hidden,
             outline: self.outline.shown,
+            appearance: Some(crate::appearance::AppearanceSetting::current(cx)),
         }
     }
 

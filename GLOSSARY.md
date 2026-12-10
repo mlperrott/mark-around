@@ -65,6 +65,12 @@ _Avoid_: Raw mode, code view
 A View Mode showing the Document fully rendered, with typing locked; Undo and Redo still work.
 _Avoid_: Preview, view-only mode
 
+## Appearance
+
+**Appearance**:
+Whether MarkAround is drawn Light or Dark. It follows the system's appearance unless the user picks Light or Dark, which applies to every window.
+_Avoid_: Theme (a Theme is a set of colours for an Appearance; MarkAround ships one per Appearance), color scheme, night mode
+
 ## Tables
 
 **Cell Edit**:
