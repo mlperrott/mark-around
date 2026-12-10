@@ -158,7 +158,7 @@ impl Editor {
 
     /// The Document's canonical path; for a file not created yet, its
     /// canonical folder and its name.
-    fn canonical_path(&mut self) -> Option<PathBuf> {
+    pub(crate) fn canonical_path(&mut self) -> Option<PathBuf> {
         let path = self.path.clone()?;
         match &self.images.canon {
             Some((p, c)) if *p == path => Some(c.clone()),

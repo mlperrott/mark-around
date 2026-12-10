@@ -883,15 +883,11 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name = self.display_name();
-        let title = format!(
-            "{}{} — MarkAround",
-            name,
-            if self.buffer.is_dirty() { " •" } else { "" }
-        );
         if titled {
-            window.set_window_title(&title);
+            window.set_window_title(&self.window_title());
         }
+        let name = self.file_name();
+        let status_path = self.status_path();
         let view = self.view;
         let canvas = canvas::EditorCanvas::new(cx.entity(), view);
         // The document node for assistive technology (`a11y.rs`). Focus
@@ -998,7 +994,7 @@ impl Editor {
             .text_size(px(14.0))
             .children(self.banner(cx))
             .child(document)
-            .child(self.status_bar(&name, cx))
+            .child(self.status_bar(&status_path, cx))
             .into_any_element()
     }
 }

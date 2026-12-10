@@ -19,6 +19,47 @@ const POLL: Duration = Duration::from_secs(1);
 /// status bar, and the name Save As suggests.
 const UNTITLED: &str = "Untitled.md";
 
+/// The user's home directory: `%USERPROFILE%` on Windows, else `$HOME`.
+fn home_dir() -> Option<PathBuf> {
+    let key = if cfg!(target_os = "windows") {
+        "USERPROFILE"
+    } else {
+        "HOME"
+    };
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// A Document's path as its status bar shows it, without the user's name
+/// where it can be left out: relative to the window's Folder when the
+/// Document is inside it, else with `home` shortened to `~`, else in full.
+/// Joined with `sep`, the platform's separator.
+pub(crate) fn status_path(
+    path: &Path,
+    folder: Option<&Path>,
+    home: Option<&Path>,
+    sep: char,
+) -> String {
+    let join = |rest: &Path| {
+        rest.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(&sep.to_string())
+    };
+    if let Some(rest) = folder.and_then(|f| path.strip_prefix(f).ok()) {
+        if rest.components().next().is_some() {
+            return join(rest);
+        }
+    }
+    if let Some(rest) = home.and_then(|h| path.strip_prefix(h).ok()) {
+        if rest.components().next().is_some() {
+            return format!("~{sep}{}", join(rest));
+        }
+    }
+    path.display().to_string()
+}
+
 /// What a cheap `stat` says about the file, to skip re-reading it unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DiskStamp {
@@ -507,13 +548,28 @@ impl Editor {
             .unwrap_or_else(|| UNTITLED.into())
     }
 
-    /// The Document's name in the window title and status bar: its path,
-    /// or for an Untitled Document the name its tab shows.
-    pub(crate) fn display_name(&self) -> String {
-        self.path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| self.file_name())
+    /// The window title while this Document's View names the window: its
+    /// file name and Dirty marker, never its folders (issue #66).
+    pub(crate) fn window_title(&self) -> String {
+        let dirty = if self.buffer.is_dirty() { " •" } else { "" };
+        format!("{}{dirty} — MarkAround", self.file_name())
+    }
+
+    /// Where the Document is, for its status bar: see [`status_path`].
+    pub(crate) fn status_path(&mut self) -> String {
+        let (Some(path), Some(canon)) = (self.path.clone(), self.canonical_path()) else {
+            return self.file_name();
+        };
+        // The Folder is canonical: compare the Document's canonical path,
+        // but show any other path as it was opened.
+        let folder = self.images.folder.clone();
+        let inside = folder.as_deref().is_some_and(|f| canon.starts_with(f));
+        status_path(
+            if inside { &canon } else { &path },
+            folder.as_deref(),
+            home_dir().as_deref(),
+            std::path::MAIN_SEPARATOR,
+        )
     }
 
     /// The Document's tab wants to close. A clean Document closes at once; a
@@ -680,14 +736,75 @@ mod tests {
         let w = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
         w.update(cx, |e, _, _| {
             assert_eq!(e.file_name(), "Untitled.md");
-            assert_eq!(e.display_name(), e.file_name());
+            assert_eq!(e.window_title(), "Untitled.md — MarkAround");
+            assert_eq!(e.status_path(), "Untitled.md");
         })
         .unwrap();
+    }
+
+    /// The window title names the file, never its folders; the status bar
+    /// shows the path relative to the window's Folder (issue #66).
+    #[gpui_kit::test]
+    fn the_title_names_the_file_and_the_status_bar_its_folder_path(cx: &mut TestAppContext) {
         let d = open(cx, b"x");
         with(cx, &d, |e, _, _| {
             assert_eq!(e.file_name(), "doc.md");
-            assert_eq!(e.display_name(), d.path.display().to_string());
+            assert_eq!(e.window_title(), "doc.md — MarkAround");
+            type_at_end(e, "y");
+            assert_eq!(e.window_title(), "doc.md • — MarkAround");
+            let folder = fs::canonicalize(d.path.parent().unwrap()).unwrap();
+            e.images.folder = Some(folder.join("nope"));
+            assert!(e.status_path().ends_with("doc.md"));
+            assert_ne!(e.status_path(), "doc.md");
+            e.images.folder = Some(folder);
+            assert_eq!(e.status_path(), "doc.md");
         });
+    }
+
+    #[test]
+    fn status_paths_leave_out_the_folder_and_home() {
+        use super::status_path;
+        use std::path::Path;
+        let p = Path::new("/home/ann/notes/sub/a.md");
+        let (folder, home) = (Path::new("/home/ann/notes"), Path::new("/home/ann"));
+        // Inside the Folder: relative to it.
+        assert_eq!(status_path(p, Some(folder), Some(home), '/'), "sub/a.md");
+        // A Loose Document under home, or one outside the Folder.
+        assert_eq!(status_path(p, None, Some(home), '/'), "~/notes/sub/a.md");
+        let other = Path::new("/home/ann/work");
+        assert_eq!(
+            status_path(p, Some(other), Some(home), '/'),
+            "~/notes/sub/a.md"
+        );
+        // A sibling whose name starts with the Folder's is not inside it.
+        let q = Path::new("/home/ann/notes2/a.md");
+        assert_eq!(
+            status_path(q, Some(folder), Some(home), '/'),
+            "~/notes2/a.md"
+        );
+        // Outside home, or no home known: in full.
+        let tmp = Path::new("/tmp/a.md");
+        assert_eq!(status_path(tmp, None, Some(home), '/'), "/tmp/a.md");
+        assert_eq!(status_path(p, None, None, '/'), "/home/ann/notes/sub/a.md");
+        // Windows joins with backslashes: `~\Documents\x.md`.
+        let w = Path::new("/home/ann/Documents/x.md");
+        assert_eq!(status_path(w, None, Some(home), '\\'), "~\\Documents\\x.md");
+        assert_eq!(status_path(p, Some(folder), None, '\\'), "sub\\a.md");
+    }
+
+    /// Real Windows paths, drive letters and all.
+    #[cfg(windows)]
+    #[test]
+    fn status_paths_on_windows() {
+        use super::status_path;
+        use std::path::Path;
+        let home = Path::new(r"C:\Users\ann");
+        let p = Path::new(r"C:\Users\ann\Documents\x.md");
+        assert_eq!(status_path(p, None, Some(home), '\\'), r"~\Documents\x.md");
+        let folder = Path::new(r"C:\Users\ann\Documents");
+        assert_eq!(status_path(p, Some(folder), Some(home), '\\'), "x.md");
+        let d = Path::new(r"D:\x.md");
+        assert_eq!(status_path(d, None, Some(home), '\\'), r"D:\x.md");
     }
 
     fn with<R>(
