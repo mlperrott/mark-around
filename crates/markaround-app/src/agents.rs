@@ -109,12 +109,23 @@ pub(crate) fn serve(server: Server, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         while let Ok((req, reply)) = rx.recv().await {
-            let answer = cx.update(|cx| handle(req.command, cx)).await;
+            let answer = cx.update(|cx| handle_in_turn(req.command, cx)).await;
             // Fails only if the CLI went away meanwhile: nobody to tell.
             reply.send(answer).ok();
         }
     })
     .detach();
+}
+
+/// Answer one request in its turn in the window queue, after any window
+/// opening before it (startup's among them) has opened.
+pub(crate) fn handle_in_turn(command: Command, cx: &mut App) -> Task<Response> {
+    let answering = crate::window_queue::queued(cx, move |cx| handle(command, cx));
+    cx.spawn(async move |_| {
+        answering
+            .await
+            .unwrap_or_else(|| Response::error("MarkAround is quitting"))
+    })
 }
 
 /// Agent access is on (the default).

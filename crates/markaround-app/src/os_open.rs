@@ -35,6 +35,12 @@ pub(crate) fn open(paths: Vec<PathBuf>, cx: &mut App) -> Task<()> {
     })
 }
 
+/// [`open`] in its turn in the window queue, after any window still
+/// opening: a file finds the window of a Folder opened just before it.
+pub(crate) fn open_in_turn(paths: Vec<PathBuf>, cx: &mut App) {
+    crate::window_queue::queued(cx, |cx| open(paths, cx)).detach();
+}
+
 /// Open each path as the OS asked, and say how each went, in the order
 /// given. Folders open first, so a file named alongside its Folder opens
 /// there. Each path waits for the window the one before it opened, so

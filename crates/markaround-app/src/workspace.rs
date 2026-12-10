@@ -246,6 +246,18 @@ fn in_some_window(cx: &mut App, then: impl FnOnce(AnyWindowHandle, &mut App) + '
     .detach();
 }
 
+/// The Dock icon clicked: an untitled window if none is open, once any
+/// window still opening has.
+pub(crate) fn reopen(cx: &mut App) {
+    crate::window_queue::queued(cx, |cx| {
+        if cx.windows().is_empty() {
+            return open_window_or_report(None, vec![], cx);
+        }
+        Task::ready(())
+    })
+    .detach();
+}
+
 /// About MarkAround when no Workspace took it (the app menu with no window
 /// open, or none active): in the active window, else any window, else a
 /// new untitled one.
@@ -1430,7 +1442,7 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::Workspace;
+    use super::{all, reopen, Workspace};
     use gpui_kit::{TestAppContext, WindowHandle};
     use std::fs;
     use std::path::PathBuf;
@@ -1472,6 +1484,17 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn quick_reopens_open_one_window(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        cx.update(|cx| {
+            reopen(cx);
+            reopen(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| all(cx).len()), 1);
     }
 
     #[gpui_kit::test]

@@ -55,6 +55,7 @@ mod os_open;
 mod outline;
 mod overlay;
 mod ribbon;
+mod window_queue;
 mod workspace;
 
 use lifecycle::{DiskStamp, External};
@@ -1176,6 +1177,51 @@ fn bind_all_keys(cx: &mut App) {
     ribbon::bind_keys(cx);
 }
 
+/// Open the windows this launch named, else an untitled one, as the first
+/// step of the window queue; quit if none opened and nothing else will.
+fn open_at_launch(
+    folders: Vec<(PathBuf, Vec<PathBuf>)>,
+    files: Vec<PathBuf>,
+    sent: Vec<PathBuf>,
+    cx: &mut App,
+) {
+    let nothing_named = folders.is_empty() && files.is_empty() && sent.is_empty();
+    window_queue::queued(cx, move |cx| {
+        if nothing_named {
+            return workspace::open_window_or_report(None, vec![], cx);
+        }
+        // One after another: a file opens in the window of a Folder named
+        // before it, and windows open on a later turn of the foreground.
+        cx.spawn(async move |cx| {
+            for (dir, inside) in folders {
+                cx.update(|cx| workspace::open_window_or_report(Some(dir), inside, cx))
+                    .await;
+            }
+            // Each remaining file is a Loose Document in its own window.
+            cx.update(|cx| os_open::open(files, cx)).await;
+            cx.update(|cx| os_open::open(sent, cx)).await;
+        })
+    })
+    .detach();
+    quit_unless_a_window_opens(cx);
+}
+
+/// Quit once the window queue is done if no window is open. Queued, so an
+/// open still pending is counted.
+fn quit_unless_a_window_opens(cx: &mut App) {
+    window_queue::queued(cx, |cx| {
+        if cx.windows().is_empty() {
+            if window_queue::waiting(cx) == 0 {
+                cx.quit();
+            } else {
+                quit_unless_a_window_opens(cx);
+            }
+        }
+        Task::ready(())
+    })
+    .detach();
+}
+
 fn main() {
     // Not `args()`: a path that is not UTF-8 must not panic.
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -1199,12 +1245,8 @@ fn main() {
             .collect();
         let _ = urls_tx.try_send(paths); // fails only once the app is gone
     });
-    app.on_reopen(|cx| {
-        // The Dock icon clicked with no window open.
-        if cx.windows().is_empty() {
-            workspace::open_window_or_report(None, vec![], cx).detach();
-        }
-    });
+    // The Dock icon clicked with no window open.
+    app.on_reopen(workspace::reopen);
     app.run(move |cx| {
         gpui_kit::init(cx);
         // Before the bindings: the KeyTips shortcut is the user's.
@@ -1220,37 +1262,18 @@ fn main() {
             all.extend(sent.iter().cloned());
             agents::claim_at_launch(&all)
         });
-        if let Some(server) = agent_socket {
-            agents::serve(server, cx);
-        }
         bind_all_keys(cx);
         app_menu::init(cx);
         cli_install::init(cx);
-        let nothing_named = folders.is_empty() && files.is_empty() && sent.is_empty();
-        // One after another: a file opens in the window of a Folder named
-        // before it, and windows open on a later turn of the foreground.
-        cx.spawn(async move |cx| {
-            for (dir, inside) in folders {
-                cx.update(|cx| workspace::open_window_or_report(Some(dir), inside, cx))
-                    .await;
-            }
-            // Each remaining file is a Loose Document in its own window.
-            cx.update(|cx| os_open::open(files, cx)).await;
-            cx.update(|cx| os_open::open(sent, cx)).await;
-            if nothing_named {
-                cx.update(|cx| workspace::open_window_or_report(None, vec![], cx))
-                    .await;
-            }
-            cx.update(|cx| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            });
-        })
-        .detach();
+        // Startup's windows open first: an Agent or Finder asking during
+        // startup waits for them (its socket is already bound).
+        open_at_launch(folders, files, sent, cx);
+        if let Some(server) = agent_socket {
+            agents::serve(server, cx);
+        }
         cx.spawn(async move |cx| {
             while let Ok(paths) = urls_rx.recv().await {
-                cx.update(|cx| os_open::open(paths, cx)).await;
+                cx.update(|cx| os_open::open_in_turn(paths, cx));
             }
         })
         .detach();
@@ -1376,5 +1399,77 @@ mod key_tests {
             }
             assert!(total > 70, "the bindings were seen: {total}");
         });
+    }
+}
+
+/// A CLI that starts the app asks it at once: its request waits for
+/// startup's windows, so it finds them rather than opening its own.
+#[cfg(test)]
+mod launch_tests {
+    use super::{agents, open_at_launch, workspace};
+    use gpui_kit::{Task, TestAppContext};
+    use markaround_ipc::protocol::{Command, Outcome, Response};
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// Start up on `folders` and `files`, and in the same turn ask as the
+    /// CLI would; once all is open, the windows' Folders and tabs.
+    fn launch_and_ask(
+        cx: &mut TestAppContext,
+        folders: Vec<PathBuf>,
+        files: Vec<PathBuf>,
+        command: Command,
+    ) -> Vec<(Option<PathBuf>, Vec<String>)> {
+        cx.update(gpui_kit::init);
+        let answering: Task<Response> = cx.update(|cx| {
+            let folders = folders.into_iter().map(|d| (d, vec![])).collect();
+            open_at_launch(folders, files, vec![], cx);
+            agents::handle_in_turn(command, cx)
+        });
+        cx.run_until_parked();
+        let r = cx.foreground_executor().block_test(answering);
+        assert!(matches!(r.outcome, Outcome::Ok(_)), "{r:?}");
+        cx.update(|cx| {
+            workspace::all(cx)
+                .iter()
+                .map(|(_, ws)| {
+                    let ws = ws.read(cx);
+                    let tabs = ws.editors().map(|e| e.read(cx).file_name()).collect();
+                    (ws.folder_root().map(PathBuf::from), tabs)
+                })
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_bare_cli_launch_opens_one_untitled_window(cx: &mut TestAppContext) {
+        let windows = launch_and_ask(cx, vec![], vec![], Command::Focus);
+        assert_eq!(windows, [(None, vec!["Untitled.md".to_string()])]);
+    }
+
+    #[gpui_kit::test]
+    fn a_cli_launch_on_a_file_opens_only_its_window(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("a.md");
+        fs::write(&file, "a").unwrap();
+        let open = Command::Open {
+            paths: vec![file.clone()],
+            launch: true,
+        };
+        let windows = launch_and_ask(cx, vec![], vec![file], open);
+        assert_eq!(windows, [(None, vec!["a.md".to_string()])]);
+    }
+
+    #[gpui_kit::test]
+    fn a_cli_launch_on_a_folder_opens_one_window(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let open = Command::Open {
+            paths: vec![dir.clone()],
+            launch: true,
+        };
+        let windows = launch_and_ask(cx, vec![dir.clone()], vec![], open);
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        assert_eq!(windows[0].0, Some(dir.canonicalize().unwrap()));
     }
 }
