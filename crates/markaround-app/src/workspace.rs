@@ -1315,7 +1315,7 @@ impl Render for Workspace {
                 Some(f) => format!("{} — MarkAround", f.name()),
                 None => "MarkAround".into(),
             };
-            window.set_window_title(&title);
+            crate::title_window(window, &title, cx);
         }
         self.follow_focus(window, cx);
         self.title_panes(cx);
@@ -1874,6 +1874,13 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("a.md • — MarkAround"));
+        // The title is set only when it changes: on macOS each set moves
+        // the traffic lights (Neon).
+        cx.update(|window, cx| {
+            assert!(!crate::title_window(window, "a.md • — MarkAround", cx));
+            assert!(crate::title_window(window, "b.md — MarkAround", cx));
+            assert!(crate::title_window(window, "a.md • — MarkAround", cx));
+        });
         // An Untitled Document represents no file.
         cx.update(|window, cx| ws.update(cx, |ws, cx| ws.add_tab(None, window, cx)));
         cx.run_until_parked();

@@ -593,7 +593,7 @@ impl Editor {
         self.journal = Some(Journal::new(&journal_dir(), &key));
         self.path = Some(path.to_path_buf());
         // The file exists now: its canonical path may differ.
-        self.images.canon = None;
+        self.images.forget_canon();
     }
 
     pub(crate) fn file_name(&self) -> String {
@@ -612,17 +612,28 @@ impl Editor {
     }
 
     /// Where the Document is, for its status bar: see [`status_path`].
-    pub(crate) fn status_path(&mut self) -> String {
-        let (Some(path), Some(canon)) = (self.path.clone(), self.canonical_path()) else {
-            return self.file_name();
+    /// Drawn every frame, so kept until the path or the Folder changes
+    /// (or the canonical path is dropped: `forget_canon`).
+    pub(crate) fn status_path(&mut self) -> SharedString {
+        if let Some((path, folder, shown)) = &self.images.status_path {
+            if *path == self.path && *folder == self.images.folder {
+                return shown.clone();
+            }
+        }
+        let shown: SharedString = match (self.path.clone(), self.canonical_path()) {
+            (Some(path), Some(canon)) => status_path(
+                &path,
+                &canon,
+                self.images.folder.as_deref(),
+                homes(),
+                std::path::MAIN_SEPARATOR,
+            )
+            .into(),
+            _ => self.file_name().into(),
         };
-        status_path(
-            &path,
-            &canon,
-            self.images.folder.as_deref(),
-            homes(),
-            std::path::MAIN_SEPARATOR,
-        )
+        let (path, folder) = (self.path.clone(), self.images.folder.clone());
+        self.images.status_path = Some((path, folder, shown.clone()));
+        shown
     }
 
     /// The Document's tab wants to close. A clean Document closes at once; a
@@ -810,6 +821,30 @@ mod tests {
             assert!(e.status_path().ends_with("doc.md"));
             assert_ne!(e.status_path(), "doc.md");
             e.images.folder = Some(folder);
+            assert_eq!(e.status_path(), "doc.md");
+        });
+    }
+
+    /// Neon: the status path is drawn every frame, so it is kept until
+    /// the path or the Folder changes, not worked out again each time.
+    #[gpui_kit::test]
+    fn the_status_path_is_kept_until_its_inputs_change(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        with(cx, &d, |e, _, _| {
+            let folder = fs::canonicalize(d.path.parent().unwrap()).unwrap();
+            e.images.folder = Some(folder.clone());
+            assert_eq!(e.status_path(), "doc.md");
+            // Kept: a stand-in left in the cache is what comes back.
+            let kept = e.images.status_path.as_mut().unwrap();
+            kept.2 = "kept".into();
+            assert_eq!(e.status_path(), "kept");
+            // A new Folder, or a dropped canonical path, works it out anew.
+            e.images.folder = Some(folder.join("nope"));
+            assert_ne!(e.status_path(), "kept");
+            e.images.folder = Some(folder);
+            assert_eq!(e.status_path(), "doc.md");
+            e.images.status_path.as_mut().unwrap().2 = "kept".into();
+            e.images.forget_canon();
             assert_eq!(e.status_path(), "doc.md");
         });
     }

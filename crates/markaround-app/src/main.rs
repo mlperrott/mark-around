@@ -874,6 +874,26 @@ impl Render for Editor {
     }
 }
 
+/// Each window's title as last set.
+#[derive(Default)]
+struct WindowTitles(std::collections::HashMap<WindowId, String>);
+
+impl Global for WindowTitles {}
+
+/// Give `window` the title `title`, unless it has it already: views ask on
+/// every frame, and on macOS setting it moves the traffic lights. Returns
+/// whether it changed.
+pub(crate) fn title_window(window: &mut Window, title: &str, cx: &mut App) -> bool {
+    let id = window.window_handle().window_id();
+    let titles = &mut cx.default_global::<WindowTitles>().0;
+    if titles.get(&id).is_some_and(|t| t == title) {
+        return false;
+    }
+    titles.insert(id, title.to_owned());
+    window.set_window_title(title);
+    true
+}
+
 impl Editor {
     /// The resident view: its status line, banners and canvas. `titled`:
     /// it names the window (it is the focused pane's).
@@ -884,7 +904,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if titled {
-            window.set_window_title(&self.window_title());
+            title_window(window, &self.window_title(), cx);
         }
         let name = self.file_name();
         let status_path = self.status_path();

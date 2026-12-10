@@ -124,6 +124,9 @@ pub(crate) struct EditorImages {
     /// The Document's path, and its canonical form; dropped when the
     /// Document takes a new path (`adopt_path`).
     pub(crate) canon: Option<(PathBuf, PathBuf)>,
+    /// The status bar's path, for the Document's path and the Folder it
+    /// was made for (`Editor::status_path`); dropped with `canon`.
+    pub(crate) status_path: Option<(Option<PathBuf>, Option<PathBuf>, SharedString)>,
     /// The remote images bar was closed with its × button: not shown
     /// again until the Document is opened again (or Block Remote Images
     /// blocks them anew). The images stay blocked.
@@ -139,8 +142,18 @@ impl Default for EditorImages {
             folder: None,
             metrics: (600.0, 1.0),
             canon: None,
+            status_path: None,
             banner_dismissed: false,
         }
+    }
+}
+
+impl EditorImages {
+    /// Drop the Document's canonical path, and what was made from it: the
+    /// file it names may have changed.
+    pub(crate) fn forget_canon(&mut self) {
+        self.canon = None;
+        self.status_path = None;
     }
 }
 
