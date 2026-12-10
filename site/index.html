@@ -33,6 +33,7 @@
   "softwareVersion": "0.1.2",
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "image": "https://markaround.app/og.png",
+  "screenshot": "https://markaround.app/screenshots/markaround-live-preview-light.png",
   "downloadUrl": "https://github.com/mlperrott/mark-around/releases/latest",
   "installUrl": "https://apps.microsoft.com/detail/9PGJRJB4SJKF",
   "softwareRequirements": "macOS 11 or later (Apple Silicon or Intel), or Windows 10 or 11 (x64)",
@@ -209,6 +210,9 @@ button.copy:focus-visible { outline: 3px solid var(--accent); outline-offset: 2p
 
 /* Demo */
 .demo { margin: 44px 0 16px; }
+.shot { margin: 28px 0 0; }
+.shot img { display: block; width: 100%; height: auto; border: 3px solid var(--line); border-radius: 16px; box-shadow: 9px 9px 0 var(--line); background: #fff; }
+.shot figcaption { color: var(--muted); font-size: .95rem; margin-top: 14px; }
 .window { background: var(--card); border: 3px solid var(--line); border-radius: 16px; box-shadow: 9px 9px 0 var(--line); overflow: hidden; }
 .titlebar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 3px solid var(--line); background: color-mix(in srgb, var(--brand) 18%, var(--card)); }
 .dot { width: 13px; height: 13px; border-radius: 50%; border: 2px solid var(--line); }
@@ -388,6 +392,13 @@ footer { padding: 40px 0 50px; display: flex; justify-content: space-between; ga
         <p>That's Live Preview. No split pane, no toggle.</p>
         <button class="pause" type="button" aria-pressed="false">Pause demo</button>
       </div>
+      <figure class="shot">
+        <picture>
+          <source type="image/webp" srcset="screenshots/markaround-live-preview-light.webp">
+          <img src="screenshots/markaround-live-preview-light.png" width="1600" height="1025" loading="lazy" decoding="async" alt="MarkAround on macOS editing release-notes.md in Live Preview: the Ribbon's Home tab, a rendered heading, a NOTE alert, a task list, a table and a Rust code block, with Markdown asterisks visible only around the word under the cursor.">
+        </picture>
+        <figcaption>The real thing: MarkAround 0.1.2 on macOS. Only the word under the cursor shows its <code>*</code>.</figcaption>
+      </figure>
     </section>
 
     <section class="download" id="download" aria-labelledby="download-title">
