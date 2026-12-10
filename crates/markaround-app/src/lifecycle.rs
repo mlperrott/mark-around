@@ -372,7 +372,10 @@ impl Editor {
                 true
             }
             Probe::Read { stamp, hash, bytes } => {
-                self.disk = Some(stamp);
+                if self.disk.replace(stamp).is_none() {
+                    // Back after being deleted: maybe as a link elsewhere.
+                    self.images.forget_canon();
+                }
                 if hash == self.base_hash {
                     // Touched, or changed back: nothing to reconcile.
                     let was = self.external.take();
@@ -479,6 +482,8 @@ impl Editor {
         self.base_hash = content_hash(bytes);
         self.external = None;
         self.status = None;
+        // The path may be a link retargeted to another file.
+        self.images.forget_canon();
         self.after_edit();
         true
     }
@@ -823,6 +828,46 @@ mod tests {
             e.images.folder = Some(folder);
             assert_eq!(e.status_path(), "doc.md");
         });
+    }
+
+    /// Neon: a link retargeted to another file, then reloaded, kept the
+    /// canonical path of the old one (remote image consent, the status
+    /// bar). So did a deleted file that comes back as a link.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_retargeted_link_is_canonicalized_anew(cx: &mut TestAppContext) {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(d.path()).unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        fs::create_dir(root.join("b")).unwrap();
+        fs::write(root.join("a/x.md"), b"a").unwrap();
+        // Lengths differ, so the stamps do however coarse the clock.
+        fs::write(root.join("b/x.md"), b"bb").unwrap();
+        let link = root.join("doc.md");
+        symlink(root.join("a/x.md"), &link).unwrap();
+        let p = link.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        let retarget = |to: &str| {
+            fs::remove_file(&link).unwrap();
+            symlink(root.join(to), &link).unwrap();
+        };
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.canonical_path(), Some(root.join("a/x.md")));
+            // Retargeted: the reload follows it.
+            retarget("b/x.md");
+            assert!(e.check_disk());
+            assert_eq!(e.buffer.text(), "bb");
+            assert_eq!(e.canonical_path(), Some(root.join("b/x.md")));
+            // Deleted, then back as a link to a file with the same text.
+            fs::remove_file(&link).unwrap();
+            assert!(e.check_disk());
+            fs::write(root.join("a/x.md"), b"bb").unwrap();
+            symlink(root.join("a/x.md"), &link).unwrap();
+            e.check_disk();
+            assert_eq!(e.canonical_path(), Some(root.join("a/x.md")));
+        })
+        .unwrap();
     }
 
     /// Neon: the status path is drawn every frame, so it is kept until
