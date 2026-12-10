@@ -563,7 +563,8 @@ impl Editor {
         self.live
             .lens
             .edited(&self.buffer, r.start, &removed, text.len());
-        self.live.note_edit(r.start, removed, text);
+        self.live
+            .note_edit(&self.buffer, r.start, removed, text.len());
         self.caret = r.start + text.len();
         self.anchor = self.caret;
         self.goal_x = None;

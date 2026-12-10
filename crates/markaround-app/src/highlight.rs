@@ -792,4 +792,36 @@ mod tests {
         drop(c);
         assert_eq!(flag.load(Ordering::Relaxed), 1);
     }
+
+    /// Source Mode notices a fence made by deleting what kept three
+    /// backticks apart; a lone backtick or tilde typed makes none, so
+    /// the block index is not kept for it; and deleting the last fence
+    /// lets it go again.
+    #[gpui_kit::test]
+    fn source_mode_follows_fences_made_and_unmade_by_any_edit(cx: &mut TestAppContext) {
+        highlight(Lang::Rust, "");
+        let w = editor(cx, "Text\n\n``x`rust\nlet a = 1;\n");
+        w.update(cx, |e, _, _| {
+            e.set_view_mode(ViewMode::Source);
+            e.line_view(0);
+            assert!(e.live.blocks().blocks().is_empty());
+            // A lone backtick and tilde: no fence.
+            assert!(e.replace_range(0..0, "`", true));
+            assert!(e.replace_range(0..0, "~", true));
+            e.line_view(0);
+            assert!(e.live.blocks().blocks().is_empty(), "no fence typed");
+            assert!(e.replace_range(0..2, "", true));
+            e.line_view(0);
+            assert!(e.live.blocks().blocks().is_empty());
+            // Deleting the x joins the backticks into a fence.
+            let x = e.buffer.text().find("x`").unwrap();
+            assert!(e.replace_range(x..x + 1, "", true));
+            assert_eq!(coloured(&e.line_view(3), Role::Keyword), ["let"]);
+            // Deleting a backtick of the only fence: no index again.
+            assert!(e.replace_range(x - 1..x, "", true));
+            e.line_view(0);
+            assert!(e.live.blocks().blocks().is_empty(), "no fence left");
+        })
+        .unwrap();
+    }
 }

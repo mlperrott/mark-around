@@ -16,6 +16,7 @@ use crate::{Editor, LINE_H};
 use gpui_kit::{Context, Window};
 use markaround_syntax::decorate::{decorate, Decorations, FencedCode};
 use markaround_syntax::{BlockIndex, BlockKind};
+use markaround_text::Buffer;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -224,9 +225,10 @@ pub(crate) struct LiveState {
     /// Keep it for the Outline panel too, which is showing this Document.
     pub(crate) outline_index: bool,
     /// The Document may hold a fenced code block (it has a run of three
-    /// backticks or tildes, or had one typed since it was looked at), so
-    /// Source Mode keeps the index to highlight its code. None: not looked
-    /// at since the text last changed wholesale.
+    /// backticks or tildes), so Source Mode keeps the index to highlight
+    /// its code. Edits keep it current around where they land; None: to
+    /// be looked at again, since the text changed wholesale or lost a
+    /// backtick or tilde.
     fences: Option<bool>,
     /// The edits the Outline has not seen yet (`Editor::outline`).
     pub(crate) outline_changes: markaround_syntax::outline::Changes,
@@ -330,13 +332,28 @@ impl LiveState {
             || (self.mode == ViewMode::Source && self.fences == Some(true))
     }
 
-    /// Record a replacement so the block index can be patched rather than
-    /// rebuilt.
-    pub(crate) fn note_edit(&mut self, start: usize, removed: String, inserted: &str) {
-        let inserted_len = inserted.len();
-        if inserted.contains(['`', '~']) {
-            // It may have made a fence.
-            self.fences = Some(true);
+    /// Record a replacement of `removed` at `start` by `inserted_len`
+    /// bytes, now in `buffer`, so the block index can be patched rather
+    /// than rebuilt.
+    pub(crate) fn note_edit(
+        &mut self,
+        buffer: &Buffer,
+        start: usize,
+        removed: String,
+        inserted_len: usize,
+    ) {
+        if removed.contains(['`', '~']) {
+            // It may have unmade the last fence.
+            self.fences = None;
+        } else if self.fences == Some(false) {
+            // A fence it made has a backtick or tilde within two bytes of
+            // what it inserted (or of where it deleted).
+            let near = buffer
+                .bytes_from(start.saturating_sub(2))
+                .take(inserted_len + start.min(2) + 2);
+            if has_fence(near) {
+                self.fences = Some(true);
+            }
         }
         self.outline_changes
             .edit(start, removed.len(), inserted_len);
