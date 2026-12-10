@@ -11,7 +11,7 @@ authors.workspace = true
 [dependencies]
 # Already a dependency of the app, at this version; the icon has no text,
 # so no font features.
-resvg = { version = "0.46", default-features = false }
+resvg = { version = "0.49", default-features = false }
 
 [lints]
 workspace = true

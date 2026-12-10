@@ -1383,7 +1383,7 @@ pub(crate) mod tests {
 
     /// The tree update a frame would send.
     fn update(s: Snapshot) -> gpui_kit::accesskit::TreeUpdate {
-        use gpui_kit::accesskit::{Tree, TreeId, TreeUpdate};
+        use gpui_kit::accesskit::{TreeId, TreeInfo, TreeUpdate};
         let mut sink = TestSink::default();
         s.build(&mut sink, &RunIds::default());
         let mut root = Node::new(Role::Window);
@@ -1392,7 +1392,7 @@ pub(crate) mod tests {
         nodes.extend(sink.nodes);
         TreeUpdate {
             nodes,
-            tree: Some(Tree::new(ROOT)),
+            tree: Some(TreeInfo::new(ROOT)),
             tree_id: TreeId::ROOT,
             focus: DOC,
         }
@@ -1416,7 +1416,7 @@ pub(crate) mod tests {
     }
 
     /// The document node: the window's only child.
-    fn doc(state: &accesskit_consumer::TreeState) -> accesskit_consumer::Node<'_> {
+    fn doc(state: &accesskit_consumer::TreeState) -> accesskit_consumer::NodeRef<'_> {
         state.root().children().next().unwrap()
     }
 
@@ -1500,27 +1500,31 @@ pub(crate) mod tests {
     struct TextChanges(Vec<NodeId>);
 
     impl accesskit_consumer::TreeChangeHandler for TextChanges {
-        fn node_added(&mut self, node: &accesskit_consumer::Node) {
+        fn node_added(&mut self, node: &accesskit_consumer::NodeRef) {
             self.changed(node);
         }
-        fn node_updated(&mut self, old: &accesskit_consumer::Node, new: &accesskit_consumer::Node) {
+        fn node_updated(
+            &mut self,
+            old: &accesskit_consumer::NodeRef,
+            new: &accesskit_consumer::NodeRef,
+        ) {
             if old.value() != new.value() {
                 self.changed(new);
             }
         }
         fn focus_moved(
             &mut self,
-            _: Option<&accesskit_consumer::Node>,
-            _: Option<&accesskit_consumer::Node>,
+            _: Option<&accesskit_consumer::NodeRef>,
+            _: Option<&accesskit_consumer::NodeRef>,
         ) {
         }
-        fn node_removed(&mut self, node: &accesskit_consumer::Node) {
+        fn node_removed(&mut self, node: &accesskit_consumer::NodeRef) {
             self.changed(node);
         }
     }
 
     impl TextChanges {
-        fn changed(&mut self, node: &accesskit_consumer::Node) {
+        fn changed(&mut self, node: &accesskit_consumer::NodeRef) {
             if node.role() != Role::TextRun {
                 return;
             }

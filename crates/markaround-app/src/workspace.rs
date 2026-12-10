@@ -182,12 +182,14 @@ pub(crate) fn reveal(id: EntityId, cx: &mut App) -> bool {
 }
 
 /// Open a window on a Folder and/or files. A window closes only once its
-/// Dirty tabs agree.
+/// Dirty tabs agree. The window opens on a later turn of the foreground:
+/// the task says which one, or why it could not. Dropping the task before
+/// then cancels the window.
 pub(crate) fn open_window(
     folder: Option<PathBuf>,
     paths: Vec<PathBuf>,
     cx: &mut App,
-) -> Result<()> {
+) -> Task<Result<AnyWindowHandle>> {
     let options = WindowOptions {
         // Matches the .desktop file, so Linux desktops find the icon and
         // file associations (packaging/linux).
@@ -195,7 +197,7 @@ pub(crate) fn open_window(
         icon: crate::icon::window_icon(),
         ..WindowOptions::default()
     };
-    gpui_kit::open_window(options, cx, |window, cx| {
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         let ws = cx.new(|cx| Workspace::new(folder, paths, window, cx));
         let weak = ws.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -203,62 +205,75 @@ pub(crate) fn open_window(
                 .unwrap_or(true)
         });
         ws
-    })?;
-    Ok(())
+    });
+    cx.spawn(async move |_| Ok(opening.await?.0))
+}
+
+/// Open a window as [`open_window`] does, and report on stderr if it
+/// cannot open: there may be no window to say so in. Done once it has
+/// opened or failed.
+pub(crate) fn open_window_or_report(
+    folder: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+    cx: &mut App,
+) -> Task<()> {
+    let opening = open_window(folder, paths, cx);
+    cx.spawn(async move |_| {
+        if let Err(e) = opening.await {
+            eprintln!("markaround: could not open a window: {e}");
+        }
+    })
+}
+
+/// The active window, else any window: where an app-wide command shows
+/// itself. None while no window is open.
+fn some_window(cx: &App) -> Option<AnyWindowHandle> {
+    cx.active_window().or_else(|| cx.windows().first().copied())
+}
+
+/// Run `then` in the active window, else any window, else a new untitled
+/// one once it has opened.
+fn in_some_window(cx: &mut App, then: impl FnOnce(AnyWindowHandle, &mut App) + 'static) {
+    if let Some(handle) = some_window(cx) {
+        then(handle, cx);
+        return;
+    }
+    let opening = open_window(None, vec![], cx);
+    cx.spawn(async move |cx| match opening.await {
+        Ok(handle) => cx.update(|cx| then(handle, cx)),
+        Err(e) => eprintln!("markaround: could not open a window: {e}"),
+    })
+    .detach();
 }
 
 /// About MarkAround when no Workspace took it (the app menu with no window
 /// open, or none active): in the active window, else any window, else a
 /// new untitled one.
 pub(crate) fn about_anywhere(cx: &mut App) {
-    let open = |handle: AnyWindowHandle, cx: &mut App| {
+    in_some_window(cx, |handle, cx| {
         let _ = handle.update(cx, |_, window, cx| {
             window.activate_window();
             crate::about::open(window, cx);
         });
-    };
-    if let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-        open(handle, cx);
-        return;
-    }
-    if let Err(e) = open_window(None, vec![], cx) {
-        eprintln!("markaround: could not open a window: {e}");
-        return;
-    }
-    if let Some(handle) = cx.windows().last().copied() {
-        open(handle, cx);
-    }
+    });
 }
 
 /// Tell the user `title` and `detail` in a native alert, over the active
 /// window, or a new one when none is open (macOS app menu commands).
 pub(crate) fn alert_anywhere(title: &str, detail: String, cx: &mut App) {
-    let handle = match cx.active_window().or_else(|| cx.windows().first().copied()) {
-        Some(h) => h,
-        None => {
-            if let Err(e) = open_window(None, vec![], cx) {
-                eprintln!("markaround: could not open a window: {e}");
-                return;
-            }
-            let Some(h) = cx.windows().last().copied() else {
-                return;
-            };
-            h
-        }
-    };
     let title = title.to_string();
-    let _ = handle.update(cx, |_, window, cx| {
-        window.activate_window();
-        // The answer is only OK: nothing waits on it.
-        drop(window.prompt(PromptLevel::Info, &title, Some(&detail), &["OK"], cx));
+    in_some_window(cx, move |handle, cx| {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            // The answer is only OK: nothing waits on it.
+            drop(window.prompt(PromptLevel::Info, &title, Some(&detail), &["OK"], cx));
+        });
     });
 }
 
 /// New File with no window open: a new window on an untitled Document.
 pub(crate) fn new_window(cx: &mut App) {
-    if let Err(e) = open_window(None, vec![], cx) {
-        eprintln!("markaround: could not open a window: {e}");
-    }
+    open_window_or_report(None, vec![], cx).detach();
 }
 
 /// Open File (`folder` false) or Open Folder with no window open: ask,
@@ -271,7 +286,7 @@ pub(crate) fn open_anywhere(folder: bool, cx: &mut App) {
         prompt: None,
     });
     cx.spawn(async move |cx| match chosen.await {
-        Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open(paths, cx)),
+        Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open(paths, cx)).await,
         Ok(Ok(None)) => {} // cancelled
         Ok(Err(e)) => eprintln!("markaround: cannot show the Open dialog: {e}"),
         Err(_) => eprintln!("markaround: the Open dialog closed unexpectedly"),
@@ -529,8 +544,17 @@ impl Workspace {
                             // One Folder per window: another opens its own.
                             if ws.folder.is_none() {
                                 ws.set_folder(&dir, cx);
-                            } else if let Err(e) = open_window(Some(dir), vec![], cx) {
-                                ws.notice = Some(format!("Cannot open a window: {e}"));
+                            } else {
+                                let opening = open_window(Some(dir), vec![], cx);
+                                cx.spawn(async move |this, cx| {
+                                    if let Err(e) = opening.await {
+                                        let _ = this.update(cx, |ws, cx| {
+                                            ws.notice = Some(format!("Cannot open a window: {e}"));
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
                             }
                         }
                     }

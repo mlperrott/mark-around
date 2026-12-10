@@ -1202,9 +1202,7 @@ fn main() {
     app.on_reopen(|cx| {
         // The Dock icon clicked with no window open.
         if cx.windows().is_empty() {
-            if let Err(e) = workspace::open_window(None, vec![], cx) {
-                eprintln!("markaround: could not open a window: {e}");
-            }
+            workspace::open_window_or_report(None, vec![], cx).detach();
         }
     });
     app.run(move |cx| {
@@ -1229,25 +1227,30 @@ fn main() {
         app_menu::init(cx);
         cli_install::init(cx);
         let nothing_named = folders.is_empty() && files.is_empty() && sent.is_empty();
-        for (dir, inside) in folders {
-            if let Err(e) = workspace::open_window(Some(dir), inside, cx) {
-                eprintln!("markaround: could not open a window: {e}");
+        // One after another: a file opens in the window of a Folder named
+        // before it, and windows open on a later turn of the foreground.
+        cx.spawn(async move |cx| {
+            for (dir, inside) in folders {
+                cx.update(|cx| workspace::open_window_or_report(Some(dir), inside, cx))
+                    .await;
             }
-        }
-        // Each remaining file is a Loose Document in its own window.
-        os_open::open(files, cx);
-        os_open::open(sent, cx);
-        if nothing_named {
-            if let Err(e) = workspace::open_window(None, vec![], cx) {
-                eprintln!("markaround: could not open a window: {e}");
+            // Each remaining file is a Loose Document in its own window.
+            cx.update(|cx| os_open::open(files, cx)).await;
+            cx.update(|cx| os_open::open(sent, cx)).await;
+            if nothing_named {
+                cx.update(|cx| workspace::open_window_or_report(None, vec![], cx))
+                    .await;
             }
-        }
-        if cx.windows().is_empty() {
-            cx.quit();
-        }
+            cx.update(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
         cx.spawn(async move |cx| {
             while let Ok(paths) = urls_rx.recv().await {
-                cx.update(|cx| os_open::open(paths, cx));
+                cx.update(|cx| os_open::open(paths, cx)).await;
             }
         })
         .detach();
