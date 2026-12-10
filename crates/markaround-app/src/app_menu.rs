@@ -19,6 +19,7 @@
 //! and Quit, and the Command Palette the rest.
 
 use crate::about::About;
+use crate::appearance::AppearanceSetting;
 use crate::edit::{Copy, Cut, Redo, Save, SaveAs, SelectAll, Undo};
 use crate::live::ViewMode;
 use crate::ribbon::{self, DisplayMode};
@@ -37,6 +38,11 @@ pub(crate) fn init(cx: &mut App) {
     cx.on_action(|_: &ws::NewFile, cx| ws::new_window(cx));
     cx.on_action(|_: &ws::OpenFile, cx| ws::open_anywhere(false, cx));
     cx.on_action(|_: &ws::OpenFolder, cx| ws::open_anywhere(true, cx));
+    // A Workspace chooses the Appearance (closing its Ribbon's overlay);
+    // with no window, or a dialog over one, the app does.
+    cx.on_action(|_: &ribbon::AppearanceSystem, cx| AppearanceSetting::System.choose(cx));
+    cx.on_action(|_: &ribbon::AppearanceLight, cx| AppearanceSetting::Light.choose(cx));
+    cx.on_action(|_: &ribbon::AppearanceDark, cx| AppearanceSetting::Dark.choose(cx));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -498,6 +504,31 @@ mod tests {
             super::sync(MenuState::default(), cx);
             assert_eq!(super::shown(cx), Some(MenuState::default()));
         });
+    }
+
+    /// View → Appearance works with no window open (macOS keeps running):
+    /// the app chooses it.
+    #[gpui_kit::test]
+    fn the_appearance_items_work_with_no_window(cx: &mut TestAppContext) {
+        use crate::appearance::{self, Appearance, AppearanceSetting};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("settings.conf");
+        crate::ribbon::init_for_tests(cx);
+        cx.update(|cx| {
+            cx.set_global(crate::settings::UserSettings::load(Some(path.clone())));
+            super::init(cx);
+            assert!(cx.windows().is_empty());
+            for a in AppearanceSetting::ALL {
+                assert!(cx.is_action_available(&*a.action()), "{a:?}");
+            }
+            cx.dispatch_action(&*AppearanceSetting::Dark.action());
+            assert_eq!(AppearanceSetting::current(cx), AppearanceSetting::Dark);
+            assert_eq!(appearance::appearance(), Appearance::Dark);
+            cx.dispatch_action(&*AppearanceSetting::System.action());
+            assert_eq!(appearance::appearance(), Appearance::Light);
+        });
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("appearance = system"), "{saved}");
     }
 
     /// A menu item runs its command as the platform runs it: an Action

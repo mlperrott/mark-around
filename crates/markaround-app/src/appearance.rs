@@ -126,15 +126,57 @@ impl AppearanceSetting {
 
     /// Make `self` the user's setting: saved, and drawn in every window
     /// (`window` tells the system's Appearance).
-    pub(crate) fn choose(self, window: &Window, cx: &mut App) {
+    /// The window chrome the system draws (titlebars, the Open and Save
+    /// sheets): forced to the pick, or the system's for System.
+    fn chrome(self) -> Option<WindowAppearance> {
+        match self {
+            AppearanceSetting::System => None,
+            AppearanceSetting::Light => Some(WindowAppearance::Light),
+            AppearanceSetting::Dark => Some(WindowAppearance::Dark),
+        }
+    }
+
+    /// Make `self` the user's setting: saved, and drawn in every window.
+    pub(crate) fn choose(self, cx: &mut App) {
         settings::set(cx, SETTING, self.key());
-        follow(window.appearance(), cx);
+        // The chrome first: on macOS a window's Appearance is the one it
+        // was last told, so the system's own, once no pick forces it, is
+        // only the app's.
+        set_chrome(self, cx);
+        follow(cx.window_appearance(), cx);
     }
 }
 
 thread_local! {
     /// The Appearance every window is drawn in now.
     static ACTIVE: Cell<Appearance> = const { Cell::new(Appearance::Light) };
+    /// The window chrome last asked of the system (`None` inside: the
+    /// system's); `None` before the first ask.
+    static CHROME: Cell<Option<Option<WindowAppearance>>> = const { Cell::new(None) };
+}
+
+/// Ask the system to draw its window chrome (titlebars, sheets) as
+/// `setting` says, unless it was asked that already. A no-op on Linux and
+/// Windows, where MarkAround draws its own.
+fn set_chrome(setting: AppearanceSetting, cx: &mut App) {
+    let want = Some(setting.chrome());
+    if CHROME.with(|c| c.replace(want)) != want {
+        cx.set_window_appearance(setting.chrome());
+    }
+}
+
+/// The window chrome last asked of the system: `None` before any ask.
+#[cfg(test)]
+pub(crate) fn chrome_asked() -> Option<Option<WindowAppearance>> {
+    CHROME.with(Cell::get)
+}
+
+/// Forget what was drawn, as a new app starts: Light, and the system's
+/// chrome not yet asked for. Tests share a thread's state.
+#[cfg(test)]
+pub(crate) fn reset_for_tests() {
+    ACTIVE.with(|a| a.set(Appearance::Light));
+    CHROME.with(|c| c.set(None));
 }
 
 /// The Appearance every window is drawn in now.
@@ -151,7 +193,9 @@ pub(crate) fn current() -> &'static Palette {
 /// system's is `system`, with gpui-kit's Theme to match. Windows are
 /// redrawn only when that changes something.
 pub(crate) fn follow(system: WindowAppearance, cx: &mut App) {
-    let to = AppearanceSetting::current(cx).resolve(system);
+    let setting = AppearanceSetting::current(cx);
+    set_chrome(setting, cx);
+    let to = setting.resolve(system);
     let changed = ACTIVE.with(|a| a.replace(to)) != to;
     let dark = to == Appearance::Dark;
     // A bare Editor (in tests) has no shell, so no Theme to switch.
@@ -471,6 +515,46 @@ mod tests {
             follow(WindowAppearance::Dark, cx);
         });
         assert!(!dark(cx));
+    }
+
+    /// The system draws its window chrome (titlebars, sheets) as the
+    /// user picked, or as it likes for System; the same ask is not
+    /// repeated.
+    #[gpui_kit::test]
+    fn follow_asks_the_system_for_matching_chrome(cx: &mut gpui_kit::TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        assert_eq!(chrome_asked(), None);
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("settings.conf");
+        cx.update(|cx| {
+            cx.set_global(settings::UserSettings::load(Some(path)));
+            follow(WindowAppearance::Light, cx);
+            assert_eq!(chrome_asked(), Some(None));
+            AppearanceSetting::Dark.choose(cx);
+            assert_eq!(chrome_asked(), Some(Some(WindowAppearance::Dark)));
+            assert_eq!(appearance(), Appearance::Dark);
+            // The system's Appearance changing leaves the pick alone.
+            follow(WindowAppearance::Light, cx);
+            assert_eq!(chrome_asked(), Some(Some(WindowAppearance::Dark)));
+            AppearanceSetting::Light.choose(cx);
+            assert_eq!(chrome_asked(), Some(Some(WindowAppearance::Light)));
+            // System gives the chrome back, then reads the system's (the
+            // test platform's is Light).
+            AppearanceSetting::Dark.choose(cx);
+            AppearanceSetting::System.choose(cx);
+            assert_eq!(chrome_asked(), Some(None));
+            assert_eq!(appearance(), Appearance::Light);
+        });
+    }
+
+    /// A test starts Light whatever an earlier one on its thread left.
+    #[gpui_kit::test]
+    fn the_test_init_forgets_an_earlier_appearance(cx: &mut gpui_kit::TestAppContext) {
+        ACTIVE.with(|a| a.set(Appearance::Dark));
+        CHROME.with(|c| c.set(Some(Some(WindowAppearance::Dark))));
+        crate::ribbon::init_for_tests(cx);
+        assert_eq!(appearance(), Appearance::Light);
+        assert_eq!(chrome_asked(), None);
     }
 
     /// Every colour is the Palette's: no colour literal outside this

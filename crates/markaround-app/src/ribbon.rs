@@ -382,9 +382,18 @@ pub(crate) fn on_workspace_actions<E: InteractiveElement>(
         .on_action(|_: &RibbonCollapsed, _, cx| DisplayMode::Collapsed.choose(cx))
         .on_action(|_: &RibbonHidden, _, cx| DisplayMode::Hidden.choose(cx))
         .on_action(|_: &CycleRibbonDisplayMode, _, cx| DisplayMode::current(cx).next().choose(cx))
-        .on_action(|_: &AppearanceSystem, window, cx| AppearanceSetting::System.choose(window, cx))
-        .on_action(|_: &AppearanceLight, window, cx| AppearanceSetting::Light.choose(window, cx))
-        .on_action(|_: &AppearanceDark, window, cx| AppearanceSetting::Dark.choose(window, cx))
+        .on_action(choose_appearance::<AppearanceSystem>(
+            &r,
+            AppearanceSetting::System,
+        ))
+        .on_action(choose_appearance::<AppearanceLight>(
+            &r,
+            AppearanceSetting::Light,
+        ))
+        .on_action(choose_appearance::<AppearanceDark>(
+            &r,
+            AppearanceSetting::Dark,
+        ))
         .on_action(move |_: &ShowKeyTips, window, cx| {
             if modal(cx) {
                 return;
@@ -395,6 +404,26 @@ pub(crate) fn on_workspace_actions<E: InteractiveElement>(
             let modal = modal2(cx);
             let _ = alt.update(cx, |r, cx| r.lone_alt(modal, window, cx));
         })
+}
+
+/// The Workspace's handler for the Action that chooses `setting`. A pick
+/// from the View tab's dropdown reaches the Workspace without passing
+/// through `Ribbon::dispatch`, so the handler closes the Collapsed (or
+/// Hidden) overlay itself and gives the Document the keyboard back.
+/// Deferred: a KeyTip runs the Action inside the Ribbon's own update.
+fn choose_appearance<A: Action>(
+    ribbon: &WeakEntity<Ribbon>,
+    setting: AppearanceSetting,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let ribbon = ribbon.clone();
+    move |_, window, cx| {
+        setting.choose(cx);
+        let ribbon = ribbon.clone();
+        window.defer(cx, move |window, cx| {
+            // A Ribbon already gone has no overlay to close.
+            let _ = ribbon.update(cx, |r, cx| r.close_overlay(true, window, cx));
+        });
+    }
 }
 
 /// Register the Home commands' Actions on the Editor's element.
@@ -1413,6 +1442,7 @@ impl Ribbon {
                 .label(current.label())
         };
         let b = b
+            .debug_selector(|| "ribbon-appearance".into())
             .dropdown_caret(true)
             .accessibility_label(label.clone())
             .tooltip(label)
@@ -2206,6 +2236,8 @@ mod ui_tests;
 /// for tests that render a Workspace.
 #[cfg(test)]
 pub(crate) fn init_for_tests(cx: &mut gpui_kit::TestAppContext) {
+    // The Appearance is the thread's: an earlier test's must not leak in.
+    crate::appearance::reset_for_tests();
     cx.update(|cx| {
         if !cx.has_global::<gpui_kit::component::Theme>() {
             gpui_kit::init(cx);
