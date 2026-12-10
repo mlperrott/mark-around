@@ -7,6 +7,8 @@
 //! highlight configuration is built only the first time a block in that
 //! language is highlighted, and then kept for the life of the process.
 
+mod alloc;
+
 use markaround_syntax::decorate::{CodePiece, FencedCode};
 use std::cell::RefCell;
 use std::ops::Range;
@@ -393,6 +395,7 @@ impl Grammar {
     /// None if the grammar or its query fails to load (a test checks that
     /// none does).
     fn config(self) -> Option<&'static HighlightConfiguration> {
+        alloc::install();
         CONFIGS
             .get(self.index())?
             .get_or_init(|| {
@@ -420,7 +423,11 @@ const JSON_KEYS: &str = "\n(pair key: (_) @string.special.key)\n";
 
 thread_local! {
     /// The parser and query cursors, reused between blocks.
-    static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+    /// Made after [`alloc::install`], like every tree-sitter object.
+    static HIGHLIGHTER: RefCell<Highlighter> = {
+        alloc::install();
+        RefCell::new(Highlighter::new())
+    };
 }
 
 /// Whether highlighting `code` in `lang` would use only grammars already
@@ -479,6 +486,7 @@ pub enum Stopped {
 
 /// [`highlight`], stopping early within `limits`.
 pub fn highlight_within(lang: Lang, code: &str, limits: Limits) -> Result<Vec<Highlight>, Stopped> {
+    alloc::install();
     let Some(config) = grammar_for(lang, code).config() else {
         return Ok(vec![]);
     };
@@ -572,6 +580,17 @@ fn run(
         }
     }
     Ok(out)
+}
+
+/// tree-sitter's huge blocks (a MiB or more): how many were mapped from
+/// the OS so far, and how many bytes of them are mapped still. For tests;
+/// always (0, 0) off Unix.
+#[doc(hidden)]
+pub fn huge_blocks() -> (usize, usize) {
+    #[cfg(unix)]
+    return (alloc::made(), alloc::mapped_now());
+    #[cfg(not(unix))]
+    (0, 0)
 }
 
 /// Highlights `hl` of fenced block `f`'s code `code` (as

@@ -41,5 +41,9 @@ tree-sitter-typescript = "0.23"
 tree-sitter-xml = "0.7"
 tree-sitter-yaml = "0.7"
 
+# tree-sitter's huge blocks are mapped from the OS on their own (src/alloc.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true
