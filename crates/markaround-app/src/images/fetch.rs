@@ -39,7 +39,7 @@ fn agent() -> Result<&'static ureq::Agent, String> {
                 .provider(ureq::tls::TlsProvider::Rustls)
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
                 .unversioned_rustls_crypto_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .build();
             let config = ureq::Agent::config_builder()
