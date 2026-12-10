@@ -423,12 +423,34 @@ thread_local! {
     static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
 }
 
-/// Whether `lang`'s parser and highlight configuration have been built:
-/// they are, once a block in it has been highlighted.
-pub fn is_loaded(lang: Lang) -> bool {
+/// Whether highlighting `code` in `lang` would use only grammars already
+/// built (once a block in each has been highlighted), so it builds none:
+/// the grammar the code is parsed with, which for PHP depends on the code,
+/// and every grammar the code may inject (an HTML page's scripts and
+/// styles).
+pub fn is_loaded(lang: Lang, code: &str) -> bool {
     let built = |g: Grammar| CONFIGS.get(g.index()).is_some_and(|c| c.get().is_some());
-    built(Grammar::Lang(lang)) || (lang == Lang::Php && built(Grammar::PhpOnly))
+    built(grammar_for(lang, code)) && injections(lang, code).all(|l| built(Grammar::Lang(l)))
 }
+
+/// The languages `code` in `lang` may inject: those of its grammar's
+/// injections query whose element appears in the code.
+fn injections(lang: Lang, code: &str) -> impl Iterator<Item = Lang> + '_ {
+    let tags: &[(&str, Lang)] = match lang {
+        Lang::Html => &HTML_INJECTIONS,
+        _ => &[],
+    };
+    tags.iter()
+        .filter(|(tag, _)| {
+            code.as_bytes()
+                .windows(tag.len())
+                .any(|w| w.eq_ignore_ascii_case(tag.as_bytes()))
+        })
+        .map(|t| t.1)
+}
+
+/// HTML's injections (its `injections.scm`): an element and its language.
+const HTML_INJECTIONS: [(&str, Lang); 2] = [("<script", Lang::JavaScript), ("<style", Lang::Css)];
 
 /// Highlight `code`, a fenced block's code in `lang`: sorted ranges that
 /// don't overlap, each on char boundaries of `code`. Empty if the code

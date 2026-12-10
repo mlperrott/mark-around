@@ -379,7 +379,7 @@ impl Editor {
         if let Some(spans) = c.cached(key, &code) {
             return (Some(key), to_document(f, &code, spans));
         }
-        if code.len() <= SYNC_BYTES && is_loaded(lang) {
+        if code.len() <= SYNC_BYTES && is_loaded(lang, &code) {
             let limits = Limits {
                 cancel: None,
                 deadline: Some(Instant::now() + SYNC_TIME),

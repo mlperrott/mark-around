@@ -220,9 +220,9 @@ fn stale_code_maps_to_nothing() {
 #[test]
 fn a_grammar_loads_on_first_use() {
     // Lua is highlighted by no other unit test.
-    assert!(!is_loaded(Lang::Lua));
+    assert!(!is_loaded(Lang::Lua, ""));
     let s = spans(Lang::Lua, "local x = 1 -- c\n");
-    assert!(is_loaded(Lang::Lua));
+    assert!(is_loaded(Lang::Lua, ""));
     assert!(has(&s, "local", Role::Keyword), "{s:?}");
 }
 
@@ -258,4 +258,23 @@ fn highlighting_stops_when_cancelled_or_out_of_time() {
     let done = highlight_within(Lang::Rust, &code, ample).unwrap();
     assert_eq!(done, highlight(Lang::Rust, &code));
     assert!(!done.is_empty());
+}
+
+/// HTML's injections query names only the languages `is_loaded` checks
+/// for, so it never misses a grammar a page could build.
+#[test]
+fn is_loaded_knows_every_language_html_injects() {
+    let mut named = vec![];
+    for line in tree_sitter_html::INJECTIONS_QUERY.lines() {
+        if let Some(rest) = line.split("injection.language \"").nth(1) {
+            let name = rest.split('"').next().unwrap();
+            named.push(Lang::from_info(name).unwrap());
+        }
+    }
+    let known: Vec<Lang> = HTML_INJECTIONS.iter().map(|t| t.1).collect();
+    assert_eq!(named, known);
+    let page = "<SCRIPT>let a;</SCRIPT><Style>p {}</Style>";
+    assert_eq!(injections(Lang::Html, page).collect::<Vec<_>>(), known);
+    assert_eq!(injections(Lang::Html, "<p>a</p>").count(), 0);
+    assert_eq!(injections(Lang::Xml, page).count(), 0);
 }

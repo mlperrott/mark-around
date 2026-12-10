@@ -7,7 +7,7 @@ use markaround_highlight::{highlight, is_loaded, Lang};
 #[test]
 fn every_grammar_loads_and_highlights() {
     for lang in Lang::ALL {
-        assert!(!is_loaded(lang), "{lang:?} loaded before use");
+        assert!(!is_loaded(lang, ""), "{lang:?} loaded before use");
     }
     for (lang, sample) in [
         (Lang::Bash, "echo \"hi\" # c\n"),
@@ -39,7 +39,7 @@ fn every_grammar_loads_and_highlights() {
     ] {
         let hl = highlight(lang, sample);
         assert!(
-            is_loaded(lang),
+            is_loaded(lang, sample),
             "{lang:?}: its grammar or query failed to load"
         );
         assert!(
