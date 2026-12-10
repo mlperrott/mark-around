@@ -160,8 +160,15 @@ fn key(lang: Lang, code: &str) -> u64 {
 }
 
 impl CodeHighlights {
-    /// The Document changed: what is mapped to its offsets is stale.
+    /// The Document changed: what is mapped to its offsets is stale, and
+    /// so is the code drawing asked for. (Background highlights running
+    /// go on while their code is in view: an edit elsewhere leaves it.)
     pub(crate) fn edited(&mut self) {
+        self.unmap_all();
+        self.wanted.clear();
+    }
+
+    fn unmap_all(&mut self) {
         self.by_fence.clear();
         self.fence_bytes = 0;
     }
@@ -185,7 +192,7 @@ impl CodeHighlights {
         let add = mapped_bytes(&hl);
         if self.by_fence.len() >= FENCE_CACHE || self.fence_bytes + add > FENCE_BYTES {
             // Mapping again is cheap: from `by_code`, without highlighting.
-            self.edited();
+            self.unmap_all();
         }
         self.fence_bytes += add;
         if let Some(old) = self.by_fence.insert(at, Mapped { key, hl }) {
@@ -896,6 +903,26 @@ mod tests {
         w.update(&mut vcx, |e, _, _| {
             assert_eq!(e.live.code.runs, 4);
             assert_eq!(lets(&draw_all(e)), 4 * per_block);
+        })
+        .unwrap();
+    }
+
+    /// An edit drops the code drawing asked for: what is still in view is
+    /// asked for again when drawn.
+    #[gpui_kit::test]
+    fn an_edit_drops_the_code_asked_for(cx: &mut TestAppContext) {
+        let body = "let x = 1;\n".repeat(SYNC_BYTES / 11 + 1);
+        let doc = format!("Text\n\n```rust\n{body}```\n");
+        let w = editor(cx, &doc);
+        w.update(cx, |e, _, _| {
+            e.live.code = CodeHighlights::default();
+            e.line_view(3);
+            assert_eq!(e.live.code.wanted.len(), 1);
+            assert!(e.replace_range(0..4, "Prose", true));
+            assert!(e.live.code.wanted.is_empty());
+            e.line_view(3);
+            assert_eq!(e.live.code.wanted.len(), 1);
+            assert_eq!(e.live.code.wanted[0].1, doc.find("```").unwrap() + 1);
         })
         .unwrap();
     }

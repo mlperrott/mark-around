@@ -1283,6 +1283,26 @@ mod tests {
         });
     }
 
+    /// A reload that brings a fence in or takes it out is noticed by
+    /// Source Mode, from the buffer in place.
+    #[gpui_kit::test]
+    fn a_reload_adding_or_removing_a_fence_is_noticed_in_source_mode(cx: &mut TestAppContext) {
+        let d = open(cx, b"Text\n");
+        with(cx, &d, |e, _, _| {
+            e.set_view_mode(crate::live::ViewMode::Source);
+            e.line_view(0);
+            assert!(e.live.blocks().blocks().is_empty());
+            fs::write(&d.path, b"Text\n\n```rust\nlet a = 1;\n```\n").unwrap();
+            e.check_disk();
+            e.line_view(0);
+            assert!(!e.live.blocks().blocks().is_empty(), "a fence came");
+            fs::write(&d.path, b"Text\n\nlet a = 1;\n").unwrap();
+            e.check_disk();
+            e.line_view(0);
+            assert!(e.live.blocks().blocks().is_empty(), "the fence went");
+        });
+    }
+
     #[gpui_kit::test]
     fn crlf_reload_keeps_the_caret_off_a_split_line_ending(cx: &mut TestAppContext) {
         let d = open(cx, b"a\r\nb");
