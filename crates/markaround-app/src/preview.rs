@@ -364,7 +364,8 @@ impl LineView {
                 let (a, b) = (r.start.max(s.buf), r.end.min(s.buf + s.len));
                 if a < b {
                     let d = s.disp + (a - s.buf)..s.disp + (b - s.buf);
-                    if self.display.is_char_boundary(d.start) && self.display.is_char_boundary(d.end)
+                    if self.display.is_char_boundary(d.start)
+                        && self.display.is_char_boundary(d.end)
                     {
                         disp.push((d, *role));
                     }
@@ -394,7 +395,13 @@ impl LineView {
                 match h.peek() {
                     Some((r, role)) if r.start <= pos => {
                         let to = r.end.min(end);
-                        push(to - pos, RunStyle { syntax: Some(*role), ..st });
+                        push(
+                            to - pos,
+                            RunStyle {
+                                syntax: Some(*role),
+                                ..st
+                            },
+                        );
                         pos = to;
                     }
                     Some((r, _)) if r.start < end => {

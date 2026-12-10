@@ -3530,8 +3530,8 @@ mod tests {
     /// the colours are the drawn Appearance's.
     #[gpui_kit::test]
     fn fenced_code_is_painted_in_syntax_colours(cx: &mut TestAppContext) {
-        use crate::appearance::{Appearance, DARK, LIGHT};
         use super::{run_color, RunStyle};
+        use crate::appearance::{Appearance, DARK, LIGHT};
         use crate::live::ViewMode;
         use markaround_highlight::Role;
         let doc = "# T\n\n> ```python\n> def f():\n>     return 'a'\n> ```\n\nend\n";
@@ -3552,19 +3552,34 @@ mod tests {
                     let mut out = vec![];
                     for (len, st) in &pl.view.runs {
                         if let Some(r) = st.syntax {
-                            out.push((pl.view.display[at..at + len].to_string(), r));
+                            out.push((
+                                pl.view.display.get(at..at + len).unwrap_or("").to_string(),
+                                r,
+                            ));
                         }
                         at += len;
                     }
                     out
                 };
                 let def = roles(3);
-                assert!(def.contains(&("def".into(), Role::Keyword)), "{mode:?}: {def:?}");
-                assert!(def.contains(&("f".into(), Role::Function)), "{mode:?}: {def:?}");
+                assert!(
+                    def.contains(&("def".into(), Role::Keyword)),
+                    "{mode:?}: {def:?}"
+                );
+                assert!(
+                    def.contains(&("f".into(), Role::Function)),
+                    "{mode:?}: {def:?}"
+                );
                 let ret = roles(4);
-                assert!(ret.contains(&("'a'".into(), Role::String)), "{mode:?}: {ret:?}");
+                assert!(
+                    ret.contains(&("'a'".into(), Role::String)),
+                    "{mode:?}: {ret:?}"
+                );
                 // No colour on the quote markers or the fences.
-                assert!(def.iter().all(|(t, _)| !t.contains('>')), "{mode:?}: {def:?}");
+                assert!(
+                    def.iter().all(|(t, _)| !t.contains('>')),
+                    "{mode:?}: {def:?}"
+                );
                 assert!(roles(2).is_empty() && roles(5).is_empty(), "{mode:?}");
             })
             .unwrap();

@@ -18,8 +18,8 @@
 //! shapes text without an `App`, can read it.
 
 use crate::settings;
-use markaround_highlight::Role;
 use gpui_kit::{Action, App, Rgba, Window, WindowAppearance};
+use markaround_highlight::Role;
 use std::cell::Cell;
 
 /// The settings file's key for the user's choice.

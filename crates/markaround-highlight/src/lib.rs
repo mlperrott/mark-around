@@ -253,7 +253,11 @@ impl Grammar {
                 // node, the last wins: the more specific query goes last.
                 Lang::Cpp => (
                     tree_sitter_cpp::LANGUAGE,
-                    [tree_sitter_c::HIGHLIGHT_QUERY, tree_sitter_cpp::HIGHLIGHT_QUERY].concat(),
+                    [
+                        tree_sitter_c::HIGHLIGHT_QUERY,
+                        tree_sitter_cpp::HIGHLIGHT_QUERY,
+                    ]
+                    .concat(),
                     "",
                 ),
                 Lang::CSharp => (
@@ -350,7 +354,12 @@ impl Grammar {
                 // both and JSX's.
                 Lang::Tsx => (
                     ts::LANGUAGE_TSX,
-                    [js::HIGHLIGHT_QUERY, js::JSX_HIGHLIGHT_QUERY, ts::HIGHLIGHTS_QUERY].concat(),
+                    [
+                        js::HIGHLIGHT_QUERY,
+                        js::JSX_HIGHLIGHT_QUERY,
+                        ts::HIGHLIGHTS_QUERY,
+                    ]
+                    .concat(),
                     "",
                 ),
                 Lang::TypeScript => (
@@ -440,9 +449,7 @@ pub fn highlight(lang: Lang, code: &str) -> Vec<Highlight> {
 }
 
 fn run(h: &mut Highlighter, config: &'static HighlightConfiguration, code: &str) -> Vec<Highlight> {
-    let injected = |name: &str| {
-        Grammar::Lang(Lang::from_info(name)?).config()
-    };
+    let injected = |name: &str| Grammar::Lang(Lang::from_info(name)?).config();
     let Ok(events) = h.highlight(config, code.as_bytes(), None, None, injected) else {
         return vec![];
     };
@@ -523,7 +530,10 @@ pub fn to_document(f: &FencedCode, code: &str, hl: &[Highlight]) -> Vec<(Range<u
             }
             let (a, b) = (h.range.start.max(piece.start), h.range.end.min(piece.end));
             if a < b && code.is_char_boundary(a) && code.is_char_boundary(b) {
-                out.push((doc.start + (a - piece.start)..doc.start + (b - piece.start), h.role));
+                out.push((
+                    doc.start + (a - piece.start)..doc.start + (b - piece.start),
+                    h.role,
+                ));
             }
         }
     }
@@ -531,4 +541,5 @@ pub fn to_document(f: &FencedCode, code: &str, hl: &[Highlight]) -> Vec<(Range<u
 }
 
 #[cfg(test)]
+#[allow(clippy::string_slice)]
 mod tests;

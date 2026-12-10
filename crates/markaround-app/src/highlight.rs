@@ -71,7 +71,12 @@ pub(crate) struct CodeHighlights {
 
 /// Push the highlights `h` on the line from `start` to `end` (Document
 /// offsets) to `out`, in line offsets.
-pub(crate) fn on_line(h: &[(Range<usize>, Role)], start: usize, end: usize, out: &mut Vec<(Range<usize>, Role)>) {
+pub(crate) fn on_line(
+    h: &[(Range<usize>, Role)],
+    start: usize,
+    end: usize,
+    out: &mut Vec<(Range<usize>, Role)>,
+) {
     let i = h.partition_point(|(r, _)| r.end <= start);
     for (r, role) in h.get(i..).unwrap_or_default() {
         if r.start >= end {
@@ -188,12 +193,10 @@ impl Editor {
     /// again.
     pub(crate) fn spawn_highlights(&mut self, cx: &mut Context<Self>) {
         for (key, lang, code) in std::mem::take(&mut self.live.code.wanted) {
-            let job = cx
-                .background_executor()
-                .spawn(async move {
-                    let spans = highlight(lang, &code);
-                    (code, spans)
-                });
+            let job = cx.background_executor().spawn(async move {
+                let spans = highlight(lang, &code);
+                (code, spans)
+            });
             cx.spawn(async move |this, cx| {
                 let (code, spans) = job.await;
                 let _ = this.update(cx, |e, cx| {
@@ -215,6 +218,7 @@ impl Editor {
 }
 
 #[cfg(test)]
+#[allow(clippy::string_slice)]
 mod tests {
     use super::*;
     use crate::live::ViewMode;
@@ -271,7 +275,10 @@ mod tests {
             e.move_to(DOC.find("Middle").unwrap(), false, false);
             e.insert("More ", false);
             let v = draw_all(e);
-            assert_eq!(e.live.code.runs, 2, "an edit elsewhere: nothing highlighted");
+            assert_eq!(
+                e.live.code.runs, 2,
+                "an edit elsewhere: nothing highlighted"
+            );
             assert_eq!(coloured(&v[9], Role::Keyword), ["fn"]);
             // Typing in the first block's code.
             e.move_to(e.buffer.text().find("let a").unwrap(), false, false);
@@ -328,7 +335,10 @@ mod tests {
                 e.set_view_mode(mode);
                 for l in [1, 5, 8, 11, 12] {
                     let v = e.line_view(l);
-                    assert!(v.runs.iter().all(|r| r.1.syntax.is_none()), "{mode:?} line {l}");
+                    assert!(
+                        v.runs.iter().all(|r| r.1.syntax.is_none()),
+                        "{mode:?} line {l}"
+                    );
                 }
                 e.spawn_highlights(cx);
             })
@@ -344,7 +354,10 @@ mod tests {
     #[gpui_kit::test]
     fn long_code_is_highlighted_in_the_background(cx: &mut TestAppContext) {
         let body = "let x = 1;\n".repeat(SYNC_BYTES / 11 + 1);
-        let doc = format!("> ```rs\n{}> ```\n", body.lines().map(|l| format!("> {l}\n")).collect::<String>());
+        let doc = format!(
+            "> ```rs\n{}> ```\n",
+            body.lines().map(|l| format!("> {l}\n")).collect::<String>()
+        );
         let w = editor(cx, &doc);
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         w.update(&mut vcx, |e, _, cx| {

@@ -84,8 +84,16 @@ fn python_json_and_diff() {
     assert!(has(&s, "true", Role::Constant), "{s:?}");
 
     let s = spans(Lang::Diff, "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n");
-    assert!(s.iter().any(|(t, r)| t.starts_with("-old") && *r == Role::Deleted), "{s:?}");
-    assert!(s.iter().any(|(t, r)| t.starts_with("+new") && *r == Role::Inserted), "{s:?}");
+    assert!(
+        s.iter()
+            .any(|(t, r)| t.starts_with("-old") && *r == Role::Deleted),
+        "{s:?}"
+    );
+    assert!(
+        s.iter()
+            .any(|(t, r)| t.starts_with("+new") && *r == Role::Inserted),
+        "{s:?}"
+    );
 }
 
 #[test]
@@ -98,7 +106,10 @@ fn php_snippets_with_and_without_tags() {
 
 #[test]
 fn html_highlights_its_scripts() {
-    let s = spans(Lang::Html, "<p class=\"a\">x</p><script>let y = 1;</script>");
+    let s = spans(
+        Lang::Html,
+        "<p class=\"a\">x</p><script>let y = 1;</script>",
+    );
     assert!(has(&s, "p", Role::Type), "{s:?}");
     assert!(has(&s, "class", Role::Property), "{s:?}");
     assert!(has(&s, "let", Role::Keyword), "{s:?}");
@@ -148,7 +159,8 @@ fn document_ranges_skip_quote_markers_and_keep_crlf_out_of_tokens() {
     // No range covers a quote marker.
     assert!(s.iter().all(|(t, _)| !t.contains('>')), "{s:?}");
     assert!(
-        s.iter().any(|(t, r)| t.trim_end() == "// é" && *r == Role::Comment),
+        s.iter()
+            .any(|(t, r)| t.trim_end() == "// é" && *r == Role::Comment),
         "{s:?}"
     );
 }
@@ -213,4 +225,3 @@ fn a_grammar_loads_on_first_use() {
     assert!(is_loaded(Lang::Lua));
     assert!(has(&s, "local", Role::Keyword), "{s:?}");
 }
-

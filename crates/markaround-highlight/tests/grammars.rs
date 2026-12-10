@@ -38,7 +38,13 @@ fn every_grammar_loads_and_highlights() {
         (Lang::Yaml, "a: 1\n"),
     ] {
         let hl = highlight(lang, sample);
-        assert!(is_loaded(lang), "{lang:?}: its grammar or query failed to load");
-        assert!(!hl.is_empty(), "{lang:?}: nothing highlighted in {sample:?}");
+        assert!(
+            is_loaded(lang),
+            "{lang:?}: its grammar or query failed to load"
+        );
+        assert!(
+            !hl.is_empty(),
+            "{lang:?}: nothing highlighted in {sample:?}"
+        );
     }
 }
