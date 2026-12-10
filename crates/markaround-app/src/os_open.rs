@@ -200,7 +200,7 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{open, path_from_url};
+    use super::{open, open_in_turn, path_from_url};
     use crate::workspace;
     use gpui_kit::TestAppContext;
     use std::fs;
@@ -282,6 +282,20 @@ mod tests {
         // The same Folder again just shows its window.
         os_open(cx, &[d.path().join("docs/./")]);
         assert_eq!(windows(cx).len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_file_asked_for_while_its_folder_opens_joins_it(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let (docs, a) = (d.path().join("docs"), d.path().join("docs/a.md"));
+        // Two sources in one turn (a Finder open, then an Open dialog's):
+        // the second sees the first's window, though it opens later.
+        cx.update(|cx| {
+            open_in_turn(vec![docs], cx);
+            open_in_turn(vec![a], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(windows(cx), [["a.md"]]);
     }
 
     #[gpui_kit::test]

@@ -232,16 +232,19 @@ fn some_window(cx: &App) -> Option<AnyWindowHandle> {
 }
 
 /// Run `then` in the active window, else any window, else a new untitled
-/// one once it has opened.
+/// one once it has opened. In its turn in the window queue, so a window
+/// still opening is found, not opened twice.
 fn in_some_window(cx: &mut App, then: impl FnOnce(AnyWindowHandle, &mut App) + 'static) {
-    if let Some(handle) = some_window(cx) {
-        then(handle, cx);
-        return;
-    }
-    let opening = open_window(None, vec![], cx);
-    cx.spawn(async move |cx| match opening.await {
-        Ok(handle) => cx.update(|cx| then(handle, cx)),
-        Err(e) => eprintln!("markaround: could not open a window: {e}"),
+    crate::window_queue::queued(cx, move |cx| {
+        if let Some(handle) = some_window(cx) {
+            then(handle, cx);
+            return Task::ready(());
+        }
+        let opening = open_window(None, vec![], cx);
+        cx.spawn(async move |cx| match opening.await {
+            Ok(handle) => cx.update(|cx| then(handle, cx)),
+            Err(e) => eprintln!("markaround: could not open a window: {e}"),
+        })
     })
     .detach();
 }
@@ -285,7 +288,7 @@ pub(crate) fn alert_anywhere(title: &str, detail: String, cx: &mut App) {
 
 /// New File with no window open: a new window on an untitled Document.
 pub(crate) fn new_window(cx: &mut App) {
-    open_window_or_report(None, vec![], cx).detach();
+    crate::window_queue::queued(cx, |cx| open_window_or_report(None, vec![], cx)).detach();
 }
 
 /// Open File (`folder` false) or Open Folder with no window open: ask,
@@ -298,7 +301,7 @@ pub(crate) fn open_anywhere(folder: bool, cx: &mut App) {
         prompt: None,
     });
     cx.spawn(async move |cx| match chosen.await {
-        Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open(paths, cx)).await,
+        Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open_in_turn(paths, cx)),
         Ok(Ok(None)) => {} // cancelled
         Ok(Err(e)) => eprintln!("markaround: cannot show the Open dialog: {e}"),
         Err(_) => eprintln!("markaround: the Open dialog closed unexpectedly"),
@@ -557,9 +560,11 @@ impl Workspace {
                             if ws.folder.is_none() {
                                 ws.set_folder(&dir, cx);
                             } else {
-                                let opening = open_window(Some(dir), vec![], cx);
+                                let opening = crate::window_queue::queued(cx, |cx| {
+                                    open_window(Some(dir), vec![], cx)
+                                });
                                 cx.spawn(async move |this, cx| {
-                                    if let Err(e) = opening.await {
+                                    if let Some(Err(e)) = opening.await {
                                         let _ = this.update(cx, |ws, cx| {
                                             ws.notice = Some(format!("Cannot open a window: {e}"));
                                             cx.notify();
@@ -1442,7 +1447,7 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{all, reopen, Workspace};
+    use super::{all, in_some_window, reopen, Workspace};
     use gpui_kit::{TestAppContext, WindowHandle};
     use std::fs;
     use std::path::PathBuf;
@@ -1495,6 +1500,23 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| all(cx).len()), 1);
+    }
+
+    #[gpui_kit::test]
+    fn app_commands_with_no_window_share_the_one_they_open(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        let shown = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        cx.update(|cx| {
+            for _ in 0..2 {
+                let shown = shown.clone();
+                in_some_window(cx, move |h, _| shown.borrow_mut().push(h));
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| all(cx).len()), 1);
+        let shown = shown.borrow();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0], shown[1]);
     }
 
     #[gpui_kit::test]
