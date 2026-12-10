@@ -987,19 +987,33 @@ impl Editor {
         let end = start + text.len();
         let blocks = self.live.blocks.blocks();
         let i = blocks.partition_point(|b| b.range.end <= start);
-        let ranges: Vec<_> = blocks[i..]
-            .iter()
-            .take_while(|b| b.range.start <= end)
-            .map(|b| b.range.clone())
-            .collect();
+        let on_line = blocks[i..].iter().take_while(|b| b.range.start <= end);
         if source {
-            // Raw text, with the code of fenced blocks highlighted.
+            // Raw text, with the code of fenced blocks highlighted: only
+            // blocks that may hold one are decorated.
             let mut v = LineView::source(&text);
+            let ranges: Vec<_> = on_line
+                .filter(|b| {
+                    matches!(
+                        b.kind,
+                        BlockKind::CodeBlock
+                            | BlockKind::BlockQuote
+                            | BlockKind::Alert
+                            | BlockKind::List
+                            | BlockKind::Footnote
+                    )
+                })
+                .map(|b| b.range.clone())
+                .collect();
+            if ranges.is_empty() {
+                return v;
+            }
             self.decorate_blocks(&ranges);
             let hl = self.code_on_line(&ranges, start, end);
             v.apply_syntax(&hl);
             return v;
         }
+        let ranges: Vec<_> = on_line.map(|b| b.range.clone()).collect();
         self.decorate_blocks(&ranges);
         let decos: Vec<&Decorations> = ranges
             .iter()
@@ -1359,6 +1373,27 @@ mod tests {
             e.live.reset();
             e
         })
+    }
+
+    /// Source Mode, which decorates blocks only to find fenced code,
+    /// decorates only blocks that can hold it.
+    #[gpui_kit::test]
+    fn source_mode_decorates_only_blocks_that_may_hold_code(cx: &mut TestAppContext) {
+        let doc = "# Title\n\nProse.\n\n```rust\nlet a;\n```\n\n> ```rust\n> let b;\n> ```\n\n| a |\n|---|\n| b |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            e.set_view_mode(ViewMode::Source);
+            for l in 0..e.buffer.len_lines() {
+                e.line_view(l);
+            }
+            let mut starts: Vec<usize> = e.live.decos.keys().copied().collect();
+            starts.sort();
+            let code = doc.find("```").unwrap();
+            let quote = doc.find("> ```").unwrap();
+            assert_eq!(starts, [code, quote]);
+            assert!(!e.live.blocks().blocks().is_empty());
+        })
+        .unwrap();
     }
 
     /// Every line's drawn size agrees with its geometry.
