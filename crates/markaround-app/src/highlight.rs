@@ -100,7 +100,7 @@ struct Mapped {
 }
 
 fn mapped_bytes(h: &[(Range<usize>, Role)]) -> usize {
-    h.len() * std::mem::size_of::<(Range<usize>, Role)>()
+    std::mem::size_of_val(h)
 }
 
 #[derive(Default)]
