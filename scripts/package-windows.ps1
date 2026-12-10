@@ -42,6 +42,9 @@ if (-not $makensis -and (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")
 if (-not $makensis) { throw 'package-windows: makensis not found: install NSIS (winget install NSIS.NSIS)' }
 
 # 1. Build. build.rs embeds the icon and version information.
+# aws-lc (TLS for remote images) from its bundled source, never a system
+# AWS-LC the build host happens to have.
+$env:AWS_LC_SYS_USE_SYSTEM = '0'
 cargo build --profile dist -p markaround-app -p markaround-cli
 if ($LASTEXITCODE -ne 0) { throw 'package-windows: cargo build failed' }
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }

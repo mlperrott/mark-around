@@ -46,6 +46,9 @@ target_dir="${CARGO_TARGET_DIR:-target}"
 minimum=$(sed -n 's/^minimum_system_version = "\(.*\)"$/\1/p' crates/markaround-app/Cargo.toml)
 [[ -n "$minimum" ]] || die "no minimum_system_version in crates/markaround-app/Cargo.toml"
 export MACOSX_DEPLOYMENT_TARGET="$minimum"
+# Build aws-lc (TLS for remote images) from its bundled source: never link a
+# system AWS-LC the build host happens to have, which users would lack.
+export AWS_LC_SYS_USE_SYSTEM=0
 tmp=$(mktemp -d)
 keychain=""
 cleanup() {

@@ -45,6 +45,9 @@ if (-not $makeappx) {
 if (-not $makeappx) { throw 'package-msix: makeappx.exe not found: install the Windows SDK' }
 
 # 1. Build (a no-op after package-windows.ps1 with the same profile).
+# aws-lc (TLS for remote images) from its bundled source, never a system
+# AWS-LC the build host happens to have.
+$env:AWS_LC_SYS_USE_SYSTEM = '0'
 cargo build --profile dist -p markaround-app -p markaround-cli
 if ($LASTEXITCODE -ne 0) { throw 'package-msix: cargo build failed' }
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }

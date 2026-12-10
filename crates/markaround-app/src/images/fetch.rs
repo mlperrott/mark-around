@@ -22,6 +22,11 @@ pub(crate) trait Fetch: Send + Sync {
 /// The real fetcher: ureq over rustls, trusting the system's roots.
 pub(crate) struct Http;
 
+/// The TLS crypto: aws-lc-rs, with post-quantum key exchange.
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 fn agent() -> Result<&'static ureq::Agent, String> {
     static AGENT: OnceLock<Result<ureq::Agent, String>> = OnceLock::new();
     AGENT
@@ -38,9 +43,7 @@ fn agent() -> Result<&'static ureq::Agent, String> {
             let tls = ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::Rustls)
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
-                .unversioned_rustls_crypto_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
+                .unversioned_rustls_crypto_provider(Arc::new(crypto_provider()))
                 .build();
             let config = ureq::Agent::config_builder()
                 .tls_config(tls)
@@ -62,5 +65,20 @@ impl Fetch for Http {
             .limit(MAX_BYTES)
             .read_to_vec()
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ureq builds its rustls config on the first HTTPS connection and
+    // panics if the provider lacks a TLS version: check it offline here,
+    // so a feature change fails this test, not a user's first fetch.
+    #[test]
+    fn the_crypto_provider_builds_the_config_ureq_will() {
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_protocol_versions(rustls::ALL_VERSIONS);
+        assert!(config.is_ok(), "{config:?}");
     }
 }
