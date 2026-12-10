@@ -35,11 +35,18 @@ pub(crate) const SYNC_BYTES: usize = 4 * 1024;
 /// Longer code is not highlighted: it would take most of a second.
 pub(crate) const MAX_BYTES: usize = 512 * 1024;
 /// Highlights kept for at most this many distinct blocks, and this much
-/// code text in all.
+/// memory (code text and highlights) in all. Blocks drawn in the last
+/// [`KEEP_FRAMES`] frames are kept even past these, so blocks in view are
+/// never evicted by each other and highlighted again and again.
 const CACHE_BLOCKS: usize = 256;
 const CACHE_BYTES: usize = 8 << 20;
-/// Mapped highlights kept for at most this many blocks.
+/// Mapped highlights kept for at most this many blocks, and this much
+/// memory in all.
 const FENCE_CACHE: usize = 512;
+const FENCE_BYTES: usize = 8 << 20;
+/// A block counts as in view for this many frames after it was last
+/// drawn: a few, for views of the Document drawn one after another.
+const KEEP_FRAMES: u64 = 4;
 
 /// Document ranges and their roles, sorted and disjoint.
 pub(crate) type DocHighlights = Rc<Vec<(Range<usize>, Role)>>;
@@ -48,6 +55,27 @@ pub(crate) type DocHighlights = Rc<Vec<(Range<usize>, Role)>>;
 struct Entry {
     code: String,
     spans: Vec<Highlight>,
+    /// The frame it was last drawn in.
+    used: u64,
+}
+
+impl Entry {
+    /// The memory it holds.
+    fn bytes(&self) -> usize {
+        self.code.capacity() + self.spans.capacity() * std::mem::size_of::<Highlight>()
+    }
+}
+
+/// One block's highlights in Document offsets.
+struct Mapped {
+    /// The key of the code they are for; None for code not highlighted
+    /// (no known language, too long).
+    key: Option<u64>,
+    hl: DocHighlights,
+}
+
+fn mapped_bytes(h: &[(Range<usize>, Role)]) -> usize {
+    h.len() * std::mem::size_of::<(Range<usize>, Role)>()
 }
 
 #[derive(Default)]
@@ -55,11 +83,18 @@ pub(crate) struct CodeHighlights {
     /// Highlights by a hash of language and code; the code is kept to
     /// make sure.
     by_code: HashMap<u64, Entry>,
-    /// The code text `by_code` holds.
+    /// The memory `by_code` holds.
     bytes: usize,
     /// Each fenced block's highlights in Document offsets, by the block's
     /// start: dropped on every edit, and when a background result lands.
-    by_fence: HashMap<usize, DocHighlights>,
+    by_fence: HashMap<usize, Mapped>,
+    /// The memory `by_fence` holds.
+    fence_bytes: usize,
+    /// The frame being drawn, counted up as each ends
+    /// ([`Editor::spawn_highlights`]).
+    frame: u64,
+    /// The frame each key's code was last drawn in.
+    seen: HashMap<u64, u64>,
     /// Code waiting to be highlighted on a background thread.
     wanted: Vec<(u64, Lang, String)>,
     /// What is waiting or running, so it is asked for once.
@@ -99,6 +134,7 @@ impl CodeHighlights {
     /// The Document changed: what is mapped to its offsets is stale.
     pub(crate) fn edited(&mut self) {
         self.by_fence.clear();
+        self.fence_bytes = 0;
     }
 
     /// The block starting at `at` has its highlights mapped.
@@ -106,22 +142,106 @@ impl CodeHighlights {
         self.by_fence.contains_key(&at)
     }
 
-    pub(crate) fn mapped_at(&self, at: usize) -> Option<DocHighlights> {
-        self.by_fence.get(&at).cloned()
+    /// The mapped highlights of the block starting at `at`, which is drawn.
+    pub(crate) fn mapped_at(&mut self, at: usize) -> Option<DocHighlights> {
+        let m = self.by_fence.get(&at)?;
+        let (key, hl) = (m.key, m.hl.clone());
+        if let Some(k) = key {
+            self.drawn(k);
+        }
+        Some(hl)
+    }
+
+    fn map(&mut self, at: usize, key: Option<u64>, hl: DocHighlights) {
+        let add = mapped_bytes(&hl);
+        if self.by_fence.len() >= FENCE_CACHE || self.fence_bytes + add > FENCE_BYTES {
+            // Mapping again is cheap: from `by_code`, without highlighting.
+            self.edited();
+        }
+        self.fence_bytes += add;
+        if let Some(old) = self.by_fence.insert(at, Mapped { key, hl }) {
+            self.fence_bytes -= mapped_bytes(&old.hl);
+        }
+    }
+
+    /// Drop the blocks mapped for the code with key `key`.
+    fn unmap(&mut self, key: u64) {
+        let mut freed = 0;
+        self.by_fence.retain(|_, m| {
+            let keep = m.key != Some(key);
+            if !keep {
+                freed += mapped_bytes(&m.hl);
+            }
+            keep
+        });
+        self.fence_bytes -= freed;
+    }
+
+    /// The code with key `key` is drawn in this frame.
+    fn drawn(&mut self, key: u64) {
+        self.seen.insert(key, self.frame);
+        if let Some(e) = self.by_code.get_mut(&key) {
+            e.used = self.frame;
+        }
+    }
+
+    /// The code with key `key` was drawn in the last few frames.
+    fn in_view(&self, key: u64) -> bool {
+        self.seen
+            .get(&key)
+            .is_some_and(|&f| f + KEEP_FRAMES > self.frame)
+    }
+
+    /// A frame was drawn.
+    fn end_frame(&mut self) {
+        self.frame += 1;
+        let frame = self.frame;
+        self.seen.retain(|_, f| *f + KEEP_FRAMES > frame);
     }
 
     fn keep(&mut self, key: u64, code: String, spans: Vec<Highlight>) {
-        if self.by_code.len() >= CACHE_BLOCKS || self.bytes + code.len() > CACHE_BYTES {
-            self.by_code.clear();
-            self.bytes = 0;
-        }
-        self.bytes += code.len();
-        if let Some(old) = self.by_code.insert(key, Entry { code, spans }) {
-            self.bytes -= old.code.len();
-        }
+        self.keep_within(key, code, spans, CACHE_BLOCKS, CACHE_BYTES);
     }
 
-    fn cached(&self, key: u64, code: &str) -> Option<&[Highlight]> {
+    /// Keep `spans`, evicting the blocks drawn longest ago to stay within
+    /// `blocks` entries and `bytes` of memory, but none still in view.
+    fn keep_within(
+        &mut self,
+        key: u64,
+        code: String,
+        spans: Vec<Highlight>,
+        blocks: usize,
+        bytes: usize,
+    ) {
+        let e = Entry {
+            code,
+            spans,
+            used: self.seen.get(&key).copied().unwrap_or(self.frame),
+        };
+        let add = e.bytes();
+        if let Some(old) = self.by_code.remove(&key) {
+            self.bytes -= old.bytes();
+        }
+        while self.by_code.len() >= blocks || self.bytes + add > bytes {
+            let frame = self.frame;
+            let oldest = self
+                .by_code
+                .iter()
+                .filter(|(_, e)| e.used + KEEP_FRAMES <= frame)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| *k);
+            let Some(old) = oldest.and_then(|k| self.by_code.remove(&k)) else {
+                // All in view: over the budget until some is not.
+                break;
+            };
+            self.bytes -= old.bytes();
+        }
+        self.bytes += add;
+        self.by_code.insert(key, e);
+    }
+
+    fn cached(&mut self, key: u64, code: &str) -> Option<&[Highlight]> {
+        self.drawn(key);
         self.by_code
             .get(&key)
             .filter(|e| e.code == code)
@@ -144,33 +264,34 @@ impl Editor {
     /// The highlights of fenced block `f`, in Document offsets: empty for
     /// a block in no known language, too long, or still being highlighted.
     pub(crate) fn fence_highlights(&mut self, f: &FencedCode) -> DocHighlights {
-        if let Some(h) = self.live.code.by_fence.get(&f.range.start) {
-            return h.clone();
+        if let Some(h) = self.live.code.mapped_at(f.range.start) {
+            return h;
         }
-        let h = Rc::new(self.find_fence_highlights(f));
-        let c = &mut self.live.code;
-        if c.by_fence.len() >= FENCE_CACHE {
-            c.by_fence.clear();
-        }
-        c.by_fence.insert(f.range.start, h.clone());
+        let (key, h) = self.find_fence_highlights(f);
+        let h = Rc::new(h);
+        self.live.code.map(f.range.start, key, h.clone());
         h
     }
 
-    fn find_fence_highlights(&mut self, f: &FencedCode) -> Vec<(Range<usize>, Role)> {
+    /// The key of `f`'s code, if it is highlighted, and its highlights.
+    fn find_fence_highlights(
+        &mut self,
+        f: &FencedCode,
+    ) -> (Option<u64>, Vec<(Range<usize>, Role)>) {
         let Some(lang) = f.lang.as_deref().and_then(Lang::from_info) else {
-            return vec![];
+            return (None, vec![]);
         };
         let len = code_len(f);
         if len == 0 || len > MAX_BYTES {
-            return vec![];
+            return (None, vec![]);
         }
         let Some(code) = f.code_with(|r| self.buffer.slice(r)) else {
-            return vec![];
+            return (None, vec![]);
         };
         let key = key(lang, &code);
         let c = &mut self.live.code;
         if let Some(spans) = c.cached(key, &code) {
-            return to_document(f, &code, spans);
+            return (Some(key), to_document(f, &code, spans));
         }
         if code.len() <= SYNC_BYTES && is_loaded(lang) {
             let spans = highlight(lang, &code);
@@ -180,18 +301,19 @@ impl Editor {
             }
             let doc = to_document(f, &code, &spans);
             c.keep(key, code, spans);
-            return doc;
+            return (Some(key), doc);
         }
         if c.pending.insert(key) {
             c.wanted.push((key, lang, code));
         }
-        vec![]
+        (Some(key), vec![])
     }
 
-    /// Start highlighting, on background threads, the code that drawing
-    /// asked for. Each result is kept by its code, and the Editor drawn
-    /// again.
+    /// A frame was drawn: start highlighting, on background threads, the
+    /// code it asked for. Each result is kept by its code, and the Editor
+    /// drawn again if the code is still in view.
     pub(crate) fn spawn_highlights(&mut self, cx: &mut Context<Self>) {
+        self.live.code.end_frame();
         for (key, lang, code) in std::mem::take(&mut self.live.code.wanted) {
             let job = cx.background_executor().spawn(async move {
                 let spans = highlight(lang, &code);
@@ -208,8 +330,10 @@ impl Editor {
                     }
                     c.keep(key, code, spans);
                     // Blocks mapped while it ran were mapped without it.
-                    c.edited();
-                    cx.notify();
+                    c.unmap(key);
+                    if c.in_view(key) {
+                        cx.notify();
+                    }
                 });
             })
             .detach();
@@ -394,6 +518,110 @@ mod tests {
             let v = e.line_view(1);
             assert_eq!(v.display, "lex x = 1;");
             assert!(coloured(&v, Role::Keyword).is_empty(), "{:?}", v.runs);
+        })
+        .unwrap();
+    }
+
+    fn spans_of(n: usize) -> Vec<Highlight> {
+        (0..n)
+            .map(|i| Highlight {
+                range: i..i + 1,
+                role: Role::Keyword,
+            })
+            .collect()
+    }
+
+    /// Blocks drawn in the last few frames are never evicted, even past
+    /// the budget, so blocks in view can't evict each other and be
+    /// highlighted again forever; blocks drawn longest ago go first.
+    #[test]
+    fn the_cache_evicts_the_oldest_blocks_but_none_in_view() {
+        let mut c = CodeHighlights::default();
+        for k in 0..3 {
+            c.drawn(k);
+            c.keep_within(k, "x".into(), vec![], 2, usize::MAX);
+        }
+        assert_eq!(c.by_code.len(), 3, "all in view: over the budget");
+        // Block 1 drawn again later than 0; then neither is in view.
+        for _ in 0..2 {
+            c.end_frame();
+        }
+        c.drawn(1);
+        for _ in 0..KEEP_FRAMES {
+            c.end_frame();
+        }
+        c.drawn(2);
+        c.drawn(3);
+        c.keep_within(3, "x".into(), vec![], 3, usize::MAX);
+        let mut kept: Vec<u64> = c.by_code.keys().copied().collect();
+        kept.sort();
+        assert_eq!(kept, [1, 2, 3], "0, drawn longest ago, went first");
+        for _ in 0..KEEP_FRAMES {
+            c.end_frame();
+        }
+        c.drawn(3);
+        c.drawn(4);
+        c.keep_within(4, "x".into(), vec![], 2, usize::MAX);
+        let mut kept: Vec<u64> = c.by_code.keys().copied().collect();
+        kept.sort();
+        assert_eq!(kept, [3, 4]);
+    }
+
+    /// The memory budget counts the highlights, not only the code.
+    #[test]
+    fn the_cache_counts_the_highlights_memory() {
+        let mut c = CodeHighlights::default();
+        let spans = spans_of(1000);
+        let need = 1000 * std::mem::size_of::<Highlight>();
+        c.keep(1, "ab".into(), spans);
+        assert!(c.bytes >= need, "{} < {need}", c.bytes);
+        for _ in 0..KEEP_FRAMES {
+            c.end_frame();
+        }
+        c.keep_within(2, "ab".into(), spans_of(1000), 10, need + 100);
+        assert_eq!(c.by_code.len(), 1, "the first block's highlights evicted");
+        assert!(c.by_code.contains_key(&2));
+    }
+
+    /// Mapped highlights have a memory cap too.
+    #[test]
+    fn mapped_highlights_are_capped_by_memory() {
+        let mut c = CodeHighlights::default();
+        let n = FENCE_BYTES / std::mem::size_of::<(Range<usize>, Role)>() * 3 / 5;
+        let big = || Rc::new(vec![(0..1, Role::Keyword); n]);
+        c.map(0, Some(1), big());
+        c.map(10, Some(2), big());
+        assert_eq!(c.by_fence.len(), 1);
+        assert!(c.fence_bytes <= FENCE_BYTES);
+        c.unmap(2);
+        assert_eq!((c.by_fence.len(), c.fence_bytes), (0, 0));
+    }
+
+    /// A background result for code no longer in view draws nothing
+    /// (no repaint), but is kept, and shown once the block is back.
+    #[gpui_kit::test]
+    fn a_result_out_of_view_is_kept_and_shown_later(cx: &mut TestAppContext) {
+        let body = "let x = 1;\n".repeat(SYNC_BYTES / 11 + 1);
+        let doc = format!("```rust\n{body}```\n");
+        let w = editor(cx, &doc);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        w.update(&mut vcx, |e, _, cx| {
+            assert!(coloured(&e.line_view(1), Role::Keyword).is_empty());
+            e.spawn_highlights(cx);
+            // Scrolled away: frames drawn without the block.
+            for _ in 0..KEEP_FRAMES {
+                e.spawn_highlights(cx);
+            }
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            assert!(!e
+                .live
+                .code
+                .in_view(*e.live.code.by_code.keys().next().unwrap()));
+            assert_eq!(e.live.code.runs, 1);
+            assert_eq!(coloured(&e.line_view(1), Role::Keyword), ["let"]);
         })
         .unwrap();
     }
