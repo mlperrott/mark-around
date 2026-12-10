@@ -10,7 +10,9 @@
 use markaround_syntax::decorate::{CodePiece, FencedCode};
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
 /// What a piece of code is, for its colour. Ordinary identifiers and
@@ -432,32 +434,91 @@ pub fn is_loaded(lang: Lang) -> bool {
 /// don't overlap, each on char boundaries of `code`. Empty if the code
 /// can't be parsed.
 pub fn highlight(lang: Lang, code: &str) -> Vec<Highlight> {
-    let grammar = match lang {
-        // A snippet without `<?php` is PHP code, not HTML around it.
-        Lang::Php if !code.contains("<?") => Grammar::PhpOnly,
-        l => Grammar::Lang(l),
-    };
-    let Some(config) = grammar.config() else {
-        return vec![];
+    highlight_within(lang, code, Limits::default()).unwrap_or_default()
+}
+
+/// What may stop a highlight before it is done.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Limits<'a> {
+    /// Stop once this is not zero (another thread sets it).
+    pub cancel: Option<&'a AtomicUsize>,
+    /// Stop once it is past this time. Checked while the highlights are
+    /// found, not while the code is parsed: parsing is linear in the code,
+    /// finding highlights is what a pathological query makes slow.
+    pub deadline: Option<Instant>,
+}
+
+/// Why a highlight stopped before it was done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    Cancelled,
+    TimedOut,
+}
+
+/// [`highlight`], stopping early within `limits`.
+pub fn highlight_within(lang: Lang, code: &str, limits: Limits) -> Result<Vec<Highlight>, Stopped> {
+    let Some(config) = grammar_for(lang, code).config() else {
+        return Ok(vec![]);
     };
     HIGHLIGHTER.with(|h| {
         let Ok(mut h) = h.try_borrow_mut() else {
-            return vec![];
+            return Ok(vec![]);
         };
-        run(&mut h, config, code)
+        run(&mut h, config, code, limits)
     })
 }
 
-fn run(h: &mut Highlighter, config: &'static HighlightConfiguration, code: &str) -> Vec<Highlight> {
+/// The grammar `code` in `lang` is parsed with.
+fn grammar_for(lang: Lang, code: &str) -> Grammar {
+    match lang {
+        // A snippet without `<?php` is PHP code, not HTML around it.
+        Lang::Php if !code.contains("<?") => Grammar::PhpOnly,
+        l => Grammar::Lang(l),
+    }
+}
+
+/// Events between looks at the clock.
+const CLOCK_EVERY: usize = 64;
+
+fn run(
+    h: &mut Highlighter,
+    config: &'static HighlightConfiguration,
+    code: &str,
+    limits: Limits,
+) -> Result<Vec<Highlight>, Stopped> {
     let injected = |name: &str| Grammar::Lang(Lang::from_info(name)?).config();
-    let Ok(events) = h.highlight(config, code.as_bytes(), None, None, injected) else {
-        return vec![];
+    let stopped = |e: tree_sitter_highlight::Error| match e {
+        tree_sitter_highlight::Error::Cancelled => Err(Stopped::Cancelled),
+        _ => Ok(vec![]),
+    };
+    let cancelled = || {
+        limits
+            .cancel
+            .is_some_and(|c| c.load(Ordering::Relaxed) != 0)
+    };
+    if cancelled() {
+        return Err(Stopped::Cancelled);
+    }
+    let events = match h.highlight(config, code.as_bytes(), None, limits.cancel, injected) {
+        Ok(events) => events,
+        Err(e) => return stopped(e),
     };
     let mut out: Vec<Highlight> = vec![];
     // The innermost highlight with a role wins.
     let mut stack: Vec<Option<Role>> = vec![];
-    for e in events {
-        let Ok(e) = e else { return vec![] };
+    for (i, e) in events.enumerate() {
+        if i % CLOCK_EVERY == 0 {
+            if cancelled() {
+                return Err(Stopped::Cancelled);
+            }
+            if limits.deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(Stopped::TimedOut);
+            }
+        }
+        let e = match e {
+            Ok(e) => e,
+            Err(e) => return stopped(e),
+        };
         match e {
             HighlightEvent::HighlightStart(hl) => {
                 stack.push(NAMES.get(hl.0).and_then(|n| n.1));
@@ -488,7 +549,7 @@ fn run(h: &mut Highlighter, config: &'static HighlightConfiguration, code: &str)
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Highlights `hl` of fenced block `f`'s code `code` (as

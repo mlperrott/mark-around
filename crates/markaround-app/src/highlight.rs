@@ -21,12 +21,17 @@
 
 use crate::Editor;
 use gpui_kit::Context;
-use markaround_highlight::{highlight, is_loaded, to_document, Highlight, Lang, Role};
+use markaround_highlight::{
+    highlight_within, is_loaded, to_document, Highlight, Lang, Limits, Role, Stopped,
+};
 use markaround_syntax::decorate::{CodePiece, FencedCode};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Code up to this long is highlighted on the UI thread once its grammar
 /// is built: about a millisecond in the shipped build (3.5-4.5 MB/s,
@@ -34,6 +39,12 @@ use std::rc::Rc;
 pub(crate) const SYNC_BYTES: usize = 4 * 1024;
 /// Longer code is not highlighted: it would take most of a second.
 pub(crate) const MAX_BYTES: usize = 512 * 1024;
+/// A highlight on the UI thread that takes longer than this (pathological
+/// code) is stopped, and done on a background thread instead.
+const SYNC_TIME: Duration = Duration::from_millis(4);
+/// A background highlight that takes longer than this is stopped, and the
+/// code left plain.
+const BACKGROUND_TIME: Duration = Duration::from_secs(5);
 /// Highlights kept for at most this many distinct blocks, and this much
 /// memory (code text and highlights) in all. Blocks drawn in the last
 /// [`KEEP_FRAMES`] frames are kept even past these, so blocks in view are
@@ -66,6 +77,14 @@ impl Entry {
     }
 }
 
+/// A background highlight.
+struct Job {
+    /// Set to stop it.
+    cancel: Arc<AtomicUsize>,
+    /// The start of the block it is for, when last drawn.
+    at: usize,
+}
+
 /// One block's highlights in Document offsets.
 struct Mapped {
     /// The key of the code they are for; None for code not highlighted
@@ -95,10 +114,12 @@ pub(crate) struct CodeHighlights {
     frame: u64,
     /// The frame each key's code was last drawn in.
     seen: HashMap<u64, u64>,
-    /// Code waiting to be highlighted on a background thread.
-    wanted: Vec<(u64, Lang, String)>,
-    /// What is waiting or running, so it is asked for once.
-    pending: HashSet<u64>,
+    /// Code waiting to be highlighted on a background thread, with the
+    /// start of the block it is from.
+    wanted: Vec<(u64, usize, Lang, String)>,
+    /// The background highlights running, by key: at most one for each
+    /// block.
+    jobs: HashMap<u64, Job>,
     /// Blocks highlighted, on either thread (for tests of the cache).
     #[cfg(test)]
     pub(crate) runs: usize,
@@ -192,11 +213,76 @@ impl CodeHighlights {
             .is_some_and(|&f| f + KEEP_FRAMES > self.frame)
     }
 
-    /// A frame was drawn.
+    /// A frame was drawn: background highlights of code out of view are
+    /// stopped.
     fn end_frame(&mut self) {
         self.frame += 1;
         let frame = self.frame;
         self.seen.retain(|_, f| *f + KEEP_FRAMES > frame);
+        let gone: Vec<u64> = self
+            .jobs
+            .keys()
+            .filter(|k| !self.seen.contains_key(k))
+            .copied()
+            .collect();
+        for k in gone {
+            self.stop(k);
+        }
+    }
+
+    /// Stop the background highlight of the code with key `key`. Blocks
+    /// mapped while it ran are mapped again when drawn, so it is asked for
+    /// again once back in view.
+    fn stop(&mut self, key: u64) {
+        if let Some(j) = self.jobs.remove(&key) {
+            j.cancel.store(1, Ordering::Relaxed);
+            self.unmap(key);
+        }
+    }
+
+    /// Highlight the code with key `key` of the block at `at` in the
+    /// background, unless that is under way.
+    fn want(&mut self, key: u64, at: usize, lang: Lang, code: String) {
+        if let Some(j) = self.jobs.get_mut(&key) {
+            j.at = at;
+        } else if !self.wanted.iter().any(|w| w.0 == key) {
+            self.wanted.push((key, at, lang, code));
+        }
+    }
+
+    /// Start the job for the code with key `key` of the block at `at`:
+    /// the block's earlier code, if still being highlighted, is stopped.
+    fn start(&mut self, key: u64, at: usize) -> Arc<AtomicUsize> {
+        let old: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|(k, j)| j.at == at && **k != key)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in old {
+            self.stop(k);
+        }
+        let cancel = Arc::new(AtomicUsize::new(0));
+        self.jobs.insert(
+            key,
+            Job {
+                cancel: cancel.clone(),
+                at,
+            },
+        );
+        cancel
+    }
+
+    /// The job for `key` finished: whether it is the one still wanted.
+    fn finished(&mut self, key: u64, cancel: &Arc<AtomicUsize>) -> bool {
+        let current = self
+            .jobs
+            .get(&key)
+            .is_some_and(|j| Arc::ptr_eq(&j.cancel, cancel));
+        if current {
+            self.jobs.remove(&key);
+        }
+        current
     }
 
     fn keep(&mut self, key: u64, code: String, spans: Vec<Highlight>) {
@@ -294,18 +380,21 @@ impl Editor {
             return (Some(key), to_document(f, &code, spans));
         }
         if code.len() <= SYNC_BYTES && is_loaded(lang) {
-            let spans = highlight(lang, &code);
-            #[cfg(test)]
-            {
-                c.runs += 1;
+            let limits = Limits {
+                cancel: None,
+                deadline: Some(Instant::now() + SYNC_TIME),
+            };
+            if let Ok(spans) = highlight_within(lang, &code, limits) {
+                #[cfg(test)]
+                {
+                    c.runs += 1;
+                }
+                let doc = to_document(f, &code, &spans);
+                c.keep(key, code, spans);
+                return (Some(key), doc);
             }
-            let doc = to_document(f, &code, &spans);
-            c.keep(key, code, spans);
-            return (Some(key), doc);
         }
-        if c.pending.insert(key) {
-            c.wanted.push((key, lang, code));
-        }
+        c.want(key, f.range.start, lang, code);
         (Some(key), vec![])
     }
 
@@ -314,16 +403,31 @@ impl Editor {
     /// drawn again if the code is still in view.
     pub(crate) fn spawn_highlights(&mut self, cx: &mut Context<Self>) {
         self.live.code.end_frame();
-        for (key, lang, code) in std::mem::take(&mut self.live.code.wanted) {
+        for (key, at, lang, code) in std::mem::take(&mut self.live.code.wanted) {
+            let cancel = self.live.code.start(key, at);
+            let flag = cancel.clone();
             let job = cx.background_executor().spawn(async move {
-                let spans = highlight(lang, &code);
+                let limits = Limits {
+                    cancel: Some(&flag),
+                    deadline: Some(Instant::now() + BACKGROUND_TIME),
+                };
+                let spans = highlight_within(lang, &code, limits);
                 (code, spans)
             });
             cx.spawn(async move |this, cx| {
                 let (code, spans) = job.await;
                 let _ = this.update(cx, |e, cx| {
                     let c = &mut e.live.code;
-                    c.pending.remove(&key);
+                    if !c.finished(key, &cancel) {
+                        // Stopped, or the block changed: nothing to keep.
+                        return;
+                    }
+                    let spans = match spans {
+                        Ok(spans) => spans,
+                        // Pathological: left plain, not tried again.
+                        Err(Stopped::TimedOut) => vec![],
+                        Err(Stopped::Cancelled) => return,
+                    };
                     #[cfg(test)]
                     {
                         c.runs += 1;
@@ -341,6 +445,15 @@ impl Editor {
     }
 }
 
+impl Drop for CodeHighlights {
+    /// The Editor is gone: its background highlights stop.
+    fn drop(&mut self) {
+        for j in self.jobs.values() {
+            j.cancel.store(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::string_slice)]
 mod tests {
@@ -348,6 +461,7 @@ mod tests {
     use crate::live::ViewMode;
     use crate::preview::LineView;
     use gpui_kit::{TestAppContext, VisualTestContext, WindowHandle};
+    use markaround_highlight::highlight;
     use markaround_text::Buffer;
 
     fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
@@ -597,32 +711,85 @@ mod tests {
         assert_eq!((c.by_fence.len(), c.fence_bytes), (0, 0));
     }
 
-    /// A background result for code no longer in view draws nothing
-    /// (no repaint), but is kept, and shown once the block is back.
+    /// A long block's background highlight is stopped once the block is
+    /// out of view, and its result not kept; back in view, it is asked
+    /// for again.
     #[gpui_kit::test]
-    fn a_result_out_of_view_is_kept_and_shown_later(cx: &mut TestAppContext) {
+    fn a_job_out_of_view_is_stopped_and_asked_for_again(cx: &mut TestAppContext) {
         let body = "let x = 1;\n".repeat(SYNC_BYTES / 11 + 1);
         let doc = format!("```rust\n{body}```\n");
         let w = editor(cx, &doc);
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let mut flag = None;
         w.update(&mut vcx, |e, _, cx| {
             assert!(coloured(&e.line_view(1), Role::Keyword).is_empty());
             e.spawn_highlights(cx);
+            flag = e.live.code.jobs.values().next().map(|j| j.cancel.clone());
             // Scrolled away: frames drawn without the block.
             for _ in 0..KEEP_FRAMES {
                 e.spawn_highlights(cx);
             }
+            assert!(e.live.code.jobs.is_empty());
+        })
+        .unwrap();
+        assert_eq!(flag.unwrap().load(Ordering::Relaxed), 1, "stopped");
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, cx| {
+            assert_eq!(e.live.code.runs, 0, "nothing kept");
+            assert!(coloured(&e.line_view(1), Role::Keyword).is_empty());
+            e.spawn_highlights(cx);
         })
         .unwrap();
         vcx.run_until_parked();
         w.update(&mut vcx, |e, _, _| {
-            assert!(!e
-                .live
-                .code
-                .in_view(*e.live.code.by_code.keys().next().unwrap()));
             assert_eq!(e.live.code.runs, 1);
             assert_eq!(coloured(&e.line_view(1), Role::Keyword), ["let"]);
         })
         .unwrap();
+    }
+
+    /// Typing in a long block stops the highlight of its earlier code:
+    /// one background highlight at a time for each block.
+    #[gpui_kit::test]
+    fn typing_in_a_long_block_stops_its_last_job(cx: &mut TestAppContext) {
+        let body = "let x = 1;\n".repeat(SYNC_BYTES / 11 + 1);
+        let doc = format!("```rust\n{body}```\n");
+        let w = editor(cx, &doc);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let mut flags = vec![];
+        w.update(&mut vcx, |e, _, cx| {
+            for i in 0..3 {
+                e.line_view(1);
+                e.spawn_highlights(cx);
+                assert_eq!(e.live.code.jobs.len(), 1);
+                flags.extend(e.live.code.jobs.values().map(|j| j.cancel.clone()));
+                let at = doc.find("x = 1").unwrap() + 4;
+                assert!(e.replace_range(at..at + 1, &i.to_string(), true));
+            }
+            e.line_view(1);
+            e.spawn_highlights(cx);
+            assert_eq!(e.live.code.jobs.len(), 1);
+        })
+        .unwrap();
+        let stopped: Vec<usize> = flags.iter().map(|f| f.load(Ordering::Relaxed)).collect();
+        assert_eq!(stopped, [1, 1, 1]);
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(e.live.code.runs, 1, "only the last code's result kept");
+            assert_eq!(e.live.code.by_code.len(), 1);
+            let v = e.line_view(1);
+            assert_eq!(v.display, "let x = 2;");
+            assert_eq!(coloured(&v, Role::Constant), ["2"]);
+        })
+        .unwrap();
+    }
+
+    /// Dropping the Editor's highlights stops their background jobs.
+    #[test]
+    fn dropping_the_highlights_stops_their_jobs() {
+        let mut c = CodeHighlights::default();
+        let flag = c.start(1, 0);
+        drop(c);
+        assert_eq!(flag.load(Ordering::Relaxed), 1);
     }
 }

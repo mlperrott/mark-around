@@ -225,3 +225,37 @@ fn a_grammar_loads_on_first_use() {
     assert!(is_loaded(Lang::Lua));
     assert!(has(&s, "local", Role::Keyword), "{s:?}");
 }
+
+/// A highlight stops early, and says so, when cancelled or out of time,
+/// rather than holding its thread; with time to spare it finishes.
+#[test]
+fn highlighting_stops_when_cancelled_or_out_of_time() {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+    let code = "let x = 1;\n".repeat(200);
+    let flag = AtomicUsize::new(1);
+    let cancelled = Limits {
+        cancel: Some(&flag),
+        deadline: None,
+    };
+    assert_eq!(
+        highlight_within(Lang::Rust, &code, cancelled),
+        Err(Stopped::Cancelled)
+    );
+    let late = Limits {
+        cancel: None,
+        deadline: Some(Instant::now()),
+    };
+    assert_eq!(
+        highlight_within(Lang::Rust, &code, late),
+        Err(Stopped::TimedOut)
+    );
+    flag.store(0, std::sync::atomic::Ordering::Relaxed);
+    let ample = Limits {
+        cancel: Some(&flag),
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+    };
+    let done = highlight_within(Lang::Rust, &code, ample).unwrap();
+    assert_eq!(done, highlight(Lang::Rust, &code));
+    assert!(!done.is_empty());
+}
