@@ -230,6 +230,9 @@ pub(crate) struct LiveState {
     /// be looked at again, since the text changed wholesale or lost a
     /// backtick or tilde.
     fences: Option<bool>,
+    /// Whole-Document looks for a fence (for tests).
+    #[cfg(test)]
+    pub(crate) fence_scans: usize,
     /// The edits the Outline has not seen yet (`Editor::outline`).
     pub(crate) outline_changes: markaround_syntax::outline::Changes,
     fresh: bool,
@@ -312,6 +315,8 @@ impl LiveState {
             keep_index: false,
             outline_index: false,
             fences: None,
+            #[cfg(test)]
+            fence_scans: 0,
             outline_changes: Default::default(),
             fresh: false,
             drawing: false,
@@ -657,9 +662,6 @@ impl Editor {
         if self.live.fresh && self.live.drawing == drawing {
             return;
         }
-        if self.live.fences.is_none() {
-            self.live.fences = Some(has_fence(self.buffer.bytes_from(0)));
-        }
         if drawing && !self.live.drawing {
             // Line sizes, tables and images were dropped or never built.
             self.live.pending = Pending::Full;
@@ -674,6 +676,16 @@ impl Editor {
             self.live.images.clear();
             self.live.geometry_key = None;
             self.live.generation += 1;
+            let l = &mut self.live;
+            if l.fences.is_none() && l.mode == ViewMode::Source && !l.keep_index && !l.outline_index
+            {
+                // Whether Source Mode needs the index for fenced code.
+                l.fences = Some(has_fence(self.buffer.bytes_from(0)));
+                #[cfg(test)]
+                {
+                    l.fence_scans += 1;
+                }
+            }
             if !self.live.wants_index() {
                 self.live.pending = Pending::Full;
                 self.live.blocks = BlockIndex::default();

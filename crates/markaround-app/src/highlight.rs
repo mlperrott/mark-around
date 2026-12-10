@@ -824,4 +824,31 @@ mod tests {
         })
         .unwrap();
     }
+
+    /// The Document is searched for a fence only in Source Mode, where it
+    /// decides whether the block index is kept, and not when the index is
+    /// kept anyway.
+    #[gpui_kit::test]
+    fn only_source_mode_looks_for_fences(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            for mode in [ViewMode::Live, ViewMode::Reading] {
+                e.set_view_mode(mode);
+                e.insert("a", false);
+                e.line_view(0);
+            }
+            assert_eq!(e.live.fence_scans, 0, "rendered views");
+            e.live.outline_index = true;
+            e.set_view_mode(ViewMode::Source);
+            e.live.reset();
+            e.line_view(0);
+            assert_eq!(e.live.fence_scans, 0, "the index is kept anyway");
+            e.live.outline_index = false;
+            e.live.reset();
+            e.line_view(0);
+            assert_eq!(e.live.fence_scans, 1);
+            assert!(!e.live.blocks().blocks().is_empty());
+        })
+        .unwrap();
+    }
 }
