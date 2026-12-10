@@ -24,6 +24,7 @@ mod about;
 mod agent_edit;
 mod agents;
 mod app_menu;
+mod appearance;
 mod attach;
 mod canvas;
 mod cells;
@@ -86,7 +87,12 @@ struct Editor {
     marked: Option<std::ops::Range<usize>>,
     /// The last line shaped off the painted layout (IME bounds queries,
     /// which come in bursts; caret movement by rows), with its wrap width.
-    ime_line: Option<(preview::LineView, Option<Pixels>, wrap::Rows)>,
+    ime_line: Option<(
+        preview::LineView,
+        Option<Pixels>,
+        crate::appearance::Appearance,
+        wrap::Rows,
+    )>,
     /// This view's text column, as last painted (`wrap::Column`).
     column: wrap::Column,
     /// Where this view's scroll position is held (`canvas::ScrollAnchor`).
@@ -1016,8 +1022,8 @@ impl Editor {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0xffffff))
-            .text_color(rgb(0x1f2328))
+            .bg(appearance::current().background)
+            .text_color(appearance::current().text)
             .text_size(px(14.0))
             .children(self.banner(cx))
             .child(document)
@@ -1043,12 +1049,13 @@ impl Editor {
             markaround_text::LineEnding::CrLf => "CRLF",
         };
         // A problem is never cut short: it takes a line of its own.
-        let message = |id: &'static str, text: String, color: u32| {
+        let p = appearance::current();
+        let message = |id: &'static str, text: String, color: Rgba| {
             div()
                 .id(id)
                 .role(Role::Status)
                 .aria_label(text.clone())
-                .text_color(rgb(color))
+                .text_color(color)
                 .child(text)
         };
         let dirty = if self.buffer.is_dirty() {
@@ -1093,9 +1100,9 @@ impl Editor {
             .px_3()
             .py(px(2.))
             .border_t_1()
-            .border_color(rgb(0xe5e7eb))
-            .bg(rgb(0xf6f8fa))
-            .text_color(rgb(0x57606a))
+            .border_color(p.border_muted)
+            .bg(p.surface)
+            .text_color(p.muted)
             // The shell's font, not the Document's; a bare Editor (in
             // tests) has no theme and keeps its own.
             .when_some(
@@ -1108,9 +1115,9 @@ impl Editor {
             .children(
                 self.read_only
                     .clone()
-                    .map(|n| message("read-only", n, 0xb91c1c)),
+                    .map(|n| message("read-only", n, p.error)),
             )
-            .children(self.status.clone().map(|n| message("status", n, 0x92400e)))
+            .children(self.status.clone().map(|n| message("status", n, p.warning)))
             .child(stats)
     }
 }
@@ -1274,6 +1281,8 @@ fn main() {
         gpui_kit::init(cx);
         // Before the bindings: the KeyTips shortcut is the user's.
         cx.set_global(settings::UserSettings::load(settings::settings_path()));
+        // The user's Appearance, until each window tells the system's.
+        appearance::follow(cx.window_appearance(), cx);
         // Documents macOS sent with the launch count as named: no
         // untitled window for them to leave behind.
         let mut sent = vec![];

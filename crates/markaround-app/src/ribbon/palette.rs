@@ -117,6 +117,9 @@ impl Ribbon {
                 self.split,
             ),
         ];
+        // The Appearance dropdown: always on.
+        let appearance =
+            AppearanceSetting::ALL.map(|a| cmd("View", a.command_label(), a.action(), true));
         let table = TABLE_GROUPS.iter().flat_map(|g| g.2.iter()).map(|b| {
             let enabled = on && self.table.is_some_and(|t| (b.enabled)(&t));
             cmd("Table Tools", b.label, (b.action)(), enabled)
@@ -126,6 +129,7 @@ impl Ribbon {
             .chain(insert)
             .chain(modes)
             .chain(toggles)
+            .chain(appearance)
             .chain(table)
             .collect()
     }
@@ -255,6 +259,13 @@ mod tests {
                 assert!(buttons.len() > 1, "{tab:?}: the Ribbon's buttons are seen");
                 for (label, disabled) in buttons {
                     let disabled = disabled.unwrap_or(false);
+                    if label.starts_with("Appearance") {
+                        for a in crate::appearance::AppearanceSetting::ALL {
+                            let c = commands.iter().find(|c| c.label == a.command_label());
+                            assert!(c.is_some_and(|c| c.enabled), "{}", a.command_label());
+                        }
+                        continue;
+                    }
                     if label.starts_with("Heading level") {
                         for l in super::HEADING_LEVELS {
                             let c = commands
@@ -299,12 +310,14 @@ mod tests {
             assert!(
                 checked.contains(c.label)
                     || c.label.starts_with("Heading")
+                    || c.label.starts_with("Appearance")
                     || c.label == "Paragraph",
                 "{} is not on the Ribbon",
                 c.label
             );
         }
-        // Home, headings, Insert, View, Table Tools.
-        assert_eq!(all.len(), 11 + 7 + 9 + 9 + 12);
+        // Home, headings, Insert, View (with the Appearance's three),
+        // Table Tools.
+        assert_eq!(all.len(), 11 + 7 + 9 + 9 + 3 + 12);
     }
 }

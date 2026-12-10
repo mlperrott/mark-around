@@ -4,6 +4,7 @@
 //! Lines wrap into rows at the view's text column (`wrap.rs`); the geometry
 //! holds each line's rows, estimated until the line is first painted.
 
+use crate::appearance::current as pal;
 use crate::code_font::code_family;
 use crate::geometry::Geometry;
 use crate::live::heading_scale;
@@ -44,40 +45,24 @@ fn prose_family(window: &Window) -> SharedString {
         })
         .clone()
 }
-const TEXT: u32 = 0x1f2328;
-const DIM: u32 = 0x8c959f;
-const LINK: u32 = 0x0969da;
-const QUOTE: u32 = 0x59636e;
-const CODE_BG: u32 = 0xeff1f3;
-const CODE_BLOCK_BG: u32 = 0xf6f8fa;
-const QUOTE_BAR: u32 = 0xd1d9e0;
-const RULE: u32 = 0xd1d9e0;
-const CHECKBOX_BORDER: u32 = 0x8c959f;
-/// Focus mode's veil: the page colour, mostly opaque.
-const FOCUS_DIM: u32 = 0xffffffb8;
-/// A broken image's chip.
-const IMAGE_ERR: u32 = 0xb42318;
-/// An inline image's chip.
-const IMAGE_CHIP_BG: u32 = 0xeef1f5;
 /// Room for one block quote's bar, by which quoted text is indented.
 const QUOTE_STEP: f32 = 16.0;
 const QUOTE_BAR_W: f32 = 3.0;
 const CHECKBOX: f32 = 13.0;
-const TABLE_GRID: u32 = 0xd1d9e0;
-const TABLE_STRIPE: u32 = 0xf6f8fa;
 /// Space between a table cell's border and its text.
 const CELL_PAD: f32 = 8.0;
 /// The narrowest a table column's text area is drawn.
 const MIN_CELL_W: f32 = 16.0;
 
-/// An alert's colour (GitHub's palette).
-fn alert_color(kind: Alert) -> u32 {
+/// An alert's colour.
+fn alert_color(kind: Alert) -> Rgba {
+    let p = pal();
     match kind {
-        Alert::Note => 0x0969da,
-        Alert::Tip => 0x1a7f37,
-        Alert::Important => 0x8250df,
-        Alert::Warning => 0x9a6700,
-        Alert::Caution => 0xcf222e,
+        Alert::Note => p.alert_note,
+        Alert::Tip => p.alert_tip,
+        Alert::Important => p.alert_important,
+        Alert::Warning => p.alert_warning,
+        Alert::Caution => p.alert_caution,
     }
 }
 
@@ -157,16 +142,6 @@ pub(crate) enum Chrome {
 const CHROME_MARGIN: f32 = 20.0;
 /// The width of the `+` that appends a row.
 const ADD_ROW_W: f32 = 32.0;
-const GRIP: u32 = 0xd0d7de;
-const GRIP_HOVER: u32 = 0x8c959f;
-const ADD_BG: u32 = 0xf6f8fa;
-const ADD_HOVER: u32 = 0xeaeef2;
-const DROP_MARK: u32 = 0x2563eb;
-/// Where dragged image files would be inserted.
-const DROP_CARET: u32 = 0xea580c;
-/// Where an Agent Edit landed, at full strength; it fades from there
-/// (`agent_edit.rs`). Amber, apart from the blue of the selection.
-const AGENT_TINT: u32 = 0xf59e0b;
 const AGENT_TINT_ALPHA: f32 = 0.35;
 
 /// A grid table as painted: its painted rows and columns, in window
@@ -286,6 +261,8 @@ pub(crate) struct CanvasLayout {
     pub(crate) text_left: Pixels,
     /// The vertical scrollbar, when the Document is taller than the view.
     pub(crate) scrollbar: Option<Scrollbar>,
+    /// The Appearance its lines were shaped in: their colours are theirs.
+    appearance: crate::appearance::Appearance,
 }
 
 /// The vertical scrollbar as painted: its track along the canvas's right
@@ -301,8 +278,6 @@ pub(crate) struct Scrollbar {
 const SCROLLBAR_W: f32 = 6.0;
 const SCROLLBAR_HIT: f32 = 12.0;
 const THUMB_MIN: f32 = 24.0;
-const THUMB: u32 = 0x8c959f80;
-const THUMB_HOT: u32 = 0x57606ab0;
 
 impl Scrollbar {
     /// The scrollbar of a canvas `bounds` scrolled to `scroll_y` of
@@ -582,32 +557,32 @@ fn shape_runs(
                 f = f.italic();
             }
             let color = if st.image {
-                QUOTE
+                pal().quote_text
             } else if let Some(kind) = st.alert {
                 alert_color(kind)
             } else if st.dim {
-                DIM
+                pal().faint
             } else if st.link {
-                LINK
+                pal().link
             } else if st.quote {
-                QUOTE
+                pal().quote_text
             } else {
-                TEXT
+                pal().text
             };
             TextRun {
                 len,
                 font: f,
-                color: rgb(color).into(),
+                color: color.into(),
                 background_color: if st.code {
-                    Some(rgb(CODE_BG).into())
+                    Some(pal().code_bg.into())
                 } else if st.image {
-                    Some(rgb(IMAGE_CHIP_BG).into())
+                    Some(pal().chip_bg.into())
                 } else {
                     None
                 },
                 underline: st.link.then(|| UnderlineStyle {
                     thickness: px(1.0),
-                    color: Some(rgb(LINK).into()),
+                    color: Some(pal().link.into()),
                     wavy: false,
                 }),
                 strikethrough: st.strike.then(|| StrikethroughStyle {
@@ -663,8 +638,8 @@ fn clip_right(quads: &mut [PaintQuad], right: Pixels) {
     }
 }
 
-fn cut_fade(right: Pixels, top: Pixels, h: Pixels, bg: u32) -> PaintQuad {
-    let solid: Hsla = rgb(bg).into();
+fn cut_fade(right: Pixels, top: Pixels, h: Pixels, bg: Rgba) -> PaintQuad {
+    let solid: Hsla = bg.into();
     let clear = Hsla { a: 0., ..solid };
     fill(
         Bounds::from_corners(point(right - px(28.), top), point(right, top + h)),
@@ -854,8 +829,8 @@ impl Element for EditorCanvas {
                     dy: f32::from(scroll_y) - g.y_of(first),
                     scroll_y,
                 });
-                let color: Hsla = rgb(TEXT).into();
-                let sel_color: Hsla = rgba(0x2563eb55).into();
+                let color: Hsla = pal().text.into();
+                let sel_color: Hsla = pal().selection.into();
                 let sel = e.sel();
                 // Agent Edits fading out, under the selection: those on the
                 // painted lines. Only a tint actually drawn in view keeps
@@ -869,7 +844,7 @@ impl Element for EditorCanvas {
                     .agent_tints(std::time::Instant::now(), painted_bytes)
                     .into_iter()
                     .map(|(r, k)| {
-                        let mut c: Hsla = rgb(AGENT_TINT).into();
+                        let mut c: Hsla = pal().agent_tint.into();
                         c.a = AGENT_TINT_ALPHA * k;
                         (r, c)
                     })
@@ -937,8 +912,8 @@ impl Element for EditorCanvas {
                         if right > cut_right && t.kind != RowKind::Delimiter {
                             // Faded into the row's own fill.
                             let bg = match t.kind {
-                                RowKind::Body(i) if i % 2 == 0 => 0xffffff,
-                                _ => TABLE_STRIPE,
+                                RowKind::Body(i) if i % 2 == 0 => pal().background,
+                                _ => pal().table_stripe,
                             };
                             over.push(cut_fade(cut_right, top, h, bg));
                         }
@@ -1073,7 +1048,7 @@ impl Element for EditorCanvas {
                             if show_caret {
                                 caret = Some(fill(
                                     Bounds::new(point(x_of(e.caret), top), size(px(2.0), h)),
-                                    rgb(0x2563eb),
+                                    pal().caret,
                                 ));
                             }
                         }
@@ -1089,7 +1064,7 @@ impl Element for EditorCanvas {
                                     text_left + c.text_x + c.shaped.x_for_index(d - c.disp.start);
                                 drop_caret = Some(fill(
                                     Bounds::new(point(x - px(1.0), top), size(px(3.0), h)),
-                                    rgb(DROP_CARET),
+                                    pal().drop_caret,
                                 ));
                             }
                         }
@@ -1128,7 +1103,7 @@ impl Element for EditorCanvas {
                                 point(origin.x - px(6.0), origin.y),
                                 point(col_right, origin.y + text_h),
                             ),
-                            rgb(CODE_BLOCK_BG),
+                            pal().code_block_bg,
                         ));
                     }
                     block_quads(
@@ -1201,14 +1176,14 @@ impl Element for EditorCanvas {
                     if show_caret && e.caret >= start && e.caret <= end {
                         caret = Some(fill(
                             Bounds::new(at(e.caret), size(px(2.0), row_h)),
-                            rgb(0x2563eb),
+                            pal().caret,
                         ));
                     }
                     if let Some(o) = drop_hint.filter(|o| *o >= start && *o <= end) {
                         let p = at(o);
                         drop_caret = Some(fill(
                             Bounds::new(point(p.x - px(1.0), p.y), size(px(3.0), row_h)),
-                            rgb(DROP_CARET),
+                            pal().drop_caret,
                         ));
                     }
                     let width = rows.width();
@@ -1220,9 +1195,9 @@ impl Element for EditorCanvas {
                     }
                     if let Some(c) = cut.filter(|&c| origin.x + width > c) {
                         let bg = if view.code_block {
-                            CODE_BLOCK_BG
+                            pal().code_block_bg
                         } else {
-                            0xffffff
+                            pal().background
                         };
                         over.push(cut_fade(c, origin.y, row_h, bg));
                     }
@@ -1284,22 +1259,26 @@ impl Element for EditorCanvas {
                             Chrome::RowGrip(_) | Chrome::ColGrip(_) => quads.push(quad(
                                 r,
                                 px(2.),
-                                rgb(if hot { GRIP_HOVER } else { GRIP }),
+                                if hot { pal().faint } else { pal().border },
                                 px(0.),
-                                rgb(GRIP),
+                                pal().border,
                                 BorderStyle::Solid,
                             )),
                             Chrome::AddRow | Chrome::AddCol => {
                                 quads.push(quad(
                                     r,
                                     px(3.),
-                                    rgb(if hot { ADD_HOVER } else { ADD_BG }),
+                                    if hot {
+                                        pal().surface_hover
+                                    } else {
+                                        pal().surface
+                                    },
                                     px(1.),
-                                    rgb(GRIP),
+                                    pal().border,
                                     BorderStyle::Solid,
                                 ));
                                 let c = r.center();
-                                let ink = rgb(if hot { 0x1f2328 } else { 0x57606a });
+                                let ink = if hot { pal().text } else { pal().muted };
                                 quads.push(fill(
                                     Bounds::new(
                                         point(c.x - px(4.), c.y - px(1.)),
@@ -1336,7 +1315,7 @@ impl Element for EditorCanvas {
                                 )
                             }),
                         };
-                        quads.extend(mark.map(|m| fill(m, rgb(DROP_MARK))));
+                        quads.extend(mark.map(|m| fill(m, pal().caret)));
                     }
                 }
                 let total = px(g.y_of(n_lines) + 2.0 * PAD);
@@ -1351,6 +1330,7 @@ impl Element for EditorCanvas {
                     dim,
                     images,
                     layout: CanvasLayout {
+                        appearance: crate::appearance::appearance(),
                         bounds,
                         lines: painted,
                         geometry: geometry.clone(),
@@ -1384,6 +1364,7 @@ impl Element for EditorCanvas {
         let layout = std::mem::replace(
             &mut prepaint.layout,
             CanvasLayout {
+                appearance: crate::appearance::appearance(),
                 bounds,
                 lines: vec![],
                 geometry: Rc::new(Geometry::uniform(LINE_H)),
@@ -1412,7 +1393,7 @@ impl Element for EditorCanvas {
         );
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            window.paint_quad(fill(bounds, rgb(0xffffff)));
+            window.paint_quad(fill(bounds, pal().background));
             for q in prepaint.under.drain(..) {
                 window.paint_quad(q);
             }
@@ -1447,11 +1428,11 @@ impl Element for EditorCanvas {
                 window.paint_quad(q);
             }
             for p in prepaint.checks.drain(..) {
-                window.paint_path(p, rgb(0xffffff));
+                window.paint_path(p, pal().on_link);
             }
             // Over everything but the caret, which stays bright.
             for d in prepaint.dim.drain(..) {
-                window.paint_quad(fill(d, rgba(FOCUS_DIM)));
+                window.paint_quad(fill(d, pal().focus_veil));
             }
             if let Some(c) = prepaint.caret.take() {
                 window.paint_quad(c);
@@ -1468,9 +1449,13 @@ impl Element for EditorCanvas {
                 window.paint_quad(quad(
                     sb.thumb,
                     px(SCROLLBAR_W / 2.),
-                    rgba(if dragging { THUMB_HOT } else { THUMB }),
+                    if dragging {
+                        pal().thumb_hot
+                    } else {
+                        pal().thumb
+                    },
                     px(0.),
-                    rgba(0),
+                    transparent_black(),
                     BorderStyle::Solid,
                 ));
             }
@@ -1650,7 +1635,7 @@ fn block_image(
     let (w, h) = look.fit(col_w, scale);
     let r = Bounds::new(at, size(px(w), px(h)));
     // A chip's text, `w` wide, in its own colour.
-    let mut chip = |text: &str, color: u32| {
+    let mut chip = |text: &str, color: Rgba| {
         let sl = shape_colored(text, color, window);
         let w = (sl.width + px(20.)).min(px(col_w));
         lines.push((point(at.x + px(10.), at.y), px(CHIP_H), sl, None));
@@ -1658,29 +1643,29 @@ fn block_image(
     };
     match look {
         Look::Pixels(image, _) => images.push((r, image)),
-        Look::Sized(_) | Look::Loading => quads.push(fill(r, rgb(CODE_BLOCK_BG))),
+        Look::Sized(_) | Look::Loading => quads.push(fill(r, pal().code_block_bg)),
         Look::Failed(why) => {
-            let r = chip(&format!("{} \u{2014} image {why}", label(b)), IMAGE_ERR);
+            let r = chip(&format!("{} \u{2014} image {why}", label(b)), pal().error);
             quads.push(quad(
                 r,
                 px(4.),
-                rgb(0xfff5f5),
+                pal().error_chip_bg,
                 px(1.),
-                rgb(IMAGE_ERR),
+                pal().error,
                 BorderStyle::Solid,
             ));
         }
         Look::Blocked => {
             let r = chip(
                 &format!("Remote image: {} \u{2014} Load remote images", label(b)),
-                LINK,
+                pal().link,
             );
             quads.push(quad(
                 r,
                 px(4.),
-                rgb(ADD_BG),
+                pal().surface,
                 px(1.),
-                rgb(GRIP),
+                pal().border,
                 BorderStyle::Solid,
             ));
             return Some(r);
@@ -1690,11 +1675,11 @@ fn block_image(
 }
 
 /// `text` in one colour, in the prose font, at chip size.
-fn shape_colored(text: &str, color: u32, window: &Window) -> ShapedLine {
+fn shape_colored(text: &str, color: Rgba, window: &Window) -> ShapedLine {
     let run = TextRun {
         len: text.len(),
         font: font(prose_family(window)),
-        color: rgb(color).into(),
+        color: color.into(),
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -1719,14 +1704,14 @@ fn table_quads(
     quads: &mut Vec<PaintQuad>,
 ) -> Vec<PaintedCell> {
     let right = left + px(cols.iter().sum::<f32>());
-    let row = |y0: Pixels, y1: Pixels, color: u32| {
+    let row = |y0: Pixels, y1: Pixels, color: Rgba| {
         fill(
             Bounds::from_corners(point(left, y0), point(right, y1)),
-            rgb(color),
+            color,
         )
     };
     if t.kind == RowKind::Delimiter {
-        quads.push(row(top, top + h, TABLE_GRID));
+        quads.push(row(top, top + h, pal().table_grid));
         return vec![];
     }
     let striped = match t.kind {
@@ -1734,12 +1719,12 @@ fn table_quads(
         _ => true,
     };
     if striped {
-        under.push(row(top, top + h, TABLE_STRIPE));
+        under.push(row(top, top + h, pal().table_stripe));
     }
     if t.kind == RowKind::Header {
-        quads.push(row(top, top + px(1.), TABLE_GRID));
+        quads.push(row(top, top + px(1.), pal().table_grid));
     } else {
-        quads.push(row(top + h - px(1.), top + h, TABLE_GRID));
+        quads.push(row(top + h - px(1.), top + h, pal().table_grid));
     }
     let mut x = px(0.);
     let mut cells = vec![];
@@ -1747,7 +1732,7 @@ fn table_quads(
         let w = px(w);
         quads.push(fill(
             Bounds::new(point(left + x, top), size(px(1.), h)),
-            rgb(TABLE_GRID),
+            pal().table_grid,
         ));
         let shaped = shape_cell(view, cell, t.kind == RowKind::Header, window);
         cells.push(PaintedCell {
@@ -1761,7 +1746,7 @@ fn table_quads(
     }
     quads.push(fill(
         Bounds::new(point(left + x - px(1.), top), size(px(1.), h)),
-        rgb(TABLE_GRID),
+        pal().table_grid,
     ));
     cells
 }
@@ -1785,14 +1770,14 @@ fn block_quads(
         let x = left + px(QUOTE_STEP * i as f32);
         quads.push(fill(
             Bounds::new(point(x, origin.y), size(px(QUOTE_BAR_W), h)),
-            rgb(kind.map_or(QUOTE_BAR, alert_color)),
+            kind.map_or(pal().quote_bar, alert_color),
         ));
     }
     if view.rule && right > origin.x {
         let y = origin.y + h / 2. - px(1.);
         quads.push(fill(
             Bounds::from_corners(point(origin.x, y), point(right, y + px(2.))),
-            rgb(RULE),
+            pal().rule,
         ));
     }
     for t in &view.tasks {
@@ -1802,14 +1787,21 @@ fn block_quads(
         let at = point(origin.x + (x0 + x1 - side) / 2., y + (row_h - side) / 2.);
         let b = Bounds::new(at, size(side, side));
         quads.push(if t.checked {
-            quad(b, px(3.), rgb(LINK), px(0.), rgb(LINK), BorderStyle::Solid)
+            quad(
+                b,
+                px(3.),
+                pal().link,
+                px(0.),
+                pal().link,
+                BorderStyle::Solid,
+            )
         } else {
             quad(
                 b,
                 px(3.),
-                rgb(0xffffff),
+                pal().background,
                 px(1.),
-                rgb(CHECKBOX_BORDER),
+                pal().checkbox_border,
                 BorderStyle::Solid,
             )
         });
@@ -1913,24 +1905,32 @@ impl Editor {
             return r.clone();
         }
         let rows = self.rows_for(line, view, window);
-        self.ime_line = Some((view.clone(), wrap, rows.clone()));
+        self.ime_line = Some((
+            view.clone(),
+            wrap,
+            crate::appearance::appearance(),
+            rows.clone(),
+        ));
         rows
     }
 
-    /// `line`'s rows as already shaped from `view` at width `wrap`: in the
-    /// painted layout, or kept by the last `visual_rows`.
+    /// `line`'s rows as already shaped from `view` at width `wrap`, in the
+    /// Appearance drawn now: in the painted layout, or kept by the last
+    /// `visual_rows`.
     fn kept_rows(&self, line: usize, view: &LineView, wrap: Option<Pixels>) -> Option<&Rows> {
+        let now = crate::appearance::appearance();
         let painted = self
             .layout
             .as_ref()
+            .filter(|l| l.appearance == now)
             .and_then(|l| l.lines.iter().find(|pl| pl.line == line))
             .filter(|pl| pl.view.table.is_none() && pl.view == *view && pl.wrap == wrap)
             .map(|pl| &pl.rows);
         painted.or_else(|| {
             self.ime_line
                 .as_ref()
-                .filter(|(v, w, _)| v == view && *w == wrap)
-                .map(|(_, _, r)| r)
+                .filter(|(v, w, a, _)| v == view && *w == wrap && *a == now)
+                .map(|(_, _, _, r)| r)
         })
     }
 

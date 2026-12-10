@@ -87,6 +87,9 @@ const VIEW_TIPS: &[(&str, &str)] = &[
     ("split-right", "PR"),
     ("split-down", "PD"),
     ("close-split", "PC"),
+    ("appearance-system", "AS"),
+    ("appearance-light", "AL"),
+    ("appearance-dark", "AD"),
 ];
 
 const TABLE_TIPS: &[(&str, &str)] = &[
@@ -116,6 +119,11 @@ pub(crate) fn tips(tab: RibbonTab) -> &'static [(&'static str, &'static str)] {
 
 /// The heading dropdown's badge: its levels' digits.
 const HEADING_BADGE: &str = "0–6";
+
+/// The Appearance dropdown's KeyTips (`VIEW_TIPS`) start with this key;
+/// once it is typed its badge shows the second keys.
+const APPEARANCE_TIP: &str = "A";
+const APPEARANCE_BADGE: &str = "S L D";
 
 /// Where KeyTips are.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -203,6 +211,9 @@ impl Ribbon {
             "focus-mode" => target(Box::new(ToggleFocusMode), self.has_editor),
             "split-right" | "split-down" => target(pane_action(id), self.has_editor),
             "close-split" => target(pane_action(id), self.split),
+            "appearance-system" => target(AppearanceSetting::System.action(), true),
+            "appearance-light" => target(AppearanceSetting::Light.action(), true),
+            "appearance-dark" => target(AppearanceSetting::Dark.action(), true),
             _ => return None,
         })
     }
@@ -467,6 +478,13 @@ impl Ribbon {
                 .is_empty()
                 .then(|| badge(HEADING_BADGE, self.heading_enabled()));
         }
+        if id == "appearance" {
+            return match typed.as_str() {
+                "" => Some(badge(APPEARANCE_TIP, true)),
+                APPEARANCE_TIP => Some(badge(APPEARANCE_BADGE, true)),
+                _ => None,
+            };
+        }
         let (_, keys) = tips(self.tab).iter().find(|(i, _)| *i == id)?;
         if !keys.starts_with(typed.as_str()) {
             return None;
@@ -566,8 +584,8 @@ fn badge(keys: &str, enabled: bool) -> AnyElement {
         })
         .px(px(3.))
         .rounded(px(3.))
-        .bg(rgb(0x24292f))
-        .text_color(rgb(0xffffff))
+        .bg(crate::appearance::current().badge_bg)
+        .text_color(crate::appearance::current().badge_text)
         .text_size(px(10.))
         .line_height(px(BADGE_H))
         .when(!enabled, |d| d.opacity(0.4))

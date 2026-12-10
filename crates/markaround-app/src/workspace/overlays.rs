@@ -1010,11 +1010,15 @@ mod tests {
         });
         // Block Remote Images, a rare undo of a setting, and About
         // MarkAround have none either.
-        // Nor do the Display Modes by name: a shortcut cycles them.
+        // Nor do the Display Modes by name: a shortcut cycles them; nor
+        // the Appearances, a setting chosen once.
         assert_eq!(
             missing,
             [
                 "Live Preview",
+                "Appearance: System",
+                "Appearance: Light",
+                "Appearance: Dark",
                 "Compact Ribbon",
                 "Classic Ribbon",
                 "Collapsed Ribbon",

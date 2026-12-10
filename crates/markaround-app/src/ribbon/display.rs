@@ -357,7 +357,7 @@ impl Ribbon {
                 div()
                     .debug_selector(move || format!("caption-{caption}"))
                     .text_size(px(10.))
-                    .text_color(rgb(0x57606a))
+                    .text_color(crate::appearance::current().muted)
                     .pb(px(2.))
                     .child(caption),
             )
@@ -403,7 +403,13 @@ impl Ribbon {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let sep = || div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(0xd0d7de));
+        let sep = || {
+            div()
+                .w(px(1.))
+                .h(px(18.))
+                .mx_1()
+                .bg(crate::appearance::current().border)
+        };
         let switcher = div()
             .flex_shrink_0()
             .flex()
@@ -412,9 +418,9 @@ impl Ribbon {
             .child(self.display_switcher());
         let root = div()
             .size_full()
-            .bg(rgb(0xf6f8fa))
+            .bg(crate::appearance::current().surface)
             .border_b_1()
-            .border_color(rgb(0xd0d7de));
+            .border_color(crate::appearance::current().border);
         match self.display {
             DisplayMode::Compact => root
                 .flex()
@@ -446,7 +452,7 @@ impl Ribbon {
                         .items_stretch()
                         .px_2()
                         .border_t_1()
-                        .border_color(rgb(0xe5e7eb))
+                        .border_color(crate::appearance::current().border_muted)
                         .child(
                             bar.h_full()
                                 .items_stretch()
@@ -492,9 +498,9 @@ impl Ribbon {
             .px_2()
             // A little taller than the Compact row, for KeyTip badges.
             .h(px(RIBBON_H + 6.))
-            .bg(rgb(0xf6f8fa))
+            .bg(crate::appearance::current().surface)
             .border_1()
-            .border_color(rgb(0xd0d7de))
+            .border_color(crate::appearance::current().border)
             .rounded_b(px(4.))
             .shadow_md()
             .child(bar)

@@ -19,6 +19,7 @@
 //! and KeyTips (`keytips.rs`) badge its tabs and buttons for use without
 //! a mouse.
 
+use crate::appearance::AppearanceSetting;
 use crate::live::ViewMode;
 use crate::structure::{TableCommand, TableState};
 use crate::Editor;
@@ -103,6 +104,11 @@ actions!(
         RibbonCollapsed,
         RibbonHidden,
         CycleRibbonDisplayMode,
+        // The Appearance (`palette.rs`): the system's, or always Light
+        // or Dark.
+        AppearanceSystem,
+        AppearanceLight,
+        AppearanceDark,
         // KeyTips (`keytips.rs`): the shortcut, a lone Alt, and Escape
         // while the Ribbon has the keyboard.
         ShowKeyTips,
@@ -166,7 +172,8 @@ assets::icon_assets!(
         PanelLeft,
         PanelRightClose,
         TableOfContents,
-        Focus
+        Focus,
+        SunMoon
     ]
 );
 
@@ -356,8 +363,8 @@ fn keytips_binding(cx: &App) -> KeyBinding {
     KeyBinding::new(default_keytips_shortcut(), ShowKeyTips, Some("Workspace"))
 }
 
-/// Register the Ribbon's own Workspace-wide Actions (Display Modes and
-/// KeyTips) on the Workspace's element. `modal`: whether the Quick
+/// Register the Ribbon's own Workspace-wide Actions (Display Modes, the
+/// Appearance and KeyTips) on the Workspace's element. `modal`: whether the Quick
 /// Switcher or Command Palette has the keyboard, so KeyTips must not take
 /// it.
 pub(crate) fn on_workspace_actions<E: InteractiveElement>(
@@ -375,6 +382,18 @@ pub(crate) fn on_workspace_actions<E: InteractiveElement>(
         .on_action(|_: &RibbonCollapsed, _, cx| DisplayMode::Collapsed.choose(cx))
         .on_action(|_: &RibbonHidden, _, cx| DisplayMode::Hidden.choose(cx))
         .on_action(|_: &CycleRibbonDisplayMode, _, cx| DisplayMode::current(cx).next().choose(cx))
+        .on_action(choose_appearance::<AppearanceSystem>(
+            &r,
+            AppearanceSetting::System,
+        ))
+        .on_action(choose_appearance::<AppearanceLight>(
+            &r,
+            AppearanceSetting::Light,
+        ))
+        .on_action(choose_appearance::<AppearanceDark>(
+            &r,
+            AppearanceSetting::Dark,
+        ))
         .on_action(move |_: &ShowKeyTips, window, cx| {
             if modal(cx) {
                 return;
@@ -385,6 +404,26 @@ pub(crate) fn on_workspace_actions<E: InteractiveElement>(
             let modal = modal2(cx);
             let _ = alt.update(cx, |r, cx| r.lone_alt(modal, window, cx));
         })
+}
+
+/// The Workspace's handler for the Action that chooses `setting`. A pick
+/// from the View tab's dropdown reaches the Workspace without passing
+/// through `Ribbon::dispatch`, so the handler closes the Collapsed (or
+/// Hidden) overlay itself and gives the Document the keyboard back.
+/// Deferred: a KeyTip runs the Action inside the Ribbon's own update.
+fn choose_appearance<A: Action>(
+    ribbon: &WeakEntity<Ribbon>,
+    setting: AppearanceSetting,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let ribbon = ribbon.clone();
+    move |_, window, cx| {
+        setting.choose(cx);
+        let ribbon = ribbon.clone();
+        window.defer(cx, move |window, cx| {
+            // A Ribbon already gone has no overlay to close.
+            let _ = ribbon.update(cx, |r, cx| r.close_overlay(true, window, cx));
+        });
+    }
 }
 
 /// Register the Home commands' Actions on the Editor's element.
@@ -1390,6 +1429,34 @@ impl Ribbon {
         self.put(g, focus, "focus-mode")
     }
 
+    /// The View tab's Appearance: a menu of System, Light and Dark, the
+    /// user's checked. Its KeyTips run each one (`keytips.rs`).
+    fn view_appearance(&self, cx: &App) -> ToolbarGroup {
+        let current = AppearanceSetting::current(cx);
+        let label = format!("Appearance: {}", current.label());
+        let b = Button::new("appearance").ghost();
+        let b = if self.display == DisplayMode::Classic {
+            self.face(b, assets::IconName::SunMoon, "Appearance")
+        } else {
+            b.icon(Icon::new(assets::IconName::SunMoon))
+                .label(current.label())
+        };
+        let b = b
+            .debug_selector(|| "ribbon-appearance".into())
+            .dropdown_caret(true)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .dropdown_menu(move |mut menu, _, _| {
+                for a in AppearanceSetting::ALL {
+                    menu = menu.menu_with_check(a.label(), a == current, a.action());
+                }
+                menu
+            });
+        ToolbarGroup::new("view-appearance")
+            .label("Appearance")
+            .content(self.with_badge(b, "appearance"))
+    }
+
     /// The View tab's split pane buttons.
     fn view_panes(&self, cx: &mut Context<Self>) -> ToolbarGroup {
         let mut g = ToolbarGroup::new("view-panes").label("Panes");
@@ -1474,8 +1541,16 @@ impl Ribbon {
                                         .size_full()
                                         .border_1()
                                         .rounded(px(2.))
-                                        .border_color(rgb(if on { 0x0969da } else { 0xd0d7de }))
-                                        .bg(rgb(if on { 0xddf4ff } else { 0xffffff })),
+                                        .border_color(if on {
+                                            crate::appearance::current().accent
+                                        } else {
+                                            crate::appearance::current().border
+                                        })
+                                        .bg(if on {
+                                            crate::appearance::current().selected_bg
+                                        } else {
+                                            crate::appearance::current().background
+                                        }),
                                 )
                                 .on_mouse_move(move |_, _, cx| {
                                     let changed = hover
@@ -1960,7 +2035,7 @@ impl Ribbon {
                 .w(px(1.))
                 .h(px(if classic { 52. } else { 18. }))
                 .mx_1()
-                .bg(rgb(0xd0d7de))
+                .bg(crate::appearance::current().border)
         };
         let mut bar = Toolbar::new("ribbon-tab");
         match (self.tab, self.table) {
@@ -2013,12 +2088,15 @@ impl Ribbon {
                 let modes = self.view_modes(cx);
                 let toggles = self.view_toggles(cx);
                 let panes = self.view_panes(cx);
+                let appearance = self.view_appearance(cx);
                 bar = bar
                     .content(self.group(modes, "View Modes"))
                     .content(sep())
                     .content(self.group(toggles, "Show"))
                     .content(sep())
-                    .content(self.group(panes, "Panes"));
+                    .content(self.group(panes, "Panes"))
+                    .content(sep())
+                    .content(self.group(appearance, "Appearance"));
             }
             _ => {
                 let f = self.flags;
@@ -2158,6 +2236,8 @@ mod ui_tests;
 /// for tests that render a Workspace.
 #[cfg(test)]
 pub(crate) fn init_for_tests(cx: &mut gpui_kit::TestAppContext) {
+    // The Appearance is the thread's: an earlier test's must not leak in.
+    crate::appearance::reset_for_tests();
     cx.update(|cx| {
         if !cx.has_global::<gpui_kit::component::Theme>() {
             gpui_kit::init(cx);

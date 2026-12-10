@@ -19,6 +19,7 @@
 //! and Quit, and the Command Palette the rest.
 
 use crate::about::About;
+use crate::appearance::AppearanceSetting;
 use crate::edit::{Copy, Cut, Redo, Save, SaveAs, SelectAll, Undo};
 use crate::live::ViewMode;
 use crate::ribbon::{self, DisplayMode};
@@ -37,6 +38,11 @@ pub(crate) fn init(cx: &mut App) {
     cx.on_action(|_: &ws::NewFile, cx| ws::new_window(cx));
     cx.on_action(|_: &ws::OpenFile, cx| ws::open_anywhere(false, cx));
     cx.on_action(|_: &ws::OpenFolder, cx| ws::open_anywhere(true, cx));
+    // A Workspace chooses the Appearance (closing its Ribbon's overlay);
+    // with no window, or a dialog over one, the app does.
+    cx.on_action(|_: &ribbon::AppearanceSystem, cx| AppearanceSetting::System.choose(cx));
+    cx.on_action(|_: &ribbon::AppearanceLight, cx| AppearanceSetting::Light.choose(cx));
+    cx.on_action(|_: &ribbon::AppearanceDark, cx| AppearanceSetting::Dark.choose(cx));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -68,6 +74,8 @@ pub(crate) struct MenuState {
     /// The File Tree is shown (a window without a Folder has none).
     pub(crate) tree: bool,
     pub(crate) outline: bool,
+    /// The user's Appearance; `None` with no window to say.
+    pub(crate) appearance: Option<crate::appearance::AppearanceSetting>,
 }
 
 /// The state the menu bar was last built with.
@@ -206,9 +214,10 @@ fn insert_menu() -> Menu {
 }
 
 /// View: the View tab's commands, the panes', the Ribbon's Display Modes
-/// and KeyTips, and the overlays. Each View Mode item shows that mode
-/// (staying in it when already there) and is checked while it is on;
-/// the panes' and Focus Mode's toggles are checked while shown or on.
+/// and KeyTips, the Appearance, and the overlays. Each View Mode item
+/// shows that mode (staying in it when already there) and is checked
+/// while it is on; the panes' and Focus Mode's toggles are checked while
+/// shown or on, and the user's Appearance is checked.
 fn view_menu(state: &MenuState) -> Menu {
     let mode = |name: &str, action: Box<dyn Action>, m: ViewMode| {
         item(name, action).checked(state.mode == Some(m))
@@ -225,6 +234,10 @@ fn view_menu(state: &MenuState) -> Menu {
         MenuItem::separator(),
         item("Show KeyTips", Box::new(ribbon::ShowKeyTips)),
     ]);
+    let appearance: Vec<MenuItem> = crate::appearance::AppearanceSetting::ALL
+        .iter()
+        .map(|a| item(a.label(), a.action()).checked(state.appearance == Some(*a)))
+        .collect();
     Menu::new("View").items([
         mode(
             "Live Preview",
@@ -254,6 +267,7 @@ fn view_menu(state: &MenuState) -> Menu {
         item("Move Tab to Other Pane", Box::new(ws::MoveTabToOtherPane)),
         MenuItem::separator(),
         MenuItem::submenu(Menu::new("Ribbon").items(display)),
+        MenuItem::submenu(Menu::new("Appearance").items(appearance)),
         MenuItem::separator(),
         item("Command Palette…", Box::new(crate::overlay::CommandPalette)),
         item("Go to File…", Box::new(crate::overlay::QuickSwitcher)),
@@ -386,6 +400,9 @@ mod tests {
             "CloseSplit",
             "RibbonHidden",
             "ShowKeyTips",
+            "AppearanceSystem",
+            "AppearanceLight",
+            "AppearanceDark",
             "CommandPalette",
             "Quit",
             "About",
@@ -465,10 +482,11 @@ mod tests {
             focus_mode: true,
             tree: true,
             outline: true,
+            appearance: Some(crate::appearance::AppearanceSetting::Dark),
         };
         assert_eq!(
             checked(&state),
-            ["Source Mode", "File Tree", "Outline", "Focus Mode"]
+            ["Source Mode", "File Tree", "Outline", "Focus Mode", "Dark"]
         );
     }
 
@@ -486,6 +504,31 @@ mod tests {
             super::sync(MenuState::default(), cx);
             assert_eq!(super::shown(cx), Some(MenuState::default()));
         });
+    }
+
+    /// View → Appearance works with no window open (macOS keeps running):
+    /// the app chooses it.
+    #[gpui_kit::test]
+    fn the_appearance_items_work_with_no_window(cx: &mut TestAppContext) {
+        use crate::appearance::{self, Appearance, AppearanceSetting};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("settings.conf");
+        crate::ribbon::init_for_tests(cx);
+        cx.update(|cx| {
+            cx.set_global(crate::settings::UserSettings::load(Some(path.clone())));
+            super::init(cx);
+            assert!(cx.windows().is_empty());
+            for a in AppearanceSetting::ALL {
+                assert!(cx.is_action_available(&*a.action()), "{a:?}");
+            }
+            cx.dispatch_action(&*AppearanceSetting::Dark.action());
+            assert_eq!(AppearanceSetting::current(cx), AppearanceSetting::Dark);
+            assert_eq!(appearance::appearance(), Appearance::Dark);
+            cx.dispatch_action(&*AppearanceSetting::System.action());
+            assert_eq!(appearance::appearance(), Appearance::Light);
+        });
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("appearance = system"), "{saved}");
     }
 
     /// A menu item runs its command as the platform runs it: an Action

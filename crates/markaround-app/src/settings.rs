@@ -1,5 +1,6 @@
 //! The per-user settings file: choices that follow the user across
-//! launches and windows (the Ribbon Display Mode, the KeyTips shortcut).
+//! launches and windows (the Ribbon Display Mode, the KeyTips shortcut,
+//! the Appearance).
 //!
 //! The file is plain `key = value` lines in the platform's config
 //! directory (`settings_path`). Lines this version does not know, and
@@ -138,7 +139,7 @@ impl UserSettings {
     /// `key` changed in it, so what others wrote meanwhile is kept (and
     /// read in). A file that exists but cannot be read is left alone, and
     /// the error returned; the value still holds in memory.
-    fn set_and_save(&mut self, key: &str, value: &str) -> std::io::Result<()> {
+    pub(crate) fn set_and_save(&mut self, key: &str, value: &str) -> std::io::Result<()> {
         self.settings.set(key, value);
         let Some(path) = &self.path else {
             return Ok(());
