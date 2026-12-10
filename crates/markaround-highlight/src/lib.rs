@@ -423,7 +423,11 @@ const JSON_KEYS: &str = "\n(pair key: (_) @string.special.key)\n";
 
 thread_local! {
     /// The parser and query cursors, reused between blocks.
-    static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+    /// Made after [`alloc::install`], like every tree-sitter object.
+    static HIGHLIGHTER: RefCell<Highlighter> = {
+        alloc::install();
+        RefCell::new(Highlighter::new())
+    };
 }
 
 /// Whether highlighting `code` in `lang` would use only grammars already

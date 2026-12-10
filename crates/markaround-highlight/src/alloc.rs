@@ -1,15 +1,19 @@
 //! The allocator tree-sitter's C library uses: the system's, except that
-//! a block of [`HUGE`] bytes or more is mapped from the OS on its own and
-//! unmapped when freed.
+//! a block of [`HUGE`] bytes or more, asked for at once, is mapped from the
+//! OS on its own and unmapped when freed.
 //!
 //! Building a grammar's highlights query asks for a one-off scratch table
 //! of `states × 257 × 2` bytes and frees it as soon as the query is built:
 //! 16.2 MiB for SQL's 32,966 states, 2 MiB for Rust's. macOS's malloc keeps
 //! a freed block that large mapped and dirty for reuse, so the table went
 //! on counting against MarkAround's memory for as long as it ran. Mapped
-//! on its own, it is given back the moment tree-sitter frees it. Smaller
-//! blocks, nearly all of tree-sitter's, go to the system's malloc as
-//! before, behind a 16-byte header that says which is which.
+//! on its own, it is given back the moment tree-sitter frees it.
+//!
+//! Blocks carry no header. Smaller blocks, nearly all of tree-sitter's, go
+//! to the system's malloc untouched, so they cost nothing extra and a block
+//! tree-sitter had before [`install`] is still freed correctly. Mapped
+//! blocks are remembered in a side table of (address, length); while none
+//! is live, freeing and growing skip the table without taking its lock.
 //!
 //! Installed once, before this crate's first call into tree-sitter
 //! ([`install`]); no other crate of MarkAround's calls tree-sitter.
@@ -27,43 +31,41 @@ mod unix {
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Once;
+    use std::sync::{Mutex, MutexGuard, Once};
 
-    /// Blocks at least this large are mapped on their own.
+    /// Blocks at least this large, asked for at once, are mapped on their own.
     pub(crate) const HUGE: usize = 1 << 20;
 
-    /// The bytes before each block: its size, and whether it is mapped.
-    /// Sixteen keeps the block as aligned as malloc's own (16 bytes).
-    const HEADER: usize = 16;
+    // A mapping starts on a page, and pages (4 KiB at least) are aligned
+    // at least as strictly as malloc's blocks, so a mapped block is as
+    // aligned as tree-sitter may assume of any block.
+    const _: () = assert!(std::mem::align_of::<libc::max_align_t>() <= 4096);
 
-    /// Bytes mapped for blocks tree-sitter holds now.
-    static MAPPED: AtomicUsize = AtomicUsize::new(0);
-
-    /// Huge blocks mapped so far.
-    static MADE: AtomicUsize = AtomicUsize::new(0);
+    /// tree-sitter's mapped blocks.
+    static BLOCKS: Huge = Huge::new();
 
     /// Bytes mapped for huge blocks tree-sitter has not freed yet.
     pub(crate) fn mapped_now() -> usize {
-        MAPPED.load(Ordering::Relaxed)
+        BLOCKS.mapped()
     }
 
     /// Huge blocks mapped so far.
     pub(crate) fn made() -> usize {
-        MADE.load(Ordering::Relaxed)
+        BLOCKS.made.load(Ordering::Relaxed)
     }
 
     /// Make tree-sitter allocate through this module, once, before any
-    /// tree-sitter object exists. Every caller of tree-sitter in this crate
+    /// tree-sitter object exists. Every path into tree-sitter in this crate
     /// calls this first; `Once` holds other threads back until it is done.
     pub(crate) fn install() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            // SAFETY: the four functions are one allocator family (each
-            // block's header says how to free or grow it); they never
+            // SAFETY: the four functions are one allocator family: a block
+            // in the side table was mapped and is unmapped, any other is
+            // malloc's and goes back to malloc, so even a block tree-sitter
+            // had before this ran is freed and grown correctly. They never
             // return null for a non-zero size (they abort, as tree-sitter's
-            // own do); blocks are 16-byte aligned, as malloc's; and this
-            // runs before this crate, the only user of tree-sitter, makes
-            // any tree-sitter object, and once.
+            // own do), and blocks are aligned as malloc's are.
             unsafe {
                 tree_sitter::set_allocator(Some(tree_sitter::Allocator {
                     malloc: ts_malloc,
@@ -75,216 +77,355 @@ mod unix {
         });
     }
 
-    /// A block of `size` bytes, zeroed if `zero`, or null if the system
-    /// has no memory.
-    fn alloc(size: usize, zero: bool) -> *mut c_void {
-        let Some(total) = size.checked_add(HEADER) else {
-            return ptr::null_mut();
-        };
-        if size >= HUGE {
+    unsafe extern "C" fn ts_malloc(size: usize) -> *mut c_void {
+        BLOCKS.malloc(size)
+    }
+
+    unsafe extern "C" fn ts_calloc(count: usize, size: usize) -> *mut c_void {
+        BLOCKS.calloc(count, size)
+    }
+
+    unsafe extern "C" fn ts_realloc(p: *mut c_void, size: usize) -> *mut c_void {
+        // SAFETY: tree-sitter grows only blocks it has from this allocator
+        // or, before `install`, from malloc.
+        unsafe { BLOCKS.realloc(p, size) }
+    }
+
+    unsafe extern "C" fn ts_free(p: *mut c_void) {
+        // SAFETY: as for `ts_realloc`.
+        unsafe { BLOCKS.free(p) }
+    }
+
+    /// The live mapped blocks, and the allocator around them. One instance
+    /// serves tree-sitter ([`BLOCKS`]); tests make their own, so their
+    /// counts are not disturbed by other tests' tree-sitter.
+    pub(super) struct Huge {
+        /// Each live mapped block's (address, length).
+        table: Mutex<Vec<(usize, usize)>>,
+        /// How many entries `table` has. Changed only under its lock; read
+        /// without it, so freeing and growing skip the lock while it is 0.
+        /// A caller holding a mapped block sees it as at least 1: the block
+        /// reached the caller after its entry was counted.
+        live: AtomicUsize,
+        /// Blocks mapped so far.
+        made: AtomicUsize,
+    }
+
+    impl Huge {
+        pub(super) const fn new() -> Self {
+            Huge {
+                table: Mutex::new(Vec::new()),
+                live: AtomicUsize::new(0),
+                made: AtomicUsize::new(0),
+            }
+        }
+
+        fn table(&self) -> MutexGuard<'_, Vec<(usize, usize)>> {
+            // Nothing panics while holding the lock but a failed push,
+            // which aborts; the table is consistent either way.
+            self.table.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Live mapped blocks.
+        pub(super) fn live(&self) -> usize {
+            self.live.load(Ordering::Acquire)
+        }
+
+        /// Bytes mapped for live blocks.
+        pub(super) fn mapped(&self) -> usize {
+            self.table().iter().map(|&(_, len)| len).sum()
+        }
+
+        /// The length of `p` if it is a live mapped block.
+        fn mapped_len(&self, p: *mut c_void) -> Option<usize> {
+            if self.live() == 0 {
+                return None;
+            }
+            let addr = p as usize;
+            self.table()
+                .iter()
+                .find(|&&(a, _)| a == addr)
+                .map(|&(_, len)| len)
+        }
+
+        /// A fresh zeroed mapping of `size` bytes (at least [`HUGE`]),
+        /// remembered in the table; aborts if the OS has no memory.
+        fn map(&self, size: usize) -> *mut c_void {
             // SAFETY: a fresh anonymous private mapping; no address given.
-            let base = unsafe {
+            let p = unsafe {
                 libc::mmap(
                     ptr::null_mut(),
-                    total,
+                    size,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_PRIVATE | libc::MAP_ANON,
                     -1,
                     0,
                 )
             };
-            if base == libc::MAP_FAILED {
-                return ptr::null_mut();
+            if p == libc::MAP_FAILED || p.is_null() {
+                out_of_memory();
             }
-            MAPPED.fetch_add(total, Ordering::Relaxed);
-            MADE.fetch_add(1, Ordering::Relaxed);
-            // A fresh mapping is zeroed already.
-            // SAFETY: `base` is `total` writable bytes, page-aligned.
-            unsafe { finish(base, size, true) }
-        } else {
-            // SAFETY: plain libc allocation of a non-zero size.
-            let base = unsafe {
-                if zero {
-                    libc::calloc(1, total)
-                } else {
-                    libc::malloc(total)
-                }
+            let mut table = self.table();
+            table.push((p as usize, size));
+            self.live.store(table.len(), Ordering::Release);
+            drop(table);
+            self.made.fetch_add(1, Ordering::Relaxed);
+            p
+        }
+
+        /// Unmap `p`, a live mapped block of `len` bytes, and forget it.
+        ///
+        /// # Safety
+        /// `p` is not used again.
+        unsafe fn unmap(&self, p: *mut c_void, len: usize) {
+            let mut table = self.table();
+            if let Some(i) = table.iter().position(|&(a, _)| a == p as usize) {
+                table.swap_remove(i);
+            }
+            self.live.store(table.len(), Ordering::Release);
+            drop(table);
+            // SAFETY: `p` is `len` bytes mapped by `map` (caller).
+            unsafe { libc::munmap(p, len) };
+        }
+
+        /// malloc(3): null only for size 0, if the system's malloc gives it.
+        pub(super) fn malloc(&self, size: usize) -> *mut c_void {
+            if size >= HUGE {
+                return self.map(size);
+            }
+            // SAFETY: plain libc allocation.
+            or_abort(unsafe { libc::malloc(size) }, size)
+        }
+
+        /// calloc(3): aborts if `count × size` overflows.
+        pub(super) fn calloc(&self, count: usize, size: usize) -> *mut c_void {
+            let Some(total) = count.checked_mul(size) else {
+                out_of_memory();
             };
-            if base.is_null() {
-                return ptr::null_mut();
+            if total >= HUGE {
+                // A fresh mapping is zeroed already.
+                return self.map(total);
             }
-            // SAFETY: `base` is `total` writable bytes, 16-byte aligned.
-            unsafe { finish(base, size, false) }
+            // SAFETY: plain libc allocation.
+            or_abort(unsafe { libc::calloc(count, size) }, total)
         }
-    }
 
-    /// Write the header at `base` and return the block after it.
-    ///
-    /// # Safety
-    /// `base` is at least `HEADER + size` writable bytes, 16-byte aligned.
-    unsafe fn finish(base: *mut c_void, size: usize, mapped: bool) -> *mut c_void {
-        let h = base.cast::<usize>();
-        // SAFETY: the header's two words are inside the block (caller).
-        unsafe {
-            h.write(size);
-            h.add(1).write(usize::from(mapped));
-            base.cast::<u8>().add(HEADER).cast()
+        /// realloc(3). A mapped block moves to a new block of `size`
+        /// (mapped only if huge), its first `min(old, size)` bytes copied,
+        /// and is unmapped. Any other block stays with the system's
+        /// realloc, even grown past [`HUGE`]: its old size is unknown
+        /// without a header, and the scratch tables this module is for
+        /// are asked for whole, never grown.
+        ///
+        /// # Safety
+        /// `p` is null or a live block from this allocator or malloc.
+        pub(super) unsafe fn realloc(&self, p: *mut c_void, size: usize) -> *mut c_void {
+            if p.is_null() {
+                return self.malloc(size);
+            }
+            let Some(old) = self.mapped_len(p) else {
+                // SAFETY: `p` is malloc's (caller; not in the table).
+                return or_abort(unsafe { libc::realloc(p, size) }, size);
+            };
+            let new = self.malloc(size);
+            let n = old.min(size);
+            if n > 0 {
+                // `size > 0`, so `new` is not null (malloc aborts instead).
+                // SAFETY: `p` is `old` bytes and `new` `size` bytes, both
+                // live and distinct.
+                unsafe { ptr::copy_nonoverlapping(p.cast::<u8>(), new.cast::<u8>(), n) };
+            }
+            // SAFETY: `p` is mapped and not used again (caller).
+            unsafe { self.unmap(p, old) };
+            new
         }
-    }
 
-    /// The start, size and mapping of block `p`.
-    ///
-    /// # Safety
-    /// `p` came from this module and is not freed.
-    unsafe fn header(p: *mut c_void) -> (*mut c_void, usize, bool) {
-        // SAFETY: the header sits just before every block (caller).
-        unsafe {
-            let base = p.cast::<u8>().sub(HEADER).cast::<c_void>();
-            let h = base.cast::<usize>();
-            (base, h.read(), h.add(1).read() != 0)
-        }
-    }
-
-    /// Give back the block starting at `base`.
-    ///
-    /// # Safety
-    /// `base`, `size` and `mapped` are what [`header`] read of a live block.
-    unsafe fn release(base: *mut c_void, size: usize, mapped: bool) {
-        // SAFETY: freed the way it was allocated (caller).
-        unsafe {
-            if mapped {
-                libc::munmap(base, size + HEADER);
-                MAPPED.fetch_sub(size + HEADER, Ordering::Relaxed);
-            } else {
-                libc::free(base);
+        /// free(3).
+        ///
+        /// # Safety
+        /// As for [`Huge::realloc`], and `p` is not used again.
+        pub(super) unsafe fn free(&self, p: *mut c_void) {
+            if p.is_null() {
+                return;
+            }
+            match self.mapped_len(p) {
+                // SAFETY: mapped, and not used again (caller).
+                Some(len) => unsafe { self.unmap(p, len) },
+                // SAFETY: malloc's (caller; not in the table).
+                None => unsafe { libc::free(p) },
             }
         }
     }
 
-    /// Out of memory: what tree-sitter's own allocator does.
+    /// Null for a non-zero size: out of memory.
     fn or_abort(p: *mut c_void, size: usize) -> *mut c_void {
         if p.is_null() && size != 0 {
-            std::process::abort();
+            out_of_memory();
         }
         p
     }
 
-    unsafe extern "C" fn ts_malloc(size: usize) -> *mut c_void {
-        or_abort(alloc(size, false), size)
-    }
-
-    unsafe extern "C" fn ts_calloc(count: usize, size: usize) -> *mut c_void {
-        let Some(size) = count.checked_mul(size) else {
-            std::process::abort();
-        };
-        or_abort(alloc(size, true), size)
-    }
-
-    unsafe extern "C" fn ts_realloc(p: *mut c_void, size: usize) -> *mut c_void {
-        if p.is_null() {
-            return or_abort(alloc(size, false), size);
-        }
-        // SAFETY: tree-sitter grows only blocks it has from this module.
-        let (base, old, mapped) = unsafe { header(p) };
-        if !mapped && size < HUGE {
-            let Some(total) = size.checked_add(HEADER) else {
-                std::process::abort();
-            };
-            // SAFETY: `base` came from malloc or calloc, above.
-            let grown = unsafe { libc::realloc(base, total) };
-            if grown.is_null() {
-                std::process::abort();
-            }
-            // SAFETY: `grown` is `total` bytes, 16-byte aligned.
-            return unsafe { finish(grown, size, false) };
-        }
-        // To or from a mapping: a new block, the contents copied over.
-        let new = or_abort(alloc(size, false), size);
-        // SAFETY: both blocks are live and at least `old.min(size)` long;
-        // they are distinct allocations.
-        unsafe {
-            ptr::copy_nonoverlapping(p.cast::<u8>(), new.cast::<u8>(), old.min(size));
-            release(base, old, mapped);
-        }
-        new
-    }
-
-    unsafe extern "C" fn ts_free(p: *mut c_void) {
-        if p.is_null() {
-            return;
-        }
-        // SAFETY: tree-sitter frees only blocks it has from this module.
-        unsafe {
-            let (base, size, mapped) = header(p);
-            release(base, size, mapped);
-        }
+    /// What tree-sitter's own allocator does when out of memory.
+    fn out_of_memory() -> ! {
+        std::process::abort()
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
+        const ALIGN: usize = std::mem::align_of::<libc::max_align_t>();
+
         fn bytes<'a>(p: *mut c_void, n: usize) -> &'a mut [u8] {
             // SAFETY: tests pass live blocks of at least `n` bytes.
             unsafe { std::slice::from_raw_parts_mut(p.cast::<u8>(), n) }
         }
 
+        fn fill(p: *mut c_void, n: usize) {
+            for (i, b) in bytes(p, n).iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+        }
+
+        fn check(p: *mut c_void, n: usize) {
+            for (i, b) in bytes(p, n).iter().enumerate() {
+                assert_eq!(*b, (i % 251) as u8, "byte {i}");
+            }
+        }
+
+        /// Grow or shrink a filled block of `from` bytes to `to`, checking
+        /// that the bytes both have in common survive, and free it.
+        fn resize(h: &Huge, from: usize, to: usize) {
+            let p = h.malloc(from);
+            fill(p, from);
+            // SAFETY: `p` is live; the result is freed below.
+            let q = unsafe { h.realloc(p, to) };
+            assert_eq!(q as usize % ALIGN, 0, "{from} -> {to}");
+            check(q, from.min(to));
+            fill(q, to);
+            // SAFETY: from realloc.
+            unsafe { h.free(q) };
+            assert_eq!(h.live(), 0, "{from} -> {to}: none left mapped");
+            assert_eq!(h.mapped(), 0);
+        }
+
         #[test]
         fn blocks_are_aligned_like_malloc() {
+            let h = Huge::new();
             for size in [1, 24, 4096, HUGE - 1, HUGE, HUGE * 3] {
-                // SAFETY: freed below.
-                let p = unsafe { ts_malloc(size) };
-                assert_eq!(p as usize % 16, 0, "{size}");
-                // SAFETY: from ts_malloc.
-                unsafe { ts_free(p) };
+                let p = h.malloc(size);
+                assert_eq!(p as usize % ALIGN, 0, "{size}");
+                // SAFETY: from malloc.
+                unsafe { h.free(p) };
             }
+        }
+
+        #[test]
+        fn only_huge_blocks_are_mapped_and_freeing_unmaps_them() {
+            let h = Huge::new();
+            let small = h.malloc(HUGE - 1);
+            assert_eq!((h.live(), h.made.load(Ordering::Relaxed)), (0, 0));
+            let a = h.malloc(HUGE);
+            let b = h.calloc(HUGE, 3);
+            assert_eq!(h.live(), 2);
+            assert_eq!(h.mapped(), HUGE * 4);
+            // SAFETY: each from this allocator, freed once.
+            unsafe {
+                h.free(a);
+                assert_eq!((h.live(), h.mapped()), (1, HUGE * 3));
+                h.free(b);
+                h.free(small);
+            }
+            assert_eq!((h.live(), h.mapped()), (0, 0));
+            assert_eq!(h.made.load(Ordering::Relaxed), 2);
         }
 
         #[test]
         fn calloc_zeroes_small_and_huge_blocks() {
+            let h = Huge::new();
             for (count, size) in [(3, 8), (HUGE / 2, 4)] {
-                // SAFETY: freed below.
-                let p = unsafe { ts_calloc(count, size) };
+                let p = h.calloc(count, size);
                 assert!(bytes(p, count * size).iter().all(|&b| b == 0));
-                // SAFETY: from ts_calloc.
-                unsafe { ts_free(p) };
+                // SAFETY: from calloc.
+                unsafe { h.free(p) };
             }
+            assert_eq!(h.live(), 0);
         }
 
         #[test]
-        fn realloc_keeps_the_contents_across_the_huge_threshold() {
-            let fill = |p: *mut c_void, n: usize| {
-                for (i, b) in bytes(p, n).iter_mut().enumerate() {
-                    *b = (i % 251) as u8;
-                }
-            };
-            let check = |p: *mut c_void, n: usize| {
-                for (i, b) in bytes(p, n).iter().enumerate() {
-                    assert_eq!(*b, (i % 251) as u8, "byte {i}");
-                }
-            };
-            // SAFETY: each block is grown from the last and freed at the end.
+        fn small_blocks_shrink_and_grow() {
+            let h = Huge::new();
+            resize(&h, 1000, 5000);
+            resize(&h, 5000, 300);
+        }
+
+        #[test]
+        fn huge_blocks_shrink_and_grow() {
+            let h = Huge::new();
+            resize(&h, HUGE * 2, HUGE * 3);
+            resize(&h, HUGE * 3, HUGE);
+        }
+
+        #[test]
+        fn blocks_cross_the_huge_threshold_with_their_contents() {
+            let h = Huge::new();
+            resize(&h, HUGE * 2, 300); // huge to small: unmapped
+            resize(&h, 300, HUGE * 2); // small to huge: stays malloc's
+        }
+
+        #[test]
+        fn a_block_grown_past_huge_stays_mallocs() {
+            let h = Huge::new();
+            let p = h.malloc(300);
+            // SAFETY: `p` is live; the result is freed below.
+            let q = unsafe { h.realloc(p, HUGE * 2) };
+            assert_eq!(h.live(), 0, "not mapped");
+            // SAFETY: from realloc.
+            unsafe { h.free(q) };
+        }
+
+        #[test]
+        fn zero_sizes_are_allowed() {
+            let h = Huge::new();
+            // SAFETY: each block is from this allocator and freed once;
+            // null, as malloc(0) may give, is freed as nothing.
             unsafe {
-                let p = ts_realloc(ptr::null_mut(), 1000);
-                fill(p, 1000);
-                let p = ts_realloc(p, 5000); // small to small
-                check(p, 1000);
-                fill(p, 5000);
-                let p = ts_realloc(p, HUGE * 2); // small to huge
-                check(p, 5000);
-                fill(p, HUGE * 2);
-                let p = ts_realloc(p, HUGE * 3); // huge to huge
-                check(p, HUGE * 2);
-                let p = ts_realloc(p, 300); // huge to small
-                check(p, 300);
-                ts_free(p);
+                h.free(h.malloc(0));
+                h.free(h.calloc(0, 8));
+                h.free(h.calloc(8, 0));
+                h.free(h.realloc(ptr::null_mut(), 0));
+                let small = h.malloc(100);
+                h.free(h.realloc(small, 0));
+                let huge = h.malloc(HUGE);
+                assert_eq!(h.live(), 1);
+                h.free(h.realloc(huge, 0));
             }
+            assert_eq!((h.live(), h.mapped()), (0, 0));
         }
 
         #[test]
         fn free_of_null_is_nothing() {
+            let h = Huge::new();
             // SAFETY: null is allowed, as for free(3).
+            unsafe { h.free(ptr::null_mut()) };
+            // SAFETY: likewise, through tree-sitter's entry point.
             unsafe { ts_free(ptr::null_mut()) };
+        }
+
+        #[test]
+        fn a_block_from_malloc_before_install_is_freed_by_libc() {
+            let h = Huge::new();
+            let p = h.malloc(HUGE);
+            // SAFETY: plain libc allocation, as tree-sitter's default makes.
+            let before = unsafe { libc::malloc(64) };
+            // SAFETY: `before` is malloc's; the table holds only `p`.
+            let before = unsafe { h.realloc(before, 128) };
+            // SAFETY: each live, freed once.
+            unsafe {
+                h.free(before);
+                h.free(p);
+            }
+            assert_eq!(h.live(), 0);
         }
     }
 }
