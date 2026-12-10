@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Typora alternative: MarkAround, a free native Markdown editor</title>
+<meta name="description" content="A free, open-source Typora alternative for Mac and Windows: MarkAround edits rendered Markdown natively, in Rust on the GPU. An honest comparison.">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://markaround.app/vs/typora/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="MarkAround">
+<meta property="og:url" content="https://markaround.app/vs/typora/">
+<meta property="og:title" content="Typora alternative: MarkAround, a free native Markdown editor">
+<meta property="og:description" content="MarkAround vs Typora: price, platforms, editing, export and what each does better. Checked December 2026.">
+<meta property="og:image" content="https://markaround.app/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="MarkAround, the Markdown editor: the Bouncy Hash Critter mascot beside the slogan Markdown, minus the markup">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Typora alternative: MarkAround, a free native Markdown editor">
+<meta name="twitter:description" content="MarkAround vs Typora: price, platforms, editing, export and what each does better. Checked December 2026.">
+<meta name="twitter:image" content="https://markaround.app/og.png">
+<meta name="twitter:image:alt" content="MarkAround, the Markdown editor: the Bouncy Hash Critter mascot beside the slogan Markdown, minus the markup">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    {
+      "@type": "ListItem",
+      "position": 1,
+      "name": "MarkAround",
+      "item": "https://markaround.app/"
+    },
+    {
+      "@type": "ListItem",
+      "position": 2,
+      "name": "Typora alternative",
+      "item": "https://markaround.app/vs/typora/"
+    }
+  ]
+}
+</script>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon-96x96.png" type="image/png" sizes="96x96">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<!-- The mascot mirrors assets/icon.svg, as on the landing page. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="critter" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="14" fill="#0891b2"/>
+    <g transform="rotate(-8 32 32)" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M23.5 9 L20 48 Q19.6 53 24.5 53"/>
+      <path d="M45.5 9 L42 48 Q41.6 53 46.5 53"/>
+      <path d="M9.5 19.5 L55 19.5"/>
+      <path d="M8.5 40.5 L54 40.5"/>
+      <path d="M27 32.4 Q32.5 37.4 38 32.4" stroke-width="3.2"/>
+      <circle cx="28.2" cy="27.2" r="2.7" fill="#ffffff" stroke="none"/>
+      <circle cx="37" cy="27.2" r="2.7" fill="#ffffff" stroke="none"/>
+    </g>
+  </symbol>
+</svg>
+
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="/"><svg aria-hidden="true"><use href="#critter"/></svg>MarkAround</a>
+    <a class="btn primary small" href="/#download">Download</a>
+  </header>
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <ol><li><a href="/">MarkAround</a></li><li><span aria-current="page">Typora alternative</span></li></ol>
+  </nav>
+
+  <main>
+    <article>
+      <h1>A free, native <span class="hl">Typora alternative</span></h1>
+      <p class="lede">Typora made the hidden-syntax Markdown editor popular. <strong>MarkAround</strong> works the same way, but it is free, open source and written in Rust and drawn on the GPU instead of inside Electron or a web view. It is also much younger. This page compares the two as honestly as we can.</p>
+      <div class="actions">
+        <a class="btn primary" href="/#download">Download MarkAround</a>
+        <a class="btn secondary" href="https://github.com/mlperrott/mark-around">Source on GitHub</a>
+      </div>
+      <p class="checked">Typora facts are from typora.io, store.typora.io and Typora's release notes, checked on 10 December 2026. Corrections are welcome on <a href="https://github.com/mlperrott/mark-around/issues">GitHub</a>.</p>
+
+      <h2>MarkAround vs Typora at a glance</h2>
+      <div class="table-box">
+        <table class="compare" style="--a: 'MarkAround'; --b: 'Typora'">
+          <thead><tr><th scope="col"></th><th scope="col">MarkAround</th><th scope="col">Typora</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Price</th><td>Free</td><td>$14.99 one-time (before tax), up to 3 devices per licence, 15-day trial</td></tr>
+            <tr><th scope="row">Source code</th><td>Open source, Apache-2.0</td><td>Closed source</td></tr>
+            <tr><th scope="row">Built with</th><td>Rust on GPUI, drawn on the GPU; no Electron</td><td>Electron on Windows and Linux; a native macOS app that renders with WebKit</td></tr>
+            <tr><th scope="row">Platforms</th><td>macOS 11+ (Apple Silicon and Intel), Windows 10 and 11 (x64); Linux from source only</td><td>macOS, Windows (x64, ARM, 32-bit), Linux (.deb and .tar.gz)</td></tr>
+            <tr><th scope="row">Editing</th><td>Live Preview (syntax shows only at the cursor), Source Mode, Reading Mode</td><td>Live preview with hidden syntax, a source code mode and a read-only mode</td></tr>
+            <tr><th scope="row">Tables</th><td>Grid editing: Tab between cells, row and column grips, paste from spreadsheets; saves a GitHub pipe table</td><td>Visual table editing</td></tr>
+            <tr><th scope="row">Export</th><td>None yet. HTML copy and export is planned for v1.0; PDF and Word are not planned</td><td>PDF and HTML, plus Word, LaTeX, EPUB and more through Pandoc</td></tr>
+            <tr><th scope="row">Diagrams</th><td>Not rendered</td><td>Mermaid and other diagrams</td></tr>
+            <tr><th scope="row">Saving</th><td>Untouched Text is saved byte for byte, tested in CI; table edits rewrite the row or table</td><td>Not a stated guarantee</td></tr>
+            <tr><th scope="row">Coding agents</th><td>Built-in Agent CLI: agents edit the open Document live</td><td>No command line for external agents documented (Typora 2.0, in early access, adds built-in AI chat and extensions)</td></tr>
+            <tr><th scope="row">Maturity</th><td>v0.1.2, first released in 2026</td><td>Years of releases; 1.14 series in 2026, 2.0 in early access</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>What MarkAround does differently</h2>
+      <h3>Native, not a web view</h3>
+      <p>MarkAround is written in Rust and drawn on the GPU with GPUI, the toolkit behind the Zed editor. It is designed to reach an interactive cursor in under 150&nbsp;ms. That is a design target, not a published benchmark, so judge the speed on your own machine.</p>
+      <h3>It leaves your bytes alone</h3>
+      <p>MarkAround edits a file's text in place and never rebuilds it from a parsed tree. Line endings, a BOM, trailing spaces and the final newline stay as they were, so a Git diff shows only what you changed. Tables are the exception: editing a cell rewrites that cell's row, and adding, moving or deleting a row or column, or changing alignment, rewrites the whole table in tidy padded form. This matters most when the file belongs to someone else: a README, a docs folder, a repo.</p>
+      <h3>Tables and the Ribbon</h3>
+      <p>Pipe tables become a grid you edit like a word processor, and the file still gets a plain GitHub table. Formatting lives in a Word-style Ribbon with keyboard shortcuts and KeyTips, and it collapses to one row or hides completely.</p>
+      <h3>Agents can work in the open Document</h3>
+      <p>With the <a href="/agent-cli/">Agent CLI</a>, Claude Code, Codex, Gemini CLI and other coding agents can read and edit the Document you have open. Each Agent Edit shows up live, is one undo step, and reaches disk only when someone saves.</p>
+
+      <h2>Where Typora is stronger</h2>
+      <ul>
+        <li><strong>Maturity.</strong> Typora has years of releases and a large user base. MarkAround is at v0.1, and you will find rough edges.</li>
+        <li><strong>Export.</strong> Typora exports PDF and HTML, and many more formats through Pandoc. MarkAround has no export yet.</li>
+        <li><strong>Linux and more Windows hardware.</strong> Typora ships Linux packages and Windows ARM and 32-bit builds. MarkAround runs on Linux only if you build it from source, and on Windows only on x64.</li>
+        <li><strong>Diagrams and themes.</strong> Typora renders Mermaid diagrams and has a gallery of community themes. MarkAround does neither yet.</li>
+      </ul>
+
+      <h2>Who should pick which</h2>
+      <div class="picks">
+        <section class="pick ours">
+          <h3>Pick MarkAround if</h3>
+          <ul>
+            <li>you want a free, open-source editor;</li>
+            <li>you edit files in Git and want clean diffs;</li>
+            <li>you want tables that edit like a grid;</li>
+            <li>you work with a coding agent in the terminal.</li>
+          </ul>
+        </section>
+        <section class="pick">
+          <h3>Pick Typora if</h3>
+          <ul>
+            <li>you need PDF, Word or other export;</li>
+            <li>you are on Linux and want a packaged app;</li>
+            <li>you rely on Mermaid diagrams or themes;</li>
+            <li>you want a mature tool today and $14.99 is fine.</li>
+          </ul>
+        </section>
+      </div>
+
+      <h2>Other comparisons</h2>
+      <ul class="also">
+        <li><a href="/vs/marktext/">MarkAround vs MarkText</a></li>
+        <li><a href="/vs/obsidian/">MarkAround vs Obsidian</a></li>
+        <li><a href="/agent-cli/">The Agent CLI</a></li>
+      </ul>
+    </article>
+  </main>
+
+  <footer>
+    <nav aria-label="Compare">Compare: <a href="/vs/typora/" aria-current="page">Typora</a> · <a href="/vs/marktext/">MarkText</a> · <a href="/vs/obsidian/">Obsidian</a> · <a href="/agent-cli/">Agent CLI</a></nav>
+    <span>© 2026 Mark Perrott · <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a> · <a href="https://github.com/mlperrott/mark-around">Source on GitHub</a></span>
+  </footer>
+</div>
+</body>
+</html>

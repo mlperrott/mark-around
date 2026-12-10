@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MarkText alternative: MarkAround, a native Markdown editor without Electron</title>
+<meta name="description" content="MarkAround vs MarkText: two free, open-source Markdown editors with live preview. How they differ on Electron, saving, platforms and features.">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://markaround.app/vs/marktext/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="MarkAround">
+<meta property="og:url" content="https://markaround.app/vs/marktext/">
+<meta property="og:title" content="MarkText alternative: MarkAround, a native Markdown editor without Electron">
+<meta property="og:description" content="MarkAround vs MarkText: two free, open-source live-preview Markdown editors compared honestly. Checked December 2026.">
+<meta property="og:image" content="https://markaround.app/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="MarkAround, the Markdown editor: the Bouncy Hash Critter mascot beside the slogan Markdown, minus the markup">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="MarkText alternative: MarkAround, a native Markdown editor without Electron">
+<meta name="twitter:description" content="MarkAround vs MarkText: two free, open-source live-preview Markdown editors compared honestly. Checked December 2026.">
+<meta name="twitter:image" content="https://markaround.app/og.png">
+<meta name="twitter:image:alt" content="MarkAround, the Markdown editor: the Bouncy Hash Critter mascot beside the slogan Markdown, minus the markup">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    {
+      "@type": "ListItem",
+      "position": 1,
+      "name": "MarkAround",
+      "item": "https://markaround.app/"
+    },
+    {
+      "@type": "ListItem",
+      "position": 2,
+      "name": "MarkText alternative",
+      "item": "https://markaround.app/vs/marktext/"
+    }
+  ]
+}
+</script>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon-96x96.png" type="image/png" sizes="96x96">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<!-- The mascot mirrors assets/icon.svg, as on the landing page. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="critter" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="14" fill="#0891b2"/>
+    <g transform="rotate(-8 32 32)" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M23.5 9 L20 48 Q19.6 53 24.5 53"/>
+      <path d="M45.5 9 L42 48 Q41.6 53 46.5 53"/>
+      <path d="M9.5 19.5 L55 19.5"/>
+      <path d="M8.5 40.5 L54 40.5"/>
+      <path d="M27 32.4 Q32.5 37.4 38 32.4" stroke-width="3.2"/>
+      <circle cx="28.2" cy="27.2" r="2.7" fill="#ffffff" stroke="none"/>
+      <circle cx="37" cy="27.2" r="2.7" fill="#ffffff" stroke="none"/>
+    </g>
+  </symbol>
+</svg>
+
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="/"><svg aria-hidden="true"><use href="#critter"/></svg>MarkAround</a>
+    <a class="btn primary small" href="/#download">Download</a>
+  </header>
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <ol><li><a href="/">MarkAround</a></li><li><span aria-current="page">MarkText alternative</span></li></ol>
+  </nav>
+
+  <main>
+    <article>
+      <h1>A native <span class="hl">MarkText alternative</span></h1>
+      <p class="lede">MarkText and <strong>MarkAround</strong> are both free, open-source Markdown editors that let you edit the rendered document. The big differences are under the hood: MarkText runs on Electron and has years of features behind it; MarkAround is native Rust, newer, and strict about leaving your file's bytes alone.</p>
+      <div class="actions">
+        <a class="btn primary" href="/#download">Download MarkAround</a>
+        <a class="btn secondary" href="https://github.com/mlperrott/mark-around">Source on GitHub</a>
+      </div>
+      <p class="checked">MarkText facts are from its GitHub repository and the v0.24.0 release notes (1 December 2026), checked on 10 December 2026. Corrections are welcome on <a href="https://github.com/mlperrott/mark-around/issues">GitHub</a>.</p>
+
+      <h2>MarkAround vs MarkText at a glance</h2>
+      <div class="table-box">
+        <table class="compare" style="--a: 'MarkAround'; --b: 'MarkText'">
+          <thead><tr><th scope="col"></th><th scope="col">MarkAround</th><th scope="col">MarkText</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Price and licence</th><td>Free, Apache-2.0</td><td>Free, MIT</td></tr>
+            <tr><th scope="row">Built with</th><td>Rust on GPUI, drawn on the GPU; no Electron</td><td>Electron (v45 as of MarkText 0.24)</td></tr>
+            <tr><th scope="row">Platforms</th><td>macOS 11+ (Apple Silicon and Intel), Windows 10 and 11 (x64); Linux from source only</td><td>macOS, Windows and Linux, on x64 and ARM; AppImage, .deb, .rpm and Snap</td></tr>
+            <tr><th scope="row">macOS signing</th><td>Signed and notarized; Homebrew cask</td><td>Unsigned: you clear the quarantine flag once after installing</td></tr>
+            <tr><th scope="row">Windows install</th><td>Microsoft Store and winget, or a direct installer</td><td>Direct installer or zip from GitHub, or winget or Chocolatey</td></tr>
+            <tr><th scope="row">Editing</th><td>Live Preview, Source Mode, Reading Mode</td><td>Live preview with syntax revealed while editing, source code mode, Reading Mode</td></tr>
+            <tr><th scope="row">Saving</th><td>Text is edited in place; Untouched Text is saved byte for byte, except that table edits rewrite the row or table</td><td>Markdown is written out from the editor's document model</td></tr>
+            <tr><th scope="row">Export</th><td>None yet; HTML export is planned for v1.0</td><td>HTML and PDF</td></tr>
+            <tr><th scope="row">Diagrams</th><td>Not rendered</td><td>Mermaid and other diagrams</td></tr>
+            <tr><th scope="row">Coding agents</th><td>Built-in <a href="/agent-cli/">Agent CLI</a></td><td>No agent interface documented</td></tr>
+            <tr><th scope="row">Project status</th><td>v0.1.2, first released in 2026</td><td>Active again: no releases from March 2022 to May 2026, then frequent ones; v0.24.0 on 1 December 2026</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>What MarkAround does differently</h2>
+      <h3>No Electron</h3>
+      <p>MarkAround is a native app written in Rust and drawn on the GPU with GPUI. It is designed for a cold start under 150&nbsp;ms and smooth scrolling through very large files. Those are design targets, not published benchmarks, so try it on your own files.</p>
+      <h3>Saves exactly what you changed</h3>
+      <p>MarkText's editor holds the document in its own model and writes Markdown back out from it; its 0.24 release notes list fixes to how links, emphasis and heading styles survive that round trip. MarkAround never rebuilds a file from a parsed tree. It edits the text in place, so Untouched Text, line endings, a BOM and trailing spaces come back byte for byte. Tables are the exception: editing a cell rewrites that cell's row, and adding, moving or deleting a row or column, or changing alignment, rewrites the whole table in tidy padded form.</p>
+      <h3>Tables, Ribbon and agents</h3>
+      <p>MarkAround edits pipe tables as a grid, with Tab between cells, row and column grips, and spreadsheet paste. Formatting sits in a Word-style Ribbon with KeyTips. And through the <a href="/agent-cli/">Agent CLI</a>, coding agents such as Claude Code and Codex can edit the Document you have open, one undo step at a time.</p>
+
+      <h2>Where MarkText is stronger</h2>
+      <ul>
+        <li><strong>Linux and ARM.</strong> MarkText ships packages for Linux, and ARM builds for every platform. MarkAround has no Linux packages and no Windows ARM build.</li>
+        <li><strong>Export.</strong> MarkText exports HTML and PDF today. MarkAround has no export yet.</li>
+        <li><strong>Features built up over years.</strong> Mermaid diagrams, multiple folders in one window, themes, many languages for the interface, and Pandoc-style options. MarkAround is at v0.1 and has a shorter list.</li>
+        <li><strong>Community.</strong> MarkText has a large, long-standing community of users and contributors.</li>
+      </ul>
+
+      <h2>Who should pick which</h2>
+      <div class="picks">
+        <section class="pick ours">
+          <h3>Pick MarkAround if</h3>
+          <ul>
+            <li>you want a native app rather than Electron;</li>
+            <li>you edit files under Git and want minimal diffs;</li>
+            <li>you want a signed, notarized Mac app, or a Microsoft Store install on Windows;</li>
+            <li>you work alongside a coding agent.</li>
+          </ul>
+        </section>
+        <section class="pick">
+          <h3>Pick MarkText if</h3>
+          <ul>
+            <li>you use Linux or an ARM Windows PC;</li>
+            <li>you need HTML or PDF export;</li>
+            <li>you rely on Mermaid diagrams;</li>
+            <li>you want the longer feature list today.</li>
+          </ul>
+        </section>
+      </div>
+
+      <h2>Other comparisons</h2>
+      <ul class="also">
+        <li><a href="/vs/typora/">MarkAround vs Typora</a></li>
+        <li><a href="/vs/obsidian/">MarkAround vs Obsidian</a></li>
+        <li><a href="/agent-cli/">The Agent CLI</a></li>
+      </ul>
+    </article>
+  </main>
+
+  <footer>
+    <nav aria-label="Compare">Compare: <a href="/vs/typora/">Typora</a> · <a href="/vs/marktext/" aria-current="page">MarkText</a> · <a href="/vs/obsidian/">Obsidian</a> · <a href="/agent-cli/">Agent CLI</a></nav>
+    <span>© 2026 Mark Perrott · <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a> · <a href="https://github.com/mlperrott/mark-around">Source on GitHub</a></span>
+  </footer>
+</div>
+</body>
+</html>

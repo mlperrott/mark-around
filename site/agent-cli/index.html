@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent CLI: let Claude Code, Codex and Gemini CLI edit your open Markdown</title>
+<meta name="description" content="The markaround Agent CLI lets coding agents like Claude Code, Codex and Gemini CLI read and edit the Markdown open in MarkAround, live and undoable.">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://markaround.app/agent-cli/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="MarkAround">
+<meta property="og:url" content="https://markaround.app/agent-cli/">
+<meta property="og:title" content="Agent CLI: let Claude Code, Codex and Gemini CLI edit your open Markdown">
+<meta property="og:description" content="Coding agents edit the Document open in MarkAround: live in your window, one undo step each, saved only when someone saves.">
+<meta property="og:image" content="https://markaround.app/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="MarkAround, the Markdown editor: the Bouncy Hash Critter mascot beside the slogan Markdown, minus the markup">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Agent CLI: let Claude Code, Codex and Gemini CLI edit your open Markdown">
+<meta name="twitter:description" content="Coding agents edit the Document open in MarkAround: live in your window, one undo step each, saved only when someone saves.">
+<meta name="twitter:image" content="https://markaround.app/og.png">
+<meta name="twitter:image:alt" content="MarkAround, the Markdown editor: the Bouncy Hash Critter mascot beside the slogan Markdown, minus the markup">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    {
+      "@type": "ListItem",
+      "position": 1,
+      "name": "MarkAround",
+      "item": "https://markaround.app/"
+    },
+    {
+      "@type": "ListItem",
+      "position": 2,
+      "name": "Agent CLI",
+      "item": "https://markaround.app/agent-cli/"
+    }
+  ]
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "The MarkAround Agent CLI",
+  "description": "The markaround Agent CLI lets coding agents like Claude Code, Codex and Gemini CLI read and edit the Markdown open in MarkAround, live and undoable.",
+  "url": "https://markaround.app/agent-cli/",
+  "image": "https://markaround.app/og.png",
+  "datePublished": "2026-12-10T00:00:00+11:00",
+  "dateModified": "2026-12-10T00:00:00+11:00",
+  "inLanguage": "en",
+  "author": {
+    "@type": "Person",
+    "name": "Mark Perrott",
+    "url": "https://github.com/mlperrott"
+  },
+  "about": {
+    "@type": "SoftwareApplication",
+    "name": "MarkAround",
+    "url": "https://markaround.app/",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "macOS, Windows",
+    "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
+  }
+}
+</script>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon-96x96.png" type="image/png" sizes="96x96">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<!-- The mascot mirrors assets/icon.svg, as on the landing page. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="critter" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="14" fill="#0891b2"/>
+    <g transform="rotate(-8 32 32)" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M23.5 9 L20 48 Q19.6 53 24.5 53"/>
+      <path d="M45.5 9 L42 48 Q41.6 53 46.5 53"/>
+      <path d="M9.5 19.5 L55 19.5"/>
+      <path d="M8.5 40.5 L54 40.5"/>
+      <path d="M27 32.4 Q32.5 37.4 38 32.4" stroke-width="3.2"/>
+      <circle cx="28.2" cy="27.2" r="2.7" fill="#ffffff" stroke="none"/>
+      <circle cx="37" cy="27.2" r="2.7" fill="#ffffff" stroke="none"/>
+    </g>
+  </symbol>
+</svg>
+
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="/"><svg aria-hidden="true"><use href="#critter"/></svg>MarkAround</a>
+    <a class="btn primary small" href="/#download">Download</a>
+  </header>
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <ol><li><a href="/">MarkAround</a></li><li><span aria-current="page">Agent CLI</span></li></ol>
+  </nav>
+
+  <main>
+    <article>
+      <h1>The <span class="hl">Agent CLI</span>: coding agents edit your open Markdown, live</h1>
+      <p class="lede">MarkAround ships a small command-line tool, <code>markaround</code>. Claude Code, Codex, Gemini CLI, Cursor and any other agent that can run a shell use it to <strong>read and edit the Document you have open</strong>. You watch each change land in your window, every change is one undo step, and nothing is saved until you or the agent ask.</p>
+      <div class="actions">
+        <a class="btn primary" href="/#download">Download MarkAround</a>
+        <a class="btn secondary" href="https://github.com/mlperrott/mark-around#agent-cli-markaround">Agent CLI on GitHub</a>
+      </div>
+
+      <h2>How it works</h2>
+      <p>The app listens on a local socket that only your user account can open: a private directory on macOS and Linux, a per-user named pipe on Windows. It never opens a network port. The <code>markaround</code> command sends one request over that socket and prints the answer.</p>
+      <p>An Agent Edit changes the open Document's text, not the file on disk. That has a few consequences:</p>
+      <ul>
+        <li><strong>The agent sees what you see,</strong> including changes you have typed but not saved.</li>
+        <li><strong>You see what the agent does.</strong> The changed text appears at once and is tinted for about two seconds, in Live Preview, Source Mode or Reading Mode.</li>
+        <li><strong>Every Agent Edit is one undo step,</strong> never merged with your typing. Undo works even in Reading Mode.</li>
+        <li><strong>Nothing reaches disk</strong> until someone saves. The Document is marked Dirty, just as if you had typed the change.</li>
+        <li><strong>Untouched Text stays byte for byte.</strong> An edit replaces only the exact text it matched, so your caret, your selection and the rest of the file are left alone.</li>
+      </ul>
+
+      <h2>The commands</h2>
+      <pre class="term"><code><span class="c"># Open MarkAround, or bring it to the front</span>
+<span class="p">$ </span>markaround
+
+<span class="c"># Which Documents are open, and which one is active</span>
+<span class="p">$ </span>markaround list
+
+<span class="c"># Open a file or Folder in the running app</span>
+<span class="p">$ </span>markaround open README.md
+
+<span class="c"># The active Document's text, unsaved edits included</span>
+<span class="p">$ </span>markaround read active
+
+<span class="c"># One exact-text replacement, live in the window</span>
+<span class="p">$ </span>markaround edit active --old "teh" --new "the"
+
+<span class="c"># Where the caret is, and what is selected</span>
+<span class="p">$ </span>markaround selection
+
+<span class="c"># Save without a dialog</span>
+<span class="p">$ </span>markaround save active</code></pre>
+      <p>A Document is named by its path, by <code>active</code> for the one you were last looking at, or by the id <code>list</code> gives an Untitled Document. Every subcommand takes <code>--json</code>. For several replacements at once, <code>edit --stdin</code> takes a JSON object, <code>{"edits": [...]}</code>: all of them apply, or none do.</p>
+      <h3>Edits that cannot go wrong quietly</h3>
+      <p>Each old text must match exactly once in the current Document, unless the agent asks for every occurrence. If it matches zero or several times, the edit fails, changes nothing, and reports the match count, so the agent reads again and retries. No lock is needed, and you can keep typing while the agent works. <code>save</code> also fails rather than guess: on an Untitled Document, a read-only one, or a file that changed on disk.</p>
+
+      <h2>Set it up</h2>
+      <h3>1. Put <code>markaround</code> on your PATH</h3>
+      <p>The Homebrew cask, the Microsoft Store package and the Windows installer all do this for you. If you installed the macOS <code>.dmg</code>, choose <strong>Install Command-Line Tool…</strong> from the app menu.</p>
+      <h3>2. Teach your agent</h3>
+      <pre class="term"><code><span class="p">$ </span>markaround skill install</code></pre>
+      <p>This writes a short Agent Skill where your harness looks for skills: <code>~/.claude/skills</code> for Claude Code and <code>~/.agents/skills</code> for Codex, Gemini CLI, Cursor and others; both, if you have both. <code>--target claude</code> or <code>--target agents</code> picks one, and <code>--project</code> writes under the current directory instead. The skill costs the agent almost no context until it is needed.</p>
+      <h3>3. Ask</h3>
+      <p>Open a Document in MarkAround and tell your agent something like “tidy up the table in the doc I have open” or “rewrite the selected paragraph”. It reads the selection or the active Document, edits it, and you watch.</p>
+
+      <h2>Safety and limits</h2>
+      <ul>
+        <li><strong>Local and private.</strong> Only your user account can reach the socket, and there is no TCP port.</li>
+        <li><strong>You can turn it off.</strong> A setting refuses all Agent requests except opening files and bringing the window forward.</li>
+        <li><strong>Not a plugin system.</strong> The command set is fixed, and no third-party code runs inside MarkAround.</li>
+        <li><strong>Open Documents only.</strong> For files that are not open, agents use their own file tools, or run <code>markaround open</code> first.</li>
+        <li><strong>Shell-based agents for now.</strong> Apps that cannot run a shell, such as the ChatGPT and Claude desktop apps, are not supported yet. An MCP server over the same socket is planned.</li>
+        <li><strong>Platforms.</strong> The Agent CLI ships with MarkAround for macOS and Windows; on Linux, build it from source with the app.</li>
+      </ul>
+
+      <h2>See also</h2>
+      <ul class="also">
+        <li><a href="/vs/typora/">MarkAround vs Typora</a></li>
+        <li><a href="/vs/marktext/">MarkAround vs MarkText</a></li>
+        <li><a href="/vs/obsidian/">MarkAround vs Obsidian</a></li>
+      </ul>
+    </article>
+  </main>
+
+  <footer>
+    <nav aria-label="Compare">Compare: <a href="/vs/typora/">Typora</a> · <a href="/vs/marktext/">MarkText</a> · <a href="/vs/obsidian/">Obsidian</a> · <a href="/agent-cli/" aria-current="page">Agent CLI</a></nav>
+    <span>© 2026 Mark Perrott · <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a> · <a href="https://github.com/mlperrott/mark-around">Source on GitHub</a></span>
+  </footer>
+</div>
+</body>
+</html>
