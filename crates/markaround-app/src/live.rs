@@ -14,7 +14,7 @@ use crate::preview::{Cursor, LineView};
 use crate::tables::{CellView, TableModel, TableRow};
 use crate::{Editor, LINE_H};
 use gpui_kit::{Context, Window};
-use markaround_syntax::decorate::{decorate, Decorations};
+use markaround_syntax::decorate::{decorate, Decorations, FencedCode};
 use markaround_syntax::{BlockIndex, BlockKind};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -980,6 +980,53 @@ impl Editor {
             .iter()
             .find(|l| l.range.start <= offset && offset < l.range.end)
             .map(|l| l.dest.clone())
+    }
+
+    /// The fenced code block holding `offset`, its fences included, in any
+    /// View Mode.
+    pub(crate) fn fenced_code_at(&mut self, offset: usize) -> Option<FencedCode> {
+        let held = |d: &Decorations| {
+            d.fences
+                .iter()
+                .find(|f| f.range.start <= offset && offset <= f.range.end)
+                .cloned()
+        };
+        // The blocks that hold `offset` or end at it (a closing fence at
+        // the end of a Document with no final line break).
+        let around = |blocks: &BlockIndex| -> Vec<Range<usize>> {
+            let b = blocks.blocks();
+            let i = b.partition_point(|b| b.range.end < offset);
+            b[i..]
+                .iter()
+                .take_while(|b| b.range.start <= offset)
+                .map(|b| b.range.clone())
+                .collect()
+        };
+        if self.live.mode == ViewMode::Source {
+            // Source Mode keeps no block index: parse the Document once.
+            let text = self.buffer.text();
+            let index = BlockIndex::parse(&text);
+            return around(&index).into_iter().find_map(|r| {
+                let from = self.buffer.line_start(self.buffer.line_of(r.start));
+                text.get(from..r.end).and_then(|t| held(&decorate(t, from)))
+            });
+        }
+        self.refresh_live();
+        let ranges = around(&self.live.blocks);
+        self.decorate_blocks(&ranges);
+        ranges
+            .iter()
+            .find_map(|r| self.live.decos.get(&r.start).and_then(held))
+    }
+
+    /// The code of the fenced block holding `offset`, without its fences:
+    /// the text between them as in the file, line endings included.
+    pub(crate) fn fenced_code_text(&mut self, offset: usize) -> Option<String> {
+        let f = self.fenced_code_at(offset)?;
+        f.code
+            .iter()
+            .map(|r| self.buffer.slice(r.clone()))
+            .collect()
     }
 
     /// Toggle the task checkbox whose `[ ]` or `[x]` is at `r`. Only the

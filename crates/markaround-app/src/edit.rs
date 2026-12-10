@@ -12,7 +12,22 @@
 use crate::Editor;
 use gpui_kit::*;
 
-actions!(markaround, [Save, SaveAs, Undo, Redo, Cut, Copy, SelectAll]);
+actions!(
+    markaround,
+    [
+        Save,
+        SaveAs,
+        Undo,
+        Redo,
+        Cut,
+        Copy,
+        SelectAll,
+        CopyCodeBlock
+    ]
+);
+
+/// How long a code block's copy button says "Copied".
+pub(crate) const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The bindings: Cmd on macOS, Ctrl elsewhere. Redo is also Cmd/Ctrl+Y.
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -56,6 +71,9 @@ pub(crate) fn on_actions<E: InteractiveElement>(
     let el = on::<Redo, _>(el, view, cx, |e, _, _| e.redo());
     let el = on::<Cut, _>(el, view, cx, |e, _, cx| e.cut(cx));
     let el = on::<Copy, _>(el, view, cx, |e, _, cx| e.copy(cx));
+    let el = on::<CopyCodeBlock, _>(el, view, cx, |e, _, cx| {
+        e.copy_code_block(e.caret, cx);
+    });
     on::<SelectAll, _>(el, view, cx, |e, _, _| e.select_all())
 }
 
@@ -76,6 +94,39 @@ impl Editor {
             // Its own undo step, which typing after it does not join.
             self.buffer.commit_group();
         }
+    }
+
+    /// Copy the code of the fenced block holding `at`, without its fences,
+    /// as the file has it. The caret and the Document are left alone.
+    /// False, copying nothing, outside a fenced block.
+    pub(crate) fn copy_code_block(&mut self, at: usize, cx: &mut Context<Self>) -> bool {
+        let Some(f) = self.fenced_code_at(at) else {
+            return false;
+        };
+        let Some(code) = self.fenced_code_text(at) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        let n = self.code_copied.map_or(0, |c| c.1) + 1;
+        self.code_copied = Some((f.range.start, n));
+        self.a11y_notice = Some((self.caret, "Code copied".to_string()));
+        cx.spawn(async move |e, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            e.update(cx, |e, cx| {
+                if e.code_copied.is_some_and(|c| c.1 == n) {
+                    e.code_copied = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    /// The caret is in a fenced code block, for Copy Code Block.
+    pub(crate) fn caret_in_fenced_code(&mut self) -> bool {
+        self.fenced_code_at(self.caret).is_some()
     }
 
     /// Select the whole Document, as any other selection is made: the
@@ -106,12 +157,13 @@ pub(crate) fn forward_to_text_fields<E: InteractiveElement>(el: E) -> E {
 
 /// The commands as the Command Palette and the menus name them: (label,
 /// Action).
-pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 7] {
+pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 8] {
     [
         ("Undo", Box::new(Undo)),
         ("Redo", Box::new(Redo)),
         ("Cut", Box::new(Cut)),
         ("Copy", Box::new(Copy)),
+        ("Copy Code Block", Box::new(CopyCodeBlock)),
         ("Paste", Box::new(crate::Paste)),
         ("Paste as Plain Text", Box::new(crate::PasteAsPlainText)),
         ("Select All", Box::new(SelectAll)),
@@ -219,6 +271,35 @@ mod tests {
         cx.simulate_keystrokes(&format!("{M}-s"));
         assert_eq!(std::fs::read(&p).unwrap(), b"two\r\n");
         assert!(!e.read_with(&cx, |e, _| e.buffer.is_dirty()));
+    }
+
+    /// Copy Code Block copies the code of the block holding the caret, and
+    /// nothing elsewhere.
+    #[gpui_kit::test]
+    fn copy_code_block_copies_the_caret_s_block(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        let doc = "para\n\n> ```sh\n> ls\n> ```\n";
+        std::fs::write(&p, doc).unwrap();
+        let (ws, mut cx) = window(cx, p);
+        let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        let run = |cx: &mut VisualTestContext| {
+            let f = focus.clone();
+            cx.update(|window, cx| f.dispatch_action(&super::CopyCodeBlock, window, cx));
+            cx.run_until_parked();
+        };
+        let clip = |cx: &mut VisualTestContext| cx.read_from_clipboard().and_then(|c| c.text());
+        e.update(&mut cx, |e, _| e.move_to(1, false, false));
+        run(&mut cx);
+        assert_eq!(clip(&mut cx), None, "not in a fenced block");
+        e.update(&mut cx, |e, _| {
+            e.move_to(doc.find("ls").unwrap(), false, false)
+        });
+        run(&mut cx);
+        assert_eq!(clip(&mut cx).as_deref(), Some("ls\n"));
+        assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), doc);
     }
 
     /// Cut, then typing at once: the Cut is an undo step of its own.

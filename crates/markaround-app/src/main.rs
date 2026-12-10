@@ -136,6 +136,12 @@ struct Editor {
     table_hover: Option<usize>,
     /// The grip or `+` button under the pointer, for its hover colour.
     chrome_hover: Option<(usize, canvas::Chrome)>,
+    /// The fenced code block under the pointer, by its start, whose copy
+    /// button shows; and whether the pointer is on the button.
+    code_hover: Option<(usize, bool)>,
+    /// The fenced code block whose code was just copied, by its start, and
+    /// which copy that was: its button says "Copied" for a moment.
+    code_copied: Option<(usize, u64)>,
     /// A row or column grip being dragged.
     grip_drag: Option<structure::GripDrag>,
     /// Where a mouse drag that may select cells started.
@@ -302,6 +308,8 @@ impl Editor {
             pending_table: None,
             table_hover: None,
             chrome_hover: None,
+            code_hover: None,
+            code_copied: None,
             grip_drag: None,
             drag_cell: None,
             focus_mode: false,
