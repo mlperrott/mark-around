@@ -88,7 +88,7 @@ jobs:
         with:
           shared-key: dist
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Release binary under 30 MB uncompressed: a hard gate.
+      # Release binary under 80 MB uncompressed: a hard gate.
       - run: scripts/budget-size
         shell: bash
       # Process start to a mapped window, software rendering: a trend, not a

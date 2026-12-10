@@ -19,6 +19,7 @@
 
 use crate::settings;
 use gpui_kit::{Action, App, Rgba, Window, WindowAppearance};
+use markaround_highlight::Role;
 use std::cell::Cell;
 
 /// The settings file's key for the user's choice.
@@ -179,6 +180,13 @@ pub(crate) fn reset_for_tests() {
     CHROME.with(|c| c.set(None));
 }
 
+/// Draw in `a` from now on, without asking anything else (tests of
+/// what is drawn in each Appearance).
+#[cfg(test)]
+pub(crate) fn set_for_tests(a: Appearance) {
+    ACTIVE.with(|c| c.set(a));
+}
+
 /// The Appearance every window is drawn in now.
 pub(crate) fn appearance() -> Appearance {
     ACTIVE.with(Cell::get)
@@ -331,6 +339,42 @@ pub(crate) struct Palette {
     pub alert_important: Rgba,
     pub alert_warning: Rgba,
     pub alert_caution: Rgba,
+    /// Highlighted code's colours, on `code_block_bg`.
+    pub syntax: SyntaxColors,
+}
+
+/// The colour of each highlighted code [`Role`]. Each keeps WCAG AA
+/// contrast (4.5:1) on `code_block_bg`; comments, which recede, keep 3:1
+/// (`syntax_colours_keep_their_contrast`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SyntaxColors {
+    pub keyword: Rgba,
+    pub string: Rgba,
+    pub comment: Rgba,
+    pub constant: Rgba,
+    pub function: Rgba,
+    pub type_: Rgba,
+    pub punctuation: Rgba,
+    pub property: Rgba,
+    pub inserted: Rgba,
+    pub deleted: Rgba,
+}
+
+impl SyntaxColors {
+    pub(crate) fn of(&self, role: Role) -> Rgba {
+        match role {
+            Role::Keyword => self.keyword,
+            Role::String => self.string,
+            Role::Comment => self.comment,
+            Role::Constant => self.constant,
+            Role::Function => self.function,
+            Role::Type => self.type_,
+            Role::Punctuation => self.punctuation,
+            Role::Property => self.property,
+            Role::Inserted => self.inserted,
+            Role::Deleted => self.deleted,
+        }
+    }
 }
 
 /// GitHub's light look.
@@ -381,6 +425,18 @@ pub(crate) const LIGHT: Palette = Palette {
     alert_important: hex(0x8250df),
     alert_warning: hex(0x9a6700),
     alert_caution: hex(0xcf222e),
+    syntax: SyntaxColors {
+        keyword: hex(0xcf222e),
+        string: hex(0x0a3069),
+        comment: hex(0x59636e),
+        constant: hex(0x0550ae),
+        function: hex(0x8250df),
+        type_: hex(0x953800),
+        punctuation: hex(0x424a53),
+        property: hex(0x116329),
+        inserted: hex(0x116329),
+        deleted: hex(0x82071e),
+    },
 };
 
 /// GitHub's dark look. Text keeps WCAG AA contrast (4.5:1) on the page
@@ -432,6 +488,18 @@ pub(crate) const DARK: Palette = Palette {
     alert_important: hex(0xab7df8),
     alert_warning: hex(0xd29922),
     alert_caution: hex(0xf85149),
+    syntax: SyntaxColors {
+        keyword: hex(0xff7b72),
+        string: hex(0xa5d6ff),
+        comment: hex(0x8b949e),
+        constant: hex(0x79c0ff),
+        function: hex(0xd2a8ff),
+        type_: hex(0xffa657),
+        punctuation: hex(0xb1bac4),
+        property: hex(0x7ee787),
+        inserted: hex(0x7ee787),
+        deleted: hex(0xffa198),
+    },
 };
 
 #[cfg(test)]
@@ -555,6 +623,47 @@ mod tests {
         crate::ribbon::init_for_tests(cx);
         assert_eq!(appearance(), Appearance::Light);
         assert_eq!(chrome_asked(), None);
+    }
+
+    /// WCAG 2's relative luminance of an opaque colour.
+    fn luminance(c: Rgba) -> f32 {
+        let lin = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn the_contrast_formula_matches_wcag() {
+        let ratio = contrast(hex(0x000000), hex(0xffffff));
+        assert!((ratio - 21.0).abs() < 0.01, "{ratio}");
+        let ratio = contrast(hex(0x777777), hex(0xffffff));
+        assert!((ratio - 4.48).abs() < 0.01, "{ratio}");
+    }
+
+    /// Every syntax colour is readable on a code block, in both
+    /// Appearances: 4.5:1 (WCAG AA), or 3:1 for comments, which recede.
+    #[test]
+    fn syntax_colours_keep_their_contrast() {
+        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            for role in Role::ALL {
+                let ratio = contrast(p.syntax.of(role), p.code_block_bg);
+                let least = if role == Role::Comment { 3.0 } else { 4.5 };
+                assert!(
+                    ratio >= least,
+                    "{name} {role:?}: {ratio:.2}:1 on code_block_bg, under {least}:1"
+                );
+            }
+        }
     }
 
     /// Every colour is the Palette's: no colour literal outside this

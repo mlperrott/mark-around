@@ -33,6 +33,7 @@ mod clipboard_html;
 mod code_font;
 mod edit;
 mod geometry;
+mod highlight;
 mod images;
 mod insert;
 mod live;
@@ -562,7 +563,8 @@ impl Editor {
         self.live
             .lens
             .edited(&self.buffer, r.start, &removed, text.len());
-        self.live.note_edit(r.start, removed, text.len());
+        self.live
+            .note_edit(&self.buffer, r.start, removed, text.len());
         self.caret = r.start + text.len();
         self.anchor = self.caret;
         self.goal_x = None;

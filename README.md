@@ -44,7 +44,7 @@ Linux builds and runs from source — see [Building from source](#building-from-
 
 ## Features
 
-- **Live Preview, Source Mode & Reading Mode** — Edit in a rendered view where inline delimiters (`**bold**`, `*italic*`, `` `code` ``, `[links](url)`) and block prefixes reveal only at the cursor or selection. Fenced code blocks show a language badge and a hover **Copy** button in place of their fences. Switch to raw Source Mode (`Cmd/Ctrl+E`) or read-only Reading Mode at any time.
+- **Live Preview, Source Mode & Reading Mode** — Edit in a rendered view where inline delimiters (`**bold**`, `*italic*`, `` `code` ``, `[links](url)`) and block prefixes reveal only at the cursor or selection. Fenced code blocks show a language badge and a hover **Copy** button in place of their fences, and their code is syntax-highlighted in every View Mode (tree-sitter, with 26 compiled-in languages: Bash, C, C++, C#, CSS, Diff, Dockerfile, Go, HTML, Java, JavaScript/JSX, JSON, Kotlin, Lua, Make, PHP, Python, Ruby, Rust, SQL, Swift, TOML, TSX, TypeScript, XML and YAML; common aliases such as `rs`, `py`, `sh` and `yml` work too). Switch to raw Source Mode (`Cmd/Ctrl+E`) or read-only Reading Mode at any time.
 - **GitHub-compatible Dialect** — Supports CommonMark and GFM (tables, task lists, strikethrough, autolinks), plus GitHub alerts (`> [!NOTE]`), footnotes, and math (`$...$`, `$$...$$`). Anything outside the Dialect is preserved as literal text and never rewritten.
 - **Lossless save ([ADR-0002](docs/adr/0002-lossless-save-policy.md))** — The file's bytes are the Document; MarkAround edits text in place and never re-serializes from a syntax tree. Line endings, BOM, trailing whitespace, and final newlines stay intact so Git diffs contain only what you changed. Saving is explicit (`Cmd/Ctrl+S`), backed by a crash-recovery journal and a non-modal *Reload / Keep mine* banner when files change on disk.
 - **Word-like table editor** — GFM pipe tables render as an interactive grid with `Tab`/`Shift+Tab` cell navigation, row and column grips, reordering, rectangular multi-cell selection, TSV/CSV spreadsheet paste, and a contextual **Table Tools** Ribbon tab. A Cell Edit rewrites only its row; a Structural Table Edit formats the table cleanly and asks before dropping Overflow Cells.
@@ -124,12 +124,13 @@ See [packaging/README.md](packaging/README.md) for building the macOS Universal 
 
 ## Architecture
 
-MarkAround separates its core editor crates from the UI shell ([ADR-0001](docs/adr/0001-gpui-kit-shell-custom-canvas.md)): only `markaround-app` depends on GPUI and `gpui-kit`, and its Document canvas uses core GPUI APIs only. Document structure comes from `pulldown-cmark` ([ADR-0003](docs/adr/0003-pulldown-cmark-for-structure.md)).
+MarkAround separates its core editor crates from the UI shell ([ADR-0001](docs/adr/0001-gpui-kit-shell-custom-canvas.md)): only `markaround-app` depends on GPUI and `gpui-kit`, and its Document canvas uses core GPUI APIs only. Document structure comes from `pulldown-cmark` ([ADR-0003](docs/adr/0003-pulldown-cmark-for-structure.md)); `tree-sitter` only highlights the code in fenced code blocks.
 
 | Crate | Responsibility | GPUI |
 | --- | --- | --- |
 | `markaround-text` | Rope buffer (`ropey`), edits, undo, crash-recovery journal, line endings & BOM | No |
 | `markaround-syntax` | `pulldown-cmark` Dialect parser wrapper and incremental block index | No |
+| `markaround-highlight` | Fenced code blocks' syntax highlighting: `tree-sitter` and its compiled-in grammars, each built on first use | No |
 | `markaround-table` | GFM table grid model, Cell Edit and Structural Table Edit serialization | No |
 | `markaround-search` | Fuzzy matching (`nucleo`), Folder file index, and full-text search | No |
 | `markaround-html` | HTML-to-Markdown clipboard paste conversion | No |

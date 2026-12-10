@@ -506,7 +506,8 @@ impl Editor {
         self.live
             .lens
             .edited(&self.buffer, r.start, &r.removed, r.inserted_len);
-        self.live.note_edit(r.start, r.removed, r.inserted_len);
+        self.live
+            .note_edit(&self.buffer, r.start, r.removed, r.inserted_len);
         self.caret = self.clamp_caret(self.caret);
         self.anchor = self.clamp_caret(self.anchor);
     }
@@ -1279,6 +1280,26 @@ mod tests {
             let theirs = e.with_view(other, |e| (e.live.mode, e.layout.is_none()));
             assert_eq!(theirs, Some((ViewMode::Source, true)));
             assert!(!e.any_view_rendered());
+        });
+    }
+
+    /// A reload that brings a fence in or takes it out is noticed by
+    /// Source Mode, from the buffer in place.
+    #[gpui_kit::test]
+    fn a_reload_adding_or_removing_a_fence_is_noticed_in_source_mode(cx: &mut TestAppContext) {
+        let d = open(cx, b"Text\n");
+        with(cx, &d, |e, _, _| {
+            e.set_view_mode(crate::live::ViewMode::Source);
+            e.line_view(0);
+            assert!(e.live.blocks().blocks().is_empty());
+            fs::write(&d.path, b"Text\n\n```rust\nlet a = 1;\n```\n").unwrap();
+            e.check_disk();
+            e.line_view(0);
+            assert!(!e.live.blocks().blocks().is_empty(), "a fence came");
+            fs::write(&d.path, b"Text\n\nlet a = 1;\n").unwrap();
+            e.check_disk();
+            e.line_view(0);
+            assert!(e.live.blocks().blocks().is_empty(), "the fence went");
         });
     }
 

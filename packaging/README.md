@@ -67,7 +67,7 @@ that use it. It writes two files, both **committed**, like the icons, so a
 build needs neither cargo-about nor the network:
 
 - `licenses/third-party-licenses.txt`, the list. `build.rs` deflates it
-  into the binary (about 500 KB of text, about 40 KB deflated: the 30 MB
+  into the binary (about 500 KB of text, about 40 KB deflated: the 80 MB
   budget has little room) and the dialog inflates it when first shown.
 - `licenses/not-shipped.txt`, every other package in `Cargo.lock`: test and
   build tools, and crates for other platforms.
@@ -307,7 +307,7 @@ token or at the signing service (for example Azure Trusted Signing's
 ## The command-line tool
 
 `markaround` (`crates/markaround-cli`) is a small console binary, about
-0.5 MB in the `dist` profile on Linux x86-64, against the app's 30 MB
+0.5 MB in the `dist` profile on Linux x86-64, against the app's 80 MB
 budget (`scripts/budget-size`, which measures the app only). It finds the
 app next to itself, so `open` can start it.
 

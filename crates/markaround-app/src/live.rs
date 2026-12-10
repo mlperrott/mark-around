@@ -16,6 +16,7 @@ use crate::{Editor, LINE_H};
 use gpui_kit::{Context, Window};
 use markaround_syntax::decorate::{decorate, Decorations, FencedCode};
 use markaround_syntax::{BlockIndex, BlockKind};
+use markaround_text::Buffer;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -181,6 +182,8 @@ pub(crate) struct LiveState {
     pending: Pending,
     /// Decorations by block start; cleared on every edit.
     decos: HashMap<usize, Decorations>,
+    /// Fenced code blocks' syntax highlights (`highlight.rs`).
+    pub(crate) code: crate::highlight::CodeHighlights,
     /// Lines of their own height (headings), from the block index.
     sized: Vec<(usize, f32)>,
     /// Top-level tables, in order.
@@ -221,6 +224,15 @@ pub(crate) struct LiveState {
     keep_index: bool,
     /// Keep it for the Outline panel too, which is showing this Document.
     pub(crate) outline_index: bool,
+    /// The Document may hold a fenced code block (it has a run of three
+    /// backticks or tildes), so Source Mode keeps the index to highlight
+    /// its code. Edits keep it current around where they land; None: to
+    /// be looked at again, since the text changed wholesale or lost a
+    /// backtick or tilde.
+    fences: Option<bool>,
+    /// Whole-Document looks for a fence (for tests).
+    #[cfg(test)]
+    pub(crate) fence_scans: usize,
     /// The edits the Outline has not seen yet (`Editor::outline`).
     pub(crate) outline_changes: markaround_syntax::outline::Changes,
     fresh: bool,
@@ -253,6 +265,22 @@ pub(crate) struct GeometryKey {
 const PROSE_EM: f32 = 0.5;
 const MONO_EM: f32 = 0.6;
 
+/// The bytes hold a run of three backticks or tildes: a fence, maybe.
+fn has_fence(bytes: impl Iterator<Item = u8>) -> bool {
+    let mut run = (0u8, 0usize);
+    for b in bytes {
+        run = match b {
+            b'`' | b'~' if run.0 == b => (b, run.1 + 1),
+            b'`' | b'~' => (b, 1),
+            _ => (0, 0),
+        };
+        if run.1 == 3 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Rows a line of `len` bytes is estimated to wrap to.
 fn estimate_rows(len: u32, em: f32, size: f32, wrap: f32) -> u32 {
     if wrap <= 0.0 || len <= 1 {
@@ -269,6 +297,7 @@ impl LiveState {
             blocks: BlockIndex::default(),
             pending: Pending::Full,
             decos: HashMap::new(),
+            code: Default::default(),
             sized: vec![],
             tables: vec![],
             geometry_key: None,
@@ -285,6 +314,9 @@ impl LiveState {
             cell_hint: None,
             keep_index: false,
             outline_index: false,
+            fences: None,
+            #[cfg(test)]
+            fence_scans: 0,
             outline_changes: Default::default(),
             fresh: false,
             drawing: false,
@@ -296,15 +328,38 @@ impl LiveState {
         &self.blocks
     }
 
-    /// The block index is kept in Source Mode: for assistive technology or
-    /// the Outline.
+    /// The block index is kept in Source Mode: for assistive technology,
+    /// the Outline, or the highlighting of fenced code blocks, which a
+    /// Document may have (`fences`).
     fn wants_index(&self) -> bool {
-        self.keep_index || self.outline_index
+        self.keep_index
+            || self.outline_index
+            || (self.mode == ViewMode::Source && self.fences == Some(true))
     }
 
-    /// Record a replacement so the block index can be patched rather than
-    /// rebuilt.
-    pub(crate) fn note_edit(&mut self, start: usize, removed: String, inserted_len: usize) {
+    /// Record a replacement of `removed` at `start` by `inserted_len`
+    /// bytes, now in `buffer`, so the block index can be patched rather
+    /// than rebuilt.
+    pub(crate) fn note_edit(
+        &mut self,
+        buffer: &Buffer,
+        start: usize,
+        removed: String,
+        inserted_len: usize,
+    ) {
+        if removed.contains(['`', '~']) {
+            // It may have unmade the last fence.
+            self.fences = None;
+        } else if self.fences == Some(false) {
+            // A fence it made has a backtick or tilde within two bytes of
+            // what it inserted (or of where it deleted).
+            let near = buffer
+                .bytes_from(start.saturating_sub(2))
+                .take(inserted_len + start.min(2) + 2);
+            if has_fence(near) {
+                self.fences = Some(true);
+            }
+        }
         self.outline_changes
             .edit(start, removed.len(), inserted_len);
         self.pending = match self.pending {
@@ -312,6 +367,7 @@ impl LiveState {
             _ => Pending::Full,
         };
         self.decos.clear();
+        self.code.edited();
         self.cell_hint = None;
         self.fresh = false;
     }
@@ -344,7 +400,9 @@ impl LiveState {
         self.lens.invalidate();
         self.pending = Pending::Full;
         self.outline_changes = markaround_syntax::outline::Changes::All;
+        self.fences = None;
         self.decos.clear();
+        self.code.edited();
         self.cell_hint = None;
         self.fresh = false;
     }
@@ -618,6 +676,16 @@ impl Editor {
             self.live.images.clear();
             self.live.geometry_key = None;
             self.live.generation += 1;
+            let l = &mut self.live;
+            if l.fences.is_none() && l.mode == ViewMode::Source && !l.keep_index && !l.outline_index
+            {
+                // Whether Source Mode needs the index for fenced code.
+                l.fences = Some(has_fence(self.buffer.bytes_from(0)));
+                #[cfg(test)]
+                {
+                    l.fence_scans += 1;
+                }
+            }
             if !self.live.wants_index() {
                 self.live.pending = Pending::Full;
                 self.live.blocks = BlockIndex::default();
@@ -913,19 +981,39 @@ impl Editor {
     /// How `line` is drawn in the current View Mode.
     pub(crate) fn line_view(&mut self, line: usize) -> LineView {
         let text = self.buffer.line_text(line);
-        if self.live.mode == ViewMode::Source {
-            return LineView::source(&text);
-        }
+        let source = self.live.mode == ViewMode::Source;
         self.refresh_live();
         let start = self.buffer.line_start(line);
         let end = start + text.len();
         let blocks = self.live.blocks.blocks();
         let i = blocks.partition_point(|b| b.range.end <= start);
-        let ranges: Vec<_> = blocks[i..]
-            .iter()
-            .take_while(|b| b.range.start <= end)
-            .map(|b| b.range.clone())
-            .collect();
+        let on_line = blocks[i..].iter().take_while(|b| b.range.start <= end);
+        if source {
+            // Raw text, with the code of fenced blocks highlighted: only
+            // blocks that may hold one are decorated.
+            let mut v = LineView::source(&text);
+            let ranges: Vec<_> = on_line
+                .filter(|b| {
+                    matches!(
+                        b.kind,
+                        BlockKind::CodeBlock
+                            | BlockKind::BlockQuote
+                            | BlockKind::Alert
+                            | BlockKind::List
+                            | BlockKind::Footnote
+                    )
+                })
+                .map(|b| b.range.clone())
+                .collect();
+            if ranges.is_empty() {
+                return v;
+            }
+            self.decorate_blocks(&ranges);
+            let hl = self.code_on_line(&ranges, start, end);
+            v.apply_syntax(&hl);
+            return v;
+        }
+        let ranges: Vec<_> = on_line.map(|b| b.range.clone()).collect();
         self.decorate_blocks(&ranges);
         let decos: Vec<&Decorations> = ranges
             .iter()
@@ -941,7 +1029,43 @@ impl Editor {
         };
         let mut v = LineView::live(&text, start, &decos, &cur);
         v.table = self.table_row(line, &v);
+        if v.fence.is_some() {
+            let hl = self.code_on_line(&ranges, start, end);
+            v.apply_syntax(&hl);
+        }
         v
+    }
+
+    /// The highlighted code on the line from `start` to `end`, in line
+    /// offsets, of the fenced blocks in the (decorated) blocks `ranges`.
+    fn code_on_line(
+        &mut self,
+        ranges: &[Range<usize>],
+        start: usize,
+        end: usize,
+    ) -> Vec<(Range<usize>, markaround_highlight::Role)> {
+        let covers = |r: &Range<usize>| r.start <= end && r.end >= start;
+        // A block already mapped is found by its start, without copying
+        // its pieces.
+        let fences: Vec<(usize, Option<FencedCode>)> = ranges
+            .iter()
+            .filter_map(|r| self.live.decos.get(&r.start))
+            .flat_map(|d| d.fences.iter().filter(|f| covers(&f.range)))
+            .map(|f| {
+                let mapped = self.live.code.mapped(f.range.start);
+                (f.range.start, (!mapped).then(|| f.clone()))
+            })
+            .collect();
+        let mut out = vec![];
+        for (at, f) in fences {
+            let h = match f {
+                Some(f) => self.fence_highlights(&f),
+                None => self.live.code.mapped_at(at).unwrap_or_default(),
+            };
+            crate::highlight::on_line(&h, start, end, &mut out);
+        }
+        out.sort_by_key(|h| h.0.start);
+        out
     }
 
     /// Fill the decoration cache for the blocks at `ranges`.
@@ -1249,6 +1373,27 @@ mod tests {
             e.live.reset();
             e
         })
+    }
+
+    /// Source Mode, which decorates blocks only to find fenced code,
+    /// decorates only blocks that can hold it.
+    #[gpui_kit::test]
+    fn source_mode_decorates_only_blocks_that_may_hold_code(cx: &mut TestAppContext) {
+        let doc = "# Title\n\nProse.\n\n```rust\nlet a;\n```\n\n> ```rust\n> let b;\n> ```\n\n| a |\n|---|\n| b |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            e.set_view_mode(ViewMode::Source);
+            for l in 0..e.buffer.len_lines() {
+                e.line_view(l);
+            }
+            let mut starts: Vec<usize> = e.live.decos.keys().copied().collect();
+            starts.sort();
+            let code = doc.find("```").unwrap();
+            let quote = doc.find("> ```").unwrap();
+            assert_eq!(starts, [code, quote]);
+            assert!(!e.live.blocks().blocks().is_empty());
+        })
+        .unwrap();
     }
 
     /// Every line's drawn size agrees with its geometry.

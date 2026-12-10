@@ -13,6 +13,8 @@ gpui-kit = "=0.13.0"
 unicode-segmentation = "1.13"
 markaround-text = { path = "../markaround-text" }
 markaround-syntax = { path = "../markaround-syntax" }
+# Fenced code blocks' syntax highlighting (highlight.rs).
+markaround-highlight = { path = "../markaround-highlight" }
 markaround-table = { path = "../markaround-table" }
 markaround-search = { path = "../markaround-search" }
 markaround-html = { path = "../markaround-html" }
