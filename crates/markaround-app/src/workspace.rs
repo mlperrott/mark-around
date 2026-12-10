@@ -225,6 +225,23 @@ pub(crate) fn open_window_or_report(
     })
 }
 
+/// Tell the user a window could not open: in `ws`'s window, or on stderr
+/// once that window has closed. True if the window showed it.
+fn tell_cannot_open(
+    ws: &WeakEntity<Workspace>,
+    e: &impl std::fmt::Display,
+    cx: &mut AsyncApp,
+) -> bool {
+    let shown = ws.update(cx, |ws, cx| {
+        ws.notice = Some(format!("Cannot open a window: {e}"));
+        cx.notify();
+    });
+    if shown.is_err() {
+        eprintln!("markaround: could not open a window: {e}");
+    }
+    shown.is_ok()
+}
+
 /// The active window, else any window: where an app-wide command shows
 /// itself. None while no window is open.
 fn some_window(cx: &App) -> Option<AnyWindowHandle> {
@@ -565,10 +582,7 @@ impl Workspace {
                                 });
                                 cx.spawn(async move |this, cx| {
                                     if let Some(Err(e)) = opening.await {
-                                        let _ = this.update(cx, |ws, cx| {
-                                            ws.notice = Some(format!("Cannot open a window: {e}"));
-                                            cx.notify();
-                                        });
+                                        tell_cannot_open(&this, &e, cx);
                                     }
                                 })
                                 .detach();
@@ -1447,7 +1461,7 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{all, in_some_window, reopen, Workspace};
+    use super::{all, in_some_window, reopen, tell_cannot_open, Workspace};
     use gpui_kit::{TestAppContext, WindowHandle};
     use std::fs;
     use std::path::PathBuf;
@@ -1517,6 +1531,20 @@ mod tests {
         let shown = shown.borrow();
         assert_eq!(shown.len(), 2);
         assert_eq!(shown[0], shown[1]);
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_open_is_told_in_the_window_or_on_stderr(cx: &mut TestAppContext) {
+        let w = workspace(cx, vec![]);
+        let ws = w.update(cx, |_, _, cx| cx.entity().downgrade()).unwrap();
+        let mut async_cx = cx.to_async();
+        assert!(tell_cannot_open(&ws, &"no display", &mut async_cx));
+        let notice = w.update(cx, |ws, _, _| ws.notice.clone()).unwrap();
+        assert_eq!(notice.as_deref(), Some("Cannot open a window: no display"));
+        w.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        // The window is gone: told on stderr, not lost silently.
+        assert!(!tell_cannot_open(&ws, &"no display", &mut async_cx));
     }
 
     #[gpui_kit::test]
