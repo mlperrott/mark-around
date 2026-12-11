@@ -26,6 +26,14 @@ MarkAround: a native Markdown editor in Rust on GPUI.
 - `scripts/package-macos`, `scripts/package-windows.ps1`: build the signed installers (see `packaging/README.md`). CI runs them only in the `release` workflow, by hand or on a `v*` tag.
 - `PROPTEST_CASES=3000000 cargo test --release -p markaround-syntax`: soak the reparse property test after changing `BlockIndex::reparse`.
 
+## Releasing
+
+1. Merge a PR that bumps the version in `Cargo.toml`, `Cargo.lock`, `README.md` and `site/` (see the last "Prepare v… release" commit).
+2. Push an annotated `v*` tag on main. The `release` workflow builds and signs the installers into a **draft** GitHub Release.
+3. Publishing the draft is the release: it triggers `homebrew.yml` (updates the `pezzasoft/homebrew-tap` cask) and `microsoft-store.yml` (submits the MSIX for Store certification). Nothing else is manual. Details: `packaging/README.md`.
+
+A repository rule makes `v*` tags undeletable: a tag cut from the wrong commit is replaced by the next version. The draft's notes start at the previous tag, published or not, so check the "Full Changelog" range before publishing.
+
 ## Pull requests
 
 When a PR makes major changes (new user-facing features, CLI or platform changes, workspace crate changes, or build and packaging changes), update `README.md` to match.
