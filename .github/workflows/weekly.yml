@@ -91,12 +91,31 @@ jobs:
       # Release binary under 80 MB uncompressed: a hard gate.
       - run: scripts/budget-size
         shell: bash
+      # Whether the binary was built, for the steps that run it: the size
+      # gate can fail either way.
+      - id: built
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ -x target/dist/markaround-app ]]; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
+        shell: bash
       # Process start to a mapped window, software rendering: a trend, not a
       # gate (the 150 ms budget is measured on reference hardware).
       - name: Startup smoke
-        # Still runs when the size gate fails: it has the binary to time.
-        if: ${{ !cancelled() }}
+        # Still runs when the size gate fails, if the binary was built.
+        if: ${{ !cancelled() && steps.built.outputs.built == 'true' }}
         continue-on-error: true
         run: |
           sudo apt-get install -y xvfb xdotool mesa-vulkan-drivers
           scripts/startup-time 5
+      # Idle memory with every grammar built, against the committed
+      # baseline: a hard gate, like size.yml's budget-memory job.
+      - name: Idle memory
+        if: ${{ !cancelled() && steps.built.outputs.built == 'true' }}
+        run: |
+          sudo apt-get install -y xvfb xdotool mesa-vulkan-drivers
+          scripts/budget-memory target/dist/markaround-app
+        shell: bash

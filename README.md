@@ -118,6 +118,8 @@ Run the same checks CI runs (formatting, Clippy with `-D warnings`, workspace te
 ./scripts/check --no-deny
 ```
 
+The PRD's binary-size and idle-memory budgets have their own gates, run in CI on a shipped (`dist`) build: `scripts/budget-size` and `scripts/budget-memory` (Linux, under Xvfb). The memory baseline is the CI runner's, so a local `scripts/budget-memory` only warns when out of bounds; set `CI=1` to make it fail.
+
 ### Packaging and installers
 
 See [packaging/README.md](packaging/README.md) for building the macOS Universal `.dmg`, Homebrew Cask tap, Windows NSIS `.exe` installer, Microsoft Store `.msix`, and local Linux `.desktop` setup. Pre-built installers are published on [GitHub Releases](https://github.com/mlperrott/mark-around/releases/latest).
