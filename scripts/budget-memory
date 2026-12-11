@@ -40,8 +40,9 @@
 #
 # The baseline is CI's: ubuntu-latest's runners (Ubuntu 26.04, Mesa 26.2)
 # read about 72 MiB on newer CPUs (Xeon 6975P-C, EPYC 9V45) and about 76
-# MiB on the EPYC 7763, so there the gate allows about 4 MiB of growth
-# rather than 8 (the job prints the CPU). It depends on the Mesa version and machine, and
+# MiB on the EPYC 7763 (the job prints the CPU). The baseline sits midway,
+# about 74 MiB, so the gate allows about 6 MiB of growth on the EPYC 7763
+# and about 10 MiB on the others. It depends on the Mesa version and machine, and
 # another machine may read more than the margins away (Ubuntu 26.04 on Mesa
 # 26.0 reads about 84 MiB), so outside CI (no $CI) a reading out of bounds
 # only warns; CI=1 makes it fail. Each run prints `baseline candidate:
