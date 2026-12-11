@@ -149,4 +149,57 @@ mod tests {
         assert_eq!(chosen, "Noto Sans Mono");
         assert_eq!(asked, ["DejaVu Sans Mono", "Noto Sans Mono"]);
     }
+
+    /// Code text names its family only through `code_family`: a family
+    /// written elsewhere is missing on some platform (the bug in #64).
+    #[test]
+    fn no_monospace_family_outside_this_module() {
+        let mut names: Vec<String> = [Platform::MacOs, Platform::Windows, Platform::Linux]
+            .iter()
+            .flat_map(|p| p.candidates().iter().map(|f| f.to_lowercase()))
+            .collect();
+        names.extend(
+            [
+                "Courier",
+                "Courier New",
+                "SF Mono",
+                "Cascadia Code",
+                "JetBrains Mono",
+                "Fira Code",
+                "Source Code Pro",
+                "IBM Plex Mono",
+                "ui-monospace",
+                "monospace",
+            ]
+            .map(str::to_lowercase),
+        );
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let this = src.join("code_font.rs");
+        let mut files = vec![src];
+        let mut found = vec![];
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if p.extension().is_none_or(|e| e != "rs") || p == this {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                let lower = line.to_lowercase();
+                if names.iter().any(|f| lower.contains(&format!("\"{f}\""))) {
+                    found.push(format!("{}:{}: {}", p.display(), n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "monospace families outside code_font.rs:\n{}",
+            found.join("\n")
+        );
+    }
 }

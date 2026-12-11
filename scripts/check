@@ -4,6 +4,12 @@
 #   scripts/check --no-deny   skip the licence check (CI runs it as its own job)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Take the build lock once: serial execs back into this script with the same
+# PID, which is how the re-run knows it is the wrapped one.
+if [[ "${MARKAROUND_CHECK_WRAPPED:-}" != "$$" ]]; then
+  export MARKAROUND_CHECK_WRAPPED="$$"
+  exec scripts/serial scripts/check ${1+"$@"}
+fi
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
