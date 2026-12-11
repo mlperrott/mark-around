@@ -2,23 +2,47 @@
 # Runs a command under a machine-wide build lock, so builds from several
 # worktrees or agents run one at a time instead of exhausting RAM.
 #   scripts/serial cargo test -p markaround-app
-# scripts/check takes the lock itself. Nested calls reuse the held lock.
-# Without flock (macOS, Windows Git Bash) the command runs unlocked.
+# scripts/check takes the lock itself. The lock is held on file descriptor 9
+# and the command replaces this shell (same PID), so a signal reaches the
+# command and the lock goes when it exits. Child processes inherit fd 9, so a
+# nested scripts/serial reuses the held lock instead of waiting on itself.
+# Without flock (macOS, Windows Git Bash), or with no writable lock file, the
+# command runs unlocked.
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
   echo "usage: scripts/serial <command> [args...]" >&2
   exit 2
 fi
-held="${MARKAROUND_BUILD_LOCK_HELD:-}"
-# Set before every exec, so a wrapped scripts/check never re-wraps itself.
-export MARKAROUND_BUILD_LOCK_HELD=1
-if [[ -n "$held" ]] || ! command -v flock >/dev/null; then
+if ! command -v flock >/dev/null; then
   exec "$@"
 fi
-lock="${MARKAROUND_BUILD_LOCK:-${XDG_CACHE_HOME:-$HOME/.cache}/markaround-build.lock}"
-mkdir -p "$(dirname "$lock")"
-if ! flock -n "$lock" true; then
-  echo "serial: waiting for another build to finish ($lock)" >&2
+
+# Whether fd 9 is open: the lock a parent scripts/serial took.
+holding() { { true >&9; } 2>/dev/null; }
+# Opens `$1` on fd 9 if it can be written.
+open_lock() {
+  mkdir -p "$(dirname "$1")" 2>/dev/null || return 1
+  { : >>"$1"; } 2>/dev/null || return 1
+  exec 9>>"$1"
+}
+
+cache="${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}"
+lock="${MARKAROUND_BUILD_LOCK:-${cache:+$cache/markaround-build.lock}}"
+
+if [[ "${MARKAROUND_BUILD_LOCK_HELD:-}" == "$lock" ]] && [[ -n "$lock" ]] && holding; then
+  exec "$@"
 fi
-exec flock "$lock" "$@"
+if [[ -z "$lock" ]] || ! open_lock "$lock"; then
+  lock="${TMPDIR:-/tmp}/markaround-build-$(id -u).lock"
+  if ! open_lock "$lock"; then
+    echo "serial: no writable lock file; running unlocked" >&2
+    exec "$@"
+  fi
+fi
+if ! flock -n 9; then
+  echo "serial: waiting for another build to finish ($lock)" >&2
+  flock 9
+fi
+export MARKAROUND_BUILD_LOCK_HELD="$lock"
+exec "$@"

@@ -7,7 +7,8 @@ How to measure startup time, memory or drawing on a Mac, so that results are com
 - **The screen must be unlocked and awake.** macOS hides every window while it is locked, and GPUI then stops drawing after the first frames. Memory, drawable counts and screenshots taken while locked do not show what a user sees. Check that `CGWindowListCopyWindowInfo` lists the app's window as on-screen before you trust a number.
 - **Screenshots: the MarkAround window only.** Use `screencapture -x -l <windowid>`. Never capture the full screen: other apps may show credentials.
 - **Leave the user's install alone.** Copy each build's `.app` to `/tmp/bench/<version>/` with `ditto` and run it from there. This keeps `/Applications/MarkAround.app` untouched and takes DMG mounting and Gatekeeper out of the timing. Discard the first launch after copying, because Gatekeeper checks it.
-- **Leave the user's state alone.** Back up `~/Library/Application Support/MarkAround` (settings and the recovery journal) before you start, and restore it when you finish.
+- **Keep the benchmark separate from a running MarkAround.** At launch the app claims the per-user Agent socket, and if another MarkAround already has it, the app hands its file to that one and exits. Either quit the user's MarkAround first or set `MARKAROUND_SOCKET=/tmp/bench/sock` for every benchmark launch.
+- **Leave the user's state alone.** Before you start, back up `~/Library/Application Support/MarkAround` (settings) and `~/Library/Application Support/markaround` (the recovery journal and remote-image state). They are the same folder on the default case-insensitive volume, but different folders on a case-sensitive one. Restore them when you finish.
 
 ## Method
 
