@@ -106,7 +106,7 @@
 
       <h2>What MarkAround does differently</h2>
       <h3>No Electron</h3>
-      <p>MarkAround is a native app written in Rust and drawn on the GPU with GPUI. It is designed for a cold start under 150&nbsp;ms and smooth scrolling through very large files. Those are design targets, not published benchmarks, so try it on your own files.</p>
+      <p>MarkAround is a native app written in Rust and drawn on the GPU with GPUI. On an Apple Silicon Mac it opens a window in about 0.2&nbsp;s and idles at about 70&nbsp;MB with a document open, by our own measurements of v0.1.4. Those are not independent benchmarks, so try it on your own files.</p>
       <h3>Saves exactly what you changed</h3>
       <p>MarkText's editor holds the document in its own model and writes Markdown back out from it; its 0.24 release notes list fixes to how links, emphasis and heading styles survive that round trip. MarkAround never rebuilds a file from a parsed tree. It edits the text in place, so Untouched Text, line endings, a BOM and trailing spaces come back byte for byte. Tables are the exception: editing a cell rewrites that cell's row, and adding, moving or deleting a row or column, or changing alignment, rewrites the whole table in tidy padded form.</p>
       <h3>Tables, Ribbon and agents</h3>
