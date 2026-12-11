@@ -1,6 +1,7 @@
 # scripts/budget-memory's baseline: the app's idle memory, in KiB, with
 # scripts/fixtures/budget-memory.md open, on CI's ubuntu-latest runner
-# (Ubuntu 26.04, Mesa 26.2; the median of 73328, 73580 and 74148).
+# (Ubuntu 26.04, Mesa 26.2; the median of 73328, 73580 and 74148). Runners
+# on newer CPUs read about this; on the EPYC 7763 about 78100.
 # Rewrite with scripts/budget-memory --update, from a CI run's reading.
 metric Private_Dirty
 kib 73580

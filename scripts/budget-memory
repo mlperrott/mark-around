@@ -38,8 +38,10 @@
 # It also fails when the median is more than UNDER (10) MiB under the
 # baseline, so a stale baseline cannot loosen the gate unseen.
 #
-# The baseline is CI's: ubuntu-latest's runner (Ubuntu 26.04, Mesa 26.2)
-# reads about 72 MiB. It depends on the Mesa version and machine, and
+# The baseline is CI's: ubuntu-latest's runners (Ubuntu 26.04, Mesa 26.2)
+# read about 72 MiB on newer CPUs (Xeon 6975P-C, EPYC 9V45) and about 76
+# MiB on the EPYC 7763, so there the gate allows about 4 MiB of growth
+# rather than 8 (the job prints the CPU). It depends on the Mesa version and machine, and
 # another machine may read more than the margins away (Ubuntu 26.04 on Mesa
 # 26.0 reads about 84 MiB), so outside CI (no $CI) a reading out of bounds
 # only warns; CI=1 makes it fail. Each run prints `baseline candidate:
