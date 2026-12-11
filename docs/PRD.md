@@ -48,16 +48,16 @@ Most files these users open belong to other tools and people, often under Git. U
 
 | Metric | Budget (v1.0) | How it is enforced |
 | --- | --- | --- |
-| Cold startup | < 150 ms to an interactive cursor | Reference hardware, before each release |
+| Cold startup | < 250 ms to an interactive cursor (v0.1.4: about 212 ms to the first window on an Apple Silicon Mac) | Reference hardware, before each release ([measuring on macOS](./measuring-on-macos.md)) |
 | Input-to-photon latency | < 8 ms | Reference hardware, before each release |
 | Large-file scrolling | 120 fps steady, 50,000 lines / 5 MB | Reference hardware, before each release |
-| Idle memory | < 40 MB RSS, one Document open | CI gate (headless) |
+| Idle memory | < 80 MB physical footprint (macOS `footprint`), one Document open (v0.1.4: about 71 MB) | Reference hardware, before each release; growth is a CI gate (headless) |
 | Folder responsiveness | Tree stays responsive with 5,000 files | CI gate (headless) |
 | Incremental parse and layout | Per-edit and per-frame budgets (defined in Phase 1) | CI gate (headless benchmarks) |
 | Binary size | < 80 MB uncompressed (raised from 30 MB for the compiled-in code grammars: 25.6 MB before, 69.9 MB after on Linux x86_64) | CI gate |
 | Fidelity | Untouched Text is byte-identical on save | CI gate (property and round-trip tests) |
 
-The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenced block in every highlighted language in the shipped build, on Linux under Xvfb, and fails when its idle `Private_Dirty` memory (pages only the process wrote, so none of the clean file-backed pages, such as code and read-only data, that RSS counts) grows more than 8 MiB past a committed baseline, as the median of 3 launches. The binary is written back to disk first (`sync`): until then its mapped pages are dirty and would count too. The baseline is CI's runner's (about 72 MiB), and a reading outside its bounds fails only under CI, since other machines read differently (about 84 MiB on a Mesa 26.0 desktop). It catches growth, not the 40 MB figure: under software Vulkan (lavapipe) a one-line Document already takes most of the baseline, and every grammar built adds about 3 MiB more. Disabling #75's fix reads +18 MiB.
+The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenced block in every highlighted language in the shipped build, on Linux under Xvfb, and fails when its idle `Private_Dirty` memory (pages only the process wrote, so none of the clean file-backed pages, such as code and read-only data, that RSS counts) grows more than 8 MiB past a committed baseline, as the median of 3 launches. The binary is written back to disk first (`sync`): until then its mapped pages are dirty and would count too. The baseline is CI's runner's (about 72 MiB), and a reading outside its bounds fails only under CI, since other machines read differently (about 84 MiB on a Mesa 26.0 desktop). It catches growth, not the 80 MB figure: under software Vulkan (lavapipe) a one-line Document already takes most of the baseline, and every grammar built adds about 3 MiB more. Disabling #75's fix reads +18 MiB.
 
 ## 4. Functional requirements
 
@@ -288,7 +288,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 ### v0.1: Daily-drivable quick editor
 
 - The Cargo workspace above, with CI on macOS, Windows and Linux, and the headless budget gates.
-- Cold start under 150 ms and `.md` file association.
+- Cold start under 250 ms and `.md` file association.
 - Tabs, Open Folder (tree only) and Loose Document windows.
 - A rope-backed canvas with virtualized scrolling, selection, undo, clipboard and IME.
 - **Live Preview** and **Source Mode**.

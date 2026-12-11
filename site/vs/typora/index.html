@@ -106,7 +106,7 @@
 
       <h2>What MarkAround does differently</h2>
       <h3>Native, not a web view</h3>
-      <p>MarkAround is written in Rust and drawn on the GPU with GPUI, the toolkit behind the Zed editor. It is designed to reach an interactive cursor in under 150&nbsp;ms. That is a design target, not a published benchmark, so judge the speed on your own machine.</p>
+      <p>MarkAround is written in Rust and drawn on the GPU with GPUI, the toolkit behind the Zed editor. On an Apple Silicon Mac it opens a window in about 0.2&nbsp;s, by our own measurement of v0.1.4. That is not an independent benchmark, so judge the speed on your own machine.</p>
       <h3>It leaves your bytes alone</h3>
       <p>MarkAround edits a file's text in place and never rebuilds it from a parsed tree. Line endings, a BOM, trailing spaces and the final newline stay as they were, so a Git diff shows only what you changed. Tables are the exception: editing a cell rewrites that cell's row, and adding, moving or deleting a row or column, or changing alignment, rewrites the whole table in tidy padded form. This matters most when the file belongs to someone else: a README, a docs folder, a repo.</p>
       <h3>Tables and the Ribbon</h3>
