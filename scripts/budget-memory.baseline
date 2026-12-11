@@ -1,4 +1,4 @@
 # scripts/budget-memory's baseline: the app's idle memory, in KiB, with
 # scripts/fixtures/budget-memory.md open. Rewrite with scripts/budget-memory --update.
 metric Private_Dirty
-kib 155268
+kib 86380

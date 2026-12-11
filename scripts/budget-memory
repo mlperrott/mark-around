@@ -11,26 +11,39 @@
 # a free display; set DISPLAY_NUM to ask for one (it fails if that is taken).
 #
 # The metric is Private_Dirty from /proc/<pid>/smaps_rollup: the pages only
-# this process has written (its heap, stacks, GPU buffers). It leaves out the
-# binary's and libraries' clean code pages, which RSS counts and Pss shares
-# out, so it moves with what the app allocates, not with how much of the
-# binary the kernel happened to page in. That is what a leak or a retained
-# scratch buffer changes.
+# this process has written (its heap, stacks, GPU buffers). It leaves out
+# every clean file-backed page (the binary's and libraries' code and
+# read-only data, the grammars' tables among them), which RSS counts and Pss
+# shares out, so it moves with what the app allocates, not with how much of
+# the binary the kernel happened to page in. That is what a leak or a
+# retained scratch buffer changes.
 #
-# It fails when the measurement is more than 8 MiB over the baseline. Runs
-# vary by under 3 MiB, so that is 3x the noise, and half the 16 MiB a
-# retained SQL query table cost (PR #75; reverting it measures +31 to +41
-# MiB here, with glibc's per-thread arenas keeping the freed tables). Not a
-# percentage: two thirds of the baseline (about 100 MiB) is there with a
-# one-line Document (GPUI, fonts, lavapipe's software Vulkan), so 15% would
-# be over 20 MiB of slack. The baseline depends on
-# the Mesa version and machine: take it from a CI run (the job prints KiB),
-# then commit it with --update or by hand. A real saving is kept the same way.
+# Each check is the median of 3 launches, and the app runs with
+# MALLOC_ARENA_MAX=1. With glibc's default of a malloc arena per thread,
+# or even 2, grammars built at once on several threads leave freed memory
+# in extra arenas: how much depended on how fast the pages were turned, and
+# with 2 arenas launches fell into two groups 60 MiB apart. With one arena,
+# launches here vary by about 1 MiB whatever the pace, and medians by under
+# 1 MiB.
+#
+# It fails when the median is more than OVER (8) MiB over the baseline: 8x
+# the noise, and half the 16 MiB a retained SQL query table cost (PR #75;
+# disabling its fix measures +80 to +90 MiB here, with glibc keeping the
+# freed tables). Not a percentage: nearly all of the baseline (about 81
+# MiB) is there with a one-line Document (GPUI, fonts, lavapipe's software
+# Vulkan), and every grammar adds about 3 MiB. It also fails when the
+# median is more than UNDER (10) MiB under the baseline, so a stale
+# baseline cannot loosen the gate unseen. The baseline depends on the Mesa
+# version and machine: take it from a CI run (the job prints `baseline
+# candidate: <KiB>`), then commit it with --update or by hand. A real
+# saving is kept the same way.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 baseline="$root/scripts/budget-memory.baseline"
 doc="$root/scripts/fixtures/budget-memory.md"
 METRIC=Private_Dirty
+OVER=8   # MiB over the baseline that fails
+UNDER=10 # MiB under it that fails: the baseline is stale
 
 update=""
 if [[ "${1:-}" == "--update" ]]; then
@@ -39,7 +52,7 @@ if [[ "${1:-}" == "--update" ]]; then
 fi
 bin="${1:-}" # relative to where this was run, so resolved before any cd
 if [[ -z "$bin" ]]; then
-  (cd "$root" && cargo build --profile dist -p markaround-app)
+  (cd "$root" && scripts/serial cargo build --profile dist -p markaround-app)
   bin="${CARGO_TARGET_DIR:-$root/target}/dist/markaround-app"
 fi
 bin="$(realpath "$bin")"
@@ -65,24 +78,18 @@ cleanup() {
 trap cleanup EXIT
 fail() {
   echo "budget-memory: $*" >&2
-  local log
-  for log in xvfb app; do
-    [[ -s "$work/$log.log" ]] && { echo "--- $log log:" >&2; cat "$work/$log.log" >&2; }
+  local f
+  for f in "$work/xvfb.log" "${log:-}"; do
+    [[ -s "$f" ]] && { echo "--- ${f#"$work/"}:" >&2; cat "$f" >&2; }
   done
   exit 1
 }
 
-# A throwaway home: the user's settings, journal, caches and running
-# MarkAround (its Agent socket) are never seen, and every run starts alike.
 # No Wayland, D-Bus or other Vulkan driver of the user's session: GPUI tries
 # Wayland before X11, so it would open the window on the real desktop.
 unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS VK_DRIVER_FILES
-export HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state" \
-  XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data" XDG_RUNTIME_DIR="$work/runtime" \
-  MARKAROUND_SOCKET="$work/agent.sock" VK_ICD_FILENAMES LANG=C.UTF-8 LC_ALL=C.UTF-8
-mkdir -p "$HOME"
-mkdir -m 0700 "$XDG_RUNTIME_DIR"
-cp "$doc" "$work/budget-memory.md"
+export VK_ICD_FILENAMES LANG=C.UTF-8 LC_ALL=C.UTF-8
+log="" # the current launch's, for fail()
 
 # Xvfb writes the display it took to -displayfd once it is ready, so this
 # never attaches to another server's display. EOF (no number) means it
@@ -117,71 +124,100 @@ if ((${#cpus[@]} == 4 && $(nproc) > 4)); then
     echo "budget-memory: cannot pin to CPUs $cpuset; running unpinned" >&2
   fi
 fi
-MARKAROUND_LOG_GRAMMARS=1 "${pin[@]}" "$bin" "$work/budget-memory.md" >"$work/app.log" 2>&1 &
-app=$!
-win=""
-for _ in $(seq 300); do
-  win="$(xdotool search --onlyvisible --name 'budget-memory' 2>/dev/null | head -1)" || true
-  [[ -n "$win" ]] && break
-  kill -0 "$app" 2>/dev/null || fail "the app exited before its window appeared"
-  sleep 0.1
-done
-[[ -n "$win" ]] || fail "no window appeared in 30 s"
 
-# Blocks are highlighted (and their grammar built) only once drawn, so page
-# down until the app has logged building every grammar, then go to the end
-# and back. The Document has one block per grammar (a markaround-highlight
-# test checks it), so its blocks are how many grammars to wait for. A page
-# not drawn, or a highlight dropped before it started, leaves a grammar
-# unbuilt and fails the run rather than measuring less. Xvfb has no window
-# manager: focus by hand.
-want=$(($(grep -c '^```' "$doc") / 2))
-built() { grep -c '^markaround: built grammar ' "$work/app.log" || true; }
-xdotool windowfocus --sync "$win"
-sleep 1
-pages=0
-for _ in $(seq 60); do
-  (($(built) >= want)) && break
-  pages=$((pages + 1))
-  kill -0 "$app" 2>/dev/null || fail "the app exited while paging"
-  xdotool key --clearmodifiers Page_Down
-  sleep 1
-done
-xdotool key --clearmodifiers ctrl+End
-sleep 1
-xdotool key --clearmodifiers ctrl+Home
-(($(built) == want)) || fail "the app built $(built) of the Document's $want grammars"
-echo "budget-memory: all $want grammars built after $pages pages"
-
-# Idle: sampled every half second until the last 3 s are within 256 KiB of
-# each other (60 s at most). A fixed sleep would be either slow or racy.
-# A field of smaps_rollup, in KiB; fails the run if it cannot be read.
+# A field of the app's smaps_rollup, in KiB; fails the run if it cannot be
+# read.
 metric() {
   local v
   v="$(awk -v m="$1:" '$1 == m { print $2 }' "/proc/$app/smaps_rollup" 2>/dev/null)" || true
   [[ "$v" =~ ^[0-9]+$ ]] || fail "cannot read $1 from /proc/$app/smaps_rollup (got '${v}')"
   echo "$v"
 }
-samples=()
-kib=""
-for _ in $(seq 120); do
-  kill -0 "$app" 2>/dev/null || fail "the app exited while being measured"
-  v="$(metric "$METRIC")" || exit 1
-  samples+=("$v")
-  if ((${#samples[@]} >= 6)); then
-    last=("${samples[@]: -6}")
-    lo=$(printf '%s\n' "${last[@]}" | sort -n | head -1)
-    hi=$(printf '%s\n' "${last[@]}" | sort -n | tail -1)
-    if ((hi - lo <= 256)); then
-      kib="${last[5]}"
-      break
+
+# The Document has one block per grammar (a markaround-highlight test checks
+# it), so its blocks are how many grammars each launch must build.
+fences="$(grep -c '^```' "$doc" || true)"
+want=$((fences / 2))
+built() { grep -c '^markaround: built grammar ' "$log" || true; }
+
+# One launch, in a throwaway home of its own: the user's settings, journal,
+# caches and running MarkAround (its Agent socket) are never seen, and every
+# launch starts alike. Sets kib, rss and pss, and stops the app.
+measure() {
+  local run="$work/run$1" win="" pages=0 samples=() last lo hi v
+  log="$run/app.log"
+  mkdir -p "$run/home"
+  mkdir -m 0700 "$run/runtime"
+  cp "$doc" "$run/budget-memory.md"
+  HOME="$run/home" XDG_CONFIG_HOME="$run/config" XDG_STATE_HOME="$run/state" \
+    XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" XDG_RUNTIME_DIR="$run/runtime" \
+    MARKAROUND_SOCKET="$run/agent.sock" MARKAROUND_LOG_GRAMMARS=1 MALLOC_ARENA_MAX=1 \
+    "${pin[@]}" "$bin" "$run/budget-memory.md" >"$log" 2>&1 &
+  app=$!
+  for _ in $(seq 300); do
+    win="$(xdotool search --onlyvisible --name 'budget-memory' 2>/dev/null | head -1)" || true
+    [[ -n "$win" ]] && break
+    kill -0 "$app" 2>/dev/null || fail "the app exited before its window appeared"
+    sleep 0.1
+  done
+  [[ -n "$win" ]] || fail "no window appeared in 30 s"
+
+  # Blocks are highlighted (and their grammar built) only once drawn, so
+  # page down until the app has logged building every grammar, then go to
+  # the end and back. A page not drawn, or a highlight dropped before it
+  # started, leaves a grammar unbuilt and fails the run rather than
+  # measuring less. Xvfb has no window manager: focus by hand.
+  xdotool windowfocus --sync "$win"
+  sleep 1
+  for _ in $(seq 60); do
+    (($(built) >= want)) && break
+    pages=$((pages + 1))
+    kill -0 "$app" 2>/dev/null || fail "the app exited while paging"
+    xdotool key --clearmodifiers Page_Down
+    sleep 1
+  done
+  xdotool key --clearmodifiers ctrl+End
+  sleep 1
+  xdotool key --clearmodifiers ctrl+Home
+  (($(built) == want)) || fail "the app built $(built) of the Document's $want grammars"
+
+  # Idle: sampled every half second until the last 3 s are within 256 KiB
+  # of each other (60 s at most). A fixed sleep would be either slow or racy.
+  kib=""
+  for _ in $(seq 120); do
+    kill -0 "$app" 2>/dev/null || fail "the app exited while being measured"
+    v="$(metric "$METRIC")" || exit 1
+    samples+=("$v")
+    if ((${#samples[@]} >= 6)); then
+      last=("${samples[@]: -6}")
+      lo=$(printf '%s\n' "${last[@]}" | sort -n | head -1)
+      hi=$(printf '%s\n' "${last[@]}" | sort -n | tail -1)
+      if ((hi - lo <= 256)); then
+        kib="${last[5]}"
+        break
+      fi
     fi
-  fi
-  sleep 0.5
+    sleep 0.5
+  done
+  [[ -n "$kib" ]] || fail "memory did not settle in 60 s (last samples: ${samples[*]: -6} KiB)"
+  rss="$(metric Rss)" || exit 1
+  pss="$(metric Pss)" || exit 1
+  kill "$app" 2>/dev/null || true
+  wait "$app" 2>/dev/null || true
+  app=""
+  echo "budget-memory: launch $1: $METRIC $kib KiB (Rss $rss KiB, Pss $pss KiB;" \
+    "all $want grammars built after $pages pages)"
+}
+
+# The median of 3 launches: one launch that happens to build its grammars
+# more or less at once (and so grow more or fewer arenas) does not decide.
+readings=()
+for i in 1 2 3; do
+  measure "$i"
+  readings+=("$kib")
 done
-[[ -n "$kib" ]] || fail "memory did not settle in 60 s (last samples: ${samples[*]: -6} KiB)"
-rss="$(metric Rss)" || exit 1
-pss="$(metric Pss)" || exit 1
+kib="$(printf '%s\n' "${readings[@]}" | sort -n | sed -n 2p)"
+echo "baseline candidate: $kib"
 
 if [[ -n "$update" ]]; then
   cat >"$baseline" <<EOF
@@ -190,7 +226,7 @@ if [[ -n "$update" ]]; then
 metric $METRIC
 kib $kib
 EOF
-  echo "budget-memory: baseline set to $METRIC $kib KiB (Rss $rss KiB, Pss $pss KiB)"
+  echo "budget-memory: baseline set to $METRIC $kib KiB (median of ${readings[*]})"
   exit 0
 fi
 
@@ -199,12 +235,19 @@ base_metric="$(awk '$1 == "metric" { print $2 }' "$baseline")"
 base="$(awk '$1 == "kib" { print $2 }' "$baseline")"
 [[ "$base_metric" == "$METRIC" && "$base" =~ ^[0-9]+$ ]] ||
   fail "$baseline is not a $METRIC baseline; run scripts/budget-memory --update"
-limit=$((base + 8 * 1024))
-awk -v k="$kib" -v b="$base" -v l="$limit" -v r="$rss" 'BEGIN {
-  printf "idle memory: %.1f MiB %s, %d KiB (baseline %.1f MiB, %+.1f MiB; limit %.1f MiB; Rss %.1f MiB)\n",
-    k / 1024, "'"$METRIC"'", k, b / 1024, (k - b) / 1024, l / 1024, r / 1024 }'
+limit=$((base + OVER * 1024)) floor=$((base - UNDER * 1024))
+awk -v k="$kib" -v b="$base" -v l="$limit" 'BEGIN {
+  printf "idle memory: %.1f MiB %s, %d KiB, median of 3 (baseline %.1f MiB, %+.1f MiB; limit %.1f MiB)\n",
+    k / 1024, "'"$METRIC"'", k, b / 1024, (k - b) / 1024, l / 1024 }'
 if ((kib > limit)); then
-  echo "budget-memory: idle memory is over the baseline by more than the margin;" \
+  echo "budget-memory: idle memory is more than $OVER MiB over the baseline;" \
     "find what holds on to it, or, if it is meant, commit the new baseline (--update)" >&2
+  exit 1
+fi
+# A stale baseline far above the app would widen the gate unseen.
+if ((kib < floor)); then
+  echo "budget-memory: idle memory is more than $UNDER MiB under the baseline, so the" \
+    "gate is that much looser than it says: commit the new baseline (baseline candidate" \
+    "above, or --update)" >&2
   exit 1
 fi
