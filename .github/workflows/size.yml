@@ -121,6 +121,4 @@ jobs:
       - run: |
           chmod +x dist/markaround-app
           scripts/budget-memory dist/markaround-app
-        env:
-          BUDGET_MEMORY_DEBUG: "1"
         shell: bash

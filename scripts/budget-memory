@@ -25,24 +25,26 @@
 # MiB by whether the kernel had flushed it yet. The script runs `sync` first.
 #
 # Each check is the median of 3 launches, and the app runs with
-# MALLOC_ARENA_MAX=1. With glibc's default of a malloc arena per thread,
-# or even 2, grammars built at once on several threads leave freed memory
-# in extra arenas: how much depended on how fast the pages were turned, and
-# with 2 arenas launches fell into two groups 60 MiB apart. With one arena,
-# launches here vary by about 1 MiB whatever the pace, and medians by under
-# 1 MiB.
+# MALLOC_ARENA_MAX=1. With more arenas, grammars built at once on several
+# threads leave freed memory in the extra ones (2 arenas read about 2 MiB
+# more, 8 about 6 MiB more), and how much can hang on timing. With one,
+# launches vary by about 1 MiB, here and on CI.
 #
 # It fails when the median is more than OVER (8) MiB over the baseline: 8x
 # the noise, and half the 16 MiB a retained SQL query table cost (PR #75;
-# disabling its fix measures +80 to +90 MiB here, with glibc keeping the
-# freed tables). Not a percentage: nearly all of the baseline (about 81
-# MiB) is there with a one-line Document (GPUI, fonts, lavapipe's software
-# Vulkan), and every grammar adds about 3 MiB. It also fails when the
-# median is more than UNDER (10) MiB under the baseline, so a stale
-# baseline cannot loosen the gate unseen. The baseline depends on the Mesa
-# version and machine: take it from a CI run (the job prints `baseline
-# candidate: <KiB>`), then commit it with --update or by hand. A real
-# saving is kept the same way.
+# disabling its fix measures +18 MiB here). Not a percentage: most of the
+# baseline (about 81 MiB here) is there with a one-line Document (GPUI,
+# fonts, lavapipe's software Vulkan), and every grammar adds about 3 MiB.
+# It also fails when the median is more than UNDER (10) MiB under the
+# baseline, so a stale baseline cannot loosen the gate unseen.
+#
+# The baseline is CI's: ubuntu-latest's runner (Ubuntu 26.04, Mesa 26.2)
+# reads about 72 MiB. It depends on the Mesa version and machine, and
+# another machine may read more than the margins away (Ubuntu 26.04 on Mesa
+# 26.0 reads about 84 MiB), so outside CI (no $CI) a reading out of bounds
+# only warns; CI=1 makes it fail. Each run prints `baseline candidate:
+# <KiB>`: take a new baseline from a CI run, with --update there or by
+# hand. A real saving is kept the same way.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 baseline="$root/scripts/budget-memory.baseline"
@@ -270,15 +272,21 @@ limit=$((base + OVER * 1024)) floor=$((base - UNDER * 1024))
 awk -v k="$kib" -v b="$base" -v l="$limit" 'BEGIN {
   printf "idle memory: %.1f MiB %s, %d KiB, median of 3 (baseline %.1f MiB, %+.1f MiB; limit %.1f MiB)\n",
     k / 1024, "'"$METRIC"'", k, b / 1024, (k - b) / 1024, l / 1024 }'
+# Strict only under CI, whose runner the baseline comes from.
+out_of_bounds() {
+  if [[ -n "${CI:-}" ]]; then
+    echo "budget-memory: $*" >&2
+    exit 1
+  fi
+  echo "budget-memory: warning (not failing outside CI; the baseline is CI's): $*" >&2
+}
 if ((kib > limit)); then
-  echo "budget-memory: idle memory is more than $OVER MiB over the baseline;" \
-    "find what holds on to it, or, if it is meant, commit the new baseline (--update)" >&2
-  exit 1
+  out_of_bounds "idle memory is more than $OVER MiB over the baseline;" \
+    "find what holds on to it, or, if it is meant, commit the new baseline (--update)"
 fi
 # A stale baseline far above the app would widen the gate unseen.
 if ((kib < floor)); then
-  echo "budget-memory: idle memory is more than $UNDER MiB under the baseline, so the" \
+  out_of_bounds "idle memory is more than $UNDER MiB under the baseline, so the" \
     "gate is that much looser than it says: commit the new baseline (baseline candidate" \
-    "above, or --update)" >&2
-  exit 1
+    "above, or --update)"
 fi
