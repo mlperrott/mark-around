@@ -242,6 +242,11 @@ measure() {
     "all $want grammars built after $pages pages)"
 }
 
+# What the baseline depends on, for comparing runs: lavapipe's JIT code and
+# thread pools follow the CPU.
+echo "budget-memory: $(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo)," \
+  "$(nproc) CPUs${pin:+ (pinned to 4)}, $(uname -r)"
+
 # The median of 3 launches: one launch that happens to build its grammars
 # more or less at once (and so grow more or fewer arenas) does not decide.
 readings=()
