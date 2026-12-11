@@ -7,8 +7,8 @@
 #   scripts/budget-memory                     build the dist (shipped) binary, then check it
 #   scripts/budget-memory <binary>            check an existing binary
 #   scripts/budget-memory --update [binary]   measure, and rewrite the baseline
-# Needs Xvfb, xdotool and Mesa lavapipe, like scripts/ui-drive. Set
-# DISPLAY_NUM to change the display (default 97).
+# Needs Xvfb, xdotool and Mesa lavapipe, like scripts/ui-drive. Xvfb picks
+# a free display; set DISPLAY_NUM to ask for one (it fails if that is taken).
 #
 # The metric is Private_Dirty from /proc/<pid>/smaps_rollup: the pages only
 # this process has written (its heap, stacks, GPU buffers). It leaves out the
@@ -45,7 +45,6 @@ fi
 bin="$(realpath "$bin")"
 [[ -x "$bin" ]] || { echo "budget-memory: $bin is not built" >&2; exit 1; }
 
-num="${DISPLAY_NUM:-97}"
 if [[ -z "${VK_ICD_FILENAMES:-}" ]]; then
   # Mesa names it lvp_icd.json or lvp_icd.<arch>.json, by version.
   for f in /usr/share/vulkan/icd.d/lvp_icd*.json; do
@@ -54,15 +53,7 @@ if [[ -z "${VK_ICD_FILENAMES:-}" ]]; then
   [[ -n "${VK_ICD_FILENAMES:-}" ]] || { echo "budget-memory: Mesa lavapipe is not installed" >&2; exit 1; }
 fi
 
-# A throwaway home: the user's settings, journal, caches and running
-# MarkAround (its Agent socket) are never seen, and every run starts alike.
 work="$(mktemp -d)"
-export HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state" \
-  XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data" MARKAROUND_SOCKET="$work/agent.sock" \
-  DISPLAY=":$num" VK_ICD_FILENAMES LANG=C.UTF-8 LC_ALL=C.UTF-8
-mkdir -p "$HOME"
-cp "$doc" "$work/budget-memory.md"
-
 xvfb="" app=""
 # Kills by PID (never `pkill -f`, which can match this shell).
 cleanup() {
@@ -74,23 +65,58 @@ cleanup() {
 trap cleanup EXIT
 fail() {
   echo "budget-memory: $*" >&2
-  [[ -s "$work/app.log" ]] && { echo "--- app log:" >&2; cat "$work/app.log" >&2; }
+  local log
+  for log in xvfb app; do
+    [[ -s "$work/$log.log" ]] && { echo "--- $log log:" >&2; cat "$work/$log.log" >&2; }
+  done
   exit 1
 }
 
-Xvfb ":$num" -screen 0 1280x1024x24 >"$work/xvfb.log" 2>&1 &
+# A throwaway home: the user's settings, journal, caches and running
+# MarkAround (its Agent socket) are never seen, and every run starts alike.
+# No Wayland, D-Bus or other Vulkan driver of the user's session: GPUI tries
+# Wayland before X11, so it would open the window on the real desktop.
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS VK_DRIVER_FILES
+export HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state" \
+  XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data" XDG_RUNTIME_DIR="$work/runtime" \
+  MARKAROUND_SOCKET="$work/agent.sock" VK_ICD_FILENAMES LANG=C.UTF-8 LC_ALL=C.UTF-8
+mkdir -p "$HOME"
+mkdir -m 0700 "$XDG_RUNTIME_DIR"
+cp "$doc" "$work/budget-memory.md"
+
+# Xvfb writes the display it took to -displayfd once it is ready, so this
+# never attaches to another server's display. EOF (no number) means it
+# exited: an explicit DISPLAY_NUM that is in use, or no Xvfb.
+mkfifo "$work/displayfd"
+Xvfb ${DISPLAY_NUM:+":$DISPLAY_NUM"} -displayfd 3 -screen 0 1280x1024x24 \
+  3>"$work/displayfd" >"$work/xvfb.log" 2>&1 &
 xvfb=$!
-for _ in $(seq 50); do
-  [[ -S "/tmp/.X11-unix/X$num" ]] && break
-  kill -0 "$xvfb" 2>/dev/null || fail "Xvfb exited (is display :$num in use?)"
-  sleep 0.1
-done
-[[ -S "/tmp/.X11-unix/X$num" ]] || fail "Xvfb did not start"
+num=""
+read -r -t 30 num <"$work/displayfd" || true
+[[ "$num" =~ ^[0-9]+$ ]] || fail "Xvfb did not start${DISPLAY_NUM:+ (is display :$DISPLAY_NUM in use?)}"
+export DISPLAY=":$num"
 
 # On 4 CPUs, as CI's runners have: thread pools (GPUI's, lavapipe's) and so
-# their stacks and malloc arenas grow with the CPU count.
+# their stacks and malloc arenas grow with the CPU count. The first 4 this
+# process may use (a container's cpuset may not hold 0-3); unpinned if
+# taskset cannot pin.
+cpus=()
+IFS=, read -ra ranges <<<"$(awk '/^Cpus_allowed_list:/ { print $2 }' /proc/self/status)"
+for r in "${ranges[@]}"; do
+  [[ "$r" =~ ^([0-9]+)(-([0-9]+))?$ ]] || continue
+  for ((c = BASH_REMATCH[1]; c <= ${BASH_REMATCH[3]:-${BASH_REMATCH[1]}} && ${#cpus[@]} < 4; c++)); do
+    cpus+=("$c")
+  done
+done
 pin=()
-(($(nproc) > 4)) && pin=(taskset -c 0-3)
+if ((${#cpus[@]} == 4 && $(nproc) > 4)); then
+  cpuset="$(IFS=,; echo "${cpus[*]}")"
+  if taskset -c "$cpuset" true 2>/dev/null; then
+    pin=(taskset -c "$cpuset")
+  else
+    echo "budget-memory: cannot pin to CPUs $cpuset; running unpinned" >&2
+  fi
+fi
 "${pin[@]}" "$bin" "$work/budget-memory.md" >"$work/app.log" 2>&1 &
 app=$!
 win=""
@@ -116,14 +142,19 @@ xdotool key --clearmodifiers ctrl+Home
 
 # Idle: sampled every half second until the last 3 s are within 256 KiB of
 # each other (60 s at most). A fixed sleep would be either slow or racy.
+# A field of smaps_rollup, in KiB; fails the run if it cannot be read.
 metric() {
-  awk -v m="$1:" '$1 == m { print $2 }' "/proc/$app/smaps_rollup" 2>/dev/null
+  local v
+  v="$(awk -v m="$1:" '$1 == m { print $2 }' "/proc/$app/smaps_rollup" 2>/dev/null)" || true
+  [[ "$v" =~ ^[0-9]+$ ]] || fail "cannot read $1 from /proc/$app/smaps_rollup (got '${v}')"
+  echo "$v"
 }
 samples=()
 kib=""
 for _ in $(seq 120); do
   kill -0 "$app" 2>/dev/null || fail "the app exited while being measured"
-  samples+=("$(metric "$METRIC")")
+  v="$(metric "$METRIC")" || exit 1
+  samples+=("$v")
   if ((${#samples[@]} >= 6)); then
     last=("${samples[@]: -6}")
     lo=$(printf '%s\n' "${last[@]}" | sort -n | head -1)
@@ -136,7 +167,8 @@ for _ in $(seq 120); do
   sleep 0.5
 done
 [[ -n "$kib" ]] || fail "memory did not settle in 60 s (last samples: ${samples[*]: -6} KiB)"
-rss="$(metric Rss)" pss="$(metric Pss)"
+rss="$(metric Rss)" || exit 1
+pss="$(metric Pss)" || exit 1
 
 if [[ -n "$update" ]]; then
   cat >"$baseline" <<EOF
