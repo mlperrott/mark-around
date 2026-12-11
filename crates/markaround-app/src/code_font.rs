@@ -149,4 +149,38 @@ mod tests {
         assert_eq!(chosen, "Noto Sans Mono");
         assert_eq!(asked, ["DejaVu Sans Mono", "Noto Sans Mono"]);
     }
+
+    /// Code text names its family only through `code_family`: a family
+    /// written elsewhere is missing on some platform (the bug in #64).
+    #[test]
+    fn no_monospace_family_outside_this_module() {
+        let mut names: Vec<&str> = [Platform::MacOs, Platform::Windows, Platform::Linux]
+            .iter()
+            .flat_map(|p| p.candidates().iter().copied())
+            .collect();
+        names.extend(["Courier", "Monaco", "SF Mono", "monospace"]);
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src];
+        let mut found = vec![];
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if p.extension().is_none_or(|e| e != "rs") || p.ends_with("code_font.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if names.iter().any(|f| line.contains(&format!("\"{f}\""))) {
+                    found.push(format!("{}:{}: {}", p.display(), n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "monospace families outside code_font.rs:\n{}",
+            found.join("\n")
+        );
+    }
 }

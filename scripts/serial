@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Runs a command under a machine-wide build lock, so builds from several
+# worktrees or agents run one at a time instead of exhausting RAM.
+#   scripts/serial cargo test -p markaround-app
+# scripts/check takes the lock itself. Nested calls reuse the held lock.
+# Without flock (macOS, Windows Git Bash) the command runs unlocked.
+set -euo pipefail
+
+if [[ $# -eq 0 ]]; then
+  echo "usage: scripts/serial <command> [args...]" >&2
+  exit 2
+fi
+held="${MARKAROUND_BUILD_LOCK_HELD:-}"
+# Set before every exec, so a wrapped scripts/check never re-wraps itself.
+export MARKAROUND_BUILD_LOCK_HELD=1
+if [[ -n "$held" ]] || ! command -v flock >/dev/null; then
+  exec "$@"
+fi
+lock="${MARKAROUND_BUILD_LOCK:-${XDG_CACHE_HOME:-$HOME/.cache}/markaround-build.lock}"
+mkdir -p "$(dirname "$lock")"
+if ! flock -n "$lock" true; then
+  echo "serial: waiting for another build to finish ($lock)" >&2
+fi
+exec flock "$lock" "$@"

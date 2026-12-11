@@ -27,7 +27,8 @@ stale cached state after edits, unvalidated offsets, panics, and anything that
 could change bytes the user did not edit. Note performance problems against
 PRD section 3.
 
-Run: scripts/check. Throwaway files only under /tmp.
+Run: scripts/check (it waits for other builds on this machine); run any other
+cargo command as `scripts/serial cargo ...`. Throwaway files only under /tmp.
 
 Report a prioritized list: severity (high/medium/low), file:line, concrete
 failure scenario, recommended fix. Verify each claim against the code first.
