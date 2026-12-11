@@ -7,6 +7,8 @@
 #   scripts/budget-memory                     build the dist (shipped) binary, then check it
 #   scripts/budget-memory <binary>            check an existing binary
 #   scripts/budget-memory --update [binary]   measure, and rewrite the baseline
+# BUDGET_MEMORY_DEBUG=1 also prints each launch's smaps_rollup and its biggest
+# mappings.
 # Needs Xvfb, xdotool and Mesa lavapipe, like scripts/ui-drive. Xvfb picks
 # a free display; set DISPLAY_NUM to ask for one (it fails if that is taken).
 #
@@ -202,6 +204,26 @@ measure() {
   [[ -n "$kib" ]] || fail "memory did not settle in 60 s (last samples: ${samples[*]: -6} KiB)"
   rss="$(metric Rss)" || exit 1
   pss="$(metric Pss)" || exit 1
+  if [[ -n "${BUDGET_MEMORY_DEBUG:-}" ]]; then
+    echo "--- launch $1: /proc/$app/smaps_rollup"
+    cat "/proc/$app/smaps_rollup"
+    echo "--- launch $1: top mappings by Private_Dirty (KiB, Rss, Shared_Dirty, Private_Clean, Swap, AnonHugePages, flags, mapping)"
+    awk '
+      /^[0-9a-f]+-[0-9a-f]+ / { name = $1 " " $2 " " ($6 == "" ? "[anon]" : $6); next }
+      $1 == "Rss:" { rss[name] = $2 }
+      $1 == "Shared_Dirty:" { sd[name] = $2 }
+      $1 == "Private_Clean:" { pc[name] = $2 }
+      $1 == "Private_Dirty:" { pd[name] = $2 }
+      $1 == "Swap:" { sw[name] = $2 }
+      $1 == "AnonHugePages:" { ah[name] = $2 }
+      $1 == "VmFlags:" { fl[name] = substr($0, 10) }
+      END { for (n in pd) printf "%8d %8d %8d %8d %6d %6d  %s  %s\n", pd[n], rss[n], sd[n], pc[n], sw[n], ah[n], fl[n], n }
+    ' "/proc/$app/smaps" | sort -rn | head -25
+    echo "--- launch $1: filesystem of its cache dir: $(findmnt -no FSTYPE -T "$run/cache" 2>/dev/null)"
+    grep -E '^(Dirty|Writeback|AnonHugePages|ShmemHugePages|Shmem):' /proc/meminfo
+    cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/ksm/run 2>/dev/null || true
+    ls -la "$run/cache" "$run/cache/mesa_shader_cache"* 2>/dev/null || true
+  fi
   kill "$app" 2>/dev/null || true
   wait "$app" 2>/dev/null || true
   app=""
