@@ -404,14 +404,22 @@ impl Grammar {
                     Grammar::Lang(l) => format!("{l:?}"),
                     Grammar::PhpOnly => "PhpOnly".into(),
                 };
-                let mut c = HighlightConfiguration::new(lang, name, &hl, inj, "").ok()?;
+                let mut c = HighlightConfiguration::new(lang, name.clone(), &hl, inj, "").ok()?;
                 let names: Vec<&str> = NAMES.iter().map(|n| n.0).collect();
                 c.configure(&names);
+                if std::env::var_os(LOG_GRAMMARS).is_some() {
+                    eprintln!("markaround: built grammar {name}");
+                }
                 Some(c)
             })
             .as_ref()
     }
 }
+
+/// Set (to anything), each grammar built is logged to stderr, as
+/// `markaround: built grammar <name>`: scripts/budget-memory checks with it
+/// that its Document built every grammar.
+const LOG_GRAMMARS: &str = "MARKAROUND_LOG_GRAMMARS";
 
 /// Each grammar's configuration, once built.
 static CONFIGS: [OnceLock<Option<HighlightConfiguration>>; Grammar::COUNT] =

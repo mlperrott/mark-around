@@ -117,7 +117,7 @@ if ((${#cpus[@]} == 4 && $(nproc) > 4)); then
     echo "budget-memory: cannot pin to CPUs $cpuset; running unpinned" >&2
   fi
 fi
-"${pin[@]}" "$bin" "$work/budget-memory.md" >"$work/app.log" 2>&1 &
+MARKAROUND_LOG_GRAMMARS=1 "${pin[@]}" "$bin" "$work/budget-memory.md" >"$work/app.log" 2>&1 &
 app=$!
 win=""
 for _ in $(seq 300); do
@@ -129,16 +129,29 @@ done
 [[ -n "$win" ]] || fail "no window appeared in 30 s"
 
 # Blocks are highlighted (and their grammar built) only once drawn, so page
-# down to the end and back. Xvfb has no window manager: focus by hand.
+# down until the app has logged building every grammar, then go to the end
+# and back. The Document has one block per grammar (a markaround-highlight
+# test checks it), so its blocks are how many grammars to wait for. A page
+# not drawn, or a highlight dropped before it started, leaves a grammar
+# unbuilt and fails the run rather than measuring less. Xvfb has no window
+# manager: focus by hand.
+want=$(($(grep -c '^```' "$doc") / 2))
+built() { grep -c '^markaround: built grammar ' "$work/app.log" || true; }
 xdotool windowfocus --sync "$win"
 sleep 1
-for _ in $(seq 10); do
+pages=0
+for _ in $(seq 60); do
+  (($(built) >= want)) && break
+  pages=$((pages + 1))
+  kill -0 "$app" 2>/dev/null || fail "the app exited while paging"
   xdotool key --clearmodifiers Page_Down
-  sleep 0.3
+  sleep 1
 done
 xdotool key --clearmodifiers ctrl+End
-sleep 0.3
+sleep 1
 xdotool key --clearmodifiers ctrl+Home
+(($(built) == want)) || fail "the app built $(built) of the Document's $want grammars"
+echo "budget-memory: all $want grammars built after $pages pages"
 
 # Idle: sampled every half second until the last 3 s are within 256 KiB of
 # each other (60 s at most). A fixed sleep would be either slow or racy.
