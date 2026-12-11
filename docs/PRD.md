@@ -57,6 +57,8 @@ Most files these users open belong to other tools and people, often under Git. U
 | Binary size | < 80 MB uncompressed (raised from 30 MB for the compiled-in code grammars: 25.6 MB before, 69.9 MB after on Linux x86_64) | CI gate |
 | Fidelity | Untouched Text is byte-identical on save | CI gate (property and round-trip tests) |
 
+The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenced block in every highlighted language in the shipped build, on Linux under Xvfb, and fails when its idle `Private_Dirty` memory (pages only the process wrote, so not the shared code pages RSS counts) grows more than 8 MiB past a committed baseline. It catches growth, not the 40 MB figure: under software Vulkan (lavapipe) a one-line Document already takes about 100 MiB.
+
 ## 4. Functional requirements
 
 ### 4.1 Documents, saving and files

@@ -100,3 +100,11 @@ jobs:
         run: |
           sudo apt-get install -y xvfb xdotool mesa-vulkan-drivers
           scripts/startup-time 5
+      # Idle memory with every grammar built, against the committed
+      # baseline: a hard gate, like size.yml's budget-memory job.
+      - name: Idle memory
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y xvfb xdotool mesa-vulkan-drivers
+          scripts/budget-memory target/dist/markaround-app
+        shell: bash

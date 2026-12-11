@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Idle-memory gate (PRD 3), Linux under Xvfb. Opens a Document with a fenced
+# block in every highlighted language (scripts/fixtures/budget-memory.md),
+# pages through it so every grammar is built, waits for the app to go idle,
+# and checks its memory against the committed baseline
+# (scripts/budget-memory.baseline).
+#   scripts/budget-memory                     build the dist (shipped) binary, then check it
+#   scripts/budget-memory <binary>            check an existing binary
+#   scripts/budget-memory --update [binary]   measure, and rewrite the baseline
+# Needs Xvfb, xdotool and Mesa lavapipe, like scripts/ui-drive. Set
+# DISPLAY_NUM to change the display (default 97).
+#
+# The metric is Private_Dirty from /proc/<pid>/smaps_rollup: the pages only
+# this process has written (its heap, stacks, GPU buffers). It leaves out the
+# binary's and libraries' clean code pages, which RSS counts and Pss shares
+# out, so it moves with what the app allocates, not with how much of the
+# binary the kernel happened to page in. That is what a leak or a retained
+# scratch buffer changes.
+#
+# It fails when the measurement is more than 8 MiB over the baseline. Runs
+# vary by under 3 MiB, so that is 3x the noise, and half the 16 MiB a
+# retained SQL query table cost (PR #75; reverting it measures +31 to +41
+# MiB here, with glibc's per-thread arenas keeping the freed tables). Not a
+# percentage: two thirds of the baseline (about 100 MiB) is there with a
+# one-line Document (GPUI, fonts, lavapipe's software Vulkan), so 15% would
+# be over 20 MiB of slack. The baseline depends on
+# the Mesa version and machine: take it from a CI run (the job prints KiB),
+# then commit it with --update or by hand. A real saving is kept the same way.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+baseline="$root/scripts/budget-memory.baseline"
+doc="$root/scripts/fixtures/budget-memory.md"
+METRIC=Private_Dirty
+
+update=""
+if [[ "${1:-}" == "--update" ]]; then
+  update=1
+  shift
+fi
+bin="${1:-}" # relative to where this was run, so resolved before any cd
+if [[ -z "$bin" ]]; then
+  (cd "$root" && cargo build --profile dist -p markaround-app)
+  bin="${CARGO_TARGET_DIR:-$root/target}/dist/markaround-app"
+fi
+bin="$(realpath "$bin")"
+[[ -x "$bin" ]] || { echo "budget-memory: $bin is not built" >&2; exit 1; }
+
+num="${DISPLAY_NUM:-97}"
+if [[ -z "${VK_ICD_FILENAMES:-}" ]]; then
+  # Mesa names it lvp_icd.json or lvp_icd.<arch>.json, by version.
+  for f in /usr/share/vulkan/icd.d/lvp_icd*.json; do
+    [[ -f "$f" ]] && { VK_ICD_FILENAMES="$f"; break; }
+  done
+  [[ -n "${VK_ICD_FILENAMES:-}" ]] || { echo "budget-memory: Mesa lavapipe is not installed" >&2; exit 1; }
+fi
+
+# A throwaway home: the user's settings, journal, caches and running
+# MarkAround (its Agent socket) are never seen, and every run starts alike.
+work="$(mktemp -d)"
+export HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state" \
+  XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data" MARKAROUND_SOCKET="$work/agent.sock" \
+  DISPLAY=":$num" VK_ICD_FILENAMES LANG=C.UTF-8 LC_ALL=C.UTF-8
+mkdir -p "$HOME"
+cp "$doc" "$work/budget-memory.md"
+
+xvfb="" app=""
+# Kills by PID (never `pkill -f`, which can match this shell).
+cleanup() {
+  [[ -n "$app" ]] && kill "$app" 2>/dev/null || true
+  [[ -n "$xvfb" ]] && kill "$xvfb" 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+fail() {
+  echo "budget-memory: $*" >&2
+  [[ -s "$work/app.log" ]] && { echo "--- app log:" >&2; cat "$work/app.log" >&2; }
+  exit 1
+}
+
+Xvfb ":$num" -screen 0 1280x1024x24 >"$work/xvfb.log" 2>&1 &
+xvfb=$!
+for _ in $(seq 50); do
+  [[ -S "/tmp/.X11-unix/X$num" ]] && break
+  kill -0 "$xvfb" 2>/dev/null || fail "Xvfb exited (is display :$num in use?)"
+  sleep 0.1
+done
+[[ -S "/tmp/.X11-unix/X$num" ]] || fail "Xvfb did not start"
+
+# On 4 CPUs, as CI's runners have: thread pools (GPUI's, lavapipe's) and so
+# their stacks and malloc arenas grow with the CPU count.
+pin=()
+(($(nproc) > 4)) && pin=(taskset -c 0-3)
+"${pin[@]}" "$bin" "$work/budget-memory.md" >"$work/app.log" 2>&1 &
+app=$!
+win=""
+for _ in $(seq 300); do
+  win="$(xdotool search --onlyvisible --name 'budget-memory' 2>/dev/null | head -1)" || true
+  [[ -n "$win" ]] && break
+  kill -0 "$app" 2>/dev/null || fail "the app exited before its window appeared"
+  sleep 0.1
+done
+[[ -n "$win" ]] || fail "no window appeared in 30 s"
+
+# Blocks are highlighted (and their grammar built) only once drawn, so page
+# down to the end and back. Xvfb has no window manager: focus by hand.
+xdotool windowfocus --sync "$win"
+sleep 1
+for _ in $(seq 10); do
+  xdotool key --clearmodifiers Page_Down
+  sleep 0.3
+done
+xdotool key --clearmodifiers ctrl+End
+sleep 0.3
+xdotool key --clearmodifiers ctrl+Home
+
+# Idle: sampled every half second until the last 3 s are within 256 KiB of
+# each other (60 s at most). A fixed sleep would be either slow or racy.
+metric() {
+  awk -v m="$1:" '$1 == m { print $2 }' "/proc/$app/smaps_rollup" 2>/dev/null
+}
+samples=()
+kib=""
+for _ in $(seq 120); do
+  kill -0 "$app" 2>/dev/null || fail "the app exited while being measured"
+  samples+=("$(metric "$METRIC")")
+  if ((${#samples[@]} >= 6)); then
+    last=("${samples[@]: -6}")
+    lo=$(printf '%s\n' "${last[@]}" | sort -n | head -1)
+    hi=$(printf '%s\n' "${last[@]}" | sort -n | tail -1)
+    if ((hi - lo <= 256)); then
+      kib="${last[5]}"
+      break
+    fi
+  fi
+  sleep 0.5
+done
+[[ -n "$kib" ]] || fail "memory did not settle in 60 s (last samples: ${samples[*]: -6} KiB)"
+rss="$(metric Rss)" pss="$(metric Pss)"
+
+if [[ -n "$update" ]]; then
+  cat >"$baseline" <<EOF
+# scripts/budget-memory's baseline: the app's idle memory, in KiB, with
+# scripts/fixtures/budget-memory.md open. Rewrite with scripts/budget-memory --update.
+metric $METRIC
+kib $kib
+EOF
+  echo "budget-memory: baseline set to $METRIC $kib KiB (Rss $rss KiB, Pss $pss KiB)"
+  exit 0
+fi
+
+[[ -f "$baseline" ]] || fail "no baseline; run scripts/budget-memory --update"
+base_metric="$(awk '$1 == "metric" { print $2 }' "$baseline")"
+base="$(awk '$1 == "kib" { print $2 }' "$baseline")"
+[[ "$base_metric" == "$METRIC" && "$base" =~ ^[0-9]+$ ]] ||
+  fail "$baseline is not a $METRIC baseline; run scripts/budget-memory --update"
+limit=$((base + 8 * 1024))
+awk -v k="$kib" -v b="$base" -v l="$limit" -v r="$rss" 'BEGIN {
+  printf "idle memory: %.1f MiB %s, %d KiB (baseline %.1f MiB, %+.1f MiB; limit %.1f MiB; Rss %.1f MiB)\n",
+    k / 1024, "'"$METRIC"'", k, b / 1024, (k - b) / 1024, l / 1024, r / 1024 }'
+if ((kib > limit)); then
+  echo "budget-memory: idle memory is over the baseline by more than the margin;" \
+    "find what holds on to it, or, if it is meant, commit the new baseline (--update)" >&2
+  exit 1
+fi

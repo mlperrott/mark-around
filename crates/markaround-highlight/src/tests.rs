@@ -278,3 +278,24 @@ fn is_loaded_knows_every_language_html_injects() {
     assert_eq!(injections(Lang::Html, "<p>a</p>").count(), 0);
     assert_eq!(injections(Lang::Xml, page).count(), 0);
 }
+
+/// scripts/budget-memory measures the app with every grammar built, so its
+/// Document has a block in every language, and PHP with and without
+/// `<?php`: a language added to `Lang::ALL` must be added there too.
+#[test]
+fn the_memory_budget_document_builds_every_grammar() {
+    let doc = include_str!("../../../scripts/fixtures/budget-memory.md");
+    let d = decorate(doc, 0);
+    let mut built = [false; Grammar::COUNT];
+    for f in &d.fences {
+        let lang = Lang::from_info(f.lang.as_deref().unwrap_or("")).unwrap();
+        built[grammar_for(lang, &f.code_in(doc)).index()] = true;
+    }
+    for lang in Lang::ALL {
+        assert!(built[Grammar::Lang(lang).index()], "no {lang:?} block");
+    }
+    assert!(
+        built[Grammar::PhpOnly.index()],
+        "no PHP block without <?php"
+    );
+}
