@@ -18,7 +18,11 @@
 # read-only data, the grammars' tables among them), which RSS counts and Pss
 # shares out, so it moves with what the app allocates, not with how much of
 # the binary the kernel happened to page in. That is what a leak or a
-# retained scratch buffer changes.
+# retained scratch buffer changes. A file's pages are clean only once
+# written back, though: a binary just built or downloaded (as CI's is) is
+# dirty in the page cache for up to about 30 s, and its 61 MiB of mapped
+# code and data then count as Private_Dirty too, so a launch read 134 or 73
+# MiB by whether the kernel had flushed it yet. The script runs `sync` first.
 #
 # Each check is the median of 3 launches, and the app runs with
 # MALLOC_ARENA_MAX=1. With glibc's default of a malloc arena per thread,
@@ -59,6 +63,11 @@ if [[ -z "$bin" ]]; then
 fi
 bin="$(realpath "$bin")"
 [[ -x "$bin" ]] || { echo "budget-memory: $bin is not built" >&2; exit 1; }
+# A just-built or just-downloaded binary sits dirty in the page cache until
+# the kernel writes it back (within about 30 s), and its private mappings
+# count as Private_Dirty until then: 61 MiB of this one. Write everything
+# back first, so every launch maps clean pages.
+sync
 
 if [[ -z "${VK_ICD_FILENAMES:-}" ]]; then
   # Mesa names it lvp_icd.json or lvp_icd.<arch>.json, by version.
