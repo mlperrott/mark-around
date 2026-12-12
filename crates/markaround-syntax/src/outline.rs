@@ -808,11 +808,16 @@ mod tests {
             "    ",
             "<div>\n",
             "`",
+            "...\n",
+            "a: 1\n",
         ])
     }
 
     fn doc() -> impl Strategy<Value = String> {
-        prop::collection::vec(piece(), 0..30).prop_map(|v| v.concat())
+        // Often starting as Front Matter might.
+        let lead = prop::sample::select(vec!["", "", "---\n", "---\na: 1\n", "+++\n"]);
+        (lead, prop::collection::vec(piece(), 0..30))
+            .prop_map(|(lead, v)| lead.to_string() + &v.concat())
     }
 
     /// `changed` says truly what changed from `before` to `after`.
