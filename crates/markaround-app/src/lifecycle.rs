@@ -702,6 +702,7 @@ impl Editor {
     /// The banner for an external change, if one is pending. It is drawn
     /// above the Editor element (`render_view`), so Shift+Tab from the
     /// Document reaches its buttons. It has no ×: the user must choose.
+    /// Its text is an alert, announced as it appears (`notice::Announced`).
     pub(crate) fn banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         use gpui_kit::component::button::Button;
         use gpui_kit::component::Sizable as _;
@@ -728,8 +729,6 @@ impl Editor {
         Some(
             div()
                 .id("external-change")
-                .role(Role::Alert)
-                .aria_label(text)
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -738,7 +737,10 @@ impl Editor {
                 .py_1()
                 .bg(crate::appearance::current().banner_bg)
                 .text_size(px(12.0))
-                .child(text)
+                .child(crate::notice::Announced::alert(
+                    "external-change-text",
+                    text,
+                ))
                 .children(reload.then(|| button("reload", "Reload", Self::reload)))
                 .child(button(
                     "keep-mine",

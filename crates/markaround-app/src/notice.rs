@@ -112,31 +112,23 @@ impl NoticeSlot {
 
 /// A Notice drawn on a line of its own: its text, which wraps and is never
 /// cut short, then its **×**, which never gives way. An error is an alert
-/// for assistive technology, an informational Notice a status.
+/// for assistive technology, an informational Notice a status; both are
+/// announced as they appear (`Announced`).
 pub(crate) fn row(
     id: &'static str,
     notice: &Notice,
     dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let p = crate::appearance::current();
-    let (role, color) = match notice.severity {
-        Severity::Info => (Role::Status, p.text),
-        Severity::Error => (Role::Alert, p.error),
+    let (text, color) = match notice.severity {
+        Severity::Info => (Announced::status(id, notice.text.clone()), p.text),
+        Severity::Error => (Announced::alert(id, notice.text.clone()), p.error),
     };
     div()
         .flex()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .id(id)
-                .role(role)
-                .aria_label(notice.text.clone())
-                .flex_1()
-                .min_w(px(0.))
-                .text_color(color)
-                .child(notice.text.clone()),
-        )
+        .child(text.flex_1().min_w(px(0.)).text_color(color))
         .child(
             Button::new(SharedString::from(format!("{id}-dismiss")))
                 .ghost()
@@ -147,6 +139,118 @@ pub(crate) fn row(
                 .tooltip("Dismiss")
                 .on_click(dismiss),
         )
+}
+
+/// Text shown and announced by assistive technology when it appears or
+/// changes, without moving focus: gpui-kit's `LiveRegion`, which is always
+/// a polite status, with the role and urgency chosen. GPUI's `Div` cannot
+/// mark its node live, and a node that is not live is never announced.
+///
+/// The text is a bare string child, which GPUI keeps out of the
+/// accessibility tree, so a reader browsing the window meets it once, here.
+/// Keep the id stable: a new id is a new node, announced again.
+pub(crate) struct Announced {
+    id: ElementId,
+    text: SharedString,
+    role: Role,
+    live: accesskit::Live,
+    base: Div,
+}
+
+impl Announced {
+    /// A status, announced when the reader is next idle.
+    pub(crate) fn status(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
+        Self::new(id, text, Role::Status, accesskit::Live::Polite)
+    }
+
+    /// An alert, announced at once, interrupting speech: for a failure.
+    pub(crate) fn alert(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
+        Self::new(id, text, Role::Alert, accesskit::Live::Assertive)
+    }
+
+    fn new(
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        role: Role,
+        live: accesskit::Live,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            role,
+            live,
+            base: div(),
+        }
+    }
+}
+
+impl Styled for Announced {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl Element for Announced {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, AnyElement) {
+        let base = std::mem::replace(&mut self.base, div());
+        let mut content = base.child(self.text.clone()).into_any_element();
+        (content.request_layout(window, cx), content)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        content: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        content.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        content: &mut AnyElement,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        content.paint(window, cx);
+    }
+
+    fn a11y_role(&self) -> Option<Role> {
+        Some(self.role)
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        node.set_live(self.live);
+        if !self.text.is_empty() {
+            // Windows and AT-SPI announce the name; macOS the value.
+            node.set_label(self.text.to_string());
+            node.set_value(self.text.to_string());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -244,9 +348,103 @@ mod tests {
             }
         }
 
+        /// The window's accessibility tree, as a screen reader reads it:
+        /// each node's element id, role and label, depth first in reading
+        /// order.
+        fn reading_order(&mut self) -> Vec<(String, String, String)> {
+            let json = self
+                .vcx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .expect("assistive technology is active");
+            let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let nodes = &tree["nodes"];
+            let mut out = vec![];
+            let mut stack = vec![tree["root"].as_str().unwrap().to_owned()];
+            while let Some(id) = stack.pop() {
+                let node = &nodes[id.as_str()];
+                let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+                out.push((
+                    text(&node["element_id"]),
+                    text(&node["aria"]["role"]),
+                    text(&node["aria"]["label"]),
+                ));
+                if let Some(kids) = node["children"].as_array() {
+                    stack.extend(kids.iter().rev().map(text));
+                }
+            }
+            out
+        }
+
+        /// Where the node labelled `label` is in the reading order.
+        fn read_at(&mut self, label: &str) -> usize {
+            let order = self.reading_order();
+            order
+                .iter()
+                .position(|(_, _, l)| l == label)
+                .unwrap_or_else(|| panic!("no {label:?} in {order:#?}"))
+        }
+
         fn wait(&mut self, d: Duration) {
             self.vcx.executor().advance_clock(d);
             self.vcx.run_until_parked();
+        }
+    }
+
+    #[test]
+    fn an_error_is_an_assertive_alert_and_info_a_polite_status() {
+        use super::Announced;
+        use gpui_kit::accesskit::{Live, Node};
+        use gpui_kit::{Element as _, Role};
+        for (a, role, live) in [
+            (
+                Announced::alert("a", "Save failed"),
+                Role::Alert,
+                Live::Assertive,
+            ),
+            (
+                Announced::status("s", "Save failed"),
+                Role::Status,
+                Live::Polite,
+            ),
+        ] {
+            assert_eq!(a.a11y_role(), Some(role));
+            let mut node = Node::new(role);
+            a.write_a11y_info(&mut node);
+            assert_eq!(
+                node.live(),
+                Some(live),
+                "a node that is not live is never announced"
+            );
+            assert_eq!(node.label(), Some("Save failed"));
+            assert_eq!(node.value(), Some("Save failed"));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn notices_and_the_banner_are_announced(cx: &mut TestAppContext) {
+        use crate::lifecycle::External;
+        let mut w = window(cx);
+        w.vcx.simulate_accessibility_activation();
+        let node = |w: &mut Win, label: &str| {
+            let at = w.read_at(label);
+            w.reading_order().swap_remove(at)
+        };
+        w.status(Notice::error("Save failed: disk full"));
+        w.notice(Notice::info("b.md is no longer in the Folder."));
+        assert_eq!(node(&mut w, "Save failed: disk full").1, "Alert");
+        assert_eq!(node(&mut w, "b.md is no longer in the Folder.").1, "Status");
+        w.editor.update(&mut w.vcx, |e, cx| {
+            e.external = Some(External::Deleted);
+            cx.notify();
+        });
+        w.vcx.run_until_parked();
+        let banner = node(&mut w, "The file was deleted on disk.");
+        assert_eq!(banner.1, "Alert");
+        assert!(banner.0.contains("external-change-text"), "{banner:?}");
+        // Each is read once: the containers carry no copy of the text.
+        let order = w.reading_order();
+        for text in ["Save failed: disk full", "The file was deleted on disk."] {
+            assert_eq!(order.iter().filter(|(_, _, l)| l == text).count(), 1);
         }
     }
 

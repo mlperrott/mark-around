@@ -96,6 +96,9 @@ proptest = "1"
 # Reads inserted links back, in tests (already a dependency of the syntax
 # crate, at this version).
 pulldown-cmark = { version = "0.13", default-features = false }
+# Reads a window's accessibility tree (`Window::debug_a11y_tree_json`), in
+# tests (already a dependency of the IPC crate, at this version).
+serde_json = "1"
 
 [lints]
 workspace = true

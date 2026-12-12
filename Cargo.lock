@@ -4365,6 +4365,7 @@ dependencies = [
  "resvg",
  "rustls",
  "rustls-native-certs",
+ "serde_json",
  "tempfile",
  "unicode-segmentation",
  "ureq",
