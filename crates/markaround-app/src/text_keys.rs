@@ -115,6 +115,9 @@ impl Editor {
         if self.locked() {
             return;
         }
+        // A composition in progress ends first, as typing over it would:
+        // its range names the text before this edit.
+        self.end_composition();
         if self.clear_cell_selection() || self.cell_delete(forward, reach).is_some() {
             return;
         }
@@ -313,6 +316,54 @@ mod tests {
         put(&mut cx, &e, 0);
         press(&mut cx, &e, &format!("{WORD}-backspace"));
         assert_eq!(text(&cx, &e), "one t three\n");
+    }
+
+    /// A delete key during an IME composition ends it first, keeping its
+    /// text: `marked` never outlives the edit, in a paragraph or a cell.
+    #[gpui_kit::test]
+    fn deleting_ends_an_ime_composition(cx: &mut TestAppContext) {
+        use gpui_kit::EntityInputHandler as _;
+        let doc = "one two\n\n| ab | x |\n|---|---|\n| 1 | 2 |\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let compose = |cx: &mut VisualTestContext, s: &str| {
+            cx.update(|window, cx| {
+                e.update(cx, |e, cx| {
+                    e.replace_and_mark_text_in_range(None, s, None, window, cx)
+                })
+            });
+            assert!(e.read_with(cx, |e, _| e.marked.is_some()), "composing");
+        };
+        for (at, keys) in [
+            (7, format!("{WORD}-backspace")),
+            (7, "cmd-backspace".to_string()),
+            (7, "backspace".to_string()),
+        ] {
+            put(&mut cx, &e, at);
+            compose(&mut cx, "n");
+            press(&mut cx, &e, &keys);
+            assert!(e.read_with(&cx, |e, _| e.marked.is_none()), "{keys}");
+            press(&mut cx, &e, &format!("{M}-z"));
+            press(&mut cx, &e, &format!("{M}-z"));
+            assert_eq!(text(&cx, &e), doc, "{keys}");
+        }
+        // In a cell: the composed text is kept, and only the cell's text
+        // is deleted.
+        let ab = doc.find("ab").unwrap();
+        for keys in [
+            format!("{WORD}-backspace"),
+            "cmd-backspace".to_string(),
+            "backspace".to_string(),
+        ] {
+            put(&mut cx, &e, ab + 2);
+            compose(&mut cx, "n");
+            press(&mut cx, &e, &keys);
+            assert!(e.read_with(&cx, |e, _| e.marked.is_none()), "{keys}");
+            let header = text(&cx, &e).split('\n').nth(2).unwrap().to_string();
+            assert_eq!(header.matches('|').count(), 3, "{keys}: {header}");
+            press(&mut cx, &e, &format!("{M}-z"));
+            press(&mut cx, &e, &format!("{M}-z"));
+            assert_eq!(text(&cx, &e), doc, "{keys}");
+        }
     }
 
     #[gpui_kit::test]
