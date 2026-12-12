@@ -1489,6 +1489,13 @@ mod tests {
             "{st:?}"
         );
         assert!(st.contains(&(Style::Heading(1), "# Hi")), "{st:?}");
+        // A bare `\r` after the opening fence: no mark spans it.
+        let t = "---\r   \na: 1\n---\n";
+        let d = decorate(t, 0);
+        assert_eq!(d.fences.len(), 1);
+        for m in &d.marks {
+            assert!(!t[m.range.clone()].contains(['\r', '\n']), "{m:?}");
+        }
         // TOML, with CRLF line ends.
         let t = "+++\r\na = 1\r\n+++\r\n";
         let f = &decorate(t, 0).fences[0];

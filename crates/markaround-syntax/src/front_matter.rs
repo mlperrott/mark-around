@@ -52,7 +52,8 @@ pub struct FrontMatter {
     /// From the Document's start to the end of the
     /// closing fence's line, its line break included.
     pub range: Range<usize>,
-    /// The opening fence's line, without its line break.
+    /// The opening fence's line, up to its first line break (`\r` or
+    /// `\n`): a mark never spans one.
     pub open: Range<usize>,
     /// The closing fence's line, without its line break.
     pub close: Range<usize>,
@@ -157,19 +158,17 @@ pub fn front_matter(text: &str) -> Option<FrontMatter> {
     if r != (0..close.end) || (kind == FrontMatterKind::Toml) != (c == b'+') {
         return None;
     }
-    let line_end = |r: Range<usize>| {
-        let s = bytes.get(r.clone()).unwrap_or_default();
-        let trail = s
-            .iter()
-            .rev()
-            .take_while(|&&b| b == b'\n' || b == b'\r')
-            .count();
-        r.start..r.end - trail
-    };
+    // The opening fence's line ends at its first line break: a bare `\r`
+    // (whitespace to the fence) ends a line too, and no mark spans one.
+    let open_end = bytes
+        .iter()
+        .take(first_end)
+        .position(|&b| b == b'\n' || b == b'\r')
+        .unwrap_or(first_end);
     Some(FrontMatter {
         kind,
         range: 0..end,
-        open: line_end(0..first_end),
+        open: 0..open_end,
         close,
     })
 }
@@ -283,6 +282,16 @@ mod tests {
                 .unwrap();
             assert_eq!(r, f.open.start..f.close.end, "{t:?}");
         }
+    }
+
+    #[test]
+    fn the_opening_fence_stops_at_a_bare_cr() {
+        // Found by the Neon review: the opening fence's mark spanned the
+        // `\r`, a line break in the editor.
+        let t = "---\r   \na: 1\n---\n";
+        let f = front_matter(t).unwrap();
+        assert_eq!(f.open, 0..3);
+        assert_eq!(&t[f.close], "---");
     }
 
     #[test]
