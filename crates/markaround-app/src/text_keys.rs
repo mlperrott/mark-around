@@ -714,7 +714,7 @@ mod tests {
         press(&mut cx, &e, "cmd-delete");
         let t = text(&cx, &e);
         assert!(t.len() < doc.len(), "{t}");
-        assert!(t.starts_with(&vec![link; 4].join(" ")), "{t}");
+        assert!(t.starts_with(&[link; 4].join(" ")), "{t}");
         assert_eq!(
             t.matches('[').count(),
             t.matches("](u)").count(),
