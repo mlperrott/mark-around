@@ -12,6 +12,10 @@ _Avoid_: Note, page, file (when meaning the open thing being edited)
 The Markdown syntax MarkAround understands and renders, defined as "what GitHub renders": CommonMark, GitHub Flavored Markdown, alerts (`> [!NOTE]`), footnotes, and math. Anything outside the Dialect is kept as literal text, never rewritten.
 _Avoid_: Flavor, syntax mode
 
+**Front Matter**:
+A YAML (`---` … `---`) or TOML (`+++` … `+++`) block at the very start of a Document, or right after its BOM, holding metadata for other tools. It is part of the Dialect only there, is drawn as a dimmed code block, and is not in the Outline.
+_Avoid_: Metadata block, header, preamble, properties
+
 **Dirty**:
 A Document with edits that have not been saved to its file. Content only reaches disk when the user saves.
 _Avoid_: Modified, unsaved (as a state name)
