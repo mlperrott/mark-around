@@ -9,7 +9,7 @@ A single Markdown file opened for editing. Its text is exactly the file's bytes;
 _Avoid_: Note, page, file (when meaning the open thing being edited)
 
 **Dialect**:
-The Markdown syntax MarkAround understands and renders, defined as "what GitHub renders": CommonMark, GitHub Flavored Markdown, alerts (`> [!NOTE]`), footnotes, and math. Anything outside the Dialect is kept as literal text, never rewritten.
+The Markdown syntax MarkAround understands and renders, defined as "what GitHub renders": CommonMark, GitHub Flavored Markdown, alerts (`> [!NOTE]`), footnotes, and math, plus Front Matter at the Document's start. Anything outside the Dialect is kept as literal text, never rewritten.
 _Avoid_: Flavor, syntax mode
 
 **Front Matter**:
