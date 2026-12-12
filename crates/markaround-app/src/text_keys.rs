@@ -4,8 +4,12 @@
 //! and End: they are caret moves and deletions, not commands, so they have
 //! no Action, menu item or Command Palette entry.
 
+use crate::live::ViewMode;
+use crate::preview::LineView;
 use crate::Editor;
 use gpui_kit::{Keystroke, Window};
+use markaround_text::{next_word_end_in, prev_word_start_in};
+use std::ops::Range;
 
 /// How far a delete key reaches from a lone caret (`Editor::delete_by`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,9 +136,86 @@ impl Editor {
         }
     }
 
+    /// The display range on `view` (the caret's line as drawn) that a
+    /// word deletion from display offset `dc` reaches, `forward` or back,
+    /// within `bounds`: the word is found in the text as the user sees it.
+    pub(crate) fn shown_word(
+        view: &LineView,
+        dc: usize,
+        forward: bool,
+        bounds: Range<usize>,
+    ) -> Range<usize> {
+        if forward {
+            dc..next_word_end_in(&view.display, dc).clamp(dc, bounds.end.max(dc))
+        } else {
+            prev_word_start_in(&view.display, dc).clamp(bounds.start.min(dc), dc)..dc
+        }
+    }
+
+    /// A word deletion from a lone caret in Live Preview, on the line as
+    /// drawn (`LineView::deletion`): hidden syntax goes only with a token
+    /// whose drawn text all goes, so none is left orphaned. One minimal
+    /// edit per range deleted. False when it is not one, for the raw path:
+    /// Source Mode (every byte is drawn), a character, a table row, or
+    /// nothing drawn between the caret and the reach (at a line's edge,
+    /// where the deletion joins lines).
+    fn delete_shown(&mut self, forward: bool, reach: Reach) -> bool {
+        if self.live.mode != ViewMode::Live || reach != Reach::Word {
+            return false;
+        }
+        let line = self.buffer.line_of(self.caret);
+        let start = self.buffer.line_start(line);
+        let col = self.caret - start;
+        let view = self.line_view(line);
+        if view.table.is_some() {
+            return false;
+        }
+        let dc = view.disp_of(col);
+        let disp = Self::shown_word(&view, dc, forward, 0..view.display.len());
+        if disp.is_empty() {
+            return false;
+        }
+        let del: Vec<Range<usize>> = view
+            .deletion(disp)
+            .into_iter()
+            .map(|r| start + r.start..start + r.end)
+            .collect();
+        self.delete_ranges(&del);
+        true
+    }
+
+    /// Delete `del` (sorted, disjoint document ranges, on one line or in
+    /// one cell), last first, and keep the caret where it was among the
+    /// bytes left. Ranges off a caret boundary are refused whole.
+    pub(crate) fn delete_ranges(&mut self, del: &[Range<usize>]) {
+        if del.is_empty()
+            || del.iter().any(|r| {
+                !self.buffer.is_caret_boundary(r.start) || !self.buffer.is_caret_boundary(r.end)
+            })
+        {
+            return;
+        }
+        let caret = self.caret;
+        let before: usize = del
+            .iter()
+            .map(|r| r.end.min(caret).saturating_sub(r.start))
+            .sum();
+        for (i, r) in del.iter().rev().enumerate() {
+            if self.splice(r.clone(), "", i == 0).is_none() {
+                break;
+            }
+        }
+        self.caret = caret - before;
+        self.anchor = self.caret;
+        self.settle_in_cell();
+    }
+
     /// `delete_by`'s edit, without its undo grouping.
     fn delete_reach(&mut self, forward: bool, reach: Reach, window: Option<&Window>) {
         if self.clear_cell_selection() || self.cell_delete(forward, reach).is_some() {
+            return;
+        }
+        if self.caret == self.anchor && self.delete_shown(forward, reach) {
             return;
         }
         if self.caret == self.anchor {
@@ -454,7 +535,10 @@ mod tests {
         // A bound Alt key still runs its Action: a row above the caret's.
         put(&mut cx, &e, ab + 1);
         press(&mut cx, &e, if MAC { "cmd-alt-up" } else { "alt-shift-up" });
-        assert_eq!(text(&cx, &e).matches('\n').count(), doc.matches('\n').count() + 1);
+        assert_eq!(
+            text(&cx, &e).matches('\n').count(),
+            doc.matches('\n').count() + 1
+        );
         // Option+letter is text, through the input handler.
         put(&mut cx, &e, 3);
         cx.simulate_input("é");
@@ -503,11 +587,84 @@ mod tests {
         // text's end.
         put(&mut cx, &e, cd + 2);
         press(&mut cx, &e, "shift-right");
-        assert!(e.read_with(&cx, |e, _| e.cell_sel.is_some()), "cells selected");
+        assert!(
+            e.read_with(&cx, |e, _| e.cell_sel.is_some()),
+            "cells selected"
+        );
         let x = doc.find("x |").unwrap();
         press(&mut cx, &e, "end");
         assert!(e.read_with(&cx, |e, _| e.cell_sel.is_none()));
         assert_eq!(sel(&cx, &e), (x + 1, x + 1));
+    }
+
+    /// A doc of one line, `line`, with the caret after the first `|`
+    /// (which is removed); the line as each delete key leaves it.
+    fn deletes_to(cx: &mut TestAppContext, cases: &[(&str, &str, &str)]) {
+        for &(line, keys, want) in cases {
+            let at = line.find('|').unwrap();
+            let doc = format!("{}\n", line.replacen('|', "", 1));
+            let (e, mut cx, _d) = window(cx, &doc);
+            put(&mut cx, &e, at);
+            press(&mut cx, &e, keys);
+            assert_eq!(text(&cx, &e), format!("{want}\n"), "{line:?} {keys}");
+            // One undo step puts it all back.
+            press(&mut cx, &e, &format!("{M}-z"));
+            assert_eq!(text(&cx, &e), doc, "{line:?} {keys} undone");
+        }
+    }
+
+    /// Live Preview: a word is found and deleted in the text as drawn.
+    /// Hidden syntax goes only with a token whose drawn text all goes; a
+    /// token partly deleted keeps it; and revealed delimiters (the caret's
+    /// token) are text, but never left orphaned.
+    #[gpui_kit::test]
+    fn word_deletion_follows_the_drawn_text(cx: &mut TestAppContext) {
+        let back = format!("{WORD}-backspace");
+        let fwd = format!("{WORD}-delete");
+        deletes_to(
+            cx,
+            &[
+                ("[click](https://example.com) |here", &back, "here"),
+                ("**bold** |text", &back, "text"),
+                ("see| **bold**", &fwd, "see"),
+                ("a `code`| b", &fwd, "a `code`"),
+                ("a *em* |b", &back, "a b"),
+                ("x **ab cd** |y", &back, "x **ab **y"),
+                ("**bold text|**", &back, "**bold **"),
+                // The caret at a token's end reveals it: its closing
+                // delimiter is the word, and the opening one goes with it.
+                ("**bold**|", &back, "bold"),
+                ("|**bold** x", &fwd, "bold x"),
+            ],
+        );
+    }
+
+    /// Source Mode draws every byte, so a word deletion is of the raw text.
+    #[gpui_kit::test]
+    fn word_deletion_in_source_mode_is_raw(cx: &mut TestAppContext) {
+        let (e, mut cx, _d) = window(cx, "**bold** text\n");
+        e.update(&mut cx, |e, _| {
+            e.set_view_mode(crate::live::ViewMode::Source)
+        });
+        put(&mut cx, &e, 9);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert_eq!(text(&cx, &e), "**boldtext\n");
+    }
+
+    /// In a cell too, a word is deleted as drawn, as a Cell Edit.
+    #[gpui_kit::test]
+    fn word_deletion_in_a_cell_follows_the_drawn_text(cx: &mut TestAppContext) {
+        let doc = "para\n\n| **ab** cd | x |\n|---|---|\n| 1 | 2 |\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let header = |cx: &VisualTestContext| text(cx, &e).split('\n').nth(2).unwrap().to_string();
+        put(&mut cx, &e, doc.find("cd").unwrap());
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert!(header(&cx).starts_with("| cd"), "{}", header(&cx));
+        assert!(header(&cx).contains("| x |"), "{}", header(&cx));
+        let cd = 8; // "para\n\n| "
+        assert_eq!(sel(&cx, &e), (cd, cd));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
     }
 
     #[gpui_kit::test]

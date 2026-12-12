@@ -234,6 +234,9 @@ impl Editor {
             return Some(false); // a missing cell holds nothing
         };
         let caret = self.caret.clamp(x.start, x.end);
+        if let Some(done) = self.cell_delete_shown(forward, reach, caret, &text) {
+            return Some(done);
+        }
         let other = if forward {
             if caret >= text.end {
                 return Some(false);
@@ -275,6 +278,52 @@ impl Editor {
         let last = unit(self, self.buffer.prev_char(b)..b);
         let r = first.start.min(a)..last.end.max(b);
         Some(self.splice(r, "", false).is_some())
+    }
+
+    /// `cell_delete`'s word deletion in Live Preview, on the cell's text as
+    /// drawn (`Editor::delete_shown`, `LineView::deletion`), with `caret`
+    /// in cell text `text`. None when it is not one (Source Mode, a
+    /// character, or nothing drawn that way within the cell's text), for
+    /// the raw path.
+    fn cell_delete_shown(
+        &mut self,
+        forward: bool,
+        reach: Reach,
+        caret: usize,
+        text: &Range<usize>,
+    ) -> Option<bool> {
+        if self.live.mode != crate::live::ViewMode::Live || reach != Reach::Word {
+            return None;
+        }
+        let line = self.buffer.line_of(caret);
+        let ls = self.buffer.line_start(line);
+        let view = self.line_view(line);
+        let cell = view.disp_of(text.start - ls)..view.disp_of(text.end - ls);
+        let dc = view.disp_of(caret - ls);
+        let disp = Self::shown_word(&view, dc, forward, cell);
+        if disp.is_empty() {
+            return None;
+        }
+        let mut del: Vec<Range<usize>> = view
+            .deletion(disp)
+            .into_iter()
+            .map(|r| (ls + r.start).max(text.start)..(ls + r.end).min(text.end))
+            .filter(|r| r.start < r.end)
+            .collect();
+        // Neither end may split an escaped pipe (`escape_unit`).
+        if let Some(first) = del.first_mut() {
+            let unit = self.escape_unit(text, first.start..self.buffer.next_char(first.start));
+            first.start = first.start.min(unit.start);
+        }
+        if let Some(last) = del.last_mut() {
+            let unit = self.escape_unit(text, self.buffer.prev_char(last.end)..last.end);
+            last.end = last.end.max(unit.end);
+        }
+        if del.is_empty() {
+            return Some(false);
+        }
+        self.delete_ranges(&del);
+        Some(true)
     }
 
     /// The bytes deleting the character `r` of cell text `text` must take:
