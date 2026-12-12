@@ -1213,6 +1213,8 @@ mod tests {
         fs::write(&src, crate::images::tests_png(2, 2)).unwrap();
         let pdf = outside.path().join("paper.pdf");
         fs::write(&pdf, b"%PDF").unwrap();
+        // The status bar's Notice has a gpui-kit button.
+        crate::ribbon::init_for_tests(cx);
         let w = cx.add_window(|_, cx| Editor::open(Some(doc.clone()), cx.focus_handle()));
         w.update(cx, |e, _, cx| {
             assert!(e.insert_image_files(&[src.clone(), pdf.clone()], Spot::At(5), cx));
@@ -1486,6 +1488,8 @@ mod tests {
     fn copied_image_files_paste_as_images(cx: &mut TestAppContext) {
         use gpui_kit::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths};
         cx.update(crate::bind_editor_keys);
+        // The status bar's Notice has a gpui-kit button.
+        crate::ribbon::init_for_tests(cx);
         let d = tempfile::tempdir().unwrap();
         let doc = d.path().join("doc.md");
         fs::write(&doc, "say hi\n").unwrap();
