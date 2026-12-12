@@ -286,9 +286,14 @@ mod tests {
 
     /// A window on a Document, the keyboard in it.
     fn window(cx: &mut TestAppContext) -> Win {
+        window_on(cx, "text\n")
+    }
+
+    /// A window on a Document of `text`, the keyboard in it.
+    fn window_on(cx: &mut TestAppContext, text: &str) -> Win {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.md");
-        std::fs::write(&path, "text\n").unwrap();
+        std::fs::write(&path, text).unwrap();
         crate::ribbon::init_for_tests(cx);
         crate::ribbon::bind_keys_for_tests(cx);
         // In the Document, Tab is a tab.
@@ -582,6 +587,26 @@ mod tests {
         });
         w.vcx.run_until_parked();
         assert!(w.document_focused());
+    }
+
+    #[gpui_kit::test]
+    fn tab_from_the_remote_images_bar_reaches_the_document(cx: &mut TestAppContext) {
+        let mut w = window_on(cx, "![far](https://example.com/far.png)\n");
+        assert!(w.editor.update(&mut w.vcx, |e, _| e.blocks_remote()));
+        w.vcx.run_until_parked();
+        // Shift+Tab from the Document reaches the bar's ×, Tab comes back.
+        w.keys("shift-tab");
+        assert!(!w.document_focused(), "on the bar");
+        w.keys("tab");
+        assert!(w.document_focused());
+        // And from its first answer, over the rest.
+        w.keys("shift-tab shift-tab shift-tab shift-tab");
+        assert!(!w.document_focused());
+        w.keys("tab tab tab tab");
+        assert!(w.document_focused());
+        // That was the bar: its × dismisses it.
+        w.keys("shift-tab enter");
+        assert!(w.editor.read_with(&w.vcx, |e, _| e.images.banner_dismissed));
     }
 
     #[gpui_kit::test]
