@@ -292,7 +292,8 @@ impl Editor {
     /// becomes resident when it gets focus.
     pub(crate) fn add_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> ViewId {
         let id = next_view_id();
-        let focus = cx.focus_handle();
+        // A tab stop, as the first view's is (`Editor::open`).
+        let focus = cx.focus_handle().tab_stop(true);
         let focus_sub = Some(Self::follow_focus(id, &focus, window, cx));
         self.parked.push(ViewSlot {
             id,

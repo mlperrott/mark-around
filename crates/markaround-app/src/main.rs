@@ -291,7 +291,9 @@ impl Editor {
             read_only,
             journal,
             last_edit: Instant::now(),
-            focus,
+            // The Document is a tab stop: Tab from the controls before it
+            // (`tab_order.rs`) reaches it. In it, Tab is a tab (`InsertTab`).
+            focus: focus.tab_stop(true),
             scroll_y: px(0.),
             follow_caret: false,
             dragging: false,

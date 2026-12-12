@@ -276,6 +276,8 @@ mod tests {
         std::fs::write(&path, "text\n").unwrap();
         crate::ribbon::init_for_tests(cx);
         crate::ribbon::bind_keys_for_tests(cx);
+        // In the Document, Tab is a tab.
+        cx.update(crate::bind_editor_keys);
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = slot.clone();
         let p = path.clone();
@@ -468,6 +470,39 @@ mod tests {
         w.keys("shift-tab shift-tab enter");
         assert!(w.editor.read_with(&w.vcx, |e, _| e.external.is_none()));
         assert!(w.document_focused());
+    }
+
+    #[gpui_kit::test]
+    fn tab_from_a_notice_or_the_banner_reaches_the_document(cx: &mut TestAppContext) {
+        use crate::lifecycle::External;
+        let mut w = window(cx);
+        w.status(Notice::error("Save failed: disk full"));
+        w.notice(Notice::error("Cannot open a window: no display"));
+        w.editor.update(&mut w.vcx, |e, cx| {
+            e.external = Some(External::Deleted);
+            cx.notify();
+        });
+        w.vcx.run_until_parked();
+        // Back over the status bar's ×, the banner's button, the tab
+        // strip's New Tab and to the window's ×; then forward again.
+        w.keys("shift-tab");
+        assert!(!w.document_focused());
+        w.keys("tab");
+        assert!(w.document_focused(), "from the status bar's ×");
+        w.keys("shift-tab shift-tab tab tab");
+        assert!(w.document_focused(), "from the banner");
+        w.keys("shift-tab shift-tab shift-tab shift-tab tab tab tab tab");
+        assert!(w.document_focused(), "from the window's Notice");
+        // In the Document, Tab is a tab, and Shift+Tab leaves it.
+        w.keys("tab");
+        assert!(w.document_focused());
+        assert_eq!(
+            w.editor.read_with(&w.vcx, |e, _| e.buffer.text()),
+            "\ttext\n"
+        );
+        w.keys("shift-tab");
+        assert!(!w.document_focused());
+        assert_eq!(w.status_text().as_deref(), Some("Save failed: disk full"));
     }
 
     #[gpui_kit::test]
