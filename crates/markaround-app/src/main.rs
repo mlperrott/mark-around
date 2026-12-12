@@ -77,6 +77,10 @@ struct Editor {
     base_hash: u64,
     /// A Notice in the status bar (`notice.rs`).
     status: notice::NoticeSlot,
+    /// The focus of this view's Notice's ×, made when first drawn. Owned
+    /// here, so it outlives the ×: the keyboard is sent back to the
+    /// Document when the Notice clears while the × has it.
+    notice_focus: Option<FocusHandle>,
     read_only: Option<String>,
     journal: Option<Journal>,
     last_edit: Instant,
@@ -328,6 +332,7 @@ impl Editor {
             a11y_runs: None,
             a11y_ids: Default::default(),
             a11y_cell: None,
+            notice_focus: None,
             a11y_notice: None,
             drop_hint: None,
             images_pending: 0,
@@ -998,8 +1003,22 @@ impl Editor {
             self.a11y_cell = None;
             self.drop_a11y_index();
         }
-        // An informational Notice counts down while it is drawn.
-        self.status.arm(cx, |e| &mut e.status);
+        let notice_focus = self
+            .notice_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        if self.status.get().is_none() && notice_focus.is_focused(window) {
+            // The Notice cleared (its time was up, the file was reloaded or
+            // saved) while its × had the keyboard: it goes to the Document.
+            window.focus(&self.focus, cx);
+        }
+        // An informational Notice counts down while it is drawn, and not
+        // while a view's × has the keyboard.
+        let held = std::iter::once(&self.notice_focus)
+            .chain(self.parked.iter().map(|s| s.notice_focus()))
+            .flatten()
+            .any(|f| f.is_focused(window));
+        self.status.arm(held, cx, |e| &mut e.status);
         let el = edit::on_actions(div().id("editor"), view, cx);
         let editor = ribbon::on_actions(el, cx)
             .role(Role::Group)
@@ -1073,7 +1092,7 @@ impl Editor {
                 div()
                     .flex_shrink_0()
                     .tab_section(tab_order::STATUS)
-                    .child(self.status_bar(&status_path, cx)),
+                    .child(self.status_bar(&status_path, &notice_focus, cx)),
             )
             .into_any_element()
     }
@@ -1084,7 +1103,12 @@ impl Editor {
     /// name and Dirty state, any problem (a read-only Document, a failed
     /// save) as a status for assistive technology, then the caret's line
     /// and column, the line count, the line endings and the View Mode.
-    fn status_bar(&self, name: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn status_bar(
+        &self,
+        name: &str,
+        notice_focus: &FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         use gpui_kit::prelude::FluentBuilder as _;
         let (line, col) = (
             self.buffer.line_of(self.caret) + 1,
@@ -1167,7 +1191,7 @@ impl Editor {
             .children(self.status.get().map(|n| {
                 // The × goes, so the keyboard goes back to the Document.
                 let (me, focus) = (cx.entity().downgrade(), self.focus.clone());
-                notice::row("status", n, move |_, window, cx| {
+                notice::row("status", n, notice_focus, move |_, window, cx| {
                     window.focus(&focus, cx);
                     let _ = me.update(cx, |e, cx| {
                         e.status.clear();

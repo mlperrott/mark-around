@@ -77,6 +77,14 @@ pub(crate) struct ViewSlot {
     a11y_notice: Option<(usize, String)>,
     drop_hint: Option<usize>,
     reveal_top: bool,
+    notice_focus: Option<FocusHandle>,
+}
+
+impl ViewSlot {
+    /// The focus of this view's Notice's ×, once drawn.
+    pub(crate) fn notice_focus(&self) -> &Option<FocusHandle> {
+        &self.notice_focus
+    }
 }
 
 /// Swap every per-view field between the Editor and a slot.
@@ -182,6 +190,7 @@ impl Editor {
                 a11y_notice,
                 drop_hint,
                 reveal_top,
+                notice_focus,
             ]
         );
         std::mem::swap(&mut self.view, &mut s.id);
@@ -333,6 +342,7 @@ impl Editor {
             a11y_notice: None,
             drop_hint: None,
             reveal_top: false,
+            notice_focus: None,
         });
         id
     }

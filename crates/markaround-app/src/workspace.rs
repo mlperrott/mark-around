@@ -132,6 +132,8 @@ pub(crate) struct Workspace {
     opening: bool,
     /// A Notice to show under the tab strip (`notice.rs`).
     pub(crate) notice: crate::notice::NoticeSlot,
+    /// The focus of the Notice's ×, which outlives it (`notice::row`).
+    notice_focus: FocusHandle,
     /// The Folder open in this window, if any.
     folder: Option<FolderTree>,
     /// The file the window was last said to represent (macOS shows it on
@@ -396,6 +398,7 @@ impl Workspace {
             prompting: None,
             opening: false,
             notice: Default::default(),
+            notice_focus: cx.focus_handle().tab_stop(true),
             folder: None,
             folder_poll: None,
             document_path: None,
@@ -1373,8 +1376,15 @@ impl Render for Workspace {
         }
         let split = self.is_split();
         self.ribbon.update(cx, |r, cx| r.set_split(split, cx));
-        // An informational Notice counts down while it is drawn.
-        self.notice.arm(cx, |ws| &mut ws.notice);
+        if self.notice.get().is_none() && self.notice_focus.is_focused(window) {
+            // The Notice cleared while its × had the keyboard: it goes to
+            // the Document, once this frame is drawn.
+            cx.defer_in(window, |ws, window, cx| ws.focus_editor(window, cx));
+        }
+        // An informational Notice counts down while it is drawn, and not
+        // while its × has the keyboard.
+        let held = self.notice_focus.is_focused(window);
+        self.notice.arm(held, cx, |ws| &mut ws.notice);
         let notice = self.notice.get().map(|n| {
             let bg = match n.severity {
                 crate::notice::Severity::Info => crate::appearance::current().info_bg,
@@ -1382,7 +1392,7 @@ impl Render for Workspace {
             };
             // The × goes, so the keyboard goes back to the Document.
             let me = cx.entity().downgrade();
-            crate::notice::row("notice", n, move |_, window, cx| {
+            crate::notice::row("notice", n, &self.notice_focus, move |_, window, cx| {
                 let _ = me.update(cx, |ws, cx| {
                     ws.notice.clear();
                     ws.focus_editor(window, cx);

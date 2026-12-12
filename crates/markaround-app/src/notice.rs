@@ -87,8 +87,19 @@ impl NoticeSlot {
 
     /// Start the shown informational Notice's count, unless it is running:
     /// called as the Notice is drawn, so a Notice raised in a tab not shown
-    /// is seen for its full time. `slot` finds this slot in `T`.
-    pub(crate) fn arm<T: 'static>(&mut self, cx: &mut Context<T>, slot: fn(&mut T) -> &mut Self) {
+    /// is seen for its full time. While `held` (its × has the keyboard) it
+    /// does not count, and when let go it has its full time again. `slot`
+    /// finds this slot in `T`.
+    pub(crate) fn arm<T: 'static>(
+        &mut self,
+        held: bool,
+        cx: &mut Context<T>,
+        slot: fn(&mut T) -> &mut Self,
+    ) {
+        if held {
+            self.timer = None;
+            return;
+        }
         if self.notice.as_ref().map(|n| n.severity) != Some(Severity::Info)
             || self.timer.as_ref().is_some_and(|(s, _)| *s == self.serial)
         {
@@ -113,10 +124,13 @@ impl NoticeSlot {
 /// A Notice drawn on a line of its own: its text, which wraps and is never
 /// cut short, then its **×**, which never gives way. An error is an alert
 /// for assistive technology, an informational Notice a status; both are
-/// announced as they appear (`Announced`).
+/// announced as they appear (`Announced`). The × has `focus`, which its
+/// owner keeps: when the Notice clears with the keyboard on the ×, the
+/// owner sends it to the Document.
 pub(crate) fn row(
     id: &'static str,
     notice: &Notice,
+    focus: &FocusHandle,
     dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let p = crate::appearance::current();
@@ -137,6 +151,7 @@ pub(crate) fn row(
                 .label("×")
                 .accessibility_label(format!("Dismiss: {}", notice.text))
                 .tooltip("Dismiss")
+                .track_focus(focus)
                 .on_click(dismiss),
         )
 }
@@ -483,8 +498,8 @@ mod tests {
             cx.notify();
         });
         w.vcx.run_until_parked();
-        // Back over the status bar's ×, the banner's button, the tab
-        // strip's New Tab and to the window's ×; then forward again.
+        // Back to the status bar's ×, the banner's button, the window's ×
+        // and the tab strip's New Tab; and forward again.
         w.keys("shift-tab");
         assert!(!w.document_focused());
         w.keys("tab");
@@ -503,6 +518,70 @@ mod tests {
         w.keys("shift-tab");
         assert!(!w.document_focused());
         assert_eq!(w.status_text().as_deref(), Some("Save failed: disk full"));
+    }
+
+    #[gpui_kit::test]
+    fn an_info_notice_waits_while_its_x_has_the_keyboard(cx: &mut TestAppContext) {
+        let mut w = window(cx);
+        for status in [true, false] {
+            let text = |w: &Win| {
+                if status {
+                    w.status_text()
+                } else {
+                    w.notice_text()
+                }
+            };
+            if status {
+                w.status(Notice::info("Recovered unsaved changes."));
+                w.keys("shift-tab");
+            } else {
+                w.notice(Notice::info("b.md is no longer in the Folder."));
+                w.keys("shift-tab");
+            }
+            assert!(!w.document_focused(), "on the ×");
+            w.wait(INFO_FOR * 3);
+            assert!(text(&w).is_some(), "it waits for the reader");
+            // Let go, it has its full time again.
+            w.focus_document();
+            w.wait(INFO_FOR - Duration::from_millis(100));
+            assert!(text(&w).is_some());
+            w.wait(Duration::from_millis(200));
+            assert_eq!(text(&w), None);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_goes_back_to_the_document_when_a_notice_clears_under_it(
+        cx: &mut TestAppContext,
+    ) {
+        let mut w = window(cx);
+        // A failed save, then a save that worked, with the keyboard on the ×.
+        w.status(Notice::error("Save failed: disk full"));
+        w.keys("shift-tab");
+        assert!(!w.document_focused(), "on the ×");
+        w.editor.update(&mut w.vcx, |e, cx| {
+            e.status.clear();
+            cx.notify();
+        });
+        w.vcx.run_until_parked();
+        assert!(w.document_focused());
+        w.keys("a");
+        assert_eq!(
+            w.editor.read_with(&w.vcx, |e, _| e.buffer.text()),
+            "atext\n",
+            "typing goes on"
+        );
+
+        // The same for the window's Notice.
+        w.notice(Notice::error("Cannot show the Open dialog: no portal"));
+        w.keys("shift-tab");
+        assert!(!w.document_focused(), "on the ×");
+        w.ws.update(&mut w.vcx, |ws, cx| {
+            ws.notice.clear();
+            cx.notify();
+        });
+        w.vcx.run_until_parked();
+        assert!(w.document_focused());
     }
 
     #[gpui_kit::test]
