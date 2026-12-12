@@ -725,6 +725,177 @@ mod tests {
         assert_eq!(text(&cx, &e), doc);
     }
 
+    /// Every delete key, on both platforms.
+    const DELETES: [&str; 6] = [
+        "backspace",
+        "delete",
+        "alt-backspace",
+        "alt-delete",
+        "cmd-backspace",
+        "cmd-delete",
+    ];
+
+    /// CRLF line endings: a deletion at a line's edge takes the CRLF whole,
+    /// and one within the line never reaches into it.
+    #[gpui_kit::test]
+    fn deletions_never_split_a_crlf(cx: &mut TestAppContext) {
+        let doc = "one **two**\r\nthree\r\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let whole = |t: &str| {
+            t.matches("\r\n").count() == t.matches('\r').count()
+                && t.matches('\r').count() == t.matches('\n').count()
+        };
+        let keys: Vec<String> = DELETES.iter().map(|k| k.replace("alt", WORD)).collect();
+        for at in [0, 3, 11, 13, 18] {
+            for k in &keys {
+                put(&mut cx, &e, at);
+                press(&mut cx, &e, k);
+                let t = text(&cx, &e);
+                assert!(whole(&t), "{k} at {at}: {t:?}");
+                press(&mut cx, &e, &format!("{M}-z"));
+                assert_eq!(text(&cx, &e), doc, "{k} at {at}");
+            }
+        }
+        // At a line's end the line break goes whole; from its start, back.
+        put(&mut cx, &e, 11);
+        press(&mut cx, &e, &format!("{WORD}-delete"));
+        assert_eq!(text(&cx, &e), "one **two**three\r\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        put(&mut cx, &e, 13);
+        press(&mut cx, &e, "cmd-backspace");
+        assert_eq!(text(&cx, &e), "one **two**three\r\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        // To the row's end stops before the CRLF.
+        put(&mut cx, &e, 0);
+        press(&mut cx, &e, "cmd-delete");
+        assert_eq!(text(&cx, &e), "\r\nthree\r\n");
+    }
+
+    /// A BOM is not text: no deletion reaches it, and it is saved.
+    #[gpui_kit::test]
+    fn deletions_keep_a_bom(cx: &mut TestAppContext) {
+        let (e, mut cx, _d) = window(cx, "\u{FEFF}one **two**\n");
+        let bytes = |cx: &VisualTestContext| e.read_with(cx, |e, _| e.buffer.save_bytes());
+        // From the end, the deletions stop at the text's start.
+        put(&mut cx, &e, 11);
+        press(&mut cx, &e, "cmd-backspace");
+        assert_eq!(text(&cx, &e), "\n");
+        assert_eq!(bytes(&cx), "\u{FEFF}\n".as_bytes());
+        press(&mut cx, &e, &format!("{M}-z"));
+        put(&mut cx, &e, 3);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert_eq!(bytes(&cx), "\u{FEFF} **two**\n".as_bytes());
+        // At the text's start, a deletion back has nothing to take.
+        for k in DELETES.iter().map(|k| k.replace("alt", WORD)) {
+            put(&mut cx, &e, 0);
+            if k.ends_with("backspace") {
+                press(&mut cx, &e, &k);
+            }
+        }
+        assert_eq!(bytes(&cx), "\u{FEFF} **two**\n".as_bytes());
+    }
+
+    /// An escaped pipe in a cell (`\\|`) is deleted whole or not at all:
+    /// never its backslash or its pipe alone.
+    #[gpui_kit::test]
+    fn deletions_in_a_cell_keep_escaped_pipes_whole(cx: &mut TestAppContext) {
+        let doc = "para\n\n| a\\|b c | x |\n|---|---|\n| 1 | 2 |\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let header = |cx: &VisualTestContext| text(cx, &e).split('\n').nth(2).unwrap().to_string();
+        let pipes = |h: &str| h.matches('|').count() - h.matches("\\|").count();
+        let b = doc.find("b c").unwrap();
+        // Back by words from after "b": "b", then the escaped pipe, whole.
+        put(&mut cx, &e, b + 1);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert!(header(&cx).contains("a\\| c"), "{}", header(&cx));
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert!(header(&cx).contains("| a c"), "{}", header(&cx));
+        assert!(!header(&cx).contains('\\'), "{}", header(&cx));
+        assert_eq!(pipes(&header(&cx)), 3);
+        press(&mut cx, &e, &format!("{M}-z"));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
+        // On from after "a" (the caret reveals the backslash): the escaped
+        // pipe goes whole.
+        put(&mut cx, &e, b - 2);
+        press(&mut cx, &e, &format!("{WORD}-delete"));
+        assert!(header(&cx).contains("| ab c"), "{}", header(&cx));
+        press(&mut cx, &e, &format!("{M}-z"));
+        // To the cell's text's edges.
+        put(&mut cx, &e, b + 1);
+        press(&mut cx, &e, "cmd-backspace");
+        assert!(
+            header(&cx).starts_with("|  c") || header(&cx).starts_with("| c"),
+            "{}",
+            header(&cx)
+        );
+        assert_eq!(pipes(&header(&cx)), 3, "{}", header(&cx));
+        press(&mut cx, &e, &format!("{M}-z"));
+        put(&mut cx, &e, b - 2);
+        press(&mut cx, &e, "cmd-delete");
+        assert!(header(&cx).starts_with("| a "), "{}", header(&cx));
+        assert!(!header(&cx).contains('\\'), "{}", header(&cx));
+        assert_eq!(pipes(&header(&cx)), 3, "{}", header(&cx));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
+    }
+
+    /// A deletion in a row with Overflow Cells is a Cell Edit: they stay.
+    #[gpui_kit::test]
+    fn deletions_in_a_cell_keep_overflow_cells(cx: &mut TestAppContext) {
+        let doc = "para\n\n| h1 | h2 |\n|---|---|\n| ab cd | x y | extra |\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let row = |cx: &VisualTestContext| text(cx, &e).split('\n').nth(4).unwrap().to_string();
+        let keys: Vec<String> = DELETES.iter().map(|k| k.replace("alt", WORD)).collect();
+        for at in [doc.find("cd").unwrap(), doc.find(" y").unwrap()] {
+            for k in &keys {
+                put(&mut cx, &e, at);
+                press(&mut cx, &e, k);
+                assert_ne!(text(&cx, &e), doc, "{k} at {at}");
+                assert!(row(&cx).ends_with("| extra |"), "{k} at {at}: {}", row(&cx));
+                assert_eq!(
+                    row(&cx).matches('|').count(),
+                    4,
+                    "{k} at {at}: {}",
+                    row(&cx)
+                );
+                press(&mut cx, &e, &format!("{M}-z"));
+                assert_eq!(text(&cx, &e), doc, "{k} at {at}");
+            }
+        }
+    }
+
+    /// In Reading Mode and in a read-only Document no delete key changes
+    /// anything, nor dirties the Document.
+    #[gpui_kit::test]
+    fn deletions_do_nothing_when_locked(cx: &mut TestAppContext) {
+        let doc = "one **two** three\n\n| ab | x |\n|---|---|\n| 1 | 2 |\n";
+        let keys: Vec<String> = DELETES.iter().map(|k| k.replace("alt", WORD)).collect();
+        for reading in [true, false] {
+            let (e, mut cx, _d) = window(cx, doc);
+            e.update(&mut cx, |e, _| {
+                if reading {
+                    e.set_view_mode(crate::live::ViewMode::Reading);
+                } else {
+                    e.read_only = Some("read-only".into());
+                }
+            });
+            for at in [0, 9, 17, doc.find("ab").unwrap() + 1] {
+                for k in &keys {
+                    put(&mut cx, &e, at);
+                    press(&mut cx, &e, k);
+                    e.update(&mut cx, |e, _| e.select_range(4..9));
+                    press(&mut cx, &e, k);
+                }
+            }
+            assert_eq!(text(&cx, &e), doc, "reading: {reading}");
+            assert!(
+                !e.read_with(&cx, |e, _| e.buffer.is_dirty()),
+                "reading: {reading}"
+            );
+        }
+    }
+
     /// Source Mode draws every byte, so a word deletion is of the raw text.
     #[gpui_kit::test]
     fn word_deletion_in_source_mode_is_raw(cx: &mut TestAppContext) {
