@@ -1,6 +1,10 @@
 //! Front Matter: a YAML (`---` … `---` or `...`) or TOML (`+++` … `+++`)
 //! block at the very start of a Document, or right after its BOM.
 //!
+//! The text looked at is a Document's, as the Buffer holds it: a file's
+//! BOM is already set aside. A U+FEFF still at its start (a file that
+//! begins with two) is a character, so no Front Matter follows it.
+//!
 //! pulldown-cmark reads these as metadata blocks, but with its options on
 //! it also takes a `---` block after any blank line anywhere in the
 //! Document. So the Dialect parse runs without them, and Front Matter is
@@ -45,7 +49,7 @@ impl From<MetadataBlockKind> for FrontMatterKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontMatter {
     pub kind: FrontMatterKind,
-    /// From the Document's start (its BOM included) to the end of the
+    /// From the Document's start to the end of the
     /// closing fence's line, its line break included.
     pub range: Range<usize>,
     /// The opening fence's line, without its line break.
@@ -53,8 +57,6 @@ pub struct FrontMatter {
     /// The closing fence's line, without its line break.
     pub close: Range<usize>,
 }
-
-const BOM: &str = "\u{FEFF}";
 
 /// The options that make pulldown-cmark read Front Matter. Never part of
 /// [`dialect_options`](crate::dialect_options).
@@ -120,8 +122,7 @@ fn blank(rest: &[u8]) -> bool {
 
 /// The Front Matter `text`, a Document, starts with, if any.
 pub fn front_matter(text: &str) -> Option<FrontMatter> {
-    let bom = if text.starts_with(BOM) { BOM.len() } else { 0 };
-    let bytes = text.as_bytes().get(bom..)?;
+    let bytes = text.as_bytes();
     let first_end = next_line(bytes, 0);
     let c = opener(bytes.get(..first_end)?)?;
     // The first line inside can be neither blank nor the closing fence.
@@ -144,7 +145,7 @@ pub fn front_matter(text: &str) -> Option<FrontMatter> {
     };
     let end = close.end + eol;
     // pulldown-cmark has the last word, reading just this prefix.
-    let prefix = text.get(bom..bom + end)?;
+    let prefix = text.get(..end)?;
     let (ev, r) = Parser::new_ext(prefix, metadata_options())
         .into_offset_iter()
         .next()?;
@@ -163,13 +164,13 @@ pub fn front_matter(text: &str) -> Option<FrontMatter> {
             .rev()
             .take_while(|&&b| b == b'\n' || b == b'\r')
             .count();
-        bom + r.start..bom + r.end - trail
+        r.start..r.end - trail
     };
     Some(FrontMatter {
         kind,
-        range: 0..bom + end,
+        range: 0..end,
         open: line_end(0..first_end),
-        close: bom + close.start..bom + close.end,
+        close,
     })
 }
 
@@ -178,12 +179,7 @@ pub fn front_matter(text: &str) -> Option<FrontMatter> {
 /// opens Front Matter and its second could be the first line inside.
 /// `complete` says `head` is the whole Document. Unsure, it says yes.
 pub(crate) fn may_open(head: &[u8], complete: bool) -> bool {
-    let bom = if head.starts_with(BOM.as_bytes()) {
-        BOM.len()
-    } else {
-        0
-    };
-    let bytes = head.get(bom..).unwrap_or_default();
+    let bytes = head;
     let first_end = next_line(bytes, 0);
     if first_end == bytes.len() && !bytes.ends_with(b"\n") {
         // The first line is all there is in sight.
@@ -214,17 +210,12 @@ pub(crate) fn may_open(head: &[u8], complete: bool) -> bool {
 /// opening fence and the first line inside. `None` if the first line does
 /// not open Front Matter or `head` ends before the third line.
 pub(crate) fn opening(head: &[u8]) -> Option<(u8, usize)> {
-    let bom = if head.starts_with(BOM.as_bytes()) {
-        BOM.len()
-    } else {
-        0
-    };
-    let bytes = head.get(bom..)?;
+    let bytes = head;
     let first_end = next_line(bytes, 0);
     let c = opener(bytes.get(..first_end)?)?;
     let second = bytes.get(first_end..)?;
     let p = second.iter().position(|&b| b == b'\n')?;
-    Some((c, bom + first_end + p + 1))
+    Some((c, first_end + p + 1))
 }
 
 #[cfg(test)]
@@ -259,14 +250,13 @@ mod tests {
     }
 
     #[test]
-    fn after_a_bom() {
-        let t = "\u{FEFF}---\na: 1\n---\nbody\n";
-        let f = front_matter(t).unwrap();
-        assert_eq!(f.range, 0..t.find("body").unwrap());
-        assert_eq!(&t[f.open], "---");
-        // A BOM only: a space before is not the start.
+    fn not_after_a_bom_left_in_the_text() {
+        // The Buffer sets a file's BOM aside, so Front Matter "right after
+        // the BOM" starts its text. A U+FEFF left there is a second BOM in
+        // the file, or a character: neither is the start.
+        assert_eq!(fm("\u{FEFF}---\na: 1\n---\n"), None);
         assert_eq!(fm(" ---\na: 1\n---\n"), None);
-        assert_eq!(fm("\u{FEFF}\u{FEFF}---\na: 1\n---\n"), None);
+        assert!(!may_open(b"\xEF\xBB\xBF---\na: 1\n", true));
     }
 
     #[test]
@@ -322,7 +312,7 @@ mod tests {
     #[test]
     fn may_open_looks_at_two_lines() {
         assert!(may_open(b"---\na: 1\n", true));
-        assert!(may_open(b"\xEF\xBB\xBF+++\nx", true));
+        assert!(may_open(b"+++\nx", true));
         assert!(!may_open(b"---\n\nmore\n", true));
         assert!(!may_open(b"---\n---\n", true));
         assert!(!may_open(b"# t\n---\n", true));
@@ -348,14 +338,12 @@ mod tests {
         #[test]
         fn agrees_with_pulldown_cmark(parts in prop::collection::vec(piece(), 1..16)) {
             let t: String = parts.concat();
-            let bom = if t.starts_with(BOM) { BOM.len() } else { 0 };
-            let body = &t[bom..];
-            let expect = Parser::new_ext(body, metadata_options())
+            let expect = Parser::new_ext(&t, metadata_options())
                 .into_offset_iter()
                 .next()
                 .and_then(|(ev, r)| match ev {
                     Event::Start(tag) if r.start == 0 => match kind_of(&tag) {
-                        BlockKind::FrontMatter(k) => Some((k, r.start + bom..r.end + bom)),
+                        BlockKind::FrontMatter(k) => Some((k, r)),
                         _ => None,
                     },
                     _ => None,

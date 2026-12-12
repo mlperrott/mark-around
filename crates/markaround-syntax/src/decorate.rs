@@ -312,7 +312,8 @@ pub fn decorate(text: &str, base: usize) -> Decorations {
 /// always show, dimmed (no line is hidden), and its badge names the
 /// language.
 fn front_matter_decorations(text: &str, fm: &FrontMatter) -> Decorations {
-    let block = fm.open.start..fm.close.end;
+    // Where `Block::range` starts, so the block and its fences align.
+    let block = fm.range.start..fm.close.end;
     // The lines between the fences: from the line after the opening one.
     let from = text
         .get(fm.open.end..)
@@ -1488,8 +1489,8 @@ mod tests {
             "{st:?}"
         );
         assert!(st.contains(&(Style::Heading(1), "# Hi")), "{st:?}");
-        // TOML, after a BOM, with CRLF line ends.
-        let t = "\u{FEFF}+++\r\na = 1\r\n+++\r\n";
+        // TOML, with CRLF line ends.
+        let t = "+++\r\na = 1\r\n+++\r\n";
         let f = &decorate(t, 0).fences[0];
         assert_eq!(f.lang.as_deref(), Some("TOML"));
         assert_eq!(f.code_in(t), "a = 1\r\n");

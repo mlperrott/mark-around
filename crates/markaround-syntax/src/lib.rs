@@ -758,7 +758,7 @@ mod tests {
                 BlockKind::Paragraph
             ]
         );
-        let t = "\u{FEFF}---\r\na: 1\r\n...\r\ntext\r\n";
+        let t = "---\r\na: 1\r\n...\r\ntext\r\n";
         let idx = BlockIndex::parse(t);
         assert_eq!(
             kinds(&idx),

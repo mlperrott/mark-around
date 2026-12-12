@@ -852,6 +852,26 @@ mod tests {
         .unwrap();
     }
 
+    /// Found by the Neon review: a file's BOM is set aside by the Buffer,
+    /// and Front Matter after it is found; after a second BOM, as when
+    /// the text alone is read, it is not. Saving keeps both bytes.
+    #[gpui_kit::test]
+    fn front_matter_follows_one_bom_but_not_two(cx: &mut TestAppContext) {
+        use markaround_syntax::BlockKind;
+        for (bom, found) in [("", true), ("\u{FEFF}", true), ("\u{FEFF}\u{FEFF}", false)] {
+            let file = format!("{bom}---\ntitle: x\n---\n\nbody\n");
+            let w = editor(cx, &file);
+            w.update(cx, |e, _, _| {
+                e.set_view_mode(ViewMode::Live);
+                e.line_view(0);
+                let first = e.live.blocks().blocks()[0].kind;
+                assert_eq!(matches!(first, BlockKind::FrontMatter(_)), found, "{bom:?}");
+                assert_eq!(e.buffer.save_bytes(), file.as_bytes());
+            })
+            .unwrap();
+        }
+    }
+
     /// Source Mode notices a fence made by deleting what kept three
     /// backticks apart; a lone backtick or tilde typed makes none, so
     /// the block index is not kept for it; and deleting the last fence
