@@ -5,12 +5,14 @@
 //! `apply`. Only the root and the directories the user has expanded are
 //! read, and a refresh re-reads one only when its modification time moved,
 //! so a Folder of thousands of files costs only what is on screen. The tree
-//! shows every file; only `.md` files open in the editor.
+//! shows every file; only Markdown files open in the editor.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
+
+use markaround_search::index::is_markdown;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -27,10 +29,6 @@ impl Entry {
     pub(crate) fn opens(&self) -> bool {
         !self.is_dir && is_markdown(&self.path)
     }
-}
-
-pub(crate) fn is_markdown(p: &Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
 /// A directory's entries, or why it couldn't be read.
@@ -350,6 +348,31 @@ mod tests {
         assert!(rows[2].entry.opens(), "extension case doesn't matter");
         assert!(!rows[4].entry.opens(), "only Markdown opens");
         assert!(!rows[1].entry.opens());
+    }
+
+    #[test]
+    fn every_markdown_extension_opens_from_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for f in ["a.markdown", "b.mdown", "c.MKD", "d.mdx"] {
+            fs::write(root.join(f), "").unwrap();
+        }
+        let mut t = FolderTree::new(root);
+        load(&mut t);
+        let opens: Vec<(String, bool)> = t
+            .rows()
+            .iter()
+            .map(|r| (r.entry.name.clone(), r.entry.opens()))
+            .collect();
+        assert_eq!(
+            opens,
+            [
+                ("a.markdown".into(), true),
+                ("b.mdown".into(), true),
+                ("c.MKD".into(), true),
+                ("d.mdx".into(), false),
+            ]
+        );
     }
 
     #[test]

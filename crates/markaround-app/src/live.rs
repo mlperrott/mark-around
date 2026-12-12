@@ -14,6 +14,7 @@ use crate::preview::{Cursor, LineView};
 use crate::tables::{CellView, TableModel, TableRow};
 use crate::{Editor, LINE_H};
 use gpui_kit::{Context, Window};
+use markaround_search::index::is_markdown;
 use markaround_syntax::decorate::{decorate, Decorations, FencedCode};
 use markaround_syntax::{BlockIndex, BlockKind};
 use markaround_text::Buffer;
@@ -94,15 +95,18 @@ pub(crate) fn link_target(dest: &str, doc: Option<&Path>) -> LinkTarget {
             return if web && rest.starts_with("//") {
                 LinkTarget::Web(dest.to_string())
             } else {
-                LinkTarget::Unsupported(format!("Only web and .md links can be followed: {dest}"))
+                LinkTarget::Unsupported(format!(
+                    "Only web and Markdown links can be followed: {dest}"
+                ))
             };
         }
     }
     let path = dest.split(['#', '?']).next().unwrap_or("");
     let path = percent_decode(path);
-    let lower = path.to_ascii_lowercase();
-    if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
-        return LinkTarget::Unsupported(format!("Only web and .md links can be followed: {dest}"));
+    if !is_markdown(Path::new(&path)) {
+        return LinkTarget::Unsupported(format!(
+            "Only web and Markdown links can be followed: {dest}"
+        ));
     }
     // Not absolute, nor drive-relative (`C:x.md` on Windows), so the link
     // resolves against the Document's folder.
@@ -110,7 +114,9 @@ pub(crate) fn link_target(dest: &str, doc: Option<&Path>) -> LinkTarget {
         .components()
         .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
     if path.starts_with(['/', '\\']) || rooted || path.contains(':') {
-        return LinkTarget::Unsupported(format!("Only relative .md links can be followed: {dest}"));
+        return LinkTarget::Unsupported(format!(
+            "Only relative Markdown links can be followed: {dest}"
+        ));
     }
     let Some(dir) = doc.and_then(Path::parent) else {
         return LinkTarget::Unsupported("Save the Document to follow relative links.".into());
@@ -1885,12 +1891,19 @@ mod tests {
             link_target("../c.MARKDOWN?x", Some(doc)),
             LinkTarget::File("/notes/../c.MARKDOWN".into())
         );
+        for ext in ["markdown", "mdown", "mkd"] {
+            assert_eq!(
+                link_target(&format!("d.{ext}"), Some(doc)),
+                LinkTarget::File(format!("/notes/d.{ext}").into())
+            );
+        }
         for bad in [
             "mailto:a@b.c",
             "file:///etc/x.md",
             "javascript:x",
             "/abs.md",
             "img.png",
+            "x.mdx",
             "#h",
             "http:x.md",
             "C:x.md",

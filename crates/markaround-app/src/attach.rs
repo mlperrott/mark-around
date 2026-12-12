@@ -531,7 +531,7 @@ impl Editor {
         let (docs, rest): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .iter()
             .cloned()
-            .partition(|p| crate::folder::is_markdown(p) && p.is_file());
+            .partition(|p| markaround_search::index::is_markdown(p) && p.is_file());
         if !docs.is_empty() {
             let (handle, editor, view) = (window.window_handle(), cx.entity_id(), self.view);
             // The Workspace can't be updated from inside this Editor's update.
