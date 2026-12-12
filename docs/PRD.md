@@ -88,11 +88,11 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 
 ### 4.2 Windows, Folders and opening files
 
-- **Open Folder** gives a live-watched file tree. It shows all files, but only `.md` files open in the editor.
+- **Open Folder** gives a live-watched file tree. It shows all files, but only Markdown files (`.md`, `.markdown`, `.mdown` and `.mkd`, in any case) open in the editor; the Quick Switcher, full-text search, drag-and-drop and links use the same rule.
   - The tree works from the keyboard as the Outline panel does: *Focus File Tree* (`Cmd/Ctrl+Alt+Shift+X`, or the Command Palette) gives it the keyboard, showing it if hidden; Up, Down, Home and End move; Right expands a folder or goes into it, Left collapses it or goes to its parent; `Enter` opens a file or toggles a folder; `Escape` returns to the Document. For assistive technology it is a tree whose active descendant is the keyboard's row.
 - **Quick Switcher** (`Cmd/Ctrl+O`): fuzzy search over filenames in the Folder.
 - **Command Palette** (`Cmd/Ctrl+P`): fuzzy search over commands.
-- **Full-text search** (`Cmd/Ctrl+Shift+F`): across the Folder's `.md` files, with match previews.
+- **Full-text search** (`Cmd/Ctrl+Shift+F`): across the Folder's Markdown files, with match previews.
 - **OS file open:** if the file is inside a Folder already open in a window, it opens as a tab there. Otherwise it opens as a **Loose Document** in its own window.
 - Documents open in tabs. A **+** after each Pane's tabs opens an Untitled Document in that Pane, as *New File* (`Cmd/Ctrl+N`) does in the focused one.
 - **Status bar:** each Pane has a slim bar under its Document, in the shell's font, on one line: the Document's name and Dirty state, the caret's line and column, the Pane's View Mode, the line count and the line endings. A narrow Pane cuts the name short first, then the items at the end. A problem (a read-only Document, a failed save) takes a line of its own above, never cut short, and is a status for assistive technology.
@@ -126,7 +126,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - **Links:**
   - In Live Preview, a click places the cursor and **Cmd/Ctrl+Click** follows the link, with a tooltip saying so.
   - In Reading Mode, a click follows the link.
-  - Relative `.md` links open as tabs.
+  - Relative links to Markdown files open as tabs.
 - **Images:**
   - Local relative images render automatically.
   - **Remote images stay blocked** behind a "Load remote images" placeholder until the user allows them, once or always for that file or Folder. There is also a global setting.
