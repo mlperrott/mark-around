@@ -193,6 +193,7 @@ fn spaces_from_a_tab_map_to_no_document_text() {
         open: 0..0,
         close: None,
         lang: None,
+        front_matter: false,
         code: vec![CodePiece::Spaces(2), CodePiece::Slice(0..4)],
     };
     let code = "  abc\n";

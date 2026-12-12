@@ -10,7 +10,7 @@
 //! at a line end takes its line break, so a line is not split at its end.
 
 use crate::decorate::Alert;
-use crate::dialect_options;
+use crate::{dialect_options, front_matter, FrontMatterKind};
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Parser, Tag};
 use std::ops::Range;
 
@@ -36,6 +36,8 @@ pub enum NodeKind {
     Html,
     Footnote,
     MathBlock,
+    /// The Document's Front Matter.
+    FrontMatter(FrontMatterKind),
     /// `rows` counts the header row; the delimiter row is not a row.
     Table {
         rows: usize,
@@ -145,8 +147,31 @@ fn finish_labels(nodes: &mut [Node]) {
 
 /// The blocks of `text`, which must start at a top-level block boundary
 /// (the start of a line where a top-level block starts, or the start of
-/// the Document) and lies at Document offset `base`.
+/// the Document) and lies at Document offset `base`. At `base` 0 it starts
+/// the Document, so it may start with Front Matter.
 pub fn block_tree(text: &str, base: usize) -> Vec<Node> {
+    let Some(fm) = front_matter(text).filter(|_| base == 0) else {
+        return fragment_tree(text, base);
+    };
+    let end = fm.range.end;
+    let mut nodes = vec![Node {
+        kind: NodeKind::FrontMatter(fm.kind),
+        range: fm.range,
+        parent: None,
+        label: None,
+    }];
+    nodes.extend(
+        fragment_tree(text.get(end..).unwrap_or_default(), end)
+            .into_iter()
+            .map(|mut n| {
+                n.parent = n.parent.map(|p| p + 1);
+                n
+            }),
+    );
+    nodes
+}
+
+fn fragment_tree(text: &str, base: usize) -> Vec<Node> {
     let mut nodes: Vec<Node> = vec![];
     // The open tags: the block node they opened, if any (inline tags
     // open none).
@@ -569,6 +594,19 @@ mod tests {
             ]
         );
         assert_eq!(&t[n[1].range.clone()], "![a **cat**](c.png)");
+    }
+
+    #[test]
+    fn front_matter_is_one_node() {
+        let t = "---\na: 1\n---\n- x\n";
+        let n = block_tree(t, 0);
+        assert_eq!(n[0].kind, NodeKind::FrontMatter(FrontMatterKind::Yaml));
+        assert_eq!(&t[n[0].range.clone()], "---\na: 1\n---\n");
+        assert_eq!(n[0].label, None);
+        assert_eq!(n[1].kind, NodeKind::List { ordered: false });
+        assert_eq!(n[2].parent, Some(1));
+        // Elsewhere, it is what it always was.
+        assert_eq!(block_tree(t, 3)[0].kind, NodeKind::Rule);
     }
 
     proptest! {

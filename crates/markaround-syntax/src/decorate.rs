@@ -3,7 +3,7 @@
 //! hide or dim until the caret reaches them. Everything comes from
 //! pulldown-cmark's offsets (ADR-0003); nothing here changes the text.
 
-use crate::dialect_options;
+use crate::{dialect_options, front_matter, FrontMatter};
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 use std::ops::Range;
 
@@ -154,7 +154,11 @@ pub struct FencedCode {
     /// The closing fence, to the end of its line; None when unclosed.
     pub close: Option<Range<usize>>,
     /// The first word of the info string, as written: the language badge.
+    /// For Front Matter, its language's name (`YAML`, `TOML`).
     pub lang: Option<String>,
+    /// The Document's Front Matter: its fences always show, dimmed, and
+    /// its badge always shows.
+    pub front_matter: bool,
     /// The code: each line's text without the prefixes of the quotes or
     /// list items holding it, with its line ending as in the file. Empty
     /// for an empty block.
@@ -285,8 +289,75 @@ fn delimiter_runs(text: &str, r: &Range<usize>, c: char) -> (Range<usize>, Range
 /// the document. Returned ranges are document offsets.
 ///
 /// The block is parsed alone, so reference links defined elsewhere in the
-/// document render as plain text.
+/// document render as plain text. At `base` 0, `text` starts the Document,
+/// so it may start with Front Matter.
 pub fn decorate(text: &str, base: usize) -> Decorations {
+    let Some(fm) = front_matter(text).filter(|_| base == 0) else {
+        return decorate_fragment(text, base);
+    };
+    let mut d = front_matter_decorations(text, &fm);
+    let end = fm.range.end;
+    let rest = decorate_fragment(text.get(end..).unwrap_or_default(), end);
+    // The rest lies after the Front Matter, so each list stays sorted.
+    d.spans.extend(rest.spans);
+    d.marks.extend(rest.marks);
+    d.links.extend(rest.links);
+    d.images.extend(rest.images);
+    d.fences.extend(rest.fences);
+    d.max_inline_len = rest.max_inline_len;
+    d
+}
+
+/// Front Matter, drawn as a dimmed code block in its language: its fences
+/// always show, dimmed (no line is hidden), and its badge names the
+/// language.
+fn front_matter_decorations(text: &str, fm: &FrontMatter) -> Decorations {
+    let block = fm.open.start..fm.close.end;
+    // The lines between the fences: from the line after the opening one.
+    let from = text
+        .get(fm.open.end..)
+        .and_then(|s| s.find('\n'))
+        .map_or(fm.close.start, |i| fm.open.end + i + 1)
+        .min(fm.close.start);
+    let inside = from..fm.close.start;
+    let mut code = vec![];
+    let mut at = inside.start;
+    for line in text
+        .get(inside.clone())
+        .unwrap_or_default()
+        .split_inclusive('\n')
+    {
+        code.push(CodePiece::Slice(at..at + line.len()));
+        at += line.len();
+    }
+    let marks = [&fm.open, &fm.close]
+        .into_iter()
+        .map(|r| Mark {
+            range: r.clone(),
+            reveal: Reveal::Block(block.clone()),
+            hide: false,
+            glyph: None,
+        })
+        .collect();
+    Decorations {
+        spans: vec![Span {
+            range: block.clone(),
+            style: Style::CodeBlock,
+        }],
+        marks,
+        fences: vec![FencedCode {
+            range: block,
+            open: fm.open.clone(),
+            close: Some(fm.close.clone()),
+            lang: Some(fm.kind.name().to_owned()),
+            front_matter: true,
+            code,
+        }],
+        ..Default::default()
+    }
+}
+
+fn decorate_fragment(text: &str, base: usize) -> Decorations {
     let mut d = Decorations::default();
     let mut stack: Vec<Frame> = vec![];
     let mut quote_depth = 0usize;
@@ -673,6 +744,7 @@ fn fenced_code(
         open: open_start..open_end,
         close,
         lang,
+        front_matter: false,
         code,
     })
 }
@@ -1381,6 +1453,52 @@ mod tests {
         }
         // A setext underline is a heading, not a rule.
         assert!(styles("T\n---\n").iter().all(|s| s.0 != Style::Rule));
+    }
+
+    #[test]
+    fn front_matter_is_a_dimmed_code_block_with_a_badge() {
+        let t = "---\ntitle: x\n---\n# Hi\n";
+        let d = decorate(t, 0);
+        let [f] = &d.fences[..] else {
+            panic!("{:?}", d.fences)
+        };
+        assert!(f.front_matter);
+        assert_eq!(f.lang.as_deref(), Some("YAML"));
+        assert_eq!(&t[f.range.clone()], "---\ntitle: x\n---");
+        assert_eq!(f.code_in(t), "title: x\n");
+        // Both fences show, dimmed, wherever the caret is: only the
+        // heading's `# ` hides.
+        assert_eq!(hidden(t), ["# "]);
+        let fences: Vec<_> = d
+            .marks
+            .iter()
+            .filter(|m| !m.hide)
+            .map(|m| &t[m.range.clone()])
+            .collect();
+        assert_eq!(fences, ["---", "---"]);
+        // No rule, no setext heading: a code block, then the real heading.
+        let st = styles(t);
+        assert!(
+            st.iter()
+                .all(|s| s.0 != Style::Rule && s.0 != Style::Heading(2)),
+            "{st:?}"
+        );
+        assert!(
+            st.contains(&(Style::CodeBlock, "---\ntitle: x\n---")),
+            "{st:?}"
+        );
+        assert!(st.contains(&(Style::Heading(1), "# Hi")), "{st:?}");
+        // TOML, after a BOM, with CRLF line ends.
+        let t = "\u{FEFF}+++\r\na = 1\r\n+++\r\n";
+        let f = &decorate(t, 0).fences[0];
+        assert_eq!(f.lang.as_deref(), Some("TOML"));
+        assert_eq!(f.code_in(t), "a = 1\r\n");
+        // Not at the Document's start: a rule and a heading, as before.
+        let t = "---\ntitle: x\n---\n";
+        assert!(decorate(t, 10).fences.is_empty());
+        assert!(styles("\n---\ntitle: x\n---\n")
+            .iter()
+            .any(|s| s.0 == Style::Rule));
     }
 
     #[test]
