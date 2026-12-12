@@ -810,7 +810,13 @@ impl Editor {
             cx.notify();
             return;
         }
-        if !cmd && !m.alt && table_key && self.cell_key(k.key.as_str(), shift) {
+        // Any other Alt combination is a key binding's (Cmd+Alt+arrows
+        // insert table rows) or text (Option+letter on macOS, through the
+        // input handler): never the unmodified key's, so it is left alone.
+        if m.alt {
+            return;
+        }
+        if !cmd && table_key && self.cell_key(k.key.as_str(), shift) {
             cx.stop_propagation();
             cx.notify();
             return;

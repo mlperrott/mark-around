@@ -424,6 +424,43 @@ mod tests {
         assert_eq!(text(&cx, &e), doc);
     }
 
+    /// Alt with a key no text key or binding uses does nothing: it is not
+    /// the key without Alt. Option+letter still types, and Alt bindings
+    /// still run.
+    #[gpui_kit::test]
+    fn unused_alt_keys_do_nothing(cx: &mut TestAppContext) {
+        let doc = "one two\n\n| ab | x |\n|---|---|\n| 1 | 2 |\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let ab = doc.find("ab").unwrap();
+        for (at, keys) in [
+            (4, "cmd-alt-backspace"),
+            (4, "cmd-alt-delete"),
+            (4, "ctrl-alt-backspace"),
+            (4, "alt-enter"),
+            (4, "alt-shift-enter"),
+            (4, "alt-home"),
+            (4, "alt-pagedown"),
+            (4, "alt-up"),
+            (ab + 1, "alt-up"),
+            (ab + 1, "alt-down"),
+            (ab + 1, "alt-enter"),
+            (ab + 1, "alt-shift-enter"),
+        ] {
+            put(&mut cx, &e, at);
+            press(&mut cx, &e, keys);
+            assert_eq!(text(&cx, &e), doc, "{keys} at {at}");
+            assert_eq!(sel(&cx, &e), (at, at), "{keys} at {at}");
+        }
+        // A bound Alt key still runs its Action: a row above the caret's.
+        put(&mut cx, &e, ab + 1);
+        press(&mut cx, &e, if MAC { "cmd-alt-up" } else { "alt-shift-up" });
+        assert_eq!(text(&cx, &e).matches('\n').count(), doc.matches('\n').count() + 1);
+        // Option+letter is text, through the input handler.
+        put(&mut cx, &e, 3);
+        cx.simulate_input("é");
+        assert!(text(&cx, &e).starts_with("oneé two"));
+    }
+
     #[gpui_kit::test]
     fn word_moves_extend_with_shift(cx: &mut TestAppContext) {
         let (e, mut cx, _d) = window(cx, "one two three\n");
