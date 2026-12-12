@@ -85,10 +85,6 @@ impl NoticeSlot {
         self.notice.as_ref().map(|n| n.text.as_str())
     }
 
-    pub(crate) fn is_some(&self) -> bool {
-        self.notice.is_some()
-    }
-
     /// Start the shown informational Notice's count, unless it is running:
     /// called as the Notice is drawn, so a Notice raised in a tab not shown
     /// is seen for its full time. `slot` finds this slot in `T`.

@@ -1179,7 +1179,7 @@ mod tests {
             e.save();
             assert_eq!(fs::read(&d.path).unwrap(), b"theirs\n");
             assert!(e.external.is_some());
-            assert!(e.status.is_some());
+            assert!(e.status.get().is_some());
         });
     }
 
@@ -1488,7 +1488,7 @@ mod tests {
             assert!(e.buffer.is_dirty());
             assert_eq!(e.read_only, None);
             assert!(e.journal.as_ref().unwrap().path().exists());
-            assert!(e.status.is_some());
+            assert!(e.status.get().is_some());
             e.undo();
             assert_eq!(e.buffer.text(), "base\n", "undo history kept");
         });
@@ -1583,14 +1583,14 @@ mod tests {
             type_at_end(e, "mine");
             fs::write(&d.path, b"theirs\n").unwrap();
             e.save();
-            assert!(e.status.is_some());
+            assert!(e.status.get().is_some());
             e.keep_mine();
-            assert!(!e.status.is_some());
+            assert!(e.status.get().is_none());
             fs::write(&d.path, b"other!\n").unwrap();
             e.save();
-            assert!(e.status.is_some());
+            assert!(e.status.get().is_some());
             e.reload();
-            assert!(!e.status.is_some());
+            assert!(e.status.get().is_none());
         });
     }
 
