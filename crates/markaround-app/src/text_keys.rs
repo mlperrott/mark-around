@@ -566,6 +566,17 @@ mod tests {
             text(&cx, &e).matches('\n').count(),
             doc.matches('\n').count() + 1
         );
+        // Windows and Linux: Alt+Backspace/Delete are no text keys there,
+        // and delete nothing.
+        if !MAC {
+            for keys in ["alt-backspace", "alt-delete", "alt-shift-backspace"] {
+                put(&mut cx, &e, 4);
+                let before = text(&cx, &e);
+                cx.simulate_keystrokes(keys);
+                cx.run_until_parked();
+                assert_eq!(text(&cx, &e), before, "{keys}");
+            }
+        }
         // Option+letter is text, through the input handler.
         put(&mut cx, &e, 3);
         cx.simulate_input("é");
@@ -928,6 +939,30 @@ mod tests {
         press(&mut cx, &e, &back);
         press(&mut cx, &e, &back);
         assert_eq!(text(&cx, &e), "**bold\n**\n");
+    }
+
+    /// In a cell, a drawn word around a hidden delimiter is two deletions,
+    /// the delimiter kept between them, in one Cell Edit's undo step.
+    #[gpui_kit::test]
+    fn a_cell_deletion_of_two_ranges(cx: &mut TestAppContext) {
+        let doc = "para\n\n| **ab cd**ef | x |\n|---|---|\n| 1 | 2 |\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let lines = |t: &str| {
+            let mut l: Vec<String> = t.split('\n').map(str::to_string).collect();
+            let h = l.remove(2);
+            (h, l)
+        };
+        put(&mut cx, &e, doc.find("ef").unwrap() + 2);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        let (header, others) = lines(&text(&cx, &e));
+        assert!(header.starts_with("| **ab ** "), "{header}");
+        assert!(header.ends_with("| x |"), "{header}");
+        assert_eq!(header.matches('|').count(), 3, "{header}");
+        assert_eq!(others, lines(doc).1);
+        let after = doc.find("**ab ").unwrap() + "**ab **".len();
+        assert_eq!(sel(&cx, &e), (after, after));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
     }
 
     /// Source Mode draws every byte, so a word deletion is of the raw text.
