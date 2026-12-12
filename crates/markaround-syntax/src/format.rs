@@ -101,6 +101,15 @@ impl BlockFormat {
             f.indents.push((at, at + lead));
             at += line.len();
         }
+        // At the Document's start, Front Matter is raw text, like code; the
+        // rest is parsed after it, as the block index does.
+        let (block, base) = match (base == 0).then(|| crate::front_matter(block)).flatten() {
+            Some(fm) => {
+                f.code_blocks.push(fm.range.clone());
+                (block.get(fm.range.end..).unwrap_or_default(), fm.range.end)
+            }
+            None => (block, base),
+        };
         let mut lists: Vec<bool> = vec![];
         // Open items: (ordered, range, task).
         let mut open: Vec<(bool, Range<usize>, bool)> = vec![];
@@ -249,6 +258,24 @@ mod tests {
     fn at(text: &str, needle: &str) -> F {
         let p = text.find(needle).expect("needle");
         active_format(text, 0, p..p)
+    }
+
+    #[test]
+    fn front_matter_is_raw_text_like_code() {
+        // Found by the Neon review: Source Mode parses the lines around
+        // the caret, and read the closing fence as a Heading 2 underline.
+        let t = "---\ntitle: x\n---\n";
+        for p in [0, 5, t.len() - 2] {
+            assert_eq!(active_format(t, 0, p..p), F::CODE_BLOCK, "{p}");
+        }
+        // What follows is parsed after it.
+        let t = "+++\na = 1\n+++\n# **Title**\n";
+        assert_eq!(at(t, "a = 1"), F::CODE_BLOCK);
+        let mut h1 = F::BOLD;
+        h1.set_heading(1);
+        assert_eq!(at(t, "itle"), h1);
+        // Only at the Document's start.
+        assert!(!active_format(t, 10, 15..15).contains(F::CODE_BLOCK));
     }
 
     #[test]
