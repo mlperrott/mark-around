@@ -106,11 +106,13 @@ impl Editor {
     }
 
     /// Delete the selection, or with a lone caret from the caret as far as
-    /// `reach` goes, `forward` or back, grouped for undo as Backspace is.
-    /// A Reach that goes nowhere deletes a character instead, so at a row's
-    /// start Cmd+Backspace joins lines as Backspace does. Selected cells
-    /// are cleared, and in a table cell only the cell's text is deleted: a
-    /// Cell Edit (`Editor::cell_delete`).
+    /// `reach` goes, `forward` or back. A character's deletion is grouped
+    /// for undo as typing is; deleting a word or to a row's edge is an undo
+    /// step of its own, as Cut is, which neither typing nor another such
+    /// deletion joins. A Reach that goes nowhere deletes a character
+    /// instead, so at a row's start Cmd+Backspace joins lines as Backspace
+    /// does. Selected cells are cleared, and in a table cell only the
+    /// cell's text is deleted: a Cell Edit (`Editor::cell_delete`).
     pub(crate) fn delete_by(&mut self, forward: bool, reach: Reach) {
         if self.locked() {
             return;
@@ -118,6 +120,18 @@ impl Editor {
         // A composition in progress ends first, as typing over it would:
         // its range names the text before this edit.
         self.end_composition();
+        let own_step = reach != Reach::Char;
+        if own_step {
+            self.buffer.commit_group();
+        }
+        self.delete_reach(forward, reach);
+        if own_step {
+            self.buffer.commit_group();
+        }
+    }
+
+    /// `delete_by`'s edit, without its undo grouping.
+    fn delete_reach(&mut self, forward: bool, reach: Reach) {
         if self.clear_cell_selection() || self.cell_delete(forward, reach).is_some() {
             return;
         }
@@ -364,6 +378,46 @@ mod tests {
             press(&mut cx, &e, &format!("{M}-z"));
             assert_eq!(text(&cx, &e), doc, "{keys}");
         }
+    }
+
+    /// Deleting a word or to a row's edge is an undo step of its own:
+    /// it never joins the typing before or after it, nor another such
+    /// deletion, however quickly they follow. In a cell too.
+    #[gpui_kit::test]
+    fn word_and_row_deletions_are_their_own_undo_steps(cx: &mut TestAppContext) {
+        let doc = "one two three\n\n| ab cd | x |\n|---|---|\n| 1 | 2 |\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let undo = |cx: &mut VisualTestContext| press(cx, &e, &format!("{M}-z"));
+        let cd = doc.find("cd").unwrap();
+        for (at, del) in [
+            (13, format!("{WORD}-backspace")),
+            (13, "cmd-backspace".to_string()),
+            (cd + 2, format!("{WORD}-backspace")),
+            (cd + 2, "cmd-backspace".to_string()),
+        ] {
+            put(&mut cx, &e, at);
+            cx.simulate_input("xy");
+            let typed = text(&cx, &e);
+            press(&mut cx, &e, &del);
+            let deleted = text(&cx, &e);
+            assert_ne!(deleted, typed, "{del}");
+            cx.simulate_input("z");
+            undo(&mut cx);
+            assert_eq!(text(&cx, &e), deleted, "{del}: the typing after is its own");
+            undo(&mut cx);
+            assert_eq!(text(&cx, &e), typed, "{del}: the deletion is its own");
+            undo(&mut cx);
+            assert_eq!(text(&cx, &e), doc, "{del}: the typing before is its own");
+        }
+        // Two word deletions in a row are two steps.
+        put(&mut cx, &e, 13);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert!(text(&cx, &e).starts_with("one \n"));
+        undo(&mut cx);
+        assert!(text(&cx, &e).starts_with("one two \n"));
+        undo(&mut cx);
+        assert_eq!(text(&cx, &e), doc);
     }
 
     #[gpui_kit::test]
