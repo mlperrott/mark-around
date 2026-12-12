@@ -152,26 +152,47 @@ impl Editor {
         }
     }
 
-    /// A word deletion from a lone caret in Live Preview, on the line as
-    /// drawn (`LineView::deletion`): hidden syntax goes only with a token
-    /// whose drawn text all goes, so none is left orphaned. One minimal
-    /// edit per range deleted. False when it is not one, for the raw path:
-    /// Source Mode (every byte is drawn), a character, a table row, or
-    /// nothing drawn between the caret and the reach (at a line's edge,
-    /// where the deletion joins lines).
-    fn delete_shown(&mut self, forward: bool, reach: Reach) -> bool {
-        if self.live.mode != ViewMode::Live || reach != Reach::Word {
+    /// A word or row deletion from a lone caret in Live Preview, on the
+    /// line as drawn (`LineView::deletion`): hidden syntax goes only with
+    /// a token whose drawn text all goes, so none is left orphaned. One
+    /// minimal edit per range deleted. False when it is not one, for the
+    /// raw path: Source Mode (every byte is drawn), a character, a row
+    /// without `window` to lay it out, a table row, or nothing drawn
+    /// between the caret and the reach (at a row's edge, where the
+    /// deletion takes a character, joining lines).
+    fn delete_shown(&mut self, forward: bool, reach: Reach, window: Option<&Window>) -> bool {
+        if self.live.mode != ViewMode::Live {
             return false;
         }
         let line = self.buffer.line_of(self.caret);
         let start = self.buffer.line_start(line);
         let col = self.caret - start;
-        let view = self.line_view(line);
+        let (view, disp) = match (reach, window) {
+            (Reach::Word, _) => {
+                let view = self.line_view(line);
+                let dc = view.disp_of(col);
+                let disp = Self::shown_word(&view, dc, forward, 0..view.display.len());
+                (view, disp)
+            }
+            (Reach::RowEdge, Some(w)) => {
+                // The row as `row_edge` finds it, as a display range: its
+                // edge is where it is drawn, not a byte beside hidden
+                // syntax.
+                let (view, rows) = self.visual_line(line, w);
+                let dc = view.disp_of(col);
+                let row = rows.row_of(dc);
+                let disp = if forward {
+                    dc..rows.row_end(row).max(dc)
+                } else {
+                    rows.range(row).start.min(dc)..dc
+                };
+                (view, disp)
+            }
+            _ => return false,
+        };
         if view.table.is_some() {
             return false;
         }
-        let dc = view.disp_of(col);
-        let disp = Self::shown_word(&view, dc, forward, 0..view.display.len());
         if disp.is_empty() {
             return false;
         }
@@ -215,7 +236,7 @@ impl Editor {
         if self.clear_cell_selection() || self.cell_delete(forward, reach).is_some() {
             return;
         }
-        if self.caret == self.anchor && self.delete_shown(forward, reach) {
+        if self.caret == self.anchor && self.delete_shown(forward, reach, window) {
             return;
         }
         if self.caret == self.anchor {
@@ -637,6 +658,71 @@ mod tests {
                 ("|**bold** x", &fwd, "bold x"),
             ],
         );
+    }
+
+    /// Live Preview: Cmd+Left goes to the line's true start, before
+    /// hidden syntax opening it, and Cmd+Backspace/Delete delete the row as
+    /// drawn, taking whole the tokens whose drawn text all goes.
+    #[gpui_kit::test]
+    fn row_keys_keep_hidden_syntax_whole(cx: &mut TestAppContext) {
+        for line in [
+            "**bold** text",
+            "[label](url) text",
+            "`code` text",
+            "*em* text",
+        ] {
+            let doc = format!("{line}\n");
+            let (e, mut cx, _d) = window(cx, &doc);
+            put(&mut cx, &e, line.len());
+            press(&mut cx, &e, "cmd-left");
+            assert_eq!(sel(&cx, &e), (0, 0), "{line}");
+            press(&mut cx, &e, "cmd-shift-right");
+            assert_eq!(sel(&cx, &e), (0, line.len()), "{line}");
+            put(&mut cx, &e, line.len());
+            press(&mut cx, &e, "home");
+            assert_eq!(sel(&cx, &e), (0, 0), "{line}: Home as Cmd+Left");
+        }
+        let back = "cmd-backspace";
+        deletes_to(
+            cx,
+            &[
+                ("**bold** text|", back, ""),
+                ("[label](url) text|", back, ""),
+                ("`code` text|", back, ""),
+                ("*em* text|", back, ""),
+                ("**bold** te|xt", back, "xt"),
+                ("x **ab cd** |y", back, "y"),
+                ("|x [label](url)", "cmd-delete", ""),
+                ("x| [label](url)", "cmd-delete", "x"),
+            ],
+        );
+    }
+
+    /// Cmd+Delete to the end of a wrapped row that ends in a link's hidden
+    /// destination takes the link whole, not its label alone.
+    #[gpui_kit::test]
+    fn row_deletion_on_a_wrapped_row_takes_links_whole(cx: &mut TestAppContext) {
+        let link = "[ab](u)";
+        let line = vec![link; 120].join(" ");
+        let doc = format!("{line}\n");
+        let (e, mut cx, _d) = window(cx, &doc);
+        // In the space after the third link: no token is revealed.
+        let at = 3 * (link.len() + 1) - 1;
+        put(&mut cx, &e, at);
+        let row_end = cx.update(|window, cx| e.update(cx, |e, _| e.row_edge(true, window)));
+        assert!(row_end < line.len(), "the line wraps");
+        press(&mut cx, &e, "cmd-delete");
+        let t = text(&cx, &e);
+        assert!(t.len() < doc.len(), "{t}");
+        assert!(t.starts_with(&vec![link; 4].join(" ")), "{t}");
+        assert_eq!(
+            t.matches('[').count(),
+            t.matches("](u)").count(),
+            "no orphan: {t}"
+        );
+        assert_eq!(t.matches('[').count(), t.matches(link).count(), "{t}");
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
     }
 
     /// Source Mode draws every byte, so a word deletion is of the raw text.

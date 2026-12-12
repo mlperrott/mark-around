@@ -2151,7 +2151,8 @@ impl Editor {
 
     /// Where Home (`end` false) or End puts the caret: the start or end of
     /// the caret's row. A row that is not a line's last ends before the
-    /// space it broke at, so the caret stays on it.
+    /// space it broke at, so the caret stays on it. A line's first row
+    /// starts at the line's start, hidden syntax and all.
     pub(crate) fn row_edge(&mut self, end: bool, window: &Window) -> usize {
         let line = self.buffer.line_of(self.caret);
         if self.line_view(line).table.is_some() {
@@ -2164,6 +2165,11 @@ impl Editor {
         let (view, rows) = self.visual_line(line, window);
         let col = self.caret - self.buffer.line_start(line);
         let row = rows.row_of(view.disp_of(col));
+        if row == 0 && !end {
+            // The line's true start: in Live Preview, before any hidden
+            // syntax opening it, not inside its token.
+            return self.buffer.line_start(line);
+        }
         let d = if end {
             rows.row_end(row)
         } else {

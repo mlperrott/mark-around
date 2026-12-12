@@ -280,11 +280,11 @@ impl Editor {
         Some(self.splice(r, "", false).is_some())
     }
 
-    /// `cell_delete`'s word deletion in Live Preview, on the cell's text as
-    /// drawn (`Editor::delete_shown`, `LineView::deletion`), with `caret`
-    /// in cell text `text`. None when it is not one (Source Mode, a
-    /// character, or nothing drawn that way within the cell's text), for
-    /// the raw path.
+    /// `cell_delete`'s word or row deletion in Live Preview, on the cell's
+    /// text as drawn (`Editor::delete_shown`, `LineView::deletion`), with
+    /// `caret` in cell text `text`. None when it is not one (Source Mode,
+    /// a character, or nothing drawn that way within the cell's text),
+    /// for the raw path.
     fn cell_delete_shown(
         &mut self,
         forward: bool,
@@ -292,7 +292,7 @@ impl Editor {
         caret: usize,
         text: &Range<usize>,
     ) -> Option<bool> {
-        if self.live.mode != crate::live::ViewMode::Live || reach != Reach::Word {
+        if self.live.mode != crate::live::ViewMode::Live || reach == Reach::Char {
             return None;
         }
         let line = self.buffer.line_of(caret);
@@ -300,7 +300,11 @@ impl Editor {
         let view = self.line_view(line);
         let cell = view.disp_of(text.start - ls)..view.disp_of(text.end - ls);
         let dc = view.disp_of(caret - ls);
-        let disp = Self::shown_word(&view, dc, forward, cell);
+        let disp = match reach {
+            Reach::RowEdge if forward => dc..cell.end.max(dc),
+            Reach::RowEdge => cell.start.min(dc)..dc,
+            _ => Self::shown_word(&view, dc, forward, cell),
+        };
         if disp.is_empty() {
             return None;
         }
