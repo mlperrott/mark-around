@@ -70,8 +70,18 @@ pub(crate) fn rel_string(rel: &Path) -> String {
         .join("/")
 }
 
+/// The extensions of a Markdown file, the same set the installers register.
+pub const MARKDOWN_EXTENSIONS: [&str; 4] = ["md", "markdown", "mdown", "mkd"];
+
+/// Whether `p` names a Markdown file, the only kind that opens as a
+/// Document: its extension is one of [`MARKDOWN_EXTENSIONS`], in any case.
+/// The one test everywhere a path is opened, listed, searched or followed.
 pub fn is_markdown(p: &Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    p.extension().is_some_and(|e| {
+        MARKDOWN_EXTENSIONS
+            .iter()
+            .any(|m| e.eq_ignore_ascii_case(m))
+    })
 }
 
 /// Every file under `root`: up to `limit` files in all, past which only
@@ -156,6 +166,40 @@ mod tests {
         fs::write(d.path().join(".gitignore"), "node_modules/\nscratch.md\n").unwrap();
         let i = go(d.path(), MAX_FILES);
         assert_eq!(rels(&i), [".gitignore", "keep.md"]);
+    }
+
+    #[test]
+    fn markdown_means_four_extensions_in_any_case() {
+        for p in [
+            "a.md",
+            "a.markdown",
+            "a.mdown",
+            "a.mkd",
+            "A.MD",
+            "dir/b.MarkDown",
+            "c.MDOWN",
+            "d.Mkd",
+        ] {
+            assert!(is_markdown(Path::new(p)), "{p}");
+        }
+        for p in [
+            "a.mdx", "a.txt", "md", "markdown", "a.md.bak", "a.", ".md", "dir.md/x",
+        ] {
+            assert!(!is_markdown(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn every_markdown_extension_opens() {
+        let d = tree(&["a.md", "b.markdown", "c.MDOWN", "d.mkd", "e.mdx", "f.txt"]);
+        let i = go(d.path(), MAX_FILES);
+        let opens: Vec<&str> = i
+            .files
+            .iter()
+            .filter(|f| f.opens)
+            .map(|f| f.rel.as_str())
+            .collect();
+        assert_eq!(opens, ["a.md", "b.markdown", "c.MDOWN", "d.mkd"]);
     }
 
     #[test]

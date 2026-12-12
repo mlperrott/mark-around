@@ -795,6 +795,19 @@ mod tests {
     }
 
     #[test]
+    fn searches_every_markdown_extension() {
+        let d = tree(&[
+            ("a.markdown", "find\n"),
+            ("b.MDOWN", "find\n"),
+            ("c.mkd", "find\n"),
+            ("d.mdx", "find\n"),
+        ]);
+        let (hits, _) = go(d.path(), "find", MAX_RESULTS);
+        let rels: Vec<&str> = hits.iter().map(|h| h.rel.as_str()).collect();
+        assert_eq!(rels, ["a.markdown", "b.MDOWN", "c.mkd"]);
+    }
+
+    #[test]
     fn stops_at_the_limit_and_says_so() {
         let d = tree(&[("a.md", "x\nx\nx\n"), ("b.md", "x\n"), ("c.md", "x\n")]);
         let (hits, s) = go(d.path(), "x", 4);
