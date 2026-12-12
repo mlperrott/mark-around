@@ -129,8 +129,8 @@ pub(crate) struct Workspace {
     prompting: Option<EntityId>,
     /// The Open dialog is up.
     opening: bool,
-    /// A problem to show under the tab strip.
-    notice: Option<String>,
+    /// A Notice to show under the tab strip (`notice.rs`).
+    pub(crate) notice: crate::notice::NoticeSlot,
     /// The Folder open in this window, if any.
     folder: Option<FolderTree>,
     /// The file the window was last said to represent (macOS shows it on
@@ -236,7 +236,7 @@ fn tell_cannot_open(
     cx: &mut AsyncApp,
 ) -> bool {
     let shown = ws.update(cx, |ws, cx| {
-        ws.notice = Some(format!("Cannot open a window: {e}"));
+        ws.notice.set(crate::notice::Notice::error(format!("Cannot open a window: {e}")));
         cx.notify();
     });
     if shown.is_err() {
@@ -392,7 +392,7 @@ impl Workspace {
             closing_window: false,
             prompting: None,
             opening: false,
-            notice: None,
+            notice: Default::default(),
             folder: None,
             folder_poll: None,
             document_path: None,
@@ -582,7 +582,7 @@ impl Workspace {
             let chosen = chosen.await;
             let _ = this.update_in(cx, |ws, _, cx| {
                 ws.opening = false;
-                ws.notice = None;
+                ws.notice.clear();
                 match chosen {
                     Ok(Ok(Some(mut dirs))) => {
                         if let Some(dir) = dirs.pop() {
@@ -603,8 +603,8 @@ impl Workspace {
                         }
                     }
                     Ok(Ok(None)) => {}
-                    Ok(Err(e)) => ws.notice = Some(format!("Cannot show the Open dialog: {e}")),
-                    Err(_) => ws.notice = Some("The Open dialog closed unexpectedly.".into()),
+                    Ok(Err(e)) => ws.notice.set(crate::notice::Notice::error(format!("Cannot show the Open dialog: {e}"))),
+                    Err(_) => ws.notice.set(crate::notice::Notice::error("The Open dialog closed unexpectedly.")),
                 }
                 cx.notify();
             });
@@ -1049,7 +1049,7 @@ impl Workspace {
             let chosen = chosen.await;
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.opening = false;
-                ws.notice = None;
+                ws.notice.clear();
                 match chosen {
                     Ok(Ok(Some(paths))) => {
                         for p in paths {
@@ -1057,8 +1057,8 @@ impl Workspace {
                         }
                     }
                     Ok(Ok(None)) => {} // cancelled
-                    Ok(Err(e)) => ws.notice = Some(format!("Cannot show the Open dialog: {e}")),
-                    Err(_) => ws.notice = Some("The Open dialog closed unexpectedly.".into()),
+                    Ok(Err(e)) => ws.notice.set(crate::notice::Notice::error(format!("Cannot show the Open dialog: {e}"))),
+                    Err(_) => ws.notice.set(crate::notice::Notice::error("The Open dialog closed unexpectedly.")),
                 }
                 cx.notify();
             });
@@ -1341,16 +1341,26 @@ impl Render for Workspace {
         }
         let split = self.is_split();
         self.ribbon.update(cx, |r, cx| r.set_split(split, cx));
-        let notice = self.notice.clone().map(|n| {
-            div()
-                .id("notice")
-                .role(Role::Alert)
-                .aria_label(n.clone())
-                .px_3()
-                .py_1()
-                .bg(crate::appearance::current().error_bg)
-                .text_size(px(12.0))
-                .child(n)
+        // An informational Notice counts down while it is drawn.
+        self.notice.arm(cx, |ws| &mut ws.notice);
+        let notice = self.notice.get().map(|n| {
+            let bg = match n.severity {
+                crate::notice::Severity::Info => crate::appearance::current().info_bg,
+                crate::notice::Severity::Error => crate::appearance::current().error_bg,
+            };
+            // The × goes, so the keyboard goes back to the Document.
+            let me = cx.entity().downgrade();
+            crate::notice::row("notice", n, move |_, window, cx| {
+                let _ = me.update(cx, |ws, cx| {
+                    ws.notice.clear();
+                    ws.focus_editor(window, cx);
+                    cx.notify();
+                });
+            })
+            .px_3()
+            .py_1()
+            .bg(bg)
+            .text_size(px(12.0))
         });
         // Outside the Editor, so its buttons are in the focus order
         // and Tab moves between them (in the Editor, Tab is a tab).
@@ -1566,7 +1576,9 @@ mod tests {
         let ws = w.update(cx, |_, _, cx| cx.entity().downgrade()).unwrap();
         let mut async_cx = cx.to_async();
         assert!(tell_cannot_open(&ws, &"no display", &mut async_cx));
-        let notice = w.update(cx, |ws, _, _| ws.notice.clone()).unwrap();
+        let notice = w
+            .update(cx, |ws, _, _| ws.notice.text().map(str::to_owned))
+            .unwrap();
         assert_eq!(notice.as_deref(), Some("Cannot open a window: no display"));
         w.update(cx, |_, window, _| window.remove_window()).unwrap();
         cx.run_until_parked();
@@ -1788,7 +1800,7 @@ mod tests {
             let e = ws.tabs[1].editor.read(cx);
             assert_eq!(e.path, None);
             assert!(e.buffer.is_dirty());
-            assert!(e.status.as_deref().unwrap().contains("open in another tab"));
+            assert!(e.status.text().unwrap().contains("open in another tab"));
         })
         .unwrap();
     }

@@ -319,7 +319,7 @@ impl Editor {
             return false;
         };
         if p.revision != self.buffer.revision() {
-            self.status = Some("The table changed; the edit was not made.".into());
+            self.status.set(crate::notice::Notice::error("The table changed; the edit was not made."));
             return false;
         }
         self.apply_structural(p.span, p.edit, p.place, p.select, true) == Outcome::Done
@@ -359,10 +359,10 @@ impl Editor {
         // has; without it, say why nothing happened.
         if window.root::<gpui_kit::base::Root>().flatten().is_none() {
             self.pending_table = None;
-            self.status = Some(format!(
+            self.status.set(crate::notice::Notice::error(format!(
                 "Not changed: the edit would drop {n} hidden Overflow Cell{}.",
                 if n == 1 { "" } else { "s" }
-            ));
+            )));
             return;
         }
         // Opened once the event that asked is done: a click on a `+`

@@ -1191,9 +1191,9 @@ impl Editor {
                 cx.defer(move |cx| crate::workspace::open_in_window(handle, path, cx));
             }
             LinkTarget::File(path) => {
-                self.status = Some(format!("Link target not found: {}", path.display()));
+                self.status.set(crate::notice::Notice::info(format!("Link target not found: {}", path.display())));
             }
-            LinkTarget::Unsupported(why) => self.status = Some(why),
+            LinkTarget::Unsupported(why) => self.status.set(crate::notice::Notice::info(why)),
         }
     }
 

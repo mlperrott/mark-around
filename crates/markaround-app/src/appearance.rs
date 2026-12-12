@@ -317,13 +317,8 @@ pub(crate) struct Palette {
     pub error_bg: Rgba,
     /// A broken image's chip.
     pub error_chip_bg: Rgba,
-    /// A warning in the status bar.
-    pub warning: Rgba,
-    /// A banner asking the user something (a Document changed on disk),
-    /// its border and its buttons.
+    /// A banner asking the user something (a Document changed on disk).
     pub banner_bg: Rgba,
-    pub banner_border: Rgba,
-    pub banner_button: Rgba,
     /// An informational bar (remote images blocked).
     pub info_bg: Rgba,
     /// A KeyTip badge.
@@ -411,10 +406,7 @@ pub(crate) const LIGHT: Palette = Palette {
     error: hex(0xb91c1c),
     error_bg: hex(0xfee2e2),
     error_chip_bg: hex(0xfff5f5),
-    warning: hex(0x92400e),
     banner_bg: hex(0xfef3c7),
-    banner_border: hex(0xd0a33a),
-    banner_button: hex(0xfffbeb),
     info_bg: hex(0xeef4ff),
     badge_bg: hex(0x24292f),
     badge_text: hex(0xffffff),
@@ -474,10 +466,7 @@ pub(crate) const DARK: Palette = Palette {
     error: hex(0xff7b72),
     error_bg: hex(0x3a1d1f),
     error_chip_bg: hex(0x25171c),
-    warning: hex(0xd29922),
     banner_bg: hex(0x2e2614),
-    banner_border: hex(0x9e6a03),
-    banner_button: hex(0x3b2e10),
     info_bg: hex(0x15233a),
     badge_bg: hex(0xe6edf3),
     badge_text: hex(0x0d1117),

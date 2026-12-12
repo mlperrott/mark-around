@@ -343,7 +343,7 @@ fn blocking_again_takes_back_the_answers(cx: &mut TestAppContext) {
     assert!(blocked(w, &mut vcx));
     w.update(&mut vcx, |e, _, cx| {
         assert!(e.remote_banner(cx).is_some());
-        let status = e.status.clone().unwrap();
+        let status = e.status.text().map(str::to_owned).unwrap();
         assert!(
             status.contains("no longer always allowed for the Folder"),
             "{status}"
@@ -423,7 +423,7 @@ fn a_block_that_cannot_be_saved_still_blocks_the_document(cx: &mut TestAppContex
     std::fs::write(path.join("x"), "").unwrap();
     w.update(&mut vcx, |e, _, cx| {
         assert!(e.block_remote(cx));
-        let status = e.status.clone().unwrap();
+        let status = e.status.text().map(str::to_owned).unwrap();
         assert!(
             status.contains("blocked until this Document closes"),
             "{status}"
