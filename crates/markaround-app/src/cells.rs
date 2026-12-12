@@ -251,7 +251,10 @@ impl Editor {
             // it is the row's, not the cell's.
             match reach {
                 Reach::Char => self.buffer.prev_char(caret),
-                Reach::Word => self.buffer.prev_word_start(caret).clamp(text.start.min(caret), caret),
+                Reach::Word => self
+                    .buffer
+                    .prev_word_start(caret)
+                    .clamp(text.start.min(caret), caret),
                 Reach::RowEdge(_) => text.start.min(caret),
             }
         };
