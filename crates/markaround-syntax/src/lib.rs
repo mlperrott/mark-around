@@ -154,7 +154,7 @@ impl BlockIndex {
         removed: &str,
         new_len: usize,
     ) -> bool {
-        if self.front_matter_may_change(&slice, text_len) {
+        if self.front_matter_may_change(&slice, text_len, start, new_len) {
             *self = Self::parse(&full());
             return false;
         }
@@ -167,18 +167,25 @@ impl BlockIndex {
         false
     }
 
-    /// Whether an edit away from the Document's first lines may have made
+    /// Whether the edit that put `new_len` bytes at `start` may have made
     /// or moved Front Matter, whose closing fence may be any line below.
     /// Front Matter already there ends at its first closing fence: an edit
     /// after that cannot change it, and one in it is re-parsed from the
     /// start by the window. Otherwise Front Matter can appear only while
-    /// the first line opens it and the second may be its first line.
+    /// the first line opens it and the second may be its first line, and
+    /// then only if the edit touches those two lines or leaves a closing
+    /// fence on a line it touched: no untouched line was one before, or
+    /// Front Matter would have been there. Unsure, it says yes.
     fn front_matter_may_change(
         &self,
         slice: &impl Fn(Range<usize>) -> Option<String>,
         text_len: usize,
+        start: usize,
+        new_len: usize,
     ) -> bool {
         const HEAD: usize = 1024;
+        // How far to look for the ends of the lines the edit touched.
+        const LOOK: usize = 4096;
         if self
             .blocks
             .first()
@@ -191,7 +198,55 @@ impl BlockIndex {
         let Some(head) = (n.saturating_sub(3)..=n).rev().find_map(|n| slice(0..n)) else {
             return true;
         };
-        front_matter::may_open(head.as_bytes(), head.len() == text_len)
+        if !front_matter::may_open(head.as_bytes(), head.len() == text_len) {
+            return false;
+        }
+        // The edit is below the first two lines: they are unchanged.
+        let Some((c, third)) = front_matter::opening(head.as_bytes()) else {
+            return true;
+        };
+        let Some(new_end) = start.checked_add(new_len).filter(|&e| e <= text_len) else {
+            return true;
+        };
+        if start < third || new_len > 16 * LOOK {
+            return true;
+        }
+        // The lines the edit touched, from `lo` to `hi`, each cut to a
+        // char boundary inwards.
+        let lo = start.saturating_sub(LOOK).max(third);
+        let hi = new_end.saturating_add(LOOK).min(text_len);
+        let Some((lo, lines)) = (0..4).find_map(|i| {
+            (0..4).find_map(|j| {
+                let r = lo + i..hi.saturating_sub(j);
+                slice(r.clone()).map(|t| (r.start, t))
+            })
+        }) else {
+            return true;
+        };
+        let (Some(a), Some(z)) = (start.checked_sub(lo), new_end.checked_sub(lo)) else {
+            return true;
+        };
+        let bytes = lines.as_bytes();
+        let line_start = match bytes
+            .get(..a)
+            .and_then(|b| b.iter().rposition(|&b| b == b'\n'))
+        {
+            Some(p) => p + 1,
+            None if lo == third => 0,
+            None => return true,
+        };
+        let line_end = match bytes
+            .get(z..)
+            .and_then(|b| b.iter().position(|&b| b == b'\n'))
+        {
+            Some(p) => z + p,
+            None if lo + bytes.len() == text_len => bytes.len(),
+            None => return true,
+        };
+        bytes.get(line_start..line_end).is_none_or(|t| {
+            t.split(|&b| b == b'\n')
+                .any(|l| front_matter::closer(l, c).is_some())
+        })
     }
 
     /// Parse a window or block at `at`: the Document's start (where Front
@@ -808,6 +863,113 @@ mod tests {
         let at = doc.find("...").unwrap();
         let idx = edit_matches_full(doc, at, at, "x");
         assert_eq!(idx.blocks()[0].kind, BlockKind::Rule);
+    }
+
+    /// A 50,000-line Document whose first line opens Front Matter that
+    /// nothing closes.
+    fn unclosed_front_matter_doc(c: char) -> String {
+        let fence: String = std::iter::repeat_n(c, 3).collect();
+        let mut doc = format!("{fence}\ntitle: x\n\n");
+        while doc.len() < 5_000_000 {
+            doc.push_str(
+                "A paragraph line of text that runs on for a while to fill out a big Document.\n\n",
+            );
+        }
+        doc
+    }
+
+    #[test]
+    fn an_edit_below_unclosed_front_matter_takes_the_fast_path() {
+        // Found by the Neon review: every edit parsed the whole Document.
+        for c in ['-', '+'] {
+            let old = unclosed_front_matter_doc(c);
+            let at = old.len() / 2;
+            let at = at + old[at..].find("text").unwrap();
+            let mut idx = BlockIndex::parse(&old);
+            let mut new = old.clone();
+            new.insert(at, 'x');
+            let fast = idx.reparse_with(
+                |r| new.get(r).map(str::to_owned),
+                || panic!("a full parse for a one-char edit"),
+                new.len(),
+                at,
+                "",
+                1,
+            );
+            assert!(fast, "{c}");
+            assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+            // A line break too: the window, not a full parse.
+            let mut idx = BlockIndex::parse(&old);
+            let mut new = old.clone();
+            new.insert(at, '\n');
+            idx.reparse_with(
+                |r| new.get(r).map(str::to_owned),
+                || panic!("a full parse for a line break"),
+                new.len(),
+                at,
+                "",
+                1,
+            );
+            assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+        }
+    }
+
+    #[test]
+    fn an_edit_that_makes_a_closing_fence_far_below_is_seen() {
+        let old = unclosed_front_matter_doc('-');
+        let at = old.len() / 2;
+        let at = at + old[at..].find("A paragraph").unwrap();
+        // A new line that closes it, typed whole or finished at its end.
+        let idx = edit_matches_full(&old, at, at, "...\n\n");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+        let with_dots = format!("{}..\n{}", &old[..at], &old[at..]);
+        let idx = edit_matches_full(&with_dots, at + 2, at + 2, ".");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+        // Joining lines can make one too.
+        let joined = format!("{}--\n-\n{}", &old[..at], &old[at..]);
+        let idx = edit_matches_full(&joined, at + 2, at + 3, "");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+        // Edits to the first two lines still count.
+        let idx = edit_matches_full(&old, 4, 9, "");
+        assert!(!matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+    }
+
+    /// How long a one-char edit below unclosed Front Matter takes:
+    /// `cargo test --release -p markaround-syntax -- --ignored --nocapture
+    /// time_edits_below_unclosed_front_matter`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn time_edits_below_unclosed_front_matter() {
+        // The same Document without the opening fence is the baseline;
+        // only the reparse is timed, not the insert into the String.
+        let doc = unclosed_front_matter_doc('-');
+        for text in [doc.clone(), doc.replacen("---\n", "\n", 1)] {
+            let mut text = text;
+            let mut idx = BlockIndex::parse(&text);
+            let mut at = text.len() / 2;
+            at += text[at..].find("text").unwrap();
+            let n = 1000;
+            let mut fast = 0;
+            let mut spent = std::time::Duration::ZERO;
+            for _ in 0..n {
+                text.insert(at, 'x');
+                let t = &text;
+                let clock = std::time::Instant::now();
+                fast += usize::from(idx.reparse_with(
+                    |r| t.get(r).map(str::to_owned),
+                    || t.clone(),
+                    t.len(),
+                    at,
+                    "",
+                    1,
+                ));
+                spent += clock.elapsed();
+                at += 1;
+            }
+            let per = spent / n;
+            println!("{:?}: {per:?} per edit, fast path {fast}/{n}", &text[..4]);
+            assert_eq!(idx.blocks(), BlockIndex::parse(&text).blocks());
+        }
     }
 
     #[test]

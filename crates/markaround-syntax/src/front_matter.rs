@@ -87,7 +87,7 @@ fn opener(line: &[u8]) -> Option<u8> {
 /// The length of the closing fence (trailing spaces included) that `rest`,
 /// from a line start, begins with: three fence characters (or `...` for
 /// YAML), then only spaces to the line's end.
-fn closer(rest: &[u8], c: u8) -> Option<usize> {
+pub(crate) fn closer(rest: &[u8], c: u8) -> Option<usize> {
     let run = |ch: u8| rest.iter().take_while(|&&b| b == ch).count();
     if run(c) != 3 && !(c == b'-' && run(b'.') == 3) {
         return None;
@@ -199,6 +199,24 @@ pub(crate) fn may_open(head: &[u8], complete: bool) -> bool {
         // so far could be.
         true
     }
+}
+
+/// The fence character `head`, a Document's start, opens Front Matter
+/// with, and where its third line starts: the lines before it are the
+/// opening fence and the first line inside. `None` if the first line does
+/// not open Front Matter or `head` ends before the third line.
+pub(crate) fn opening(head: &[u8]) -> Option<(u8, usize)> {
+    let bom = if head.starts_with(BOM.as_bytes()) {
+        BOM.len()
+    } else {
+        0
+    };
+    let bytes = head.get(bom..)?;
+    let first_end = next_line(bytes, 0);
+    let c = opener(bytes.get(..first_end)?)?;
+    let second = bytes.get(first_end..)?;
+    let p = second.iter().position(|&b| b == b'\n')?;
+    Some((c, bom + first_end + p + 1))
 }
 
 #[cfg(test)]
