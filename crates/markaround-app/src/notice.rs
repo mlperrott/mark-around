@@ -449,6 +449,28 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_screen_reader_reads_the_banner_the_document_then_the_status_bar(cx: &mut TestAppContext) {
+        use crate::lifecycle::External;
+        let mut w = window(cx);
+        w.vcx.simulate_accessibility_activation();
+        w.status(Notice::error("Save failed: disk full"));
+        w.editor.update(&mut w.vcx, |e, cx| {
+            e.external = Some(External::Deleted);
+            cx.notify();
+        });
+        w.vcx.run_until_parked();
+        let banner = w.read_at("The file was deleted on disk.");
+        let document = w.read_at("Document a.md");
+        let status = w.read_at("Save failed: disk full");
+        assert!(banner < document && document < status);
+        // The keyboard order is not the reading order: Shift+Tab from the
+        // Document reaches the ×, then the banner's button.
+        w.keys("shift-tab shift-tab enter");
+        assert!(w.editor.read_with(&w.vcx, |e, _| e.external.is_none()));
+        assert!(w.document_focused());
+    }
+
+    #[gpui_kit::test]
     fn the_status_bars_x_dismisses_either_kind_from_the_keyboard(cx: &mut TestAppContext) {
         let mut w = window(cx);
         for (n, key) in [

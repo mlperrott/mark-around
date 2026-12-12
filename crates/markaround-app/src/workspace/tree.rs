@@ -6,6 +6,7 @@
 
 use super::Workspace;
 use crate::folder::{FolderTree, Row};
+use crate::tab_order::TabSection as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -234,6 +235,7 @@ impl Workspace {
             div()
                 .w(px(WIDTH))
                 .flex_shrink_0()
+                .tab_section(crate::tab_order::TREE)
                 .flex()
                 .flex_col()
                 .border_r_1()

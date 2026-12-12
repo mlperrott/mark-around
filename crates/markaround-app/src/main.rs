@@ -11,6 +11,7 @@ use markaround_text::journal::{content_hash, Journal};
 use markaround_text::Buffer;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use tab_order::TabSection as _;
 
 const PAGE_LINES: isize = 30;
 const GROUP_PAUSE: Duration = Duration::from_millis(300);
@@ -42,6 +43,7 @@ mod paste;
 mod preview;
 mod settings;
 mod structure;
+mod tab_order;
 mod tables;
 mod views;
 mod wrap;
@@ -1043,12 +1045,14 @@ impl Editor {
             .min_h(px(0.))
             .flex()
             .flex_col()
-            .child(document);
+            .child(document)
+            .tab_section(tab_order::DOCUMENT);
         // The banner and the status bar are outside the Editor element, so
         // their buttons are in the focus order: in the Editor, Tab is a
-        // tab. The status bar comes before the Document in that order, and
-        // is drawn below it by the reversed column, so Shift+Tab from the
-        // Document reaches a Notice's ×, then the banner's buttons.
+        // tab. They are drawn in reading order, banner, Document, status
+        // bar, and come before the Document in the keyboard order
+        // (`tab_order.rs`): Shift+Tab from it reaches a Notice's ×, then
+        // the banner's buttons.
         div()
             .size_full()
             .flex()
@@ -1056,15 +1060,18 @@ impl Editor {
             .bg(appearance::current().background)
             .text_color(appearance::current().text)
             .text_size(px(14.0))
-            .children(self.banner(cx))
+            .children(self.banner(cx).map(|b| {
+                div()
+                    .flex_shrink_0()
+                    .tab_section(tab_order::BANNER)
+                    .child(b)
+            }))
+            .child(editor)
             .child(
                 div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_col_reverse()
-                    .child(self.status_bar(&status_path, cx))
-                    .child(editor),
+                    .flex_shrink_0()
+                    .tab_section(tab_order::STATUS)
+                    .child(self.status_bar(&status_path, cx)),
             )
             .into_any_element()
     }
