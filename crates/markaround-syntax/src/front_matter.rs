@@ -152,7 +152,8 @@ pub fn front_matter(text: &str) -> Option<FrontMatter> {
     let BlockKind::FrontMatter(kind) = kind_of(&tag) else {
         return None;
     };
-    if r.start != 0 || (kind == FrontMatterKind::Toml) != (c == b'+') {
+    // It must agree on where the block ends too, or the scan is wrong.
+    if r != (0..close.end) || (kind == FrontMatterKind::Toml) != (c == b'+') {
         return None;
     }
     let line_end = |r: Range<usize>| {
@@ -278,6 +279,23 @@ mod tests {
     }
 
     #[test]
+    fn the_closing_fence_ends_where_pulldown_cmark_ends_it() {
+        // Found by the Neon review: only the start and kind were checked.
+        for t in [
+            "---\na: 1\n---  \nbody\n",
+            "---\r\na: 1\r\n...   \r\n",
+            "+++\na\n+++ ",
+        ] {
+            let f = front_matter(t).unwrap();
+            let (_, r) = Parser::new_ext(t, metadata_options())
+                .into_offset_iter()
+                .next()
+                .unwrap();
+            assert_eq!(r, f.open.start..f.close.end, "{t:?}");
+        }
+    }
+
+    #[test]
     fn not_front_matter() {
         for t in [
             // Only at the very start.
@@ -337,13 +355,19 @@ mod tests {
                 .next()
                 .and_then(|(ev, r)| match ev {
                     Event::Start(tag) if r.start == 0 => match kind_of(&tag) {
-                        BlockKind::FrontMatter(k) => Some(k),
+                        BlockKind::FrontMatter(k) => Some((k, r.start + bom..r.end + bom)),
                         _ => None,
                     },
                     _ => None,
                 });
             let got = front_matter(&t);
-            prop_assert_eq!(got.as_ref().map(|f| f.kind), expect, "{:?}", t);
+            // The same kind, from the opening fence to the closing one.
+            prop_assert_eq!(
+                got.as_ref().map(|f| (f.kind, f.open.start..f.close.end)),
+                expect,
+                "{:?}",
+                t
+            );
             if let Some(f) = got {
                 // What follows is a fresh line.
                 prop_assert!(f.range.end == t.len() || matches!(t.as_bytes()[f.range.end - 1], b'\n' | b'\r'));
