@@ -241,7 +241,7 @@ impl Editor {
             match reach {
                 Reach::Char => self.buffer.next_char(caret),
                 Reach::Word => self.buffer.next_word_end(caret).clamp(caret, text.end),
-                Reach::RowEdge(_) => text.end,
+                Reach::RowEdge => text.end,
             }
         } else {
             if caret <= x.start {
@@ -255,7 +255,7 @@ impl Editor {
                     .buffer
                     .prev_word_start(caret)
                     .clamp(text.start.min(caret), caret),
-                Reach::RowEdge(_) => text.start.min(caret),
+                Reach::RowEdge => text.start.min(caret),
             }
         };
         // Neither end may split an escaped pipe: each end's character

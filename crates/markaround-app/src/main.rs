@@ -577,7 +577,7 @@ impl Editor {
     /// Backspace (`forward` false) or Delete: the selection, or a
     /// character (`delete_by`).
     fn delete(&mut self, forward: bool) {
-        self.delete_by(forward, text_keys::Reach::Char);
+        self.delete_by(forward, text_keys::Reach::Char, None);
     }
 
     fn move_to(&mut self, to: usize, extend: bool, keep_goal: bool) {

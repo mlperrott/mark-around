@@ -15,9 +15,10 @@ pub(crate) enum Reach {
     /// To the previous word's start or the next word's end, as a word move
     /// goes (`Buffer::prev_word_start`, `Buffer::next_word_end`).
     Word,
-    /// To this offset: the caret's row's start or end (`Editor::row_edge`).
-    /// In a table cell, to the cell's text's start or end instead.
-    RowEdge(usize),
+    /// To the caret's row's start or end (`Editor::row_edge`), worked out
+    /// only once nothing nearer decides the deletion. In a table cell, to
+    /// the cell's text's start or end instead.
+    RowEdge,
 }
 
 /// A platform's text-editing key (`TextKey::of`). Shift, where it is held,
@@ -97,10 +98,9 @@ impl Editor {
                 let to = if end { self.buffer.len_bytes() } else { 0 };
                 self.move_to(to, extend, false);
             }
-            TextKey::DeleteWord { forward } => self.delete_by(forward, Reach::Word),
+            TextKey::DeleteWord { forward } => self.delete_by(forward, Reach::Word, Some(window)),
             TextKey::DeleteToRowEdge { forward } => {
-                let edge = self.row_edge(forward, window);
-                self.delete_by(forward, Reach::RowEdge(edge));
+                self.delete_by(forward, Reach::RowEdge, Some(window));
             }
         }
     }
@@ -113,7 +113,9 @@ impl Editor {
     /// instead, so at a row's start Cmd+Backspace joins lines as Backspace
     /// does. Selected cells are cleared, and in a table cell only the
     /// cell's text is deleted: a Cell Edit (`Editor::cell_delete`).
-    pub(crate) fn delete_by(&mut self, forward: bool, reach: Reach) {
+    /// `window` lays out the caret's row for `Reach::RowEdge`; without
+    /// one, that reach deletes a character.
+    pub(crate) fn delete_by(&mut self, forward: bool, reach: Reach, window: Option<&Window>) {
         if self.locked() {
             return;
         }
@@ -124,14 +126,14 @@ impl Editor {
         if own_step {
             self.buffer.commit_group();
         }
-        self.delete_reach(forward, reach);
+        self.delete_reach(forward, reach, window);
         if own_step {
             self.buffer.commit_group();
         }
     }
 
     /// `delete_by`'s edit, without its undo grouping.
-    fn delete_reach(&mut self, forward: bool, reach: Reach) {
+    fn delete_reach(&mut self, forward: bool, reach: Reach, window: Option<&Window>) {
         if self.clear_cell_selection() || self.cell_delete(forward, reach).is_some() {
             return;
         }
@@ -140,7 +142,9 @@ impl Editor {
                 Reach::Char => self.caret,
                 Reach::Word if forward => self.buffer.next_word_end(self.caret),
                 Reach::Word => self.buffer.prev_word_start(self.caret),
-                Reach::RowEdge(edge) => edge,
+                // The row is shaped only here: a locked Document, a
+                // selection or a cell never needs it.
+                Reach::RowEdge => window.map_or(self.caret, |w| self.row_edge(forward, w)),
             };
             let ahead = if forward {
                 to > self.caret
