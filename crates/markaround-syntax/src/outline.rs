@@ -521,6 +521,17 @@ mod tests {
     }
 
     #[test]
+    fn front_matter_is_not_in_the_outline() {
+        let text = "---\nname: x\n---\n# Title\n\n---\nnot: fm\n---\n";
+        // The later block is a rule and a heading, as it always was.
+        assert_eq!(
+            summary(&outline(text)),
+            [(1, 0, "Title".into()), (2, 1, "not: fm".into())]
+        );
+        assert!(summary(&outline("+++\na = 1\n+++\n")).is_empty());
+    }
+
+    #[test]
     fn at_finds_the_section_holding_an_offset() {
         let text = "intro\n\n# A\n\nbody\n\n## B\n";
         let o = outline(text);

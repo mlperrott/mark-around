@@ -263,6 +263,8 @@ impl CodeBox {
 /// The copy button's height, and its padding either side of its label.
 const COPY_H: f32 = 18.0;
 const COPY_PAD: f32 = 6.0;
+/// Space between Front Matter's fence, which shows, and its badge.
+const BADGE_GAP: f32 = 8.0;
 
 /// What the last paint produced, kept for mouse hit-testing. It is dropped
 /// whenever the text changes, because it no longer matches the buffer.
@@ -1161,10 +1163,15 @@ impl Element for EditorCanvas {
                             origin.y + text_h,
                             left,
                         ));
-                        // The badge, where the hidden fence was.
+                        // The badge, where the hidden fence was, or after
+                        // Front Matter's fence, which shows.
                         if let Some(badge) = &f.badge {
                             let shaped = shape_small(badge, pal().muted, window);
-                            lines.push((at(end), row_h, shaped, Some(col_right)));
+                            let mut p = at(end);
+                            if !view.display.is_empty() {
+                                p.x += px(BADGE_GAP);
+                            }
+                            lines.push((p, row_h, shaped, Some(col_right)));
                         }
                     }
                     block_quads(
@@ -3447,6 +3454,47 @@ mod tests {
         vcx.run_until_parked();
         w.update(&mut vcx, |e, _, _| assert!(e.code_copied.is_none()))
             .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn front_matter_draws_as_code_with_a_badge(cx: &mut TestAppContext) {
+        // As SKILL.md files start: once a rule and a setext heading.
+        let doc = "\u{FEFF}---\r\nname: x\r\n---\r\n\r\nbody\r\n";
+        let (w, mut vcx) = painted(cx, doc);
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            assert!(matches!(
+                e.live.blocks().blocks()[0].kind,
+                markaround_syntax::BlockKind::FrontMatter(markaround_syntax::FrontMatterKind::Yaml)
+            ));
+            for caret in [e.buffer.len_bytes(), 0, 6] {
+                e.move_to(caret, false, false);
+                let head = e.line_view(0);
+                assert_eq!(head.display, "---", "{caret}");
+                assert_eq!(head.fence.unwrap().badge.as_deref(), Some("YAML"));
+                let inside = e.line_view(1);
+                assert_eq!(inside.display, "name: x");
+                assert!(inside.code_block && inside.heading.is_none());
+                assert_eq!(e.line_view(2).display, "---");
+                assert!(!e.line_view(2).rule);
+            }
+            // Line heights never change: no line is a heading.
+            let g = &e.layout.as_ref().unwrap().geometry;
+            assert!((0..3).all(|l| g.height(l) == g.height(4)));
+            // Formatting treats it as code, and nothing changed a byte.
+            assert_eq!(
+                e.format_flags_at(6..6),
+                markaround_syntax::format::ActiveFormatFlags::CODE_BLOCK
+            );
+            assert_eq!(e.buffer.save_bytes(), doc.as_bytes());
+        })
+        .unwrap();
+        // In Reading Mode too.
+        w.update(&mut vcx, |e, _, _| {
+            e.live.mode = crate::live::ViewMode::Reading;
+            assert_eq!(e.line_view(0).fence.unwrap().badge.as_deref(), Some("YAML"));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

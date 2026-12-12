@@ -306,3 +306,17 @@ fn the_memory_budget_document_builds_every_grammar() {
     );
     assert!(built.iter().all(|&b| b), "a grammar no block builds");
 }
+
+#[test]
+fn front_matter_is_highlighted_in_its_language() {
+    let s = doc_spans("---\ntitle: \"x\"\ncount: 3\n---\n# Body\n");
+    assert!(has(&s, "\"x\"", Role::String), "{s:?}");
+    assert!(has(&s, "3", Role::Constant), "{s:?}");
+    // Nothing outside the fences is highlighted.
+    assert!(
+        s.iter().all(|(t, _)| !t.contains('-') && !t.contains('#')),
+        "{s:?}"
+    );
+    let s = doc_spans("+++\ntitle = \"x\"\n+++\n");
+    assert!(has(&s, "\"x\"", Role::String), "{s:?}");
+}

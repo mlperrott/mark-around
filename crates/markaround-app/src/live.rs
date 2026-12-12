@@ -758,7 +758,7 @@ impl Editor {
         let mut sized = vec![];
         let mut code_lines = vec![];
         for b in self.live.blocks.blocks() {
-            if b.kind == BlockKind::CodeBlock {
+            if matches!(b.kind, BlockKind::CodeBlock | BlockKind::FrontMatter(_)) {
                 let first = self.buffer.line_of(b.range.start);
                 let last = self
                     .buffer
@@ -997,6 +997,7 @@ impl Editor {
                     matches!(
                         b.kind,
                         BlockKind::CodeBlock
+                            | BlockKind::FrontMatter(_)
                             | BlockKind::BlockQuote
                             | BlockKind::Alert
                             | BlockKind::List

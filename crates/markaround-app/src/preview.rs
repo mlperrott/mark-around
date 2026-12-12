@@ -112,7 +112,8 @@ pub(crate) struct FenceRow {
     /// where its copy button is.
     pub header: bool,
     /// The language badge drawn on the header row in place of the hidden
-    /// fence: the first word of the info string.
+    /// fence: the first word of the info string. Front Matter's (`YAML`,
+    /// `TOML`) is drawn after its fence, which never hides.
     pub badge: Option<String>,
 }
 
@@ -178,7 +179,12 @@ impl LineView {
                 fence = Some(FenceRow {
                     block: f.range.clone(),
                     header,
-                    badge: f.lang.clone().filter(|_| header && !shown),
+                    // Front Matter's fences always show, and so does its
+                    // badge.
+                    badge: f
+                        .lang
+                        .clone()
+                        .filter(|_| header && (f.front_matter || !shown)),
                 });
             }
             // Inline spans are short: binary-search the ones that can
@@ -834,6 +840,29 @@ mod tests {
         assert_eq!(head.display, "");
         let f = head.fence.unwrap();
         assert!(f.header && f.badge.is_none());
+    }
+
+    #[test]
+    fn front_matter_shows_its_fences_dimmed_and_its_badge() {
+        let doc = "---\ntitle: x\n---\n\nbody\n";
+        // Wherever the caret is, in the block or not: nothing hides.
+        for caret in [0, 6, 15, doc.len()] {
+            let head = line_of(doc, 0, caret);
+            assert_eq!(head.display, "---", "{caret}");
+            assert!(head.code_block && head.heading.is_none() && !head.rule);
+            assert!(head.runs.iter().all(|(_, s)| s.dim && s.mono));
+            let f = head.fence.unwrap();
+            assert!(f.header);
+            assert_eq!(f.badge.as_deref(), Some("YAML"));
+            let code = line_of(doc, 1, caret);
+            assert_eq!(code.display, "title: x");
+            assert!(code.code_block && code.heading.is_none());
+            assert!(code.runs.iter().all(|(_, s)| !s.dim && s.mono));
+            let close = line_of(doc, 2, caret);
+            assert_eq!(close.display, "---");
+            assert!(close.code_block && !close.rule);
+            assert!(close.fence.unwrap().badge.is_none());
+        }
     }
 
     #[test]

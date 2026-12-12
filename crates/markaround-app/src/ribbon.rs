@@ -748,7 +748,8 @@ impl Editor {
         };
         // The block index already knows these blocks hold no formatting.
         match kind {
-            Some(BlockKind::CodeBlock) => return F::CODE_BLOCK,
+            // Front Matter is raw text, like code.
+            Some(BlockKind::CodeBlock | BlockKind::FrontMatter(_)) => return F::CODE_BLOCK,
             Some(BlockKind::Rule | BlockKind::Html | BlockKind::MathBlock) => return F::NONE,
             _ => {}
         }

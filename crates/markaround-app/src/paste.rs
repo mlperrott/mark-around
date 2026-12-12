@@ -138,7 +138,12 @@ impl Editor {
             e.table_span_around(p).is_some()
                 || matches!(
                     e.block_around(p).and_then(|b| b.1),
-                    Some(BlockKind::CodeBlock | BlockKind::Html | BlockKind::MathBlock)
+                    Some(
+                        BlockKind::CodeBlock
+                            | BlockKind::FrontMatter(_)
+                            | BlockKind::Html
+                            | BlockKind::MathBlock
+                    )
                 )
         };
         if literal(self, sel.start) || literal(self, sel.end) {
@@ -299,7 +304,12 @@ impl Editor {
         let literal = |e: &mut Self, p: usize| {
             matches!(
                 e.block_around(p).and_then(|b| b.1),
-                Some(BlockKind::CodeBlock | BlockKind::Html | BlockKind::MathBlock)
+                Some(
+                    BlockKind::CodeBlock
+                        | BlockKind::FrontMatter(_)
+                        | BlockKind::Html
+                        | BlockKind::MathBlock
+                )
             )
         };
         if literal(self, sel.start) || literal(self, sel.end) {

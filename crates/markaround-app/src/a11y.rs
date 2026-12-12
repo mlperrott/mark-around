@@ -345,6 +345,19 @@ impl DocumentTree {
                 from = a + 1;
             }
         }
+        // Front Matter, read whole from the index: the window may end
+        // before its closing fence, and parsed cut short it is not one.
+        if let Some(f) = top.get(from).filter(|_| from < b) {
+            if let BlockKind::FrontMatter(kind) = f.kind {
+                blocks.push(TreeNode {
+                    kind: NodeKind::FrontMatter(kind),
+                    range: f.range.clone(),
+                    parent: None,
+                    label: None,
+                });
+                from += 1;
+            }
+        }
         if from < b {
             // From the start of the first block's line (an indented
             // block's range begins after its indent) to the end of the
@@ -516,6 +529,7 @@ fn far_block(
                 (BlockKind::Rule, _) => NodeKind::Rule,
                 (BlockKind::Footnote, _) => NodeKind::Footnote,
                 (BlockKind::MathBlock, _) => NodeKind::MathBlock,
+                (BlockKind::FrontMatter(k), _) => NodeKind::FrontMatter(k),
                 _ => NodeKind::Html,
             };
             blocks.push(TreeNode {
@@ -584,6 +598,12 @@ pub(crate) fn block_node(n: &TreeNode) -> Node {
             if let Some(l) = language {
                 c.set_label(l.clone());
             }
+            c
+        }
+        NodeKind::FrontMatter(kind) => {
+            let mut c = Node::new(Role::Code);
+            c.set_description("front matter");
+            c.set_label(format!("Front matter ({})", kind.name()));
             c
         }
         NodeKind::Rule => Node::new(Role::Splitter),
@@ -1075,6 +1095,36 @@ pub(crate) mod tests {
         let code = tree("```rust\nx\n```\n");
         for n in t.blocks.iter().chain(&code.blocks).map(block_node) {
             assert_eq!(n.role_description(), None, "{:?}", n.role());
+        }
+    }
+
+    #[test]
+    fn front_matter_is_a_code_node_named_for_its_language() {
+        use markaround_syntax::FrontMatterKind::{Toml, Yaml};
+        let t = tree("---\na: 1\n---\n# H\n");
+        assert_eq!(
+            shape(&t),
+            [
+                Shape(NodeKind::FrontMatter(Yaml), vec![]),
+                Shape(NodeKind::Heading(1), vec![])
+            ]
+        );
+        let n = block_node(&t.blocks[0]);
+        assert_eq!(n.role(), Role::Code);
+        assert_eq!(n.label(), Some("Front matter (YAML)"));
+        let t = tree("+++\na = 1\n+++\n");
+        assert_eq!(
+            block_node(&t.blocks[0]).label(),
+            Some("Front matter (TOML)")
+        );
+        assert_eq!(t.blocks[0].kind, NodeKind::FrontMatter(Toml));
+        // Longer than the window, with the caret at its start or far into
+        // it: still one node, never a rule.
+        let long = format!("---\n{}---\nend\n", "k: v\n".repeat(3 * WINDOW_BLOCK));
+        for caret in [0, long.len() - 4] {
+            let t = tree_at(&long, caret);
+            assert_eq!(t.blocks[0].kind, NodeKind::FrontMatter(Yaml), "{caret}");
+            assert!(t.blocks.iter().all(|b| b.kind != NodeKind::Rule));
         }
     }
 
