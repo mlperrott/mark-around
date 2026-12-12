@@ -12,6 +12,7 @@
 //! of a cell (which shows the table as text, as v0.1 did).
 
 use crate::tables::TableModel;
+use crate::text_keys::Reach;
 use crate::Editor;
 use std::ops::Range;
 use std::rc::Rc;
@@ -220,10 +221,11 @@ impl Editor {
         Some(Some(landed))
     }
 
-    /// Backspace or Delete with a caret in a grid cell: only the cell's own
-    /// text is deleted. Returns None when the caret is not in a cell, and
-    /// otherwise whether something was deleted.
-    pub(crate) fn cell_delete(&mut self, forward: bool) -> Option<bool> {
+    /// A delete key with a caret in a grid cell: only the cell's own text
+    /// is deleted: a character, or a word or to the text's start or end
+    /// (`Reach::RowEdge`), stopping at the text's edges. Returns None when the
+    /// caret is not in a cell, and otherwise whether something was deleted.
+    pub(crate) fn cell_delete(&mut self, forward: bool, reach: Reach) -> Option<bool> {
         if self.caret != self.anchor {
             return None;
         }
@@ -236,14 +238,39 @@ impl Editor {
             if caret >= text.end {
                 return Some(false);
             }
-            self.buffer.next_char(caret)
+            match reach {
+                Reach::Char => self.buffer.next_char(caret),
+                Reach::Word => self.buffer.next_word_end(caret).clamp(caret, text.end),
+                Reach::RowEdge(_) => text.end,
+            }
         } else {
             if caret <= x.start {
                 return Some(false);
             }
-            self.buffer.prev_char(caret)
+            // A word or more stops at the cell's text: the padding before
+            // it is the row's, not the cell's.
+            match reach {
+                Reach::Char => self.buffer.prev_char(caret),
+                Reach::Word => self.buffer.prev_word_start(caret).clamp(text.start.min(caret), caret),
+                Reach::RowEdge(_) => text.start.min(caret),
+            }
         };
-        let r = self.escape_unit(&text, caret.min(other)..caret.max(other));
+        // Neither end may split an escaped pipe: each end's character
+        // goes with its escape (`escape_unit`), as a lone one would.
+        let (a, b) = (caret.min(other), caret.max(other));
+        if a == b {
+            return Some(false);
+        }
+        let unit = |e: &Self, r: Range<usize>| {
+            if text.start <= r.start && r.end <= text.end {
+                e.escape_unit(&text, r)
+            } else {
+                r
+            }
+        };
+        let first = unit(self, a..self.buffer.next_char(a));
+        let last = unit(self, self.buffer.prev_char(b)..b);
+        let r = first.start.min(a)..last.end.max(b);
         Some(self.splice(r, "", false).is_some())
     }
 

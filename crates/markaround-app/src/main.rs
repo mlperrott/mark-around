@@ -42,6 +42,7 @@ mod preview;
 mod settings;
 mod structure;
 mod tables;
+mod text_keys;
 mod views;
 mod wrap;
 
@@ -573,26 +574,10 @@ impl Editor {
         Some(r.start..self.caret)
     }
 
+    /// Backspace (`forward` false) or Delete: the selection, or a
+    /// character (`delete_by`).
     fn delete(&mut self, forward: bool) {
-        if self.locked() {
-            return;
-        }
-        // Selected cells are cleared; in a table cell, only the cell's text.
-        if self.clear_cell_selection() || self.cell_delete(forward).is_some() {
-            return;
-        }
-        if self.caret == self.anchor {
-            let other = if forward {
-                self.buffer.next_char(self.caret)
-            } else {
-                self.buffer.prev_char(self.caret)
-            };
-            self.anchor = other;
-        }
-        if self.sel().is_empty() {
-            return;
-        }
-        self.insert("", false);
+        self.delete_by(forward, text_keys::Reach::Char);
     }
 
     fn move_to(&mut self, to: usize, extend: bool, keep_goal: bool) {
@@ -817,15 +802,10 @@ impl Editor {
             k.key.as_str(),
             "left" | "right" | "up" | "down" | "home" | "end" | "enter"
         );
-        // Word movement: Ctrl+Left/Right, or Alt+Left/Right on macOS (where
-        // Alt+Shift+arrows are free; elsewhere they insert table columns).
-        let word = if cfg!(target_os = "macos") {
-            m.alt && !m.control && !m.platform
-        } else {
-            m.control && !m.alt && !m.platform
-        };
-        if word && matches!(k.key.as_str(), "left" | "right") {
-            self.move_word(k.key == "right", shift);
+        // The keys that differ by platform: by word, and macOS's Cmd+arrows
+        // and Cmd+Backspace.
+        if let Some(t) = text_keys::TextKey::of(cfg!(target_os = "macos"), k) {
+            self.text_key(t, shift, window);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1389,12 +1369,25 @@ mod key_tests {
         cx.update(super::bind_all_keys);
         let mac = cfg!(target_os = "macos");
         let m = if mac { "cmd" } else { "ctrl" };
-        let editor_own: Vec<String> = ["home", "end"]
+        // The platform's text keys (`text_keys.rs`), with and without Shift.
+        let w = if mac { "alt" } else { "ctrl" };
+        let mut own = vec![
+            format!("{m}-home"),
+            format!("{m}-end"),
+            format!("{w}-left"),
+            format!("{w}-right"),
+            format!("{w}-backspace"),
+            format!("{w}-delete"),
+        ];
+        if mac {
+            for k in ["left", "right", "up", "down", "backspace", "delete"] {
+                own.push(format!("cmd-{k}"));
+            }
+        }
+        let editor_own: Vec<String> = own
             .iter()
-            .map(|k| {
-                let k: &'static str = format!("{m}-{k}").leak();
-                norm(&Keystroke::parse(k).unwrap())
-            })
+            .flat_map(|k| [k.clone(), format!("shift-{k}")])
+            .map(|k| norm(&Keystroke::parse(k.leak()).unwrap()))
             .collect();
         let stacks = [
             vec!["Workspace", "Editor"],

@@ -1,0 +1,554 @@
+//! The text-editing keys that differ by platform: moving and deleting by
+//! a word (Ctrl, or Alt on macOS), and macOS's Cmd+arrows and
+//! Cmd+Backspace/Delete. `Editor::on_key` handles them, as it does Home
+//! and End: they are caret moves and deletions, not commands, so they have
+//! no Action, menu item or Command Palette entry.
+
+use crate::Editor;
+use gpui_kit::{Keystroke, Window};
+
+/// How far a delete key reaches from a lone caret (`Editor::delete_by`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Backspace and Delete: a character.
+    Char,
+    /// To the previous word's start or the next word's end, as a word move
+    /// goes (`Buffer::prev_word_start`, `Buffer::next_word_end`).
+    Word,
+    /// To this offset: the caret's row's start or end (`Editor::row_edge`).
+    /// In a table cell, to the cell's text's start or end instead.
+    RowEdge(usize),
+}
+
+/// A platform's text-editing key (`TextKey::of`). Shift, where it is held,
+/// extends the selection for the moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextKey {
+    /// Ctrl+Left/Right, Alt+Left/Right on macOS: by a word.
+    Word { right: bool },
+    /// Cmd+Left/Right on macOS: to the caret's row's start or end, as Home
+    /// and End go.
+    RowEdge { end: bool },
+    /// Cmd+Up/Down on macOS: to the Document's start or end, as
+    /// Cmd/Ctrl+Home/End go.
+    DocEdge { end: bool },
+    /// Ctrl+Backspace/Delete, Alt+Backspace/Delete on macOS: delete the
+    /// previous or next word.
+    DeleteWord { forward: bool },
+    /// Cmd+Backspace/Delete on macOS: delete to the caret's row's start
+    /// or end.
+    DeleteToRowEdge { forward: bool },
+}
+
+impl TextKey {
+    /// The text key `k` is on macOS (`mac`) or elsewhere, if any. Shift may
+    /// be held; any other modifier makes it a different key (Cmd+Alt+arrows
+    /// and Alt+Shift+arrows insert table rows and columns, and AltGr
+    /// arrives as Ctrl+Alt).
+    pub(crate) fn of(mac: bool, k: &Keystroke) -> Option<TextKey> {
+        let m = k.modifiers;
+        // By a word: Ctrl, or Alt on macOS (where Alt+Shift+arrows are free;
+        // elsewhere they insert table columns).
+        let word = if mac {
+            m.alt && !m.control && !m.platform
+        } else {
+            m.control && !m.alt && !m.platform
+        };
+        let cmd = mac && m.platform && !m.alt && !m.control;
+        if m.function {
+            return None;
+        }
+        let key = k.key.as_str();
+        let t = match (word, cmd, key) {
+            (true, _, "left" | "right") => TextKey::Word {
+                right: key == "right",
+            },
+            (true, _, "backspace" | "delete") => TextKey::DeleteWord {
+                forward: key == "delete",
+            },
+            (_, true, "left" | "right") => TextKey::RowEdge {
+                end: key == "right",
+            },
+            (_, true, "up" | "down") => TextKey::DocEdge { end: key == "down" },
+            (_, true, "backspace" | "delete") => TextKey::DeleteToRowEdge {
+                forward: key == "delete",
+            },
+            _ => return None,
+        };
+        Some(t)
+    }
+}
+
+impl Editor {
+    /// Do text key `t`; `extend` (Shift) extends the selection for a move.
+    /// In a table cell each acts within the cell, as Home, End and the
+    /// word moves do there.
+    pub(crate) fn text_key(&mut self, t: TextKey, extend: bool, window: &Window) {
+        match t {
+            TextKey::Word { right } => self.move_word(right, extend),
+            TextKey::RowEdge { end } => {
+                let key = if end { "end" } else { "home" };
+                if !self.cell_key(key, extend) {
+                    let to = self.row_edge(end, window);
+                    self.move_to(to, extend, false);
+                }
+            }
+            TextKey::DocEdge { end } => {
+                let to = if end { self.buffer.len_bytes() } else { 0 };
+                self.move_to(to, extend, false);
+            }
+            TextKey::DeleteWord { forward } => self.delete_by(forward, Reach::Word),
+            TextKey::DeleteToRowEdge { forward } => {
+                let edge = self.row_edge(forward, window);
+                self.delete_by(forward, Reach::RowEdge(edge));
+            }
+        }
+    }
+
+    /// Delete the selection, or with a lone caret from the caret as far as
+    /// `reach` goes, `forward` or back, grouped for undo as Backspace is.
+    /// A Reach that goes nowhere deletes a character instead, so at a row's
+    /// start Cmd+Backspace joins lines as Backspace does. Selected cells
+    /// are cleared, and in a table cell only the cell's text is deleted: a
+    /// Cell Edit (`Editor::cell_delete`).
+    pub(crate) fn delete_by(&mut self, forward: bool, reach: Reach) {
+        if self.locked() {
+            return;
+        }
+        if self.clear_cell_selection() || self.cell_delete(forward, reach).is_some() {
+            return;
+        }
+        if self.caret == self.anchor {
+            let to = match reach {
+                Reach::Char => self.caret,
+                Reach::Word if forward => self.buffer.next_word_end(self.caret),
+                Reach::Word => self.buffer.prev_word_start(self.caret),
+                Reach::RowEdge(edge) => edge,
+            };
+            let ahead = if forward {
+                to > self.caret
+            } else {
+                to < self.caret
+            };
+            self.anchor = match (ahead, forward) {
+                (true, _) => to,
+                (false, true) => self.buffer.next_char(self.caret),
+                (false, false) => self.buffer.prev_char(self.caret),
+            };
+        }
+        if self.sel().is_empty() {
+            return;
+        }
+        self.insert("", false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextKey;
+    use crate::workspace::Workspace;
+    use crate::Editor;
+    use gpui_kit::{AppContext as _, Entity, Keystroke, TestAppContext, VisualTestContext};
+
+    const MAC: bool = cfg!(target_os = "macos");
+    /// The platform's modifier for Undo and the Document's start and end.
+    const M: &str = if MAC { "cmd" } else { "ctrl" };
+    /// The platform's modifier for moving and deleting by a word.
+    const WORD: &str = if MAC { "alt" } else { "ctrl" };
+
+    fn key(s: &str) -> Keystroke {
+        Keystroke::parse(s.to_string().leak()).unwrap()
+    }
+
+    /// Each platform's keys map to their text keys, with or without Shift,
+    /// and no others do; the same keys on the other platform are nothing
+    /// or something else.
+    #[test]
+    fn each_platform_has_its_text_keys() {
+        use TextKey::*;
+        let mac: &[(&str, Option<TextKey>)] = &[
+            ("cmd-left", Some(RowEdge { end: false })),
+            ("cmd-right", Some(RowEdge { end: true })),
+            ("cmd-up", Some(DocEdge { end: false })),
+            ("cmd-down", Some(DocEdge { end: true })),
+            ("cmd-backspace", Some(DeleteToRowEdge { forward: false })),
+            ("cmd-delete", Some(DeleteToRowEdge { forward: true })),
+            ("alt-backspace", Some(DeleteWord { forward: false })),
+            ("alt-delete", Some(DeleteWord { forward: true })),
+            ("alt-left", Some(Word { right: false })),
+            ("alt-right", Some(Word { right: true })),
+            // Not text keys on macOS.
+            ("ctrl-backspace", None),
+            ("ctrl-left", None),
+            ("cmd-home", None),
+            ("backspace", None),
+            // Cmd+Alt+arrows insert table rows and columns (`ribbon.rs`),
+            // and Cmd+Alt+Shift+Backspace deletes the table.
+            ("cmd-alt-left", None),
+            ("cmd-alt-up", None),
+            ("cmd-alt-shift-backspace", None),
+            ("cmd-ctrl-left", None),
+        ];
+        let other: &[(&str, Option<TextKey>)] = &[
+            ("ctrl-backspace", Some(DeleteWord { forward: false })),
+            ("ctrl-delete", Some(DeleteWord { forward: true })),
+            ("ctrl-left", Some(Word { right: false })),
+            ("ctrl-right", Some(Word { right: true })),
+            // Not text keys elsewhere: Ctrl+Home/End and the rest are the
+            // Editor's own (`on_key`), and AltGr is Ctrl+Alt.
+            ("ctrl-home", None),
+            ("ctrl-up", None),
+            ("alt-backspace", None),
+            ("ctrl-alt-backspace", None),
+            ("alt-shift-left", None),
+            ("ctrl-alt-shift-backspace", None),
+            ("cmd-left", None),
+            ("cmd-backspace", None),
+        ];
+        for (is_mac, keys) in [(true, mac), (false, other)] {
+            for &(s, want) in keys {
+                assert_eq!(TextKey::of(is_mac, &key(s)), want, "{s} (mac: {is_mac})");
+                // Shift extends the selection; it is the same key.
+                let shifted = format!("shift-{s}");
+                assert_eq!(
+                    TextKey::of(is_mac, &key(&shifted)),
+                    want,
+                    "{shifted} (mac: {is_mac})"
+                );
+            }
+        }
+    }
+
+    /// A Workspace window with all key bindings, showing a file holding
+    /// `text`, with the keyboard in its Editor.
+    fn window(
+        cx: &mut TestAppContext,
+        text: &str,
+    ) -> (Entity<Editor>, VisualTestContext, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a.md");
+        std::fs::write(&path, text).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::bind_all_keys);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let w = cx.add_window(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(None, vec![path], window, cx));
+            *keep.borrow_mut() = Some(ws.clone());
+            gpui_kit::base::Root::new(ws, window, cx)
+        });
+        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        let focus = e.read_with(&vcx, |e, _| e.focus.clone());
+        vcx.update(|window, cx| window.focus(&focus, cx));
+        vcx.run_until_parked();
+        (e, vcx, d)
+    }
+
+    /// Press `keys`. On the platform they belong to, or when they are no
+    /// text key at all (Undo), they go through the window as typed. The
+    /// other platform's text keys run the text key they would be there, so
+    /// that what each does is tested on every platform.
+    fn press(cx: &mut VisualTestContext, e: &Entity<Editor>, keys: &str) {
+        let k = key(keys);
+        let theirs = TextKey::of(!MAC, &k).filter(|_| TextKey::of(MAC, &k).is_none());
+        match theirs {
+            None => cx.simulate_keystrokes(keys),
+            Some(t) => {
+                let shift = k.modifiers.shift;
+                cx.update(|window, cx| e.update(cx, |e, _| e.text_key(t, shift, window)));
+            }
+        }
+        cx.run_until_parked();
+    }
+
+    fn text(cx: &VisualTestContext, e: &Entity<Editor>) -> String {
+        e.read_with(cx, |e, _| e.buffer.text())
+    }
+
+    /// (anchor, caret).
+    fn sel(cx: &VisualTestContext, e: &Entity<Editor>) -> (usize, usize) {
+        e.read_with(cx, |e, _| (e.anchor, e.caret))
+    }
+
+    fn put(cx: &mut VisualTestContext, e: &Entity<Editor>, at: usize) {
+        e.update(cx, |e, _| e.move_to(at, false, false));
+    }
+
+    #[gpui_kit::test]
+    fn word_keys_delete_words_in_a_paragraph(cx: &mut TestAppContext) {
+        let (e, mut cx, _d) = window(cx, "one two three\n");
+        // Back from the end of "two": "two" goes.
+        put(&mut cx, &e, 7);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert_eq!(text(&cx, &e), "one  three\n");
+        assert_eq!(sel(&cx, &e), (4, 4));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), "one two three\n");
+        // Forward from the end of "one": the space and "two" go.
+        put(&mut cx, &e, 3);
+        press(&mut cx, &e, &format!("{WORD}-delete"));
+        assert_eq!(text(&cx, &e), "one three\n");
+        assert_eq!(sel(&cx, &e), (3, 3));
+        press(&mut cx, &e, &format!("{M}-z"));
+        // Shift makes no difference to a deletion.
+        put(&mut cx, &e, 13);
+        press(&mut cx, &e, &format!("{WORD}-shift-backspace"));
+        assert_eq!(text(&cx, &e), "one two \n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        put(&mut cx, &e, 0);
+        press(&mut cx, &e, &format!("{WORD}-shift-delete"));
+        assert_eq!(text(&cx, &e), " two three\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        // With a selection, only the selection goes.
+        e.update(&mut cx, |e, _| e.select_range(5..6));
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert_eq!(text(&cx, &e), "one to three\n");
+        e.update(&mut cx, |e, _| e.select_range(5..6));
+        press(&mut cx, &e, &format!("{WORD}-delete"));
+        assert_eq!(text(&cx, &e), "one t three\n");
+        // At the Document's edges there is nothing to delete.
+        put(&mut cx, &e, 0);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert_eq!(text(&cx, &e), "one t three\n");
+    }
+
+    #[gpui_kit::test]
+    fn word_moves_extend_with_shift(cx: &mut TestAppContext) {
+        let (e, mut cx, _d) = window(cx, "one two three\n");
+        put(&mut cx, &e, 4);
+        press(&mut cx, &e, &format!("{WORD}-right"));
+        assert_eq!(sel(&cx, &e), (7, 7));
+        press(&mut cx, &e, &format!("{WORD}-shift-left"));
+        assert_eq!(sel(&cx, &e), (7, 4));
+        press(&mut cx, &e, &format!("{WORD}-shift-right"));
+        press(&mut cx, &e, &format!("{WORD}-shift-right"));
+        assert_eq!(sel(&cx, &e), (7, 13));
+    }
+
+    /// Deleting a word is one undo step, which Redo does again.
+    #[gpui_kit::test]
+    fn deleting_a_word_is_one_undo_step(cx: &mut TestAppContext) {
+        let (e, mut cx, _d) = window(cx, "alpha beta gamma\n");
+        put(&mut cx, &e, 10);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert_eq!(text(&cx, &e), "alpha  gamma\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), "alpha beta gamma\n");
+        assert!(!e.read_with(&cx, |e, _| e.buffer.is_dirty()));
+        press(&mut cx, &e, &format!("{M}-shift-z"));
+        assert_eq!(text(&cx, &e), "alpha  gamma\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        // Forward too.
+        put(&mut cx, &e, 5);
+        press(&mut cx, &e, &format!("{WORD}-delete"));
+        assert_eq!(text(&cx, &e), "alpha gamma\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), "alpha beta gamma\n");
+    }
+
+    /// macOS: Cmd+Left/Right go to the row's edges, Cmd+Up/Down to the
+    /// Document's, Shift extending; Cmd+Backspace/Delete delete to the
+    /// row's edges.
+    #[gpui_kit::test]
+    fn cmd_keys_in_a_paragraph(cx: &mut TestAppContext) {
+        let (e, mut cx, _d) = window(cx, "one two three\nfour\n");
+        let len = text(&cx, &e).len();
+        put(&mut cx, &e, 5);
+        press(&mut cx, &e, "cmd-left");
+        assert_eq!(sel(&cx, &e), (0, 0));
+        press(&mut cx, &e, "cmd-right");
+        assert_eq!(sel(&cx, &e), (13, 13));
+        press(&mut cx, &e, "cmd-shift-left");
+        assert_eq!(sel(&cx, &e), (13, 0));
+        put(&mut cx, &e, 5);
+        press(&mut cx, &e, "cmd-shift-right");
+        assert_eq!(sel(&cx, &e), (5, 13));
+        press(&mut cx, &e, "cmd-down");
+        assert_eq!(sel(&cx, &e), (len, len));
+        press(&mut cx, &e, "cmd-up");
+        assert_eq!(sel(&cx, &e), (0, 0));
+        press(&mut cx, &e, "cmd-shift-down");
+        assert_eq!(sel(&cx, &e), (0, len));
+        put(&mut cx, &e, 5);
+        press(&mut cx, &e, "cmd-shift-up");
+        assert_eq!(sel(&cx, &e), (5, 0));
+        // To the row's start, and its end; one undo step each.
+        put(&mut cx, &e, 7);
+        press(&mut cx, &e, "cmd-backspace");
+        assert_eq!(text(&cx, &e), " three\nfour\n");
+        assert_eq!(sel(&cx, &e), (0, 0));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), "one two three\nfour\n");
+        put(&mut cx, &e, 4);
+        press(&mut cx, &e, "cmd-delete");
+        assert_eq!(text(&cx, &e), "one \nfour\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        // Shift makes no difference to a deletion.
+        put(&mut cx, &e, 7);
+        press(&mut cx, &e, "cmd-shift-backspace");
+        assert_eq!(text(&cx, &e), " three\nfour\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        // At a row's start, Cmd+Backspace joins the lines as Backspace does;
+        // at its end Cmd+Delete does.
+        put(&mut cx, &e, 14);
+        press(&mut cx, &e, "cmd-backspace");
+        assert_eq!(text(&cx, &e), "one two threefour\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        put(&mut cx, &e, 13);
+        press(&mut cx, &e, "cmd-delete");
+        assert_eq!(text(&cx, &e), "one two threefour\n");
+        press(&mut cx, &e, &format!("{M}-z"));
+        // With a selection, only the selection goes.
+        e.update(&mut cx, |e, _| e.select_range(4..8));
+        press(&mut cx, &e, "cmd-backspace");
+        assert_eq!(text(&cx, &e), "one three\nfour\n");
+        e.update(&mut cx, |e, _| e.select_range(0..4));
+        press(&mut cx, &e, "cmd-delete");
+        assert_eq!(text(&cx, &e), "three\nfour\n");
+    }
+
+    /// On a soft-wrapped line the row keys act on the caret's row, not the
+    /// whole line, and the word keys cross a row's break.
+    #[gpui_kit::test]
+    fn text_keys_on_a_wrapped_line(cx: &mut TestAppContext) {
+        let doc = format!("{}end\n", "word ".repeat(80));
+        let (e, mut cx, _d) = window(cx, &doc);
+        let line_end = doc.len() - 1;
+        // The first row ends before the space it broke at.
+        put(&mut cx, &e, 0);
+        let row0_end = cx.update(|window, cx| e.update(cx, |e, _| e.row_edge(true, window)));
+        assert!(row0_end < line_end, "the line wraps");
+        let row1 = row0_end + 1;
+        put(&mut cx, &e, row1);
+        let row1_end = cx.update(|window, cx| e.update(cx, |e, _| e.row_edge(true, window)));
+        assert!(row1 < row1_end && row1_end < line_end, "a second row");
+        // Cmd+Left/Right: the row's edges, Shift extending.
+        put(&mut cx, &e, row1 + 3);
+        press(&mut cx, &e, "cmd-left");
+        assert_eq!(sel(&cx, &e), (row1, row1));
+        press(&mut cx, &e, "cmd-shift-right");
+        assert_eq!(sel(&cx, &e), (row1, row1_end));
+        put(&mut cx, &e, row1 + 3);
+        press(&mut cx, &e, "cmd-right");
+        assert_eq!(sel(&cx, &e), (row1_end, row1_end));
+        press(&mut cx, &e, "cmd-shift-left");
+        assert_eq!(sel(&cx, &e), (row1_end, row1));
+        // Cmd+Up/Down: the Document's edges, not the row's.
+        put(&mut cx, &e, row1 + 3);
+        press(&mut cx, &e, "cmd-down");
+        assert_eq!(sel(&cx, &e), (doc.len(), doc.len()));
+        put(&mut cx, &e, row1 + 3);
+        press(&mut cx, &e, "cmd-shift-up");
+        assert_eq!(sel(&cx, &e), (row1 + 3, 0));
+        // Cmd+Backspace deletes back to the row's start only.
+        put(&mut cx, &e, row1 + 3);
+        press(&mut cx, &e, "cmd-backspace");
+        let mut want = doc.clone();
+        want.replace_range(row1..row1 + 3, "");
+        assert_eq!(text(&cx, &e), want);
+        assert_eq!(sel(&cx, &e), (row1, row1));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
+        // Cmd+Delete deletes on to the row's end only.
+        put(&mut cx, &e, row1 + 3);
+        press(&mut cx, &e, "cmd-delete");
+        let mut want = doc.clone();
+        want.replace_range(row1 + 3..row1_end, "");
+        assert_eq!(text(&cx, &e), want);
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
+        // A word back from a row's start crosses the break: the word and
+        // the space it broke at go.
+        put(&mut cx, &e, row1);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        let mut want = doc.clone();
+        want.replace_range(row1 - 5..row1, "");
+        assert_eq!(text(&cx, &e), want);
+        press(&mut cx, &e, &format!("{M}-z"));
+        // And a word on from a row's end.
+        put(&mut cx, &e, row0_end);
+        press(&mut cx, &e, &format!("{WORD}-delete"));
+        let mut want = doc.clone();
+        want.replace_range(row0_end..row0_end + 5, "");
+        assert_eq!(text(&cx, &e), want);
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
+    }
+
+    /// In a table cell the keys act within the cell, and a deletion is a
+    /// Cell Edit: only the cell's row is rewritten, and never its pipes.
+    #[gpui_kit::test]
+    fn text_keys_in_a_table_cell(cx: &mut TestAppContext) {
+        let doc = "para\n\n| ab cd | x |\n|---|---|\n| 1 | 2 |\n\nend\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let at = |s: &str| doc.find(s).unwrap();
+        let (ab, cd) = (at("ab"), at("cd"));
+        let in_cell = |cx: &mut VisualTestContext| {
+            e.update(cx, |e, _| e.cell_cursor().map(|c| (c.row, c.col)))
+        };
+        // Only the header's line may change.
+        let others = |t: &str| {
+            let mut l: Vec<String> = t.split('\n').map(str::to_string).collect();
+            l.remove(2);
+            l
+        };
+        let header = |cx: &VisualTestContext| text(cx, &e).split('\n').nth(2).unwrap().to_string();
+        put(&mut cx, &e, cd + 2);
+        assert_eq!(in_cell(&mut cx), Some((0, 0)), "a grid cell");
+
+        // A word back: "cd" goes, and nothing outside the cell.
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert!(!header(&cx).contains("cd"), "{}", header(&cx));
+        assert!(header(&cx).contains("ab"));
+        assert_eq!(header(&cx).matches('|').count(), 3);
+        assert_eq!(others(&text(&cx, &e)), others(doc));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
+
+        // A word on from the cell's text's end: nothing, the pipe stays.
+        put(&mut cx, &e, cd + 2);
+        press(&mut cx, &e, &format!("{WORD}-delete"));
+        assert_eq!(text(&cx, &e), doc);
+        // A word back from its start: nothing.
+        put(&mut cx, &e, ab);
+        press(&mut cx, &e, &format!("{WORD}-backspace"));
+        assert_eq!(text(&cx, &e), doc);
+        // A word on from its start: "ab" goes.
+        press(&mut cx, &e, &format!("{WORD}-shift-delete"));
+        assert!(!header(&cx).contains("ab"), "{}", header(&cx));
+        assert!(header(&cx).contains("cd"));
+        assert_eq!(others(&text(&cx, &e)), others(doc));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
+
+        // Cmd+Left/Right: the cell's text's start and end.
+        put(&mut cx, &e, ab + 1);
+        press(&mut cx, &e, "cmd-right");
+        assert_eq!(sel(&cx, &e), (cd + 2, cd + 2));
+        press(&mut cx, &e, "cmd-left");
+        assert_eq!(sel(&cx, &e), (ab, ab));
+        // Cmd+Up/Down: the Document's edges.
+        press(&mut cx, &e, "cmd-down");
+        assert_eq!(sel(&cx, &e), (doc.len(), doc.len()));
+
+        // Cmd+Backspace: back to the cell's start, the pipe staying.
+        put(&mut cx, &e, ab + 2);
+        press(&mut cx, &e, "cmd-backspace");
+        assert!(!header(&cx).contains("ab"), "{}", header(&cx));
+        assert!(header(&cx).starts_with('|') && header(&cx).contains("cd"));
+        assert_eq!(others(&text(&cx, &e)), others(doc));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
+        // Cmd+Delete: on to the cell's text's end.
+        put(&mut cx, &e, ab + 2);
+        press(&mut cx, &e, "cmd-delete");
+        assert!(!header(&cx).contains("cd"), "{}", header(&cx));
+        assert!(header(&cx).contains("ab") && header(&cx).contains("| x |"));
+        assert_eq!(others(&text(&cx, &e)), others(doc));
+        press(&mut cx, &e, &format!("{M}-z"));
+        assert_eq!(text(&cx, &e), doc);
+    }
+}
