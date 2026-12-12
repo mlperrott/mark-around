@@ -415,7 +415,9 @@ impl Editor {
                     self.disk = stamp;
                 }
             }
-            Err(e) => self.status.set(crate::notice::Notice::error(format!("Cannot reload: {e}"))),
+            Err(e) => self
+                .status
+                .set(crate::notice::Notice::error(format!("Cannot reload: {e}"))),
         }
     }
 

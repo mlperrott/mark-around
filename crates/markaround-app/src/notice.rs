@@ -361,7 +361,10 @@ mod tests {
 
         changed(&mut w, "theirs, longer still\n");
         w.keys("shift-tab shift-tab enter");
-        assert_eq!(state(&mut w), ("theirs, longer still\n".into(), false, false));
+        assert_eq!(
+            state(&mut w),
+            ("theirs, longer still\n".into(), false, false)
+        );
         assert!(w.document_focused(), "the keyboard goes back");
     }
 }

@@ -319,7 +319,9 @@ impl Editor {
             return false;
         };
         if p.revision != self.buffer.revision() {
-            self.status.set(crate::notice::Notice::error("The table changed; the edit was not made."));
+            self.status.set(crate::notice::Notice::error(
+                "The table changed; the edit was not made.",
+            ));
             return false;
         }
         self.apply_structural(p.span, p.edit, p.place, p.select, true) == Outcome::Done

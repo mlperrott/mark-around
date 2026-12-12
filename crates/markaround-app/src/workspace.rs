@@ -236,7 +236,9 @@ fn tell_cannot_open(
     cx: &mut AsyncApp,
 ) -> bool {
     let shown = ws.update(cx, |ws, cx| {
-        ws.notice.set(crate::notice::Notice::error(format!("Cannot open a window: {e}")));
+        ws.notice.set(crate::notice::Notice::error(format!(
+            "Cannot open a window: {e}"
+        )));
         cx.notify();
     });
     if shown.is_err() {
@@ -603,8 +605,12 @@ impl Workspace {
                         }
                     }
                     Ok(Ok(None)) => {}
-                    Ok(Err(e)) => ws.notice.set(crate::notice::Notice::error(format!("Cannot show the Open dialog: {e}"))),
-                    Err(_) => ws.notice.set(crate::notice::Notice::error("The Open dialog closed unexpectedly.")),
+                    Ok(Err(e)) => ws.notice.set(crate::notice::Notice::error(format!(
+                        "Cannot show the Open dialog: {e}"
+                    ))),
+                    Err(_) => ws.notice.set(crate::notice::Notice::error(
+                        "The Open dialog closed unexpectedly.",
+                    )),
                 }
                 cx.notify();
             });
@@ -1057,8 +1063,12 @@ impl Workspace {
                         }
                     }
                     Ok(Ok(None)) => {} // cancelled
-                    Ok(Err(e)) => ws.notice.set(crate::notice::Notice::error(format!("Cannot show the Open dialog: {e}"))),
-                    Err(_) => ws.notice.set(crate::notice::Notice::error("The Open dialog closed unexpectedly.")),
+                    Ok(Err(e)) => ws.notice.set(crate::notice::Notice::error(format!(
+                        "Cannot show the Open dialog: {e}"
+                    ))),
+                    Err(_) => ws.notice.set(crate::notice::Notice::error(
+                        "The Open dialog closed unexpectedly.",
+                    )),
                 }
                 cx.notify();
             });

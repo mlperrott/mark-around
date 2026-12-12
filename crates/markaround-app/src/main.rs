@@ -241,7 +241,9 @@ impl Editor {
                                     if let Ok(b) = Buffer::open(&rec.bytes) {
                                         buffer = b;
                                         buffer.mark_unsaved();
-                                        status.set(notice::Notice::info("Recovered unsaved changes."));
+                                        status.set(notice::Notice::info(
+                                            "Recovered unsaved changes.",
+                                        ));
                                     }
                                 } else if let Some(j) = &journal {
                                     // The file changed on disk since the journal was
@@ -801,7 +803,8 @@ impl Editor {
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                self.status.set(notice::Notice::error(format!("Save failed: {e}")));
+                self.status
+                    .set(notice::Notice::error(format!("Save failed: {e}")));
                 false
             }
         }

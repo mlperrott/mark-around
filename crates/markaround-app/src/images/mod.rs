@@ -318,14 +318,15 @@ impl Editor {
                 Scope::Global => "every Document".to_string(),
             })
             .collect();
-        self.status.set(crate::notice::Notice::info(match (once, what.is_empty()) {
-            (false, true) => "Remote images were not allowed here.".to_string(),
-            (true, true) => "Remote images are blocked again.".to_string(),
-            (_, false) => format!(
-                "Remote images are blocked again; no longer always allowed for {}.",
-                what.join(", ")
-            ),
-        }));
+        self.status
+            .set(crate::notice::Notice::info(match (once, what.is_empty()) {
+                (false, true) => "Remote images were not allowed here.".to_string(),
+                (true, true) => "Remote images are blocked again.".to_string(),
+                (_, false) => format!(
+                    "Remote images are blocked again; no longer always allowed for {}.",
+                    what.join(", ")
+                ),
+            }));
         once || !gone.is_empty()
     }
 

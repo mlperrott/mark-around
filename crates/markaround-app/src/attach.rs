@@ -578,7 +578,9 @@ impl Editor {
             return false;
         }
         if let Some(why) = self.image_lock() {
-            self.status.set(crate::notice::Notice::error(format!("Images not inserted: {why}.")));
+            self.status.set(crate::notice::Notice::error(format!(
+                "Images not inserted: {why}."
+            )));
             return false;
         }
         let setting = crate::settings::get(cx, FOLDER_KEY);
@@ -655,7 +657,9 @@ impl Editor {
             self.image_lock()
         };
         if let Some(why) = refused.filter(|_| !images.is_empty()) {
-            self.status.set(crate::notice::Notice::error(format!("Images not inserted: {why}.")));
+            self.status.set(crate::notice::Notice::error(format!(
+                "Images not inserted: {why}."
+            )));
             return;
         }
         // An edit since may have moved what the drop point named, and a
@@ -674,7 +678,10 @@ impl Editor {
             failed.push("images can't go there".into());
         }
         if !failed.is_empty() {
-            self.status.set(crate::notice::Notice::error(format!("Not inserted: {}.", failed.join("; "))));
+            self.status.set(crate::notice::Notice::error(format!(
+                "Not inserted: {}.",
+                failed.join("; ")
+            )));
         }
     }
 
@@ -1168,10 +1175,7 @@ mod tests {
             ];
             e.finish_image_files(placed, Spot::At(0), rev, None);
             assert_eq!(e.buffer.text(), format!("abcd{A}\n"));
-            assert_eq!(
-                e.status.text(),
-                Some("Not inserted: gone.png: not found.")
-            );
+            assert_eq!(e.status.text(), Some("Not inserted: gone.png: not found."));
         })
         .unwrap();
     }
@@ -1313,7 +1317,13 @@ mod tests {
         // Opened, so not named as not inserted.
         let status = w
             .update(cx, |ws, _, cx| {
-                ws.editors().next().unwrap().read(cx).status.text().map(str::to_owned)
+                ws.editors()
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .status
+                    .text()
+                    .map(str::to_owned)
             })
             .unwrap();
         assert!(status.is_none(), "{status:?}");
@@ -1527,7 +1537,9 @@ mod tests {
         vcx.simulate_keystrokes(&format!("{m}-v"));
         vcx.run_until_parked();
         let (text, status) = w
-            .update(&mut vcx, |e, _, _| (e.buffer.text(), e.status.text().map(str::to_owned)))
+            .update(&mut vcx, |e, _, _| {
+                (e.buffer.text(), e.status.text().map(str::to_owned))
+            })
             .unwrap();
         assert_eq!(text, "say ![pic](pic.png)\n");
         assert!(

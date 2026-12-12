@@ -437,7 +437,9 @@ impl Editor {
         // window has; without it, say why nothing happened. One dialog at
         // a time.
         if window.root::<gpui_kit::base::Root>().flatten().is_none() {
-            self.status.set(crate::notice::Notice::error(format!("{title}: no dialog can open in this window.")));
+            self.status.set(crate::notice::Notice::error(format!(
+                "{title}: no dialog can open in this window."
+            )));
             return;
         }
         if window.has_active_dialog(cx) {
