@@ -310,6 +310,7 @@ impl Editor {
         }
         let mut del: Vec<Range<usize>> = view
             .deletion(disp)
+            .bytes
             .into_iter()
             .map(|r| (ls + r.start).max(text.start)..(ls + r.end).min(text.end))
             .filter(|r| r.start < r.end)

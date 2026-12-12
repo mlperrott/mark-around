@@ -196,17 +196,23 @@ impl Editor {
         if disp.is_empty() {
             return false;
         }
-        let del: Vec<Range<usize>> = view
-            .deletion(disp)
+        let d = view.deletion(disp);
+        let mut del: Vec<Range<usize>> = d
+            .bytes
             .into_iter()
             .map(|r| start + r.start..start + r.end)
             .collect();
+        // A token reaching past the line loses its delimiters on the other
+        // lines too when one of them goes here.
+        for t in &d.partners {
+            del.extend(self.token_marks(t));
+        }
+        crate::preview::merge(&mut del);
         self.delete_ranges(&del);
         true
     }
 
-    /// Delete `del` (sorted, disjoint document ranges, on one line or in
-    /// one cell), last first, and keep the caret where it was among the
+    /// Delete `del` (sorted, disjoint document ranges), last first, and keep the caret where it was among the
     /// bytes left. Ranges off a caret boundary are refused whole.
     pub(crate) fn delete_ranges(&mut self, del: &[Range<usize>]) {
         if del.is_empty()
@@ -894,6 +900,34 @@ mod tests {
                 "reading: {reading}"
             );
         }
+    }
+
+    /// A token reaching over a line break: when its revealed delimiter on
+    /// one line goes, the one on the other line goes too.
+    #[gpui_kit::test]
+    fn deleting_a_delimiter_takes_its_partner_on_another_line(cx: &mut TestAppContext) {
+        let back = format!("{WORD}-backspace");
+        for (doc, want) in [
+            ("**bold\ntext**\n", "bold\ntext\n"),
+            ("[long\nlabel](u)\n", "long\nlabel\n"),
+            ("x *em\nph* y\n", "x em\nph y\n"),
+        ] {
+            let (e, mut cx, _d) = window(cx, doc);
+            // At the token's end: revealed, its closing delimiter is the word.
+            let at = doc.rfind(['*', ')']).unwrap() + 1;
+            put(&mut cx, &e, at);
+            press(&mut cx, &e, &back);
+            assert_eq!(text(&cx, &e), want, "{doc:?}");
+            press(&mut cx, &e, &format!("{M}-z"));
+            assert_eq!(text(&cx, &e), doc, "{doc:?}");
+        }
+        // Hidden and only partly deleted, it keeps both.
+        let doc = "**bold\ntext** x\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        put(&mut cx, &e, doc.len() - 1);
+        press(&mut cx, &e, &back);
+        press(&mut cx, &e, &back);
+        assert_eq!(text(&cx, &e), "**bold\n**\n");
     }
 
     /// Source Mode draws every byte, so a word deletion is of the raw text.

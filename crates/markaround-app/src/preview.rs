@@ -104,6 +104,19 @@ pub(crate) struct LineView {
     /// the token, in line offsets. A token reaching past the line is None:
     /// it is never deleted whole from here (`deletion`).
     syntax: Vec<(Range<usize>, Option<Range<usize>>)>,
+    /// The marks of tokens reaching past the line, in line offsets, with
+    /// each token in document offsets.
+    crossing: Vec<(Range<usize>, Range<usize>)>,
+}
+
+/// What deleting a drawn range of a line takes (`LineView::deletion`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Deletion {
+    /// Line ranges, sorted and disjoint.
+    pub bytes: Vec<Range<usize>>,
+    /// Tokens reaching past the line (document offsets) one of whose
+    /// shown delimiters goes: their delimiters on other lines go too.
+    pub partners: Vec<Range<usize>>,
 }
 
 /// A line of a fenced code block, fences included.
@@ -154,6 +167,7 @@ impl LineView {
             table: None,
             fence: None,
             syntax: vec![],
+            crossing: vec![],
         }
     }
 
@@ -177,6 +191,7 @@ impl LineView {
         let mut marks: Vec<(Range<usize>, Show)> = vec![];
         let mut fence = None;
         let mut syntax = vec![];
+        let mut crossing = vec![];
         for d in decos {
             if let Some(f) = d.fences.iter().find(|f| covers(&f.range)) {
                 let header = f.open.start >= start && f.open.start <= end;
@@ -214,6 +229,9 @@ impl LineView {
                     let token =
                         (t.start >= start && t.end <= end).then(|| t.start - start..t.end - start);
                     let r = m.range.start - start..m.range.end.min(end) - start;
+                    if token.is_none() {
+                        crossing.push((r.clone(), t.clone()));
+                    }
                     syntax.push((r, token));
                 }
             }
@@ -281,6 +299,7 @@ impl LineView {
             table: None,
             fence,
             syntax,
+            crossing,
         };
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
@@ -481,10 +500,11 @@ impl LineView {
     ///   delimiters and a link's destination included;
     /// - a token only partly deleted keeps its hidden delimiters;
     /// - a token one of whose shown (revealed) delimiters goes loses the
-    ///   others too, so none is left orphaned.
+    ///   others too, so none is left orphaned: on other lines too, for a
+    ///   token reaching past this one (`Deletion::partners`).
     ///
     /// Source Mode shows every byte, so there the bytes are `disp` itself.
-    pub(crate) fn deletion(&self, disp: Range<usize>) -> Vec<Range<usize>> {
+    pub(crate) fn deletion(&self, disp: Range<usize>) -> Deletion {
         let mut del: Vec<Range<usize>> = vec![];
         for s in &self.segs {
             let (a, b) = (disp.start.max(s.disp), disp.end.min(s.disp + s.disp_len));
@@ -499,7 +519,10 @@ impl LineView {
         }
         merge(&mut del);
         if del.is_empty() {
-            return del;
+            return Deletion {
+                bytes: del,
+                partners: vec![],
+            };
         }
         // Each token with its marks, in line order.
         let mut tokens: Vec<(Range<usize>, Vec<Range<usize>>)> = vec![];
@@ -551,7 +574,24 @@ impl LineView {
                 break;
             }
         }
-        del
+        // A token reaching past the line is never whole here; but when one
+        // of its shown delimiters goes, so do all of them.
+        let mut partners: Vec<Range<usize>> = vec![];
+        for (m, t) in &self.crossing {
+            if self.shown(m).iter().any(|r| touched(&del, r)) && !partners.contains(t) {
+                partners.push(t.clone());
+            }
+        }
+        for (m, t) in &self.crossing {
+            if partners.contains(t) {
+                del.push(m.clone());
+            }
+        }
+        merge(&mut del);
+        Deletion {
+            bytes: del,
+            partners,
+        }
     }
 
     /// Line offset of the character drawn at display offset `disp` (a
@@ -610,7 +650,7 @@ impl LineView {
 }
 
 /// Sort `v` and join ranges that overlap or touch.
-fn merge(v: &mut Vec<Range<usize>>) {
+pub(crate) fn merge(v: &mut Vec<Range<usize>>) {
     v.retain(|r| r.start < r.end);
     v.sort_by_key(|r| r.start);
     let mut out: Vec<Range<usize>> = Vec::with_capacity(v.len());
@@ -1036,7 +1076,7 @@ mod tests {
         for &(line, caret, gone, want) in cases {
             let v = view(line, at(line, caret) + caret.len());
             let d = at(&v.display, gone);
-            let del = v.deletion(d..d + gone.len());
+            let del = v.deletion(d..d + gone.len()).bytes;
             assert_eq!(without(line, &del), want, "{line:?} less {gone:?}");
         }
     }
@@ -1057,7 +1097,7 @@ mod tests {
             let v = view(line, caret);
             assert_eq!(v.display, line, "revealed");
             let d = line.find(gone).unwrap();
-            let del = v.deletion(d..d + gone.len());
+            let del = v.deletion(d..d + gone.len()).bytes;
             assert_eq!(without(line, &del), want, "{line:?} less {gone:?}");
         }
     }
@@ -1095,7 +1135,7 @@ mod tests {
             while !v.display.is_char_boundary(b) {
                 b += 1;
             }
-            let del = v.deletion(a..b);
+            let del = v.deletion(a..b).bytes;
             let mut last = 0;
             for r in &del {
                 proptest::prop_assert!(last <= r.start && r.start < r.end && r.end <= line.len());
