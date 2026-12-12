@@ -461,6 +461,55 @@ mod tests {
         assert!(text(&cx, &e).starts_with("oneé two"));
     }
 
+    /// Home, End and Cmd+Left/Right stay in the caret's cell, with Shift
+    /// and with a selection in the cell: never across its pipes.
+    #[gpui_kit::test]
+    fn row_edge_keys_stay_in_a_cell(cx: &mut TestAppContext) {
+        let doc = "para\n\n| ab cd | x |\n|---|---|\n| 1 | 2 |\n";
+        let (e, mut cx, _d) = window(cx, doc);
+        let (ab, cd) = (doc.find("ab").unwrap(), doc.find("cd").unwrap());
+        let in_cell = |cx: &mut VisualTestContext| {
+            e.update(cx, |e, _| e.cell_cursor().map(|c| (c.row, c.col)))
+        };
+        let mut keys = vec![("shift-end", "shift-home"), ("end", "home")];
+        if MAC {
+            keys.push(("cmd-shift-right", "cmd-shift-left"));
+            keys.push(("cmd-right", "cmd-left"));
+        }
+        for (end, home) in keys {
+            let extend = end.contains("shift");
+            put(&mut cx, &e, ab + 1);
+            press(&mut cx, &e, end);
+            let want = if extend { ab + 1 } else { cd + 2 };
+            assert_eq!(sel(&cx, &e), (want, cd + 2), "{end}");
+            assert_eq!(in_cell(&mut cx), Some((0, 0)), "{end}");
+            press(&mut cx, &e, home);
+            let want = if extend { ab + 1 } else { ab };
+            assert_eq!(sel(&cx, &e), (want, ab), "{home}");
+            assert_eq!(in_cell(&mut cx), Some((0, 0)), "{home}");
+            // Again from a selection in the cell.
+            e.update(&mut cx, |e, _| e.select_range(ab..ab + 2));
+            press(&mut cx, &e, end);
+            let want = if extend { ab } else { cd + 2 };
+            assert_eq!(sel(&cx, &e), (want, cd + 2), "{end} with a selection");
+            e.update(&mut cx, |e, _| e.select_range(ab + 3..cd + 2));
+            press(&mut cx, &e, home);
+            let want = if extend { ab + 3 } else { ab };
+            assert_eq!(sel(&cx, &e), (want, ab), "{home} with a selection");
+            assert_eq!(in_cell(&mut cx), Some((0, 0)), "{home}");
+        }
+        assert_eq!(text(&cx, &e), doc);
+        // Selected cells give way to the caret's cell: End goes to its
+        // text's end.
+        put(&mut cx, &e, cd + 2);
+        press(&mut cx, &e, "shift-right");
+        assert!(e.read_with(&cx, |e, _| e.cell_sel.is_some()), "cells selected");
+        let x = doc.find("x |").unwrap();
+        press(&mut cx, &e, "end");
+        assert!(e.read_with(&cx, |e, _| e.cell_sel.is_none()));
+        assert_eq!(sel(&cx, &e), (x + 1, x + 1));
+    }
+
     #[gpui_kit::test]
     fn word_moves_extend_with_shift(cx: &mut TestAppContext) {
         let (e, mut cx, _d) = window(cx, "one two three\n");

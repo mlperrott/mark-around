@@ -351,6 +351,9 @@ impl Editor {
     /// End, Enter (down a row) and Shift+Enter (`<br>`). Returns false when
     /// the key is not for the table.
     pub(crate) fn cell_key(&mut self, key: &str, shift: bool) -> bool {
+        if matches!(key, "home" | "end") {
+            return self.cell_row_edge(key == "end", shift);
+        }
         if shift && key != "enter" {
             // Across cells, extending the selection selects cells, to edit;
             // while locked, it extends the text selection, to copy.
@@ -427,10 +430,33 @@ impl Editor {
                     }
                 }
             }
-            "home" => self.go_cell(&cur, row, col, false),
-            "end" => self.go_cell(&cur, row, col, true),
             _ => return false,
         }
+        true
+    }
+
+    /// Home or End (and Cmd+Left/Right on macOS) with the caret and any
+    /// selection in one grid cell: to the start or end of the cell's text,
+    /// `extend` (Shift) growing the selection only within the cell, never
+    /// across its pipes. Selected cells give way to the caret's. False
+    /// when the caret is not in a grid cell, or the selection reaches out
+    /// of it (the table is then shown as text).
+    pub(crate) fn cell_row_edge(&mut self, end: bool, extend: bool) -> bool {
+        let Some(cur) = self.cell_cursor() else {
+            return false;
+        };
+        let (Some(x), Some(text)) = (cur.extent(), cur.text(cur.row, cur.col)) else {
+            // A missing cell holds nothing to go to or select.
+            if !extend {
+                self.go_cell(&cur, cur.row, cur.col, end);
+            }
+            return true;
+        };
+        if self.anchor < x.start || self.anchor > x.end {
+            return false;
+        }
+        let to = if end { text.end } else { text.start };
+        self.move_to(to, extend, false);
         true
     }
 
