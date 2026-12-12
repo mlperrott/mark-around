@@ -5,7 +5,7 @@ A fast native editor for opening and editing Markdown files, alone or a few at a
 ## Documents
 
 **Document**:
-A single Markdown file opened for editing. Its text is exactly the file's bytes; MarkAround adds nothing to the file.
+A single Markdown file opened for editing. Its text is exactly the file's bytes; MarkAround adds nothing to the file. A Markdown file is one whose extension is `.md`, `.markdown`, `.mdown` or `.mkd`, in any case. Only Markdown files open from the Folder tree, Quick Switcher, Folder search, drops and links; a file the user opens by name opens whatever its extension.
 _Avoid_: Note, page, file (when meaning the open thing being edited)
 
 **Dialect**:

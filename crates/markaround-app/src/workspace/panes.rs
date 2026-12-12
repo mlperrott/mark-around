@@ -362,7 +362,7 @@ impl Workspace {
     ) {
         let docs: Vec<_> = paths
             .iter()
-            .filter(|p| crate::folder::is_markdown(p) && p.is_file())
+            .filter(|p| markaround_search::index::is_markdown(p) && p.is_file())
             .collect();
         if docs.is_empty() {
             return;
