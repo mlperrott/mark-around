@@ -813,6 +813,45 @@ mod tests {
         assert_eq!(flag.load(Ordering::Relaxed), 1);
     }
 
+    /// The text of `line` drawn with any syntax colour.
+    fn any_colour(v: &LineView) -> bool {
+        v.runs.iter().any(|(_, st)| st.syntax.is_some())
+    }
+
+    /// Found by the Neon review: Source Mode kept no block index for a
+    /// Document with Front Matter but no fenced code, so its YAML or TOML
+    /// was never highlighted. Typing or deleting the opening fence's
+    /// last character turns that on and off.
+    #[gpui_kit::test]
+    fn source_mode_highlights_front_matter_without_fences(cx: &mut TestAppContext) {
+        highlight(Lang::Yaml, "");
+        highlight(Lang::Toml, "");
+        let w = editor(cx, "---\ntitle: x\n---\n\nbody\n");
+        w.update(cx, |e, _, _| {
+            e.set_view_mode(ViewMode::Source);
+            assert!(any_colour(&e.line_view(1)), "YAML");
+            // A dash goes: no Front Matter, no index.
+            assert!(e.replace_range(0..1, "", true));
+            e.line_view(1);
+            assert!(e.live.blocks().blocks().is_empty(), "no fence left");
+            // Typed back, it is highlighted again.
+            assert!(e.replace_range(0..0, "-", true));
+            assert!(any_colour(&e.line_view(1)), "typed back");
+            // The closing fence too.
+            assert!(e.replace_range(13..14, "", true));
+            assert!(!any_colour(&e.line_view(1)), "unclosed");
+            assert!(e.replace_range(13..13, "-", true));
+            assert!(any_colour(&e.line_view(1)), "closed again");
+        })
+        .unwrap();
+        let w = editor(cx, "+++\ntitle = \"x\"\n+++\n");
+        w.update(cx, |e, _, _| {
+            e.set_view_mode(ViewMode::Source);
+            assert!(any_colour(&e.line_view(1)), "TOML");
+        })
+        .unwrap();
+    }
+
     /// Source Mode notices a fence made by deleting what kept three
     /// backticks apart; a lone backtick or tilde typed makes none, so
     /// the block index is not kept for it; and deleting the last fence

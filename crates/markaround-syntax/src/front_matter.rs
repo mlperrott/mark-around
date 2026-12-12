@@ -84,6 +84,13 @@ fn opener(line: &[u8]) -> Option<u8> {
     (n == 3 && rest.iter().all(u8::is_ascii_whitespace)).then_some(c)
 }
 
+/// Whether `first_line`, a Document's first line (its line break
+/// optional), opens Front Matter: a cheap test that Front Matter may be
+/// there, for a caller that decides whether to keep a block index.
+pub fn opens(first_line: &[u8]) -> bool {
+    opener(first_line).is_some()
+}
+
 /// The length of the closing fence (trailing spaces included) that `rest`,
 /// from a line start, begins with: three fence characters (or `...` for
 /// YAML), then only spaces to the line's end.

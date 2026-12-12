@@ -230,6 +230,10 @@ pub(crate) struct LiveState {
     /// be looked at again, since the text changed wholesale or lost a
     /// backtick or tilde.
     fences: Option<bool>,
+    /// The first line opens Front Matter, so Source Mode keeps the index
+    /// to highlight it. Kept current by edits that touch that line, and
+    /// looked at again with `fences`.
+    front_matter: bool,
     /// Whole-Document looks for a fence (for tests).
     #[cfg(test)]
     pub(crate) fence_scans: usize,
@@ -281,6 +285,20 @@ fn has_fence(bytes: impl Iterator<Item = u8>) -> bool {
     false
 }
 
+/// How much of the first line `opens_front_matter` reads.
+const FIRST_LINE: usize = 256;
+
+/// The Document's first line opens Front Matter. Only so much of the line
+/// is read: a longer one that may still open it counts as opening it.
+fn opens_front_matter(buffer: &Buffer) -> bool {
+    let head: Vec<u8> = buffer.bytes_from(0).take(FIRST_LINE).collect();
+    let line = match head.iter().position(|&b| b == b'\n') {
+        Some(p) => head.get(..=p).unwrap_or_default(),
+        None => &head,
+    };
+    markaround_syntax::front_matter::opens(line)
+}
+
 /// Rows a line of `len` bytes is estimated to wrap to.
 fn estimate_rows(len: u32, em: f32, size: f32, wrap: f32) -> u32 {
     if wrap <= 0.0 || len <= 1 {
@@ -315,6 +333,7 @@ impl LiveState {
             keep_index: false,
             outline_index: false,
             fences: None,
+            front_matter: false,
             #[cfg(test)]
             fence_scans: 0,
             outline_changes: Default::default(),
@@ -334,7 +353,7 @@ impl LiveState {
     fn wants_index(&self) -> bool {
         self.keep_index
             || self.outline_index
-            || (self.mode == ViewMode::Source && self.fences == Some(true))
+            || (self.mode == ViewMode::Source && (self.fences == Some(true) || self.front_matter))
     }
 
     /// Record a replacement of `removed` at `start` by `inserted_len`
@@ -359,6 +378,10 @@ impl LiveState {
             if has_fence(near) {
                 self.fences = Some(true);
             }
+        }
+        // It touched what `opens_front_matter` reads of the first line.
+        if start <= FIRST_LINE && buffer.bytes_from(0).take(start).all(|b| b != b'\n') {
+            self.front_matter = opens_front_matter(buffer);
         }
         self.outline_changes
             .edit(start, removed.len(), inserted_len);
@@ -681,6 +704,7 @@ impl Editor {
             {
                 // Whether Source Mode needs the index for fenced code.
                 l.fences = Some(has_fence(self.buffer.bytes_from(0)));
+                l.front_matter = opens_front_matter(&self.buffer);
                 #[cfg(test)]
                 {
                     l.fence_scans += 1;
