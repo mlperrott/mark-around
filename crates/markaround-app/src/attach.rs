@@ -1342,6 +1342,7 @@ mod tests {
         use gpui_kit::ImageFormat;
         let notes = tempfile::tempdir().unwrap();
         let doc = notes.path().join("doc.md");
+        #[cfg(unix)]
         let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
         // A folder setting a link can't name (`\` on Unix): refused once
         // the folders exist, and they are taken away again.
