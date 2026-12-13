@@ -771,14 +771,28 @@ fn matches_in(b: &markaround_text::Buffer, q: &Query, lines: Range<usize>) -> Ve
 
 /// The first bytes read at once looking for a match past the cap; each
 /// further look reads twice as many.
-const SCAN_FIRST: usize = 64 << 10;
+#[cfg(not(test))]
+fn scan_first() -> usize {
+    64 << 10
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `scan_first`, which a test makes small to walk many windows.
+    static SCAN_FIRST: std::cell::Cell<usize> = const { std::cell::Cell::new(64 << 10) };
+}
+
+#[cfg(test)]
+fn scan_first() -> usize {
+    SCAN_FIRST.with(|s| s.get())
+}
 
 /// The first match of `q` starting at or after `from`, read from the text
 /// now a growing run of lines at a time.
 fn next_from(b: &markaround_text::Buffer, q: &Query, from: usize) -> Option<Range<usize>> {
     let len = b.len_bytes();
     let mut a = lf_line_start(b, from);
-    let mut w = SCAN_FIRST;
+    let mut w = scan_first();
     while a < len {
         let z = lf_line_after(b, a.saturating_add(w).min(len).saturating_sub(1).max(a));
         if let Some(m) = matches_in(b, q, a..z).into_iter().find(|m| m.start >= from) {
@@ -801,7 +815,7 @@ fn prev_before(
 ) -> Option<Range<usize>> {
     let floor_line = lf_line_start(b, floor);
     let mut z = lf_line_after(b, before);
-    let mut w = SCAN_FIRST;
+    let mut w = scan_first();
     while z > floor_line {
         let a = lf_line_start(b, z.saturating_sub(w).max(floor_line).min(z - 1));
         let found = matches_in(b, q, a..z)
@@ -1138,7 +1152,10 @@ mod tests {
             which in 0usize..7,
             x in 0usize..64,
             y in 0usize..64,
+            scan in 1usize..9,
         ) {
+            // Windows of a few bytes, so the walks read many of them.
+            SCAN_FIRST.with(|s| s.set(scan));
             let text: String = chars.into_iter().collect();
             let q = match which {
                 0 => query("a", false),

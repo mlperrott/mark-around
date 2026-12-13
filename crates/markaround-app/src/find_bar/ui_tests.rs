@@ -763,6 +763,19 @@ fn replace_waits_for_the_query_being_built(cx: &mut TestAppContext) {
     w.settle();
     assert_eq!(w.text(), "dog\n".repeat(80_000));
     assert_eq!(w.count(), "No results · Replaced 80,000");
+    // A Replace waiting for a query that changes before it is built is
+    // dropped: it was for the query before.
+    w.edit(|e| {
+        e.undo();
+    });
+    let (q, _) = bar.read_with(&w.cx, |b, _| b.fields_for_tests());
+    w.cx.update(|window, cx| q.update(cx, |q, cx| q.set_value("ca", window, cx)));
+    w.cx.run_until_parked();
+    bar.update(&mut w.cx, |b, cx| b.replace_all(cx));
+    assert!(bar.read_with(&w.cx, |b, cx| b.built_for_tests(cx)).1);
+    w.cx.update(|window, cx| q.update(cx, |q, cx| q.set_value("c", window, cx)));
+    w.settle();
+    assert_eq!(w.text(), doc);
 }
 
 /// In Source Mode, Replace looks for a table only around its match: a

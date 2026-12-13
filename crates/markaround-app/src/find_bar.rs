@@ -189,6 +189,9 @@ impl FindBar {
                 |bar, _, ev: &InputEvent, window, cx| match ev {
                     InputEvent::Change => {
                         bar.note = None;
+                        // A Replace waiting for the old query's search is
+                        // not for this one.
+                        bar.pending = None;
                         bar.search(Some(Go::Nearest), cx);
                     }
                     InputEvent::PressEnter { shift, .. } => bar.step(!shift, window, cx),
@@ -490,8 +493,12 @@ impl FindBar {
                 self.state = State::Found;
                 let go = self.go.take();
                 // A Replace waiting for the query goes instead: it selects
-                // the match after it itself.
-                let pending = self.pending.take();
+                // the match after it itself. Only if this is still the
+                // query shown: one changed since is not what it was for.
+                let pending = self
+                    .pending
+                    .take()
+                    .filter(|_| self.query_built(cx).is_some());
                 let go = go.filter(|_| pending.is_none());
                 editor.update(cx, |e, cx| {
                     let marks = FindMarks::new(revision, found, more, Some(query.clone()));
@@ -554,6 +561,7 @@ impl FindBar {
     fn toggle(&mut self, flip: impl FnOnce(&mut QueryOptions), cx: &mut Context<Self>) {
         flip(&mut self.options);
         self.note = None;
+        self.pending = None;
         self.search(Some(Go::Nearest), cx);
         cx.notify();
     }

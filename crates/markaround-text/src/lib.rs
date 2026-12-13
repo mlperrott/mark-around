@@ -1235,17 +1235,16 @@ mod tests {
         out
     }
 
+    /// One typing step: where, how many bytes it removes, what it types.
+    type Typed = (usize, usize, String);
+
     /// A Buffer after one step: its text, where every offset before the
     /// step landed, and the step's edits.
     type Step = (String, Vec<usize>, Vec<(usize, usize, usize)>);
 
     /// What a Buffer went through, to compare two: its text after each
     /// step, and where some offsets landed across each step.
-    fn history(
-        text: &str,
-        edits: &[(Range<usize>, String)],
-        typed: &[(usize, String)],
-    ) -> Vec<Step> {
+    fn history(text: &str, edits: &[(Range<usize>, String)], typed: &[Typed]) -> Vec<Step> {
         let mut b = Buffer::open(text.as_bytes()).unwrap();
         let mut out = vec![];
         let probe: Vec<usize> = (0..=b.len_bytes()).collect();
@@ -1260,11 +1259,13 @@ mod tests {
         let refs: Vec<(Range<usize>, &str)> =
             edits.iter().map(|(r, w)| (r.clone(), w.as_str())).collect();
         step(&mut b, &mut |b| b.replace_all(&refs).unwrap());
-        // A typing group, typed left to right.
+        // A typing group: typing, overtyping and deleting, forward and
+        // back, its own text too.
         step(&mut b, &mut |b| {
-            for (at, t) in typed {
+            for (at, removed, t) in typed {
                 let at = (*at).min(b.len_bytes());
-                if b.replace(at..at, t).is_err() {
+                let end = (at + removed).min(b.len_bytes());
+                if b.replace(at..end, t).is_err() {
                     break;
                 }
             }
@@ -1318,7 +1319,10 @@ mod tests {
                 (any::<prop::sample::Index>(), 0..3usize, "(é|x|\r\n|)"),
                 0..10,
             ),
-            typed in proptest::collection::vec((0..40usize, "(é|t|\n)"), 0..6),
+            typed in proptest::collection::vec(
+                (0..4usize, 0..3usize, "(é|t|\n|)", any::<bool>()),
+                0..8,
+            ),
         ) {
             let b = Buffer::open(text.as_bytes()).unwrap();
             let text = b.text();
@@ -1342,15 +1346,20 @@ mod tests {
                 edits.push((a..z, w));
                 end = z;
             }
-            // Typed text goes at increasing places, as typing does.
-            let mut at = 0;
-            let typed: Vec<(usize, String)> = typed
+            // Typing moves on past what it types; Backspace moves back
+            // over what it deletes; either may delete what was typed.
+            let mut at: usize = 0;
+            let typed: Vec<Typed> = typed
                 .into_iter()
-                .map(|(skip, t)| {
-                    at += skip % 3;
+                .map(|(skip, removed, t, back)| {
+                    at = if back {
+                        at.saturating_sub(skip + removed)
+                    } else {
+                        at + skip % 2
+                    };
                     let here = at;
                     at += t.len();
-                    (here, t)
+                    (here, removed, t)
                 })
                 .collect();
             let one_pass = batching(0, || history(&text, &edits, &typed));
