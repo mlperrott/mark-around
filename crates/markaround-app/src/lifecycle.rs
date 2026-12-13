@@ -461,7 +461,10 @@ impl Editor {
             Some(None) => {}
             None => {
                 // Read-only before or after: start over from the bytes.
-                let (buffer, read_only) = crate::open_text(bytes);
+                let (buffer, not_text) = crate::open_text(bytes);
+                // A file that can't be written stays read-only (`Editor::open`).
+                let read_only =
+                    not_text.or_else(|| self.path.as_deref().and_then(crate::file_read_only));
                 if read_only.is_some() {
                     self.source_mode_in_every_view();
                 }
@@ -751,7 +754,7 @@ mod tests {
     use crate::Editor;
     use gpui_kit::{Context, TestAppContext, Window, WindowHandle};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// A file not created yet: `..` after a link is the link target's
     /// parent, as the OS will resolve it, and `..` after a missing
@@ -1510,6 +1513,45 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["later.md", "real.md"], "no temp file left");
+    }
+
+    /// E2E bug: a read-only file opened writable, and Save replaced it
+    /// (the rename ignores its permissions). It opens read-only now; and
+    /// one made read-only after opening is not saved.
+    #[gpui_kit::test]
+    fn a_read_only_file_is_never_replaced(cx: &mut TestAppContext) {
+        use crate::live::ViewMode;
+        let set_ro = |p: &Path, ro: bool| {
+            let mut perm = fs::metadata(p).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)] // undoes our own
+            perm.set_readonly(ro);
+            fs::set_permissions(p, perm).unwrap();
+        };
+        let d = open(cx, b"x");
+        set_ro(&d.path, true);
+        let p = d.path.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        w.update(cx, |e, _, _| {
+            assert_eq!(
+                e.read_only.as_deref(),
+                Some("File is read-only: opened read-only.")
+            );
+            assert_eq!(e.live.mode, ViewMode::Source);
+            assert!(e.try_save().is_err());
+        })
+        .unwrap();
+        // Writable when opened, read-only by the time of saving.
+        set_ro(&d.path, false);
+        with(cx, &d, |e, _, _| {
+            assert_eq!(e.read_only, None);
+            type_at_end(e, "y");
+            set_ro(&d.path, true);
+            assert!(e.try_save().is_err());
+            assert_eq!(e.status.text(), Some("Not saved: the file is read-only."));
+            assert!(e.buffer.is_dirty());
+        });
+        assert_eq!(fs::read(&d.path).unwrap(), b"x");
+        set_ro(&d.path, false);
     }
 
     /// E2E bug: UTF-16 without a BOM opened writable (it is valid UTF-8

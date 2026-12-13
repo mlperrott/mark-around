@@ -243,6 +243,13 @@ pub(crate) fn open_text(bytes: &[u8]) -> (Buffer, Option<String>) {
     }
 }
 
+/// Why a Document must open read-only although its text is fine: its file
+/// can't be written (read-only permissions). Saving would replace it.
+pub(crate) fn file_read_only(path: &std::path::Path) -> Option<String> {
+    let ro = std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
+    ro.then(|| "File is read-only: opened read-only.".to_string())
+}
+
 /// Where saving to `path` writes: the file a symbolic link (or a chain of
 /// them) leads to, so the link stays a link. The target need not exist.
 fn save_target(path: &std::path::Path) -> PathBuf {
@@ -312,7 +319,7 @@ impl Editor {
                     base_hash = content_hash(&bytes);
                     let (b, not_text) = open_text(&bytes);
                     buffer = b;
-                    read_only = not_text;
+                    read_only = not_text.or_else(|| file_read_only(p));
                     if read_only.is_none() {
                         recover(journal.as_ref(), &bytes, &mut buffer, &mut status);
                     }
@@ -327,7 +334,8 @@ impl Editor {
                 }
             }
         }
-        // Text that is not valid UTF-8 opens read-only in Source Mode.
+        // Text that is not valid UTF-8, or a file that can't be written,
+        // opens read-only in Source Mode.
         let mode = if read_only.is_some() {
             live::ViewMode::Source
         } else {
@@ -816,6 +824,12 @@ impl Editor {
         self.buffer.commit_group();
         // Through a link, the file it leads to is replaced, never the link.
         let target = save_target(path);
+        // The rename below would replace a read-only file regardless.
+        if std::fs::metadata(&target).is_ok_and(|m| m.permissions().readonly()) {
+            self.status
+                .set(notice::Notice::error("Not saved: the file is read-only."));
+            return false;
+        }
         let bytes = self.buffer.save_bytes();
         // Write a sibling temp file, fsync, then rename over the original so a
         // crash mid-save cannot truncate the user's file.
