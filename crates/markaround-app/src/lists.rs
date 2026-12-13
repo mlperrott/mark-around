@@ -53,10 +53,10 @@ impl Editor {
 
     /// Tab (Shift+Tab, `back`) with the selection starting on a list line:
     /// Indent (Outdent). Returns false when it is not on a list line, or
-    /// Tab indented nothing there, so the key does what it does elsewhere.
-    /// Shift+Tab on a list line is taken even with nothing to outdent: a
-    /// top-level item stays put rather than the keyboard leaving the
-    /// Document.
+    /// changed nothing there (a top-level item has nothing to outdent), so
+    /// the key does what it does elsewhere: Shift+Tab still leaves the
+    /// Document, the only way the keyboard reaches the external-change
+    /// banner.
     pub(crate) fn list_tab(&mut self, back: bool) -> bool {
         if self.locked() || self.cell_cursor().is_some() || !in_list(self.format_flags()) {
             return false;
@@ -66,7 +66,7 @@ impl Editor {
         } else {
             Command::Indent
         };
-        self.try_command(cmd) || back
+        self.try_command(cmd)
     }
 
     /// Whether `line` is in the Document's YAML front matter, where a `- `
@@ -371,21 +371,40 @@ mod tests {
             &[
                 ("- a\n  - b|\n", "- a\n- b|\n"),
                 ("> - a\n>   - b|\n", "> - a\n> - b|\n"),
-                // A top-level item has nothing to outdent: it stays.
+                // A top-level item has nothing to outdent.
                 ("- a|\n", "- a|\n"),
             ],
         );
     }
 
+    /// Shift+Tab outdents a nested item and stays; with nothing to
+    /// outdent it leaves the Document, as off a list.
     #[gpui_kit::test]
-    fn shift_tab_leaves_the_document_off_a_list(cx: &mut TestAppContext) {
-        for (doc, leaves) in [("plain\n", true), ("- a\n", false)] {
-            let mut w = W::new(cx, doc, ViewMode::Live);
-            w.put(&doc.replacen('\n', "|\n", 1));
+    fn shift_tab_leaves_the_document_with_nothing_to_outdent(cx: &mut TestAppContext) {
+        for (before, after, leaves) in [
+            ("plain|\n", "plain\n", true),
+            ("- a|\n", "- a\n", true),
+            ("- a\n  - b|\n", "- a\n- b\n", false),
+        ] {
+            let mut w = W::new(cx, &before.replace('|', ""), ViewMode::Live);
+            w.put(before);
             w.keys("shift-tab");
-            assert_eq!(w.document_focused(), !leaves, "{doc:?}");
-            assert_eq!(w.text(), doc);
+            assert_eq!(w.document_focused(), !leaves, "{before:?}");
+            assert_eq!(w.text(), after);
         }
+    }
+
+    /// Tab with a selection over several list lines indents them all, as
+    /// one undo step.
+    #[gpui_kit::test]
+    fn tab_indents_every_selected_list_line(cx: &mut TestAppContext) {
+        let doc = "- a\n- b\n- c\n";
+        let mut w = W::new(cx, doc, ViewMode::Live);
+        w.e.update(&mut w.cx, |e, _| e.select_range(4..9));
+        w.keys("tab");
+        assert_eq!(w.text(), "- a\n  - b\n  - c\n");
+        w.keys(&format!("{M}-z"));
+        assert_eq!(w.text(), doc);
     }
 
     #[gpui_kit::test]
