@@ -511,30 +511,34 @@ fn is_url(t: &str) -> bool {
 /// Markdown `md` is one image and nothing else: `![alt](dest)`, or that
 /// linked, `[![alt](dest)](href)`.
 fn lone_image(md: &str) -> bool {
-    let t = md.trim();
-    let (t, linked) = match t.strip_prefix('[') {
-        Some(rest) if rest.starts_with("![") => (rest, true),
-        _ => (t, false),
-    };
-    // `![alt](dest)`, then what follows it.
-    let Some(after) = t
-        .strip_prefix("![")
-        .and_then(|r| r.split_once("]("))
-        .and_then(|(alt, r)| (!alt.contains(']')).then_some(r))
-        .and_then(|r| r.split_once(')'))
-        .map(|(_, after)| after)
-    else {
-        return false;
-    };
-    let tail = |s: &str| !s.contains(char::is_whitespace) && !s.contains("![");
-    if linked {
-        after
-            .strip_prefix("](")
-            .and_then(|r| r.strip_suffix(')'))
-            .is_some_and(tail)
-    } else {
-        after.is_empty()
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut depth = 0usize;
+    let mut images = 0;
+    let mut outer = vec![];
+    for ev in Parser::new(md) {
+        match ev {
+            // Anything inside the image is its alt text.
+            Event::Start(Tag::Image { .. }) => {
+                images += 1;
+                depth += 1;
+            }
+            Event::End(TagEnd::Image) => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            Event::Start(Tag::Paragraph | Tag::Link { .. })
+            | Event::End(TagEnd::Paragraph | TagEnd::Link) => outer.push(ev),
+            // Text, a break, another block: more than the image.
+            _ => return false,
+        }
     }
+    // One paragraph, around the image or a link holding only it.
+    let shape = |e: &Event| match e {
+        Event::Start(Tag::Paragraph) => 'p',
+        Event::End(TagEnd::Paragraph) => 'P',
+        Event::Start(Tag::Link { .. }) => 'l',
+        _ => 'L',
+    };
+    let shape: String = outer.iter().map(shape).collect();
+    images == 1 && (shape == "pP" || shape == "plLP")
 }
 
 /// The files on the clipboard, when any is an image (`attach::is_image`),
@@ -1372,7 +1376,14 @@ mod tests {
         assert!(!image_wins(None, Some(&format!("{img} and text"))));
         assert!(!image_wins(None, Some(&format!("{img}{img}"))));
         assert!(!image_wins(Some("hello"), Some(img)));
+        // Parentheses in the address, a title, or `]` in the alt text.
+        assert!(image_wins(
+            Some("https://x.org/a_(1).png"),
+            Some(r#"<img src="https://x.org/a_(1).png" title="x (y)" alt="a ]b[ c">"#)
+        ));
         assert!(lone_image("![a](b.png)"));
+        assert!(lone_image("![a](<b (1).png> \"t (x)\")"));
+        assert!(lone_image("![a \\] *b*](b.png)"));
         assert!(lone_image("[![a](b.png)](https://x)"));
         assert!(!lone_image("![a](b.png) x"));
         assert!(!lone_image("![a](b.png))"));
