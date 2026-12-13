@@ -2448,7 +2448,7 @@ mod tests {
         let (_d, p) = files(&[("a.md", "hello")]);
         let (_ws, mut vcx) = root_window(cx, None, p);
         vcx.update(|_, cx| crate::app_menu::init(cx));
-        vcx.update(|window, cx| crate::about::open(window, cx));
+        vcx.update(crate::about::open);
         vcx.run_until_parked();
         assert!(vcx.update(|w, cx| w.has_active_dialog(cx)));
         for a in [
@@ -2471,7 +2471,7 @@ mod tests {
     fn a_workspaces_open_waits_for_a_dialog_or_save_changes(cx: &mut TestAppContext) {
         let (_d, p) = files(&[("a.md", "hello")]);
         let (ws, mut vcx) = root_window(cx, None, p);
-        vcx.update(|window, cx| crate::about::open(window, cx));
+        vcx.update(crate::about::open);
         vcx.run_until_parked();
         ws.update_in(&mut vcx, |ws, window, cx| {
             ws.open_dialog(window, cx);
