@@ -2390,11 +2390,7 @@ mod tests {
             let at = |keys: &str| bound_to(&b, format!("{m}-{keys}"));
             assert_eq!(at("o"), Some(super::OpenFile.name()), "{m}");
             assert_eq!(at("shift-o"), Some(super::OpenFolder.name()), "{m}");
-            assert_eq!(
-                at("p"),
-                Some(crate::overlay::QuickSwitcher.name()),
-                "{m}"
-            );
+            assert_eq!(at("p"), Some(crate::overlay::QuickSwitcher.name()), "{m}");
             assert_eq!(
                 at("shift-p"),
                 Some(crate::overlay::CommandPalette.name()),
@@ -2404,7 +2400,11 @@ mod tests {
             // The other platform's modifier binds none of them.
             let other = if mac { "ctrl" } else { "cmd" };
             for keys in ["o", "shift-o", "p", "shift-p"] {
-                assert_eq!(bound_to(&b, format!("{other}-{keys}")), None, "{other}-{keys}");
+                assert_eq!(
+                    bound_to(&b, format!("{other}-{keys}")),
+                    None,
+                    "{other}-{keys}"
+                );
             }
         }
     }
