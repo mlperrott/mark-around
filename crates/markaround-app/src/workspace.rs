@@ -629,7 +629,8 @@ impl Workspace {
 
     fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
-        if self.opening {
+        // Not over a dialog or a "Save changes?", nor a second panel.
+        if self.opening || self.prompting.is_some() || dialog_up(window, cx) {
             return;
         }
         let Some(up) = open_panel(cx) else {
@@ -1104,7 +1105,8 @@ impl Workspace {
 
     fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
-        if self.opening {
+        // Not over a dialog or a "Save changes?", nor a second panel.
+        if self.opening || self.prompting.is_some() || dialog_up(window, cx) {
             return;
         }
         let Some(up) = open_panel(cx) else {
@@ -2459,6 +2461,41 @@ mod tests {
             vcx.run_until_parked();
             assert!(!vcx.did_prompt_for_paths(), "{}", a.name());
         }
+    }
+
+    /// A Workspace's Open File and Open Folder wait while a dialog or a
+    /// "Save changes?" is up, as Save does.
+    #[gpui_kit::test]
+    fn a_workspaces_open_waits_for_a_dialog_or_save_changes(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        vcx.update(|window, cx| crate::about::open(window, cx));
+        vcx.run_until_parked();
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.open_dialog(window, cx);
+            ws.open_folder_dialog(window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.did_prompt_for_paths(), "over a dialog");
+        vcx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.close_dialog(cx)
+        });
+        vcx.run_until_parked();
+        let id = ws.read_with(&vcx, |ws, _| ws.tabs[0].id);
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.prompting = Some(id);
+            ws.open_dialog(window, cx);
+            ws.open_folder_dialog(window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.did_prompt_for_paths(), "over a Save changes?");
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.prompting = None;
+            ws.open_dialog(window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(vcx.did_prompt_for_paths(), "once nothing is up");
     }
 
     /// One Open panel at a time, app-wide: GPUI's is not modal, so Open
