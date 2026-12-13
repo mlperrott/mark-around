@@ -101,11 +101,21 @@ fn kept(text: &str, mut r: Range<usize>) -> Option<Range<usize>> {
 /// named `name` did, `$0` the whole match, and `$$` a `$`. A name is the
 /// longest run of letters, digits and `_` after the `$` (so `$1a` names
 /// group `1a`: write `${1}a`); a group that does not exist, or did not take
-/// part, gives nothing; a `$` that starts no name is itself. A group's text
+/// part, gives nothing; a `$` that starts no name is itself. Letters and
+/// digits are Unicode ones, as in the names the pattern gives its groups
+/// (`(?<café>…)`). A group's text
 /// stops at the match's end (never a CR the match was cut before).
 ///
-/// `None` when `at` is not a match of `query` in `text`.
+/// `None` when `at` is not a match of `query` in `text` (out of it, empty,
+/// or inside a char included).
 pub fn expand(query: &Query, text: &str, at: &Range<usize>, replacement: &str) -> Option<String> {
+    if !(at.start < at.end
+        && at.end <= text.len()
+        && text.is_char_boundary(at.start)
+        && text.is_char_boundary(at.end))
+    {
+        return None;
+    }
     let QueryOptions { regex, .. } = query.options();
     if !regex || !replacement.contains('$') {
         return is_match(query, text, at).then(|| replacement.to_string());
@@ -136,7 +146,7 @@ pub fn expand(query: &Query, text: &str, at: &Range<usize>, replacement: &str) -
 /// `replacement` with each `$name`, `${name}` and `$$` read as `expand`
 /// says, `group` giving a named or numbered group's text.
 fn interpolate<'t>(replacement: &str, group: impl Fn(&str) -> Option<&'t str>) -> String {
-    let is_name = |c: char| c == '_' || c.is_ascii_alphanumeric();
+    let is_name = |c: char| c == '_' || c.is_alphanumeric();
     let mut out = String::with_capacity(replacement.len());
     let mut rest = replacement;
     while let Some(i) = rest.find('$') {
@@ -379,6 +389,33 @@ mod tests {
         // Not a match there (any more): nothing.
         assert_eq!(expand(&date, text, &(1..11), "$1"), None);
         assert_eq!(expand(&lit, text, &(5..9), "x"), None);
+    }
+
+    #[test]
+    fn expand_refuses_ranges_that_are_no_match() {
+        let text = "aé b\n";
+        for query in [re(r"(a)"), re("a"), plain("a")] {
+            for with in ["$1", "x"] {
+                assert_eq!(expand(&query, text, &(99..100), with), None);
+                assert_eq!(expand(&query, text, &(2..1), with), None);
+                assert_eq!(expand(&query, text, &(0..0), with), None);
+                assert_eq!(expand(&query, text, &(text.len()..text.len()), with), None);
+                // Inside the `é`.
+                assert_eq!(expand(&query, text, &(2..3), with), None);
+                assert_eq!(expand(&query, text, &(0..2), with), None);
+            }
+        }
+        assert_eq!(expand(&re(r"(a)"), text, &(0..1), "<$1>").unwrap(), "<a>");
+    }
+
+    #[test]
+    fn group_names_may_be_unicode_words() {
+        let text = "x café y\n";
+        let query = re(r"(?<café>caf.)");
+        let at = find_all(&query, text, 9);
+        assert_eq!(at.len(), 1);
+        assert_eq!(expand(&query, text, &at[0], "[${café}]").unwrap(), "[café]");
+        assert_eq!(expand(&query, text, &at[0], "[$café]").unwrap(), "[café]");
     }
 
     #[test]
