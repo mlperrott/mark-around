@@ -421,7 +421,7 @@ fn table_matches_are_cell_edits_and_cross_cell_ones_are_skipped(cx: &mut TestApp
         w.count()
     );
     // The table is still one table of two columns.
-    let t = markaround_table::Table::parse(&w.text()["Intro a|b\n\n".len()..]).unwrap();
+    let t = markaround_table::Table::parse(w.text().get("Intro a|b\n\n".len()..).unwrap()).unwrap();
     assert_eq!((t.rows(), t.cols()), (2, 2));
     // One Replace in a cell, from Source Mode too; one across cells is
     // skipped, going on to the next.
@@ -654,10 +654,9 @@ fn the_bar_keys_work_in_the_find_field(cx: &mut TestAppContext) {
     ];
     for action in actions {
         // The last binding takes precedence.
-        let binding = w
-            .cx
-            .update(|window, _| window.bindings_for_action_in(&*action, &focus).pop())
-            .unwrap_or_else(|| panic!("{}: no key binding in the field", action.name()));
+        let binding =
+            w.cx.update(|window, _| window.bindings_for_action_in(&*action, &focus).pop())
+                .unwrap_or_else(|| panic!("{}: no key binding in the field", action.name()));
         w.cx.update(|window, cx| window.focus(&focus, cx));
         fired.borrow_mut().clear();
         let keys: Vec<String> = binding

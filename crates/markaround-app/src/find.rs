@@ -213,6 +213,9 @@ struct TableDone {
 /// each cell's raw text with its matches replaced is spliced in as typing
 /// would (escaped, re-padded), bottom row first, so the rows above keep
 /// their offsets; a row with several cells is read again after each.
+/// A match as table offsets, with its new text.
+type Piece = (Range<usize>, String);
+
 fn table_edit(
     table_text: &str,
     start: usize,
@@ -227,7 +230,7 @@ fn table_edit(
         |o: usize| o > 0 && bytes.get(o - 1) == Some(&b'\\') && bytes.get(o) == Some(&b'|');
     // The matches each cell holds, in order: (row, col, its matches as
     // table offsets, with their new text).
-    let mut cells: Vec<(usize, usize, Vec<(Range<usize>, String)>)> = vec![];
+    let mut cells: Vec<(usize, usize, Vec<Piece>)> = vec![];
     let mut skipped = 0;
     for m in matches {
         let r = m.start - start..m.end - start;
@@ -705,9 +708,13 @@ mod tests {
     #[test]
     fn landed_end_is_after_the_new_text() {
         let text = "foo x foo\n";
-        let p = plan(text, &[6..9], &[], |_| Some("foobar".into()));
+        let p = plan(text, std::slice::from_ref(&(6..9)), &[], |_| {
+            Some("foobar".into())
+        });
         assert_eq!(p.landed_end, Some(12));
-        let p = plan(text, &[0..3], &[], |_| Some("f".into()));
+        let p = plan(text, std::slice::from_ref(&(0..3)), &[], |_| {
+            Some("f".into())
+        });
         assert_eq!(p.landed_end, Some(1));
     }
 
@@ -779,7 +786,12 @@ mod tests {
     fn landed_end_in_a_cell_is_after_the_escaped_text() {
         let text = "| ab cd |\n|---|\n";
         let buffer = Buffer::open(text.as_bytes()).unwrap();
-        let p = plan(text, &[2..4], &tables_of(&buffer), |_| Some("x|y".into()));
+        let p = plan(
+            text,
+            std::slice::from_ref(&(2..4)),
+            &tables_of(&buffer),
+            |_| Some("x|y".into()),
+        );
         let mut out = text.to_string();
         for (r, new) in p.edits.iter().rev() {
             out.replace_range(r.clone(), new);
@@ -791,7 +803,9 @@ mod tests {
     #[test]
     fn a_table_without_a_model_is_left_alone() {
         let text = "x\n";
-        let p = plan(text, &[0..1], &[(0..1, None)], |_| Some("y".into()));
+        let p = plan(text, std::slice::from_ref(&(0..1)), &[(0..1, None)], |_| {
+            Some("y".into())
+        });
         assert_eq!((p.replaced, p.skipped, p.edits.len()), (0, 1, 0));
     }
 

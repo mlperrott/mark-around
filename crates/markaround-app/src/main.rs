@@ -1573,7 +1573,11 @@ mod find_key_tests {
                     }
                 }
                 for (keys, names) in &by_key {
-                    assert_eq!(names.len(), 1, "mac {mac}: {keys} runs {names:?} in {stack:?}");
+                    assert_eq!(
+                        names.len(),
+                        1,
+                        "mac {mac}: {keys} runs {names:?} in {stack:?}"
+                    );
                 }
             }
             if mac {
