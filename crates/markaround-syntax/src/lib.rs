@@ -2,6 +2,7 @@
 //! Ranges are byte offsets into the text; the text is never re-serialized.
 
 pub mod commands;
+pub mod continuation;
 pub mod decorate;
 pub mod format;
 pub mod front_matter;
