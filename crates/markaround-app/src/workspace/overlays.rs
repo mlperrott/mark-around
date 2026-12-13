@@ -235,7 +235,9 @@ impl Workspace {
                 || path.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
-            self.notice = Some(format!("{name} is no longer in the Folder."));
+            self.notice.set(crate::notice::Notice::info(format!(
+                "{name} is no longer in the Folder."
+            )));
             self.index.index = None;
             cx.notify();
             return;
@@ -1140,10 +1142,7 @@ mod tests {
         cx.run_until_parked();
         e.update(&mut cx, |e, cx| {
             assert!(!e.remote_consented(cx));
-            assert_eq!(
-                e.status.as_deref(),
-                Some("Remote images are blocked again.")
-            );
+            assert_eq!(e.status.text(), Some("Remote images are blocked again."));
         });
         assert!(editor_focused(&ws, &mut cx));
     }
@@ -1351,8 +1350,12 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(tab_names(&ws, &mut cx).0.len(), 0, "no new, empty Document");
-        let (notice, cached) =
-            ws.read_with(&cx, |ws, _| (ws.notice.clone(), ws.index.index.is_some()));
+        let (notice, cached) = ws.read_with(&cx, |ws, _| {
+            (
+                ws.notice.text().map(str::to_owned),
+                ws.index.index.is_some(),
+            )
+        });
         assert_eq!(notice.as_deref(), Some("b.md is no longer in the Folder."));
         assert!(!cached, "the index is dropped");
     }

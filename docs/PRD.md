@@ -78,7 +78,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - "Save changes?" on close.
   - A crash-recovery journal keeps unsaved work without touching the real file.
   - Autosave is an optional setting.
-- **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner with *Reload / Keep mine / Compare*.
+- **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner above it with *Reload / Keep mine / Compare*, which has no **×**: the user must choose. Its buttons are in the focus order, so Shift+Tab from the Document reaches them.
 - **Undo:**
   - Undo history survives saves within a session.
   - An external reload is one undoable step.
@@ -96,6 +96,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - **OS file open:** if the file is inside a Folder already open in a window, it opens as a tab there. Otherwise it opens as a **Loose Document** in its own window.
 - Documents open in tabs. A **+** after each Pane's tabs opens an Untitled Document in that Pane, as *New File* (`Cmd/Ctrl+N`) does in the focused one.
 - **Status bar:** each Pane has a slim bar under its Document, in the shell's font, on one line: the Document's name and Dirty state, the caret's line and column, the Pane's View Mode, the line count and the line endings. A narrow Pane cuts the name short first, then the items at the end. A problem (a read-only Document, a failed save) takes a line of its own above, never cut short, and is a status for assistive technology.
+- **Notices:** a message in a Pane's status bar or under the window's tabs is a Notice. Each has a **×** that dismisses it, which Shift+Tab from the Document reaches and which a narrow Pane never cuts off. An informational Notice (recovered changes, a link target not found, a file no longer in the Folder) clears itself about 5 s after it is shown; an error (a failed or refused save, a failed attach or drop) stays until dismissed or resolved, and is an alert for assistive technology. A newer Notice replaces the shown one and restarts its time.
 - **Split panes:** the editor area splits into two Panes, side by side (*Split Right*, `Cmd/Ctrl+Alt+Shift+S`) or one above the other (*Split Down*, `Cmd/Ctrl+Alt+Shift+U`), from the View tab, the Command Palette or the shortcut; *Close Split* (`Cmd/Ctrl+Alt+Shift+Q`) returns to one Pane, keeping every tab. A divider between them resizes them.
   - Each Pane has its own tabs and active tab. Splitting opens the active Document in the new Pane, which gets focus.
   - A Document can be open in both Panes: one text, undo history and Dirty state, with edits shown live in both, and a View of its own in each (caret, selection, scroll position, View Mode, Focus mode). It is parsed once, whatever the Views (section 3).

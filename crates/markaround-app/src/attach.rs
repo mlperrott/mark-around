@@ -569,16 +569,18 @@ impl Editor {
             .map(|p| shown(p))
             .collect();
         if !others.is_empty() {
-            self.status = Some(format!(
+            self.status.set(crate::notice::Notice::error(format!(
                 "Not inserted: {} (only PNG, JPEG, GIF, WebP and SVG images are).",
                 others.join(", ")
-            ));
+            )));
         }
         if images.is_empty() {
             return false;
         }
         if let Some(why) = self.image_lock() {
-            self.status = Some(format!("Images not inserted: {why}."));
+            self.status.set(crate::notice::Notice::error(format!(
+                "Images not inserted: {why}."
+            )));
             return false;
         }
         let setting = crate::settings::get(cx, FOLDER_KEY);
@@ -655,7 +657,9 @@ impl Editor {
             self.image_lock()
         };
         if let Some(why) = refused.filter(|_| !images.is_empty()) {
-            self.status = Some(format!("Images not inserted: {why}."));
+            self.status.set(crate::notice::Notice::error(format!(
+                "Images not inserted: {why}."
+            )));
             return;
         }
         // An edit since may have moved what the drop point named, and a
@@ -674,7 +678,10 @@ impl Editor {
             failed.push("images can't go there".into());
         }
         if !failed.is_empty() {
-            self.status = Some(format!("Not inserted: {}.", failed.join("; ")));
+            self.status.set(crate::notice::Notice::error(format!(
+                "Not inserted: {}.",
+                failed.join("; ")
+            )));
         }
     }
 
@@ -1142,7 +1149,7 @@ mod tests {
                 e.buffer.revision(),
                 None,
             );
-            assert!(e.status.as_deref().unwrap().contains("Reading Mode"));
+            assert!(e.status.text().unwrap().contains("Reading Mode"));
             e.set_view_mode(crate::live::ViewMode::Live);
             e.read_only = Some("x".into());
             assert!(!e.insert_images(&[A.into()], Spot::At(0)));
@@ -1168,10 +1175,7 @@ mod tests {
             ];
             e.finish_image_files(placed, Spot::At(0), rev, None);
             assert_eq!(e.buffer.text(), format!("abcd{A}\n"));
-            assert_eq!(
-                e.status.as_deref(),
-                Some("Not inserted: gone.png: not found.")
-            );
+            assert_eq!(e.status.text(), Some("Not inserted: gone.png: not found."));
         })
         .unwrap();
     }
@@ -1213,6 +1217,8 @@ mod tests {
         fs::write(&src, crate::images::tests_png(2, 2)).unwrap();
         let pdf = outside.path().join("paper.pdf");
         fs::write(&pdf, b"%PDF").unwrap();
+        // The status bar's Notice has a gpui-kit button.
+        crate::ribbon::init_for_tests(cx);
         let w = cx.add_window(|_, cx| Editor::open(Some(doc.clone()), cx.focus_handle()));
         w.update(cx, |e, _, cx| {
             assert!(e.insert_image_files(&[src.clone(), pdf.clone()], Spot::At(5), cx));
@@ -1221,7 +1227,7 @@ mod tests {
         cx.run_until_parked();
         w.update(cx, |e, _, _| {
             assert_eq!(e.buffer.text(), "text\n\n![shot](assets/shot.png)\n");
-            assert!(e.status.as_deref().unwrap().contains("paper.pdf"));
+            assert!(e.status.text().unwrap().contains("paper.pdf"));
         })
         .unwrap();
         assert!(notes.path().join("assets/shot.png").is_file());
@@ -1311,7 +1317,13 @@ mod tests {
         // Opened, so not named as not inserted.
         let status = w
             .update(cx, |ws, _, cx| {
-                ws.editors().next().unwrap().read(cx).status.clone()
+                ws.editors()
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .status
+                    .text()
+                    .map(str::to_owned)
             })
             .unwrap();
         assert!(status.is_none(), "{status:?}");
@@ -1486,6 +1498,8 @@ mod tests {
     fn copied_image_files_paste_as_images(cx: &mut TestAppContext) {
         use gpui_kit::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths};
         cx.update(crate::bind_editor_keys);
+        // The status bar's Notice has a gpui-kit button.
+        crate::ribbon::init_for_tests(cx);
         let d = tempfile::tempdir().unwrap();
         let doc = d.path().join("doc.md");
         fs::write(&doc, "say hi\n").unwrap();
@@ -1523,7 +1537,9 @@ mod tests {
         vcx.simulate_keystrokes(&format!("{m}-v"));
         vcx.run_until_parked();
         let (text, status) = w
-            .update(&mut vcx, |e, _, _| (e.buffer.text(), e.status.clone()))
+            .update(&mut vcx, |e, _, _| {
+                (e.buffer.text(), e.status.text().map(str::to_owned))
+            })
             .unwrap();
         assert_eq!(text, "say ![pic](pic.png)\n");
         assert!(

@@ -3,6 +3,7 @@
 
 use super::Workspace;
 use crate::outline::{OutlineView, Row};
+use crate::tab_order::TabSection as _;
 use crate::views::ViewId;
 use crate::Editor;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -325,6 +326,7 @@ impl Workspace {
                 .debug_selector(|| "outline-panel".into())
                 .w(px(WIDTH))
                 .flex_shrink_0()
+                .tab_section(crate::tab_order::OUTLINE)
                 .flex()
                 .flex_col()
                 .border_l_1()

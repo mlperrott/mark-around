@@ -48,6 +48,10 @@ _Avoid_: Editor (for one Pane's state), cursor set
 The Document in the focused Pane of the MarkAround window the user activated most recently, whether or not MarkAround is frontmost: the one the user was last looking at, and the one an Agent means when it says "active".
 _Avoid_: Current document, focused file
 
+**Notice**:
+A one-line message MarkAround shows the user: in a Pane's status bar about its Document, or under the window's tabs. A Notice is informational, and clears itself after a few seconds, or an error, which stays until dismissed or resolved. Either can be dismissed with its **×**. The external-change banner and the remote images bar are not Notices: they ask a question.
+_Avoid_: Toast, status message, alert (an alert is what assistive technology hears for an error)
+
 ## View Modes
 
 **View Mode**:

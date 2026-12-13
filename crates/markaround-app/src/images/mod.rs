@@ -268,9 +268,9 @@ impl Editor {
             match saved {
                 Ok(()) => true,
                 Err(e) => {
-                    self.status = Some(format!(
+                    self.status.set(crate::notice::Notice::error(format!(
                         "Remote images are allowed until this Document closes; the setting could not be saved: {e}"
-                    ));
+                    )));
                     false
                 }
             }
@@ -304,9 +304,9 @@ impl Editor {
                 // The kept answers still stand: block them here, as the
                 // message promises.
                 self.images.blocked = true;
-                self.status = Some(format!(
+                self.status.set(crate::notice::Notice::error(format!(
                     "Remote images are blocked until this Document closes; the setting could not be saved: {e}"
-                ));
+                )));
                 return true;
             }
         };
@@ -318,14 +318,15 @@ impl Editor {
                 Scope::Global => "every Document".to_string(),
             })
             .collect();
-        self.status = Some(match (once, what.is_empty()) {
-            (false, true) => "Remote images were not allowed here.".to_string(),
-            (true, true) => "Remote images are blocked again.".to_string(),
-            (_, false) => format!(
-                "Remote images are blocked again; no longer always allowed for {}.",
-                what.join(", ")
-            ),
-        });
+        self.status
+            .set(crate::notice::Notice::info(match (once, what.is_empty()) {
+                (false, true) => "Remote images were not allowed here.".to_string(),
+                (true, true) => "Remote images are blocked again.".to_string(),
+                (_, false) => format!(
+                    "Remote images are blocked again; no longer always allowed for {}.",
+                    what.join(", ")
+                ),
+            }));
         once || !gone.is_empty()
     }
 

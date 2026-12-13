@@ -7,6 +7,7 @@
 
 use crate::folder::{self, FolderTree};
 use crate::lifecycle::{canonical_path, CloseEvent};
+use crate::tab_order::TabSection as _;
 use crate::Editor;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -129,8 +130,10 @@ pub(crate) struct Workspace {
     prompting: Option<EntityId>,
     /// The Open dialog is up.
     opening: bool,
-    /// A problem to show under the tab strip.
-    notice: Option<String>,
+    /// A Notice to show under the tab strip (`notice.rs`).
+    pub(crate) notice: crate::notice::NoticeSlot,
+    /// The focus of the Notice's ×, which outlives it (`notice::row`).
+    notice_focus: FocusHandle,
     /// The Folder open in this window, if any.
     folder: Option<FolderTree>,
     /// The file the window was last said to represent (macOS shows it on
@@ -236,7 +239,9 @@ fn tell_cannot_open(
     cx: &mut AsyncApp,
 ) -> bool {
     let shown = ws.update(cx, |ws, cx| {
-        ws.notice = Some(format!("Cannot open a window: {e}"));
+        ws.notice.set(crate::notice::Notice::error(format!(
+            "Cannot open a window: {e}"
+        )));
         cx.notify();
     });
     if shown.is_err() {
@@ -392,7 +397,8 @@ impl Workspace {
             closing_window: false,
             prompting: None,
             opening: false,
-            notice: None,
+            notice: Default::default(),
+            notice_focus: cx.focus_handle().tab_stop(true),
             folder: None,
             folder_poll: None,
             document_path: None,
@@ -582,7 +588,7 @@ impl Workspace {
             let chosen = chosen.await;
             let _ = this.update_in(cx, |ws, _, cx| {
                 ws.opening = false;
-                ws.notice = None;
+                ws.notice.clear();
                 match chosen {
                     Ok(Ok(Some(mut dirs))) => {
                         if let Some(dir) = dirs.pop() {
@@ -603,8 +609,12 @@ impl Workspace {
                         }
                     }
                     Ok(Ok(None)) => {}
-                    Ok(Err(e)) => ws.notice = Some(format!("Cannot show the Open dialog: {e}")),
-                    Err(_) => ws.notice = Some("The Open dialog closed unexpectedly.".into()),
+                    Ok(Err(e)) => ws.notice.set(crate::notice::Notice::error(format!(
+                        "Cannot show the Open dialog: {e}"
+                    ))),
+                    Err(_) => ws.notice.set(crate::notice::Notice::error(
+                        "The Open dialog closed unexpectedly.",
+                    )),
                 }
                 cx.notify();
             });
@@ -1049,7 +1059,7 @@ impl Workspace {
             let chosen = chosen.await;
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.opening = false;
-                ws.notice = None;
+                ws.notice.clear();
                 match chosen {
                     Ok(Ok(Some(paths))) => {
                         for p in paths {
@@ -1057,8 +1067,12 @@ impl Workspace {
                         }
                     }
                     Ok(Ok(None)) => {} // cancelled
-                    Ok(Err(e)) => ws.notice = Some(format!("Cannot show the Open dialog: {e}")),
-                    Err(_) => ws.notice = Some("The Open dialog closed unexpectedly.".into()),
+                    Ok(Err(e)) => ws.notice.set(crate::notice::Notice::error(format!(
+                        "Cannot show the Open dialog: {e}"
+                    ))),
+                    Err(_) => ws.notice.set(crate::notice::Notice::error(
+                        "The Open dialog closed unexpectedly.",
+                    )),
                 }
                 cx.notify();
             });
@@ -1214,13 +1228,21 @@ impl Workspace {
 impl Workspace {
     /// The editor area of the first or the `second` pane: its active tab's
     /// view, or a hint when it has none.
-    fn pane_body(&self, second: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// It is section `section` of the keyboard order (`tab_order.rs`).
+    fn pane_body(
+        &self,
+        second: bool,
+        section: isize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (tabs, active) = self.pane_tabs(second);
         let Some(t) = tabs.get(active) else {
             return div()
                 .flex_1()
                 .min_h(px(0.))
                 .min_w(px(0.))
+                .tab_section(section)
                 .child(self.empty_pane(second, window))
                 .into_any_element();
         };
@@ -1233,6 +1255,7 @@ impl Workspace {
             .min_w(px(0.))
             .flex()
             .flex_col()
+            .tab_section(section)
             // A click in a pane focuses it. A click that closes the
             // Collapsed overlay only closes it: it neither moves the caret
             // nor starts a selection, but the keyboard comes here.
@@ -1281,8 +1304,19 @@ impl Workspace {
                         ws.open_dropped(Some(second), paths.paths(), window, cx);
                     },
                 ))
-                .child(self.tab_strip(second, cx))
-                .child(self.pane_body(second, window, cx));
+                // The pane's own section of the keyboard order: its tabs,
+                // then its View.
+                .child(
+                    div()
+                        .size_full()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .flex()
+                        .flex_col()
+                        .tab_section(second as isize)
+                        .child(self.tab_strip(second, cx))
+                        .child(self.pane_body(second, crate::tab_order::PANE_VIEW, window, cx)),
+                );
             panels.push(resizable_panel().child(region));
         }
         let group = match self.split_axis {
@@ -1293,6 +1327,7 @@ impl Workspace {
             .flex_1()
             .min_h(px(0.))
             .flex()
+            .tab_section(crate::tab_order::PANES)
             .child(group.children(panels))
             .into_any_element()
     }
@@ -1341,22 +1376,45 @@ impl Render for Workspace {
         }
         let split = self.is_split();
         self.ribbon.update(cx, |r, cx| r.set_split(split, cx));
-        let notice = self.notice.clone().map(|n| {
-            div()
-                .id("notice")
-                .role(Role::Alert)
-                .aria_label(n.clone())
-                .px_3()
-                .py_1()
-                .bg(crate::appearance::current().error_bg)
-                .text_size(px(12.0))
-                .child(n)
+        if self.notice.get().is_none() && self.notice_focus.is_focused(window) {
+            // The Notice cleared while its × had the keyboard: it goes to
+            // the Document, once this frame is drawn.
+            cx.defer_in(window, |ws, window, cx| ws.focus_editor(window, cx));
+        }
+        // An informational Notice counts down while it is drawn, and not
+        // while its × has the keyboard.
+        let held = self.notice_focus.is_focused(window);
+        self.notice.arm(held, cx, |ws| &mut ws.notice);
+        let notice = self.notice.get().map(|n| {
+            let bg = match n.severity {
+                crate::notice::Severity::Info => crate::appearance::current().info_bg,
+                crate::notice::Severity::Error => crate::appearance::current().error_bg,
+            };
+            // The × goes, so the keyboard goes back to the Document.
+            let me = cx.entity().downgrade();
+            crate::notice::row("notice", n, &self.notice_focus, move |_, window, cx| {
+                let _ = me.update(cx, |ws, cx| {
+                    ws.notice.clear();
+                    ws.focus_editor(window, cx);
+                    cx.notify();
+                });
+            })
+            .px_3()
+            .py_1()
+            .bg(bg)
+            .text_size(px(12.0))
+            .tab_section(crate::tab_order::NOTICE)
         });
         // Outside the Editor, so its buttons are in the focus order
         // and Tab moves between them (in the Editor, Tab is a tab).
         let remote = self.active_editor().cloned().and_then(|e| {
             e.update(cx, |e, cx| {
-                e.remote_banner(cx).map(IntoElement::into_any_element)
+                e.remote_banner(cx).map(|b| {
+                    div()
+                        .tab_section(crate::tab_order::REMOTE)
+                        .child(b)
+                        .into_any_element()
+                })
             })
         });
         let outline = self.outline_panel(window, cx);
@@ -1367,13 +1425,14 @@ impl Render for Workspace {
             .min_w(px(0.))
             .flex()
             .flex_col()
+            .tab_section(crate::tab_order::EDITOR_AREA)
             .when(!split, |d| d.child(self.tab_strip(false, cx)))
             .children(notice)
             .children(remote);
         let main = if split {
             main.child(self.split_view(window, cx))
         } else {
-            main.child(self.pane_body(false, window, cx))
+            main.child(self.pane_body(false, crate::tab_order::PANES, window, cx))
         };
         let root = div()
             .key_context("Workspace")
@@ -1566,7 +1625,9 @@ mod tests {
         let ws = w.update(cx, |_, _, cx| cx.entity().downgrade()).unwrap();
         let mut async_cx = cx.to_async();
         assert!(tell_cannot_open(&ws, &"no display", &mut async_cx));
-        let notice = w.update(cx, |ws, _, _| ws.notice.clone()).unwrap();
+        let notice = w
+            .update(cx, |ws, _, _| ws.notice.text().map(str::to_owned))
+            .unwrap();
         assert_eq!(notice.as_deref(), Some("Cannot open a window: no display"));
         w.update(cx, |_, window, _| window.remove_window()).unwrap();
         cx.run_until_parked();
@@ -1788,7 +1849,7 @@ mod tests {
             let e = ws.tabs[1].editor.read(cx);
             assert_eq!(e.path, None);
             assert!(e.buffer.is_dirty());
-            assert!(e.status.as_deref().unwrap().contains("open in another tab"));
+            assert!(e.status.text().unwrap().contains("open in another tab"));
         })
         .unwrap();
     }

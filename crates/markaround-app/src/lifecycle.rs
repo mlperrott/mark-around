@@ -389,7 +389,7 @@ impl Editor {
                         self.sync_journal();
                     }
                     if was.is_some() {
-                        self.status = None;
+                        self.status.clear();
                     }
                     return was.is_some();
                 }
@@ -415,7 +415,9 @@ impl Editor {
                     self.disk = stamp;
                 }
             }
-            Err(e) => self.status = Some(format!("Cannot reload: {e}")),
+            Err(e) => self
+                .status
+                .set(crate::notice::Notice::error(format!("Cannot reload: {e}"))),
         }
     }
 
@@ -427,7 +429,7 @@ impl Editor {
             Some(External::Deleted) => self.base_hash = content_hash(b""),
             None => return,
         }
-        self.status = None;
+        self.status.clear();
         if self.read_only.is_none() {
             // Undoing back to the old saved state no longer matches the file.
             self.buffer.mark_unsaved();
@@ -446,10 +448,9 @@ impl Editor {
                 Ok(r) => Some(r),
                 // Reopening read-only would drop the edits and their undo.
                 Err(_) if self.buffer.is_dirty() => {
-                    self.status = Some(
-                        "Not reloaded: the file is no longer UTF-8 text, and your unsaved changes would be lost."
-                            .into(),
-                    );
+                    self.status.set(crate::notice::Notice::error(
+                        "Not reloaded: the file is no longer UTF-8 text, and your unsaved changes would be lost.",
+                    ));
                     return false;
                 }
                 Err(_) => None,
@@ -481,7 +482,7 @@ impl Editor {
         self.settle_in_cell();
         self.base_hash = content_hash(bytes);
         self.external = None;
-        self.status = None;
+        self.status.clear();
         // The path may be a link retargeted to another file.
         self.images.forget_canon();
         self.after_edit();
@@ -575,10 +576,10 @@ impl Editor {
     /// would then write one file and share its journal.
     pub(crate) fn save_as_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         if editor_for(&path, cx).is_some_and(|id| id != cx.entity_id()) {
-            self.status = Some(format!(
+            self.status.set(crate::notice::Notice::error(format!(
                 "Not saved: {} is open in another tab. Close it first.",
                 path.display()
-            ));
+            )));
             return false;
         }
         let old = self.path.clone();
@@ -698,52 +699,54 @@ impl Editor {
         .detach();
     }
 
-    /// The banner for an external change, if one is pending.
+    /// The banner for an external change, if one is pending. It is drawn
+    /// above the Editor element (`render_view`), so Shift+Tab from the
+    /// Document reaches its buttons. It has no ×: the user must choose.
+    /// Its text is an alert, announced as it appears (`notice::Announced`).
     pub(crate) fn banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        use gpui_kit::component::button::Button;
+        use gpui_kit::component::Sizable as _;
         let (text, reload) = match self.external? {
             External::Changed(_) => ("The file changed on disk.", true),
             External::Deleted => ("The file was deleted on disk.", false),
         };
-        let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .px_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(crate::appearance::current().banner_border)
-                .bg(crate::appearance::current().banner_button)
-                .cursor_pointer()
-                .role(Role::Button)
-                .aria_label(label)
-                .child(label)
+        // The button goes with the banner: the keyboard goes back to the
+        // Document of the view that drew it.
+        let focus = self.focus.clone();
+        let button = |id: &'static str, label: &'static str, act: fn(&mut Self)| {
+            let focus = focus.clone();
+            Button::new(id)
+                .label(label)
+                .small()
+                .outline()
+                .flex_shrink_0()
+                .on_click(cx.listener(move |e, _, window, cx| {
+                    act(e);
+                    window.focus(&focus, cx);
+                    cx.notify();
+                }))
         };
         Some(
             div()
                 .id("external-change")
-                .role(Role::Alert)
-                .aria_label(text)
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .px_3()
                 .py_1()
                 .bg(crate::appearance::current().banner_bg)
                 .text_size(px(12.0))
-                .child(text)
-                .children(reload.then(|| {
-                    button("reload", "Reload").on_click(cx.listener(|e, _, _, cx| {
-                        e.reload();
-                        cx.notify();
-                    }))
-                }))
-                .child(
-                    button("keep-mine", if reload { "Keep mine" } else { "Dismiss" }).on_click(
-                        cx.listener(|e, _, _, cx| {
-                            e.keep_mine();
-                            cx.notify();
-                        }),
-                    ),
-                ),
+                .child(crate::notice::Announced::alert(
+                    "external-change-text",
+                    text,
+                ))
+                .children(reload.then(|| button("reload", "Reload", Self::reload)))
+                .child(button(
+                    "keep-mine",
+                    if reload { "Keep mine" } else { "Dismiss" },
+                    Self::keep_mine,
+                )),
         )
     }
 }
@@ -1178,7 +1181,7 @@ mod tests {
             e.save();
             assert_eq!(fs::read(&d.path).unwrap(), b"theirs\n");
             assert!(e.external.is_some());
-            assert!(e.status.is_some());
+            assert!(e.status.get().is_some());
         });
     }
 
@@ -1469,7 +1472,7 @@ mod tests {
             type_at_end(e, "y");
             e.save();
             assert!(e.buffer.is_dirty());
-            assert!(e.status.as_deref().unwrap().starts_with("Not saved"));
+            assert!(e.status.text().unwrap().starts_with("Not saved"));
         });
         fs::set_permissions(&d.path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(fs::read(&d.path).unwrap(), b"x");
@@ -1487,7 +1490,7 @@ mod tests {
             assert!(e.buffer.is_dirty());
             assert_eq!(e.read_only, None);
             assert!(e.journal.as_ref().unwrap().path().exists());
-            assert!(e.status.is_some());
+            assert!(e.status.get().is_some());
             e.undo();
             assert_eq!(e.buffer.text(), "base\n", "undo history kept");
         });
@@ -1582,14 +1585,14 @@ mod tests {
             type_at_end(e, "mine");
             fs::write(&d.path, b"theirs\n").unwrap();
             e.save();
-            assert!(e.status.is_some());
+            assert!(e.status.get().is_some());
             e.keep_mine();
-            assert_eq!(e.status, None);
+            assert!(e.status.get().is_none());
             fs::write(&d.path, b"other!\n").unwrap();
             e.save();
-            assert!(e.status.is_some());
+            assert!(e.status.get().is_some());
             e.reload();
-            assert_eq!(e.status, None);
+            assert!(e.status.get().is_none());
         });
     }
 

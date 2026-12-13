@@ -11,6 +11,7 @@ use markaround_text::journal::{content_hash, Journal};
 use markaround_text::Buffer;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use tab_order::TabSection as _;
 
 const PAGE_LINES: isize = 30;
 const GROUP_PAUSE: Duration = Duration::from_millis(300);
@@ -37,10 +38,12 @@ mod highlight;
 mod images;
 mod insert;
 mod live;
+mod notice;
 mod paste;
 mod preview;
 mod settings;
 mod structure;
+mod tab_order;
 mod tables;
 mod views;
 mod wrap;
@@ -72,7 +75,12 @@ struct Editor {
     goal_x: Option<Pixels>,
     /// Hash of the file's bytes as last read or saved; ties a journal to its base.
     base_hash: u64,
-    status: Option<String>,
+    /// A Notice in the status bar (`notice.rs`).
+    status: notice::NoticeSlot,
+    /// The focus of this view's Notice's ×, made when first drawn. Owned
+    /// here, so it outlives the ×: the keyboard is sent back to the
+    /// Document when the Notice clears while the × has it.
+    notice_focus: Option<FocusHandle>,
     read_only: Option<String>,
     journal: Option<Journal>,
     last_edit: Instant,
@@ -215,7 +223,7 @@ pub(crate) fn state_dir() -> PathBuf {
 impl Editor {
     fn open(path: Option<PathBuf>, focus: FocusHandle) -> Self {
         let mut read_only = None;
-        let mut status = None;
+        let mut status = notice::NoticeSlot::default();
         let mut buffer = Buffer::new();
         let mut base_hash = content_hash(b"");
         let disk = path.as_deref().and_then(|p| DiskStamp::of(p).ok());
@@ -239,17 +247,20 @@ impl Editor {
                                     if let Ok(b) = Buffer::open(&rec.bytes) {
                                         buffer = b;
                                         buffer.mark_unsaved();
-                                        status = Some("Recovered unsaved changes.".to_string());
+                                        status.set(notice::Notice::info(
+                                            "Recovered unsaved changes.",
+                                        ));
                                     }
                                 } else if let Some(j) = &journal {
                                     // The file changed on disk since the journal was
                                     // written: keep the old work aside, never apply it.
                                     let stale = j.path().with_extension("stale");
                                     let _ = std::fs::rename(j.path(), &stale);
-                                    status = Some(format!(
+                                    // It names where the work went: it stays.
+                                    status.set(notice::Notice::error(format!(
                                         "File changed on disk; older unsaved work kept in {}",
                                         stale.display()
-                                    ));
+                                    )));
                                 }
                             }
                         }
@@ -284,7 +295,9 @@ impl Editor {
             read_only,
             journal,
             last_edit: Instant::now(),
-            focus,
+            // The Document is a tab stop: Tab from the controls before it
+            // (`tab_order.rs`) reaches it. In it, Tab is a tab (`InsertTab`).
+            focus: focus.tab_stop(true),
             scroll_y: px(0.),
             follow_caret: false,
             dragging: false,
@@ -319,6 +332,7 @@ impl Editor {
             a11y_runs: None,
             a11y_ids: Default::default(),
             a11y_cell: None,
+            notice_focus: None,
             a11y_notice: None,
             drop_hint: None,
             images_pending: 0,
@@ -725,7 +739,7 @@ impl Editor {
             return Err("An Untitled Document has no file yet.".into());
         };
         let refuse = |e: &mut Self, why: String| {
-            e.status = Some(why.clone());
+            e.status.set(notice::Notice::error(why.clone()));
             Err(why)
         };
         let stamp = DiskStamp::of(&path).ok();
@@ -754,7 +768,7 @@ impl Editor {
         if self.write_to(&path) {
             Ok(())
         } else {
-            Err(self.status.clone().unwrap_or_else(|| "Save failed.".into()))
+            Err(self.status.text().unwrap_or("Save failed.").to_owned())
         }
     }
 
@@ -790,7 +804,7 @@ impl Editor {
                 self.base_hash = content_hash(&bytes);
                 self.disk = Some(stamp);
                 self.external = None;
-                self.status = None;
+                self.status.clear();
                 // Clears the old journal, and keys the new one by the
                 // canonical path now that the file exists.
                 self.adopt_path(path);
@@ -798,7 +812,8 @@ impl Editor {
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                self.status = Some(format!("Save failed: {e}"));
+                self.status
+                    .set(notice::Notice::error(format!("Save failed: {e}")));
                 false
             }
         }
@@ -988,8 +1003,24 @@ impl Editor {
             self.a11y_cell = None;
             self.drop_a11y_index();
         }
+        let notice_focus = self
+            .notice_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        if self.status.get().is_none() && notice_focus.is_focused(window) {
+            // The Notice cleared (its time was up, the file was reloaded or
+            // saved) while its × had the keyboard: it goes to the Document.
+            window.focus(&self.focus, cx);
+        }
+        // An informational Notice counts down while it is drawn, and not
+        // while a view's × has the keyboard.
+        let held = std::iter::once(&self.notice_focus)
+            .chain(self.parked.iter().map(|s| s.notice_focus()))
+            .flatten()
+            .any(|f| f.is_focused(window));
+        self.status.arm(held, cx, |e| &mut e.status);
         let el = edit::on_actions(div().id("editor"), view, cx);
-        ribbon::on_actions(el, cx)
+        let editor = ribbon::on_actions(el, cx)
             .role(Role::Group)
             .aria_label("Editor")
             .key_context("Editor")
@@ -1031,15 +1062,38 @@ impl Editor {
                 // windows: draw them all.
                 cx.refresh_windows();
             }))
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(document)
+            .tab_section(tab_order::DOCUMENT);
+        // The banner and the status bar are outside the Editor element, so
+        // their buttons are in the focus order: in the Editor, Tab is a
+        // tab. They are drawn in reading order, banner, Document, status
+        // bar, and come before the Document in the keyboard order
+        // (`tab_order.rs`): Shift+Tab from it reaches a Notice's ×, then
+        // the banner's buttons.
+        div()
             .size_full()
             .flex()
             .flex_col()
             .bg(appearance::current().background)
             .text_color(appearance::current().text)
             .text_size(px(14.0))
-            .children(self.banner(cx))
-            .child(document)
-            .child(self.status_bar(&status_path, cx))
+            .children(self.banner(cx).map(|b| {
+                div()
+                    .flex_shrink_0()
+                    .tab_section(tab_order::BANNER)
+                    .child(b)
+            }))
+            .child(editor)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .tab_section(tab_order::STATUS)
+                    .child(self.status_bar(&status_path, &notice_focus, cx)),
+            )
             .into_any_element()
     }
 }
@@ -1049,7 +1103,12 @@ impl Editor {
     /// name and Dirty state, any problem (a read-only Document, a failed
     /// save) as a status for assistive technology, then the caret's line
     /// and column, the line count, the line endings and the View Mode.
-    fn status_bar(&self, name: &str, cx: &App) -> impl IntoElement {
+    fn status_bar(
+        &self,
+        name: &str,
+        notice_focus: &FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         use gpui_kit::prelude::FluentBuilder as _;
         let (line, col) = (
             self.buffer.line_of(self.caret) + 1,
@@ -1129,7 +1188,17 @@ impl Editor {
                     .clone()
                     .map(|n| message("read-only", n, p.error)),
             )
-            .children(self.status.clone().map(|n| message("status", n, p.warning)))
+            .children(self.status.get().map(|n| {
+                // The × goes, so the keyboard goes back to the Document.
+                let (me, focus) = (cx.entity().downgrade(), self.focus.clone());
+                notice::row("status", n, notice_focus, move |_, window, cx| {
+                    window.focus(&focus, cx);
+                    let _ = me.update(cx, |e, cx| {
+                        e.status.clear();
+                        cx.notify();
+                    });
+                })
+            }))
             .child(stats)
     }
 }
