@@ -44,12 +44,30 @@ fn window(cx: &mut TestAppContext, bytes: &[u8]) -> Win {
 }
 
 fn window_on(cx: &mut TestAppContext, paths: Vec<PathBuf>, dir: tempfile::TempDir) -> Win {
+    window_with(cx, None, paths, dir)
+}
+
+/// A window on one file holding `bytes`, in its Folder, so the window
+/// stays open with no tab.
+fn window_in_folder(cx: &mut TestAppContext, bytes: &[u8]) -> Win {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    std::fs::write(&path, bytes).unwrap();
+    window_with(cx, Some(dir.path().to_path_buf()), vec![path], dir)
+}
+
+fn window_with(
+    cx: &mut TestAppContext,
+    folder: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+    dir: tempfile::TempDir,
+) -> Win {
     crate::ribbon::init_for_tests(cx);
     cx.update(crate::bind_all_keys);
     let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
     let keep = slot.clone();
     let w = cx.add_window(move |window, cx| {
-        let ws = cx.new(|cx| Workspace::new(None, paths, window, cx));
+        let ws = cx.new(|cx| Workspace::new(folder, paths, window, cx));
         *keep.borrow_mut() = Some(ws.clone());
         gpui_kit::base::Root::new(ws, window, cx)
     });
@@ -582,6 +600,114 @@ fn each_pane_has_its_own_bar(cx: &mut TestAppContext) {
     });
     assert_eq!(others, [false]);
     assert!(e.read_with(&w.cx, |e, _| e.has_find_marks(here)));
+}
+
+/// Split, with the first pane's bar open on "cat cat cat" and the
+/// keyboard in the new (second) pane's Document. The first pane's bar and
+/// view.
+fn split_with_the_first_bar_open(w: &mut Win) -> (Entity<FindBar>, crate::views::ViewId) {
+    w.keys(&format!("{M}-f"));
+    w.typed("cat");
+    let ws = w.ws.clone();
+    w.cx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.split(crate::workspace::SplitAxis::Right, window, cx)
+        })
+    });
+    w.settle();
+    assert!(w.ws.read_with(&w.cx, |ws, _| ws.second_focused_for_tests()));
+    assert!(w.editor_focused());
+    let (bar, view) = w.ws.read_with(&w.cx, |ws, _| ws.pane_for_tests(false));
+    (bar.unwrap(), view.unwrap())
+}
+
+/// The selection of view `view`.
+fn selection_of(w: &mut Win, view: crate::views::ViewId) -> (usize, usize) {
+    let e = w.editor();
+    e.update(&mut w.cx, |e, _| e.with_view(view, |e| (e.sel().start, e.sel().end)))
+        .unwrap()
+}
+
+/// With the keyboard in the other pane's Find field, that pane is the
+/// focused one: Cmd/Ctrl+G walks its matches, and the keyboard stays.
+#[gpui_kit::test]
+fn keys_in_the_other_panes_bar_act_on_that_pane(cx: &mut TestAppContext) {
+    let mut w = window(cx, b"cat cat cat\n");
+    let (bar, view) = split_with_the_first_bar_open(&mut w);
+    assert_eq!(selection_of(&mut w, view), (0, 3));
+    let (q, _) = bar.read_with(&w.cx, |b, _| b.fields_for_tests());
+    let f = w.cx.update(|_, cx| q.read(cx).focus_handle(cx));
+    w.cx.update(|window, cx| window.focus(&f, cx));
+    w.settle();
+    w.keys(&format!("{M}-g"));
+    assert_eq!(selection_of(&mut w, view), (4, 7));
+    assert!(!w.ws.read_with(&w.cx, |ws, _| ws.second_focused_for_tests()));
+    assert!(w.cx.update(|window, _| f.is_focused(window)), "the field keeps the keyboard");
+    let (second_bar, _) = w.ws.read_with(&w.cx, |ws, _| ws.pane_for_tests(true));
+    assert!(second_bar.is_none(), "no bar opened in the other pane");
+}
+
+/// A click on a button of the other pane's bar focuses that pane, but
+/// leaves the keyboard in the bar, not in its Document.
+#[gpui_kit::test]
+fn a_click_in_the_other_panes_bar_keeps_the_keyboard_there(cx: &mut TestAppContext) {
+    let mut w = window(cx, b"cat cat cat\n");
+    let (bar, view) = split_with_the_first_bar_open(&mut w);
+    let next = w.cx.debug_bounds("find-next").expect("the bar is drawn");
+    w.cx.simulate_click(next.center(), gpui_kit::Modifiers::none());
+    w.settle();
+    assert_eq!(selection_of(&mut w, view), (4, 7));
+    assert!(!w.ws.read_with(&w.cx, |ws, _| ws.second_focused_for_tests()));
+    let in_bar = w.cx.update(|window, cx| {
+        bar.read(cx).focus_handle(cx).contains_focused(window, cx)
+    });
+    assert!(in_bar);
+    let e = w.editor();
+    let in_view = w.cx.update(|window, cx| {
+        e.read(cx)
+            .focus_of(view)
+            .is_some_and(|f| f.contains_focused(window, cx))
+    });
+    assert!(!in_view, "the Document did not take the keyboard");
+}
+
+/// Find Next does nothing under an overlay, or with no Document open.
+#[gpui_kit::test]
+fn find_next_waits_for_an_overlay_and_needs_a_document(cx: &mut TestAppContext) {
+    let mut w = window_in_folder(cx, b"cat cat\n");
+    w.keys(&format!("{M}-f"));
+    w.typed("cat");
+    w.keys("escape");
+    assert_eq!(w.selected(), (0, 3));
+    w.keys(&format!("{M}-p"));
+    assert!(w.ws.read_with(&w.cx, |ws, _| ws.overlay_open_for_tests()));
+    w.keys(&format!("{M}-g"));
+    assert!(w.ws.read_with(&w.cx, |ws, _| ws.overlay_open_for_tests()));
+    assert_eq!(w.selected(), (0, 3));
+    w.keys("escape");
+    let bar = w.bar();
+    let ws = w.ws.clone();
+    w.cx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_tab(0, window, cx)));
+    w.settle();
+    w.keys(&format!("{M}-g"));
+    assert!(!bar.read_with(&w.cx, |b, _| b.is_open()));
+}
+
+/// A pane left with no Document stops its bar's search.
+#[gpui_kit::test]
+fn a_pane_with_no_document_stops_its_search(cx: &mut TestAppContext) {
+    // Large enough to be searched only after a pause in typing.
+    let doc = "cat\n".repeat(80_000);
+    let mut w = window_in_folder(cx, doc.as_bytes());
+    w.keys(&format!("{M}-f"));
+    w.cx.simulate_input("c");
+    w.cx.run_until_parked();
+    let bar = w.bar();
+    assert!(bar.read_with(&w.cx, |b, _| b.searching_for_tests()));
+    let ws = w.ws.clone();
+    w.cx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_tab(0, window, cx)));
+    w.cx.run_until_parked();
+    assert!(!bar.read_with(&w.cx, |b, _| b.searching_for_tests()));
 }
 
 /// The bar is in the keyboard order: Tab from the Find field moves on, and

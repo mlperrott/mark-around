@@ -116,6 +116,9 @@ pub(crate) struct Workspace {
     active: usize,
     /// The focused pane's Find Bar, once opened (`find_bar.rs`).
     find: Option<Entity<crate::find_bar::FindBar>>,
+    /// Where each pane's Find Bar was last drawn (first pane, then second),
+    /// so a click in it is told apart from one on the pane's Document.
+    find_bounds: [std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>; 2],
     /// The other pane, while the editor area is split.
     other: Option<Pane>,
     /// The focused pane is the second one: right, or bottom.
@@ -452,6 +455,7 @@ impl Workspace {
             tabs: vec![],
             active: 0,
             find: None,
+            find_bounds: Default::default(),
             other: None,
             second_focused: false,
             split_axis: SplitAxis::Right,
@@ -1329,14 +1333,25 @@ impl Workspace {
         let focus = t.editor.read(cx).focus_of(t.view);
         let me = cx.entity().downgrade();
         // The Pane's Find Bar, across the top of its editor, before the
-        // View in the keyboard order.
+        // View in the keyboard order. Its bounds are kept as it is drawn.
+        let bar_bounds = self.find_bounds[usize::from(second)].clone();
+        bar_bounds.set(None);
+        let keep = bar_bounds.clone();
         let find = self
             .pane_find(second)
             .filter(|f| f.read(cx).is_open())
             .map(|f| {
                 div()
+                    .relative()
                     .tab_section(crate::tab_order::FIND_BAR)
                     .child(f.clone())
+                    .child(
+                        canvas(move |b, _, _| keep.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
             });
         div()
             .flex_1()
@@ -1348,13 +1363,22 @@ impl Workspace {
             // A click in a pane focuses it. A click that closes the
             // Collapsed overlay only closes it: it neither moves the caret
             // nor starts a selection, but the keyboard comes here.
-            .capture_any_mouse_down(move |_, window, cx| {
+            .capture_any_mouse_down(move |ev: &MouseDownEvent, window, cx| {
                 if crate::ribbon::Ribbon::dismiss_overlay(&ribbon, window, cx) {
                     if let Some(f) = &focus {
                         window.focus(f, cx);
                     }
                 }
-                let _ = me.update(cx, |ws, cx| ws.focus_pane(second, window, cx));
+                // A click in the Find Bar focuses the pane but leaves the
+                // keyboard to the bar, never moving it to the Document.
+                let on_bar = bar_bounds.get().is_some_and(|b| b.contains(&ev.position));
+                let _ = me.update(cx, |ws, cx| {
+                    if on_bar {
+                        ws.focus_pane_bar(second, window, cx)
+                    } else {
+                        ws.focus_pane(second, window, cx)
+                    }
+                });
             })
             .children(find)
             .child(
@@ -1475,6 +1499,35 @@ impl Workspace {
         self.find.as_ref()
     }
 
+    /// The Find Bar of the first or the `second` pane, and that pane's
+    /// active view.
+    #[cfg(test)]
+    pub(crate) fn pane_for_tests(
+        &self,
+        second: bool,
+    ) -> (
+        Option<Entity<crate::find_bar::FindBar>>,
+        Option<crate::views::ViewId>,
+    ) {
+        let (tabs, active) = self.pane_tabs(second);
+        (
+            self.pane_find(second).cloned(),
+            tabs.get(active).map(|t| t.view),
+        )
+    }
+
+    /// An overlay (Quick Switcher, Command Palette, ...) is open.
+    #[cfg(test)]
+    pub(crate) fn overlay_open_for_tests(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// The second pane is the focused one.
+    #[cfg(test)]
+    pub(crate) fn second_focused_for_tests(&self) -> bool {
+        self.second_focused
+    }
+
     /// Every tab's view, in both panes.
     #[cfg(test)]
     pub(crate) fn all_view_ids(&self) -> Vec<crate::views::ViewId> {
@@ -1485,6 +1538,9 @@ impl Workspace {
     /// With the bar closed, it opens again on its last query without
     /// taking the keyboard; with no query yet, Find opens.
     pub(crate) fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() || self.prompting.is_some() || self.tabs.is_empty() {
+            return;
+        }
         let Some(bar) = self.find.clone().filter(|b| b.read(cx).has_query(cx)) else {
             return self.open_find(false, window, cx);
         };
@@ -1512,7 +1568,12 @@ impl Workspace {
                 break;
             }
             let (tabs, active) = self.pane_tabs(second);
-            let (Some(bar), Some(t)) = (self.pane_find(second).cloned(), tabs.get(active)) else {
+            let Some(bar) = self.pane_find(second).cloned() else {
+                continue;
+            };
+            let Some(t) = tabs.get(active) else {
+                // The pane shows no Document: nothing to search.
+                bar.update(cx, |b, cx| b.clear_target(cx));
                 continue;
             };
             let (editor, view) = (t.editor.clone(), t.view);

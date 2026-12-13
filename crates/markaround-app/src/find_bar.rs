@@ -239,6 +239,27 @@ impl FindBar {
         }
     }
 
+    /// The Pane shows no Document: stop searching (the query stays), so no
+    /// search runs or is waited on for a view the Pane no longer shows.
+    pub(crate) fn clear_target(&mut self, cx: &mut Context<Self>) {
+        if self.target.is_none() && self.running.is_none() {
+            return;
+        }
+        self.running = None;
+        self.go = None;
+        self.watch = None;
+        self.note = None;
+        self.clear_marks(cx);
+        self.target = None;
+        cx.notify();
+    }
+
+    /// Whether a search is in flight.
+    #[cfg(test)]
+    pub(crate) fn searching_for_tests(&self) -> bool {
+        self.running.is_some()
+    }
+
     fn clear_marks(&mut self, cx: &mut Context<Self>) {
         self.searched = None;
         if let Some((e, view)) = self.editor() {
@@ -643,6 +664,12 @@ fn thousands(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+impl Focusable for FindBar {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
 }
 
 impl Render for FindBar {

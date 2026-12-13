@@ -139,22 +139,59 @@ impl Workspace {
         }
     }
 
+    /// Focus the first or the second pane for a click in its Find Bar:
+    /// the keyboard goes to the bar (the field clicked takes it from
+    /// there), never to the pane's Document.
+    pub(super) fn focus_pane_bar(
+        &mut self,
+        second: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !(self.is_split() && second != self.second_focused) {
+            return;
+        }
+        self.swap_panes();
+        if let Some(bar) = &self.find {
+            let f = bar.read(cx).focus_handle(cx);
+            if !f.contains_focused(window, cx) {
+                window.focus(&f, cx);
+            }
+        }
+        if let Some(t) = self.tabs.get(self.active) {
+            let view = t.view;
+            t.editor.update(cx, |e, cx| {
+                if e.view_id() != view && e.make_resident(view) {
+                    cx.notify();
+                }
+            });
+        }
+        cx.notify();
+    }
+
     /// Keyboard focus moved into the other pane by a path the Workspace
-    /// did not take (a click on its text, Tab, assistive technology): it
-    /// becomes the focused pane.
+    /// did not take (a click on its text or in its Find Bar, Tab,
+    /// assistive technology): it becomes the focused pane.
     pub(super) fn follow_focus(&mut self, window: &Window, cx: &App) {
         let Some(other) = self.other.as_ref() else {
             return;
         };
-        let focused = |tabs: &[Tab], active: usize| {
-            tabs.get(active).is_some_and(|t| {
+        let focused = |tabs: &[Tab], active: usize, bar: Option<&Entity<crate::find_bar::FindBar>>| {
+            let in_view = tabs.get(active).is_some_and(|t| {
                 t.editor
                     .read(cx)
                     .focus_of(t.view)
                     .is_some_and(|f| f.contains_focused(window, cx))
-            })
+            });
+            in_view
+                || bar.is_some_and(|b| {
+                    let b = b.read(cx);
+                    b.is_open() && b.focus_handle(cx).contains_focused(window, cx)
+                })
         };
-        if focused(&other.tabs, other.active) && !focused(&self.tabs, self.active) {
+        if focused(&other.tabs, other.active, other.find.as_ref())
+            && !focused(&self.tabs, self.active, self.find.as_ref())
+        {
             self.swap_panes();
         }
     }
