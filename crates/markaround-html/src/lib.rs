@@ -14,6 +14,10 @@
 //! scripts, and images inline as `data:` (their alt text stays). Text is
 //! escaped so it reads back as the same characters (`inline.rs`).
 //!
+//! `shows` tells HTML that is one image and nothing else (a browser's Copy
+//! Image, its `src` inline `data:` too) from HTML that shows more, for a
+//! paste of the image beside it.
+//!
 //! The result is new text for the caret: nothing here sees the Document,
 //! so nothing outside the paste can change (ADR-0002). This crate does not
 //! depend on GPUI; the app reads the clipboard.
@@ -24,8 +28,10 @@ mod inline;
 mod markdown;
 mod nesting;
 mod parse;
+mod shows;
 
 pub use clipboard::{cf_html, decode};
+pub use shows::{shows, Shows};
 
 /// The most HTML converted (bytes). Larger HTML is pasted as its plain
 /// text: converting runs on the UI thread, at about 50 ms per MiB in a

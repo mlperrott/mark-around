@@ -35,7 +35,7 @@ const MAX_CELLS: usize = 20_000;
 const MAX_TABLE_TEXT: usize = 4 << 20;
 
 /// Elements whose content is not shown, or not text.
-const SKIPPED: &[&str] = &[
+pub(crate) const SKIPPED: &[&str] = &[
     "head", "script", "style", "noscript", "template", "title", "meta", "link", "base", "iframe",
     "object", "embed", "svg", "canvas", "audio", "video", "source", "track", "select", "option",
     "optgroup", "textarea", "button", "datalist", "map", "area", "xml", "param", "input",
@@ -96,14 +96,14 @@ const BLOCKS: &[&str] = &[
     "xmp",
 ];
 
-fn tag(node: &Node) -> Option<&str> {
+pub(crate) fn tag(node: &Node) -> Option<&str> {
     match &node.data {
         NodeData::Element { name, .. } => Some(&name.local),
         _ => None,
     }
 }
 
-fn attr(node: &Node, name: &str) -> Option<String> {
+pub(crate) fn attr(node: &Node, name: &str) -> Option<String> {
     match &node.data {
         NodeData::Element { attrs, .. } => attrs
             .borrow()
@@ -120,21 +120,21 @@ fn is_block(tag: &str) -> bool {
 
 /// What an element's `style` attribute says, of what Markdown can show.
 #[derive(Default)]
-struct Css {
+pub(crate) struct Css {
     bold: Option<bool>,
     italic: Option<bool>,
     strike: bool,
     mono: Option<bool>,
-    hidden: bool,
+    pub(crate) hidden: bool,
     pre: bool,
     /// Word's list paragraph, and its level (from 1).
     mso_level: Option<usize>,
     /// Word's list marker, drawn by Word, written by Markdown.
-    mso_ignore: bool,
+    pub(crate) mso_ignore: bool,
     align: Option<Align>,
 }
 
-fn css(node: &Node) -> Css {
+pub(crate) fn css(node: &Node) -> Css {
     let mut c = Css::default();
     let Some(style) = attr(node, "style") else {
         return c;

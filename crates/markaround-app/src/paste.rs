@@ -48,8 +48,9 @@
 //!
 //! * the clipboard's text is absent, blank, or one URL (`http:`, `https:`,
 //!   `file:` or `data:`), as browsers put an image's address with it; and
-//! * its HTML is absent, shows nothing, or is that one image (linked or
-//!   not), as browsers put an `<img>` tag with it.
+//! * its HTML is absent, shows nothing, or is one image (linked or not,
+//!   its `src` inline `data:` too: `markaround_html::shows`), as browsers
+//!   put an `<img>` tag with it, or is too large to read.
 //!
 //! Otherwise the text or HTML is what was copied, and the image a picture
 //! of it (a spreadsheet's cells come with one on some platforms): they
@@ -493,9 +494,9 @@ fn image_wins(text: Option<&str>, html: Option<&str>) -> bool {
         let t = t.trim();
         t.is_empty() || is_url(t)
     });
-    let html_ok = html.is_none_or(|h| {
-        markaround_html::to_markdown(h, "\n").is_none_or(|md| lone_image(&md.markdown))
-    });
+    // HTML too large to read (a `data:` image's can be) says no more than
+    // the text, which allows the image.
+    let html_ok = html.is_none_or(|h| markaround_html::shows(h) != Some(markaround_html::Shows::More));
     text_ok && html_ok
 }
 
@@ -508,39 +509,6 @@ fn is_url(t: &str) -> bool {
             .get(..p.len())
             .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
     }) && !t.contains(char::is_whitespace)
-}
-
-/// Markdown `md` is one image and nothing else: `![alt](dest)`, or that
-/// linked, `[![alt](dest)](href)`.
-fn lone_image(md: &str) -> bool {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    let mut depth = 0usize;
-    let mut images = 0;
-    let mut outer = vec![];
-    for ev in Parser::new(md) {
-        match ev {
-            // Anything inside the image is its alt text.
-            Event::Start(Tag::Image { .. }) => {
-                images += 1;
-                depth += 1;
-            }
-            Event::End(TagEnd::Image) => depth = depth.saturating_sub(1),
-            _ if depth > 0 => {}
-            Event::Start(Tag::Paragraph | Tag::Link { .. })
-            | Event::End(TagEnd::Paragraph | TagEnd::Link) => outer.push(ev),
-            // Text, a break, another block: more than the image.
-            _ => return false,
-        }
-    }
-    // One paragraph, around the image or a link holding only it.
-    let shape = |e: &Event| match e {
-        Event::Start(Tag::Paragraph) => 'p',
-        Event::End(TagEnd::Paragraph) => 'P',
-        Event::Start(Tag::Link { .. }) => 'l',
-        _ => 'L',
-    };
-    let shape: String = outer.iter().map(shape).collect();
-    images == 1 && (shape == "pP" || shape == "plLP")
 }
 
 /// The files on the clipboard, when any is an image (`attach::is_image`),
@@ -1352,7 +1320,7 @@ mod tests {
 
     #[test]
     fn an_image_wins_only_when_it_is_all_the_clipboard_says() {
-        use super::{image_wins, lone_image};
+        use super::image_wins;
         let img = r#"<img src="https://x.org/a.png" alt="A">"#;
         // Nothing else, or a browser's address and <img> tag with it.
         assert!(image_wins(None, None));
@@ -1366,6 +1334,18 @@ mod tests {
             Some(r#"<a href="https://x.org"><img src="a.png"></a>"#)
         ));
         assert!(image_wins(None, Some("<span></span>")), "HTML of nothing");
+        // A browser's Copy Image of an inline image: its alt text is no
+        // text of the page's.
+        assert!(image_wins(
+            None,
+            Some(r#"<img src="data:image/png;base64,AAAA" alt="Diagram">"#)
+        ));
+        // Too large to read, as a large one's is: the image.
+        let big = format!(
+            r#"<img src="data:image/png;base64,{}">"#,
+            "A".repeat(markaround_html::MAX_HTML)
+        );
+        assert!(image_wins(None, Some(&big)));
         // Text, or HTML that says more: what was copied.
         assert!(!image_wins(Some("Name\tQty\nPear\t3\n"), None));
         assert!(!image_wins(Some("hello"), None));
@@ -1383,15 +1363,6 @@ mod tests {
             Some("https://x.org/a_(1).png"),
             Some(r#"<img src="https://x.org/a_(1).png" title="x (y)" alt="a ]b[ c">"#)
         ));
-        assert!(lone_image("![a](b.png)"));
-        assert!(lone_image("![a](<b (1).png> \"t (x)\")"));
-        assert!(lone_image("![a \\] *b*](b.png)"));
-        assert!(lone_image("[![a](b.png)](https://x)"));
-        assert!(!lone_image("![a](b.png) x"));
-        assert!(!lone_image("![a](b.png))"));
-        assert!(!lone_image("[![a](b.png)](https://x) x"));
-        assert!(!lone_image("x ![a](b.png)"));
-        assert!(!lone_image("![a](b.png)\n\n![c](d.png)"));
     }
 
     #[test]
@@ -1686,6 +1657,19 @@ mod tests {
             let svg = Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec());
             let (text, _) = paste(&mut vcx, w, item(svg, Some("!")), false);
             assert_eq!(text, "x words**bold**!\n");
+            // A browser's Copy Image of an inline image: an <img> tag whose
+            // `data:` src the HTML conversion drops for its alt text. The
+            // image pastes, not "Diagram".
+            crate::clipboard_html::set_for_test(Some(
+                r#"<img src="data:image/png;base64,AAAA" alt="Diagram">"#,
+            ));
+            let (text, _) = paste(&mut vcx, w, item(png(), None), false);
+            let written = files(&d.path().join("assets"));
+            assert_eq!(written.len(), 1, "{written:?}");
+            let first = written[0].file_name().unwrap().to_str().unwrap();
+            assert_eq!(text, format!("x words**bold**!![](assets/{first})\n"));
+            std::fs::remove_file(&written[0]).unwrap();
+            w.update(&mut vcx, |e, _, _| e.undo()).unwrap();
             // A browser's Copy Image: its address and <img> tag, and the
             // image, which pastes.
             crate::clipboard_html::set_for_test(Some(r#"<img src="https://x.org/a.png">"#));
