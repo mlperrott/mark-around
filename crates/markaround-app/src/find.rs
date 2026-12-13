@@ -20,8 +20,9 @@
 //! undo step each. A match in a table goes through a Cell Edit, which
 //! rewrites only its row and keeps the table a table (escaping a `|` in the
 //! new text, for one); one that crosses cells or the table's structure
-//! (its pipes, the delimiter row, an Overflow Cell, a row's indent) is
-//! skipped and counted. Several matches in one row become one row patch.
+//! (its pipes, a cell's padding, the delimiter row, an Overflow Cell, a
+//! row's indent) is skipped and counted. Several matches in one row become
+//! one row patch.
 
 use crate::tables::TableModel;
 use crate::Editor;
