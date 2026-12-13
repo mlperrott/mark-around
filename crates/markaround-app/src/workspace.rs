@@ -310,22 +310,83 @@ pub(crate) fn new_window(cx: &mut App) {
     crate::window_queue::queued(cx, |cx| open_window_or_report(None, vec![], cx)).detach();
 }
 
-/// Open File (`folder` false) or Open Folder with no window open: ask,
-/// then open what was chosen as the OS's open would.
+/// Open File (`folder` false) or Open Folder when no Workspace took it:
+/// with no window open (macOS keeps running), or from the menu bar over a
+/// window whose dialog has the keyboard. Ask, then open what was chosen as
+/// the OS's open would; not while a window has a dialog or a "Save
+/// changes?" up, which the Open panel would cover, nor while an Open panel
+/// is already up.
 pub(crate) fn open_anywhere(folder: bool, cx: &mut App) {
-    let chosen = cx.prompt_for_paths(PathPromptOptions {
-        files: !folder,
-        directories: folder,
-        multiple: !folder,
-        prompt: None,
+    // The Action runs inside the active window's update, where that
+    // window cannot be read: look once the update is over.
+    cx.defer(move |cx| {
+        if busy_anywhere(cx) {
+            return;
+        }
+        let Some(up) = open_panel(cx) else {
+            return;
+        };
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: !folder,
+            prompt: None,
+        });
+        cx.spawn(async move |cx| {
+            let chosen = chosen.await;
+            drop(up);
+            match chosen {
+                Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open_in_turn(paths, cx)),
+                Ok(Ok(None)) => {} // cancelled
+                Ok(Err(e)) => eprintln!("markaround: cannot show the Open dialog: {e}"),
+                Err(_) => eprintln!("markaround: the Open dialog closed unexpectedly"),
+            }
+        })
+        .detach();
     });
-    cx.spawn(async move |cx| match chosen.await {
-        Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open_in_turn(paths, cx)),
-        Ok(Ok(None)) => {} // cancelled
-        Ok(Err(e)) => eprintln!("markaround: cannot show the Open dialog: {e}"),
-        Err(_) => eprintln!("markaround: the Open dialog closed unexpectedly"),
-    })
-    .detach();
+}
+
+/// Some window has a dialog up, or is asking "Save changes?" (or the Save
+/// As it led to). Call it outside any window's update.
+fn busy_anywhere(cx: &mut App) -> bool {
+    all(cx).iter().any(|(_, ws)| ws.read(cx).prompting.is_some())
+        || cx.windows().into_iter().any(|h| {
+            h.update(cx, |_, window, cx| dialog_up(window, cx))
+                .unwrap_or(false)
+        })
+}
+
+/// `window` shows a dialog (a window without the dialog layer has none).
+fn dialog_up(window: &mut Window, cx: &mut App) -> bool {
+    use gpui_kit::component::WindowExt as _;
+    window.root::<gpui_kit::base::Root>().flatten().is_some() && window.has_active_dialog(cx)
+}
+
+/// Whether an Open panel is up, app-wide. GPUI's panel is not modal, so a
+/// second Open (another window's, or the menu bar's) would stack a second
+/// panel over the first.
+#[derive(Default)]
+struct OpenPanel(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl Global for OpenPanel {}
+
+/// Held while an Open panel is up: dropping it, once the panel answers or
+/// its task is dropped, lets the next one open.
+struct OpenPanelUp(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl Drop for OpenPanelUp {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// Claim the app's one Open panel; None while one is already up.
+fn open_panel(cx: &mut App) -> Option<OpenPanelUp> {
+    let up = cx.default_global::<OpenPanel>().0.clone();
+    if up.replace(true) {
+        return None;
+    }
+    Some(OpenPanelUp(up))
 }
 
 /// Open `path` as a tab in the Workspace of window `handle` (a followed
@@ -571,6 +632,9 @@ impl Workspace {
         if self.opening {
             return;
         }
+        let Some(up) = open_panel(cx) else {
+            return;
+        };
         self.opening = true;
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -580,6 +644,7 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let chosen = chosen.await;
+            drop(up);
             let _ = this.update_in(cx, |ws, _, cx| {
                 ws.opening = false;
                 ws.notice.clear();
@@ -1042,6 +1107,9 @@ impl Workspace {
         if self.opening {
             return;
         }
+        let Some(up) = open_panel(cx) else {
+            return;
+        };
         self.opening = true;
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1051,6 +1119,7 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let chosen = chosen.await;
+            drop(up);
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.opening = false;
                 ws.notice.clear();
@@ -2364,6 +2433,63 @@ mod tests {
         cx.update(|cx| cx.dispatch_action(&super::NewFile));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    }
+
+    /// Open File and Open Folder from the menu bar over a dialog (About)
+    /// show no Open panel: the dialog has the keyboard, so the app-wide
+    /// handler takes them, and the panel would cover the dialog.
+    #[gpui_kit::test]
+    fn the_menu_bars_open_does_not_go_over_a_dialog(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (_ws, mut vcx) = root_window(cx, None, p);
+        vcx.update(|_, cx| crate::app_menu::init(cx));
+        vcx.update(|window, cx| crate::about::open(window, cx));
+        vcx.run_until_parked();
+        assert!(vcx.update(|w, cx| w.has_active_dialog(cx)));
+        for a in [
+            Box::new(super::OpenFile) as Box<dyn gpui_kit::Action>,
+            Box::new(super::OpenFolder),
+        ] {
+            vcx.update(|window, cx| window.dispatch_action(a.boxed_clone(), cx));
+            vcx.run_until_parked();
+            assert!(!vcx.did_prompt_for_paths(), "{}", a.name());
+            // Nor straight from the app, as the menu bar's item runs it.
+            vcx.update(|_, cx| cx.dispatch_action(a.as_ref()));
+            vcx.run_until_parked();
+            assert!(!vcx.did_prompt_for_paths(), "{}", a.name());
+        }
+    }
+
+    /// One Open panel at a time, app-wide: GPUI's is not modal, so Open
+    /// again (from the menu bar with no window, or from a window) while one
+    /// is up stacks nothing; once it answers, Open asks again.
+    #[gpui_kit::test]
+    fn only_one_open_panel_is_up_at_a_time(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::app_menu::init);
+        for _ in 0..3 {
+            cx.update(|cx| cx.dispatch_action(&super::OpenFile));
+        }
+        cx.update(|cx| cx.dispatch_action(&super::OpenFolder));
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert!(!cx.did_prompt_for_paths(), "only the first asked");
+        cx.update(|cx| cx.dispatch_action(&super::OpenFolder));
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths(), "the answer let the next one ask");
+        // A window's Open waits for the app's panel too.
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        ws.update_in(&mut vcx, |ws, window, cx| ws.open_dialog(window, cx));
+        vcx.run_until_parked();
+        vcx.simulate_path_prompt_response(|_| None);
+        vcx.run_until_parked();
+        assert!(!vcx.did_prompt_for_paths(), "the window's Open stacked none");
+        ws.update_in(&mut vcx, |ws, window, cx| ws.open_dialog(window, cx));
+        vcx.run_until_parked();
+        assert!(vcx.did_prompt_for_paths());
     }
 
     /// The Action `keys` runs in `bindings`, the last binding winning as in
