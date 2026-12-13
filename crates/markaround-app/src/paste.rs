@@ -52,6 +52,11 @@
 //!   its `src` inline `data:` too: `markaround_html::shows`), as browsers
 //!   put an `<img>` tag with it, or is too large to read.
 //!
+//! Where Markdown is literal (a code block or span, Front Matter, an HTML
+//! or math block, at either end of the selection), text that is not blank
+//! pastes instead, URL or not; with none, the image goes in as a dropped
+//! one does there, at the caret with no blank lines added.
+//!
 //! Otherwise the text or HTML is what was copied, and the image a picture
 //! of it (a spreadsheet's cells come with one on some platforms): they
 //! paste as above, and the image is ignored. Plain paste never writes an
@@ -130,7 +135,14 @@ impl Editor {
             // platform's clipboard.
             if let Some(img) = item.as_ref().and_then(clipboard_image) {
                 let text = item.as_ref().and_then(ClipboardItem::text);
-                if text_allows_image(text.as_deref()) {
+                // Where Markdown is literal (code, Front Matter, HTML,
+                // math), the clipboard's text, when it has some, rather
+                // than a link to the image; with none, the image goes in
+                // as a dropped one does.
+                let sel = self.sel();
+                let literal = text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    && (self.literal_at(sel.start) || self.literal_at(sel.end));
+                if !literal && text_allows_image(text.as_deref()) {
                     let html = crate::clipboard_html::read();
                     if html_allows_image(html.as_deref()) {
                         self.insert_image_data(img, cx);
@@ -170,30 +182,30 @@ impl Editor {
             return false;
         }
         let sel = self.sel();
-        let literal = |e: &mut Self, p: usize| {
-            e.table_span_around(p).is_some()
-                || matches!(
-                    e.block_around(p).and_then(|b| b.1),
-                    Some(
-                        BlockKind::CodeBlock
-                            | BlockKind::FrontMatter(_)
-                            | BlockKind::Html
-                            | BlockKind::MathBlock
-                    )
-                )
-        };
-        if literal(self, sel.start) || literal(self, sel.end) {
+        if [sel.start, sel.end]
+            .into_iter()
+            .any(|p| self.table_span_around(p).is_some() || self.literal_at(p))
+        {
             return false;
         }
-        // In a code span or a code block (one in a quote or list too), at
-        // either end.
-        for p in [sel.start, sel.end] {
-            let flags = self.format_flags_at(p..p);
-            if flags.contains(Flags::CODE) || flags.contains(Flags::CODE_BLOCK) {
-                return false;
-            }
-        }
         tabular::detect(text, Mode::Paste).is_none()
+    }
+
+    /// Whether Markdown at `p` is literal text: in a code block (one in a
+    /// quote or list too), a code span, Front Matter, an HTML block or a
+    /// math block.
+    pub(crate) fn literal_at(&mut self, p: usize) -> bool {
+        let block = matches!(
+            self.block_around(p).and_then(|b| b.1),
+            Some(
+                BlockKind::CodeBlock
+                    | BlockKind::FrontMatter(_)
+                    | BlockKind::Html
+                    | BlockKind::MathBlock
+            )
+        );
+        let flags = self.format_flags_at(p..p);
+        block || flags.contains(Flags::CODE) || flags.contains(Flags::CODE_BLOCK)
     }
 
     /// Paste `html` as Markdown at the selection, or `text` as
@@ -1552,6 +1564,32 @@ mod tests {
                 assert_eq!(e.buffer.text(), "abn\n");
             })
             .unwrap();
+        }
+
+        /// In code, text with the image pastes as text, a URL too; with no
+        /// text, the image goes in at the caret with no blank lines added.
+        #[gpui_kit::test]
+        fn in_code_text_wins_and_an_image_adds_no_blank_lines(cx: &mut TestAppContext) {
+            let d = tempfile::tempdir().unwrap();
+            let doc = b"```\na\n\nb\n```\n";
+            let (w, mut vcx) = open(cx, d.path(), Some(doc), 6..6);
+            let (text, _) = paste(&mut vcx, w, item(png(), Some("https://x.org/a.png")), false);
+            assert_eq!(text, "```\na\nhttps://x.org/a.png\nb\n```\n");
+            assert!(!d.path().join("assets").exists());
+            w.update(&mut vcx, |e, _, _| e.undo()).unwrap();
+            let (text, _) = paste(&mut vcx, w, item(png(), None), false);
+            let written = files(&d.path().join("assets"));
+            let name = written[0].file_name().unwrap().to_str().unwrap();
+            assert_eq!(text, format!("```\na\n![](assets/{name})\nb\n```\n"));
+            // In a code span, too: the text.
+            w.update(&mut vcx, |e, _, _| {
+                e.buffer = markaround_text::Buffer::open(b"see `co` here\n").unwrap();
+                e.live.reset();
+                e.move_to(6, false, false);
+            })
+            .unwrap();
+            let (text, _) = paste(&mut vcx, w, item(png(), Some("https://x.org/b.png")), false);
+            assert_eq!(text, "see `chttps://x.org/b.pngo` here\n");
         }
 
         /// A Windows screenshot comes as BMP: it is written as PNG.

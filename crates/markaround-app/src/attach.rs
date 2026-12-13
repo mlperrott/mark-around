@@ -29,8 +29,9 @@
 //! save is out of scope.
 //!
 //! On an empty line each image is its own paragraph, so it is drawn as a
-//! block image; elsewhere the images go inline at the drop point, a space
-//! between each. All of them are one undo step that only inserts text, in
+//! block image; elsewhere, and on an empty line of a code block, Front
+//! Matter, an HTML or math block (whose blank lines are its own text), the
+//! images go inline at the drop point, a space between each. All of them are one undo step that only inserts text, in
 //! the Document's line ending (ADR-0002). A read-only Document and Reading
 //! Mode refuse, with a status message.
 //!
@@ -1009,9 +1010,12 @@ impl Editor {
             self.move_to(o, false, false);
         }
         let line = self.buffer.line_of(self.caret);
+        // Not in code, Front Matter, HTML or math, whose blank lines are
+        // its own text: blank lines added there would change it.
         let empty_line = self.sel().is_empty()
             && self.cell_cursor().is_none()
-            && self.buffer.line_text(line).is_empty();
+            && self.buffer.line_text(line).is_empty()
+            && !self.literal_at(self.caret);
         if empty_line {
             let eol = self.buffer.line_ending().as_str();
             let block = images.join(&eol.repeat(2));
@@ -1660,6 +1664,27 @@ mod tests {
             assert_eq!(e.buffer.text(), doc);
         })
         .unwrap();
+    }
+
+    /// An empty line of a code block or Front Matter is its text: images
+    /// go there as they are, with no blank lines added around them.
+    #[gpui_kit::test]
+    fn in_literal_blocks_an_empty_line_gets_no_blank_lines(cx: &mut TestAppContext) {
+        for (doc, at) in [
+            ("```\na\n\nb\n```\n", 6),
+            ("- item\n\n  ```\n  a\n\n  b\n  ```\n", 18),
+            ("---\nt: 1\n\nu: 2\n---\n\nx\n", 9),
+        ] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                assert_eq!(e.buffer.line_text(e.buffer.line_of(at)), "", "{doc:?}");
+                assert!(e.insert_images(&[A.into()], Spot::At(at)));
+                let mut want = doc.to_string();
+                want.insert_str(at, A);
+                assert_eq!(e.buffer.text(), want);
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]
