@@ -122,15 +122,19 @@ impl Editor {
                 self.insert_image_files(&files, spot, cx);
                 return;
             }
-            // Image data, when it is all the clipboard says.
+            // Image data, when it is all the clipboard says. The text
+            // first: it is in hand, and the HTML is a trip to the
+            // platform's clipboard.
             if let Some(img) = item.as_ref().and_then(clipboard_image) {
                 let text = item.as_ref().and_then(ClipboardItem::text);
-                let html = crate::clipboard_html::read();
-                if image_wins(text.as_deref(), html.as_deref()) {
-                    self.insert_image_data(img, cx);
-                    return;
+                if text_allows_image(text.as_deref()) {
+                    let html = crate::clipboard_html::read();
+                    if html_allows_image(html.as_deref()) {
+                        self.insert_image_data(img, cx);
+                        return;
+                    }
+                    html_read = Some(html);
                 }
-                html_read = Some(html);
             }
         }
         // HTML may come without text: a clipboard of HTML alone still
@@ -487,17 +491,20 @@ fn clipboard_image(item: &ClipboardItem) -> Option<gpui_kit::Image> {
     })
 }
 
-/// Whether a clipboard holding an image, `text` and `html` means the
-/// image: see the module's rules.
-fn image_wins(text: Option<&str>, html: Option<&str>) -> bool {
-    let text_ok = text.is_none_or(|t| {
+/// Whether a clipboard holding an image and `text` may mean the image:
+/// see the module's rules.
+fn text_allows_image(text: Option<&str>) -> bool {
+    text.is_none_or(|t| {
         let t = t.trim();
         t.is_empty() || is_url(t)
-    });
-    // HTML too large to read (a `data:` image's can be) says no more than
-    // the text, which allows the image.
-    let html_ok = html.is_none_or(|h| markaround_html::shows(h) != Some(markaround_html::Shows::More));
-    text_ok && html_ok
+    })
+}
+
+/// Whether a clipboard holding an image and `html` may mean the image:
+/// see the module's rules. HTML too large to read (a `data:` image's can
+/// be) says no more than the text, which allows the image.
+fn html_allows_image(html: Option<&str>) -> bool {
+    html.is_none_or(|h| markaround_html::shows(h) != Some(markaround_html::Shows::More))
 }
 
 /// `t` is one URL of the kinds browsers put with a copied image.
@@ -1320,7 +1327,9 @@ mod tests {
 
     #[test]
     fn an_image_wins_only_when_it_is_all_the_clipboard_says() {
-        use super::image_wins;
+        use super::{html_allows_image, text_allows_image};
+        let image_wins =
+            |t: Option<&str>, h: Option<&str>| text_allows_image(t) && html_allows_image(h);
         let img = r#"<img src="https://x.org/a.png" alt="A">"#;
         // Nothing else, or a browser's address and <img> tag with it.
         assert!(image_wins(None, None));
@@ -1629,7 +1638,9 @@ mod tests {
         fn image_and_text_follow_the_rule(cx: &mut TestAppContext) {
             let d = tempfile::tempdir().unwrap();
             let (w, mut vcx) = open(cx, d.path(), Some(b"para\n\n"), 6..6);
-            // A spreadsheet's cells, with a picture of them: the table.
+            // A spreadsheet's cells, with a picture of them: the table. Its
+            // text rules out the image, and HTML, so none is read.
+            let reads = crate::clipboard_html::reads_for_test();
             let (text, _) = paste(
                 &mut vcx,
                 w,
@@ -1637,6 +1648,7 @@ mod tests {
                 false,
             );
             assert!(text.starts_with("para\n\n| Name | Qty |"), "{text:?}");
+            assert_eq!(crate::clipboard_html::reads_for_test(), reads);
             assert!(!d.path().join("assets").exists());
             // Words with an image: the words.
             w.update(&mut vcx, |e, _, _| {
@@ -1645,8 +1657,11 @@ mod tests {
                 e.move_to(1, false, false);
             })
             .unwrap();
+            // Read once, for the paste: not for the image as well.
+            let reads = crate::clipboard_html::reads_for_test();
             let (text, _) = paste(&mut vcx, w, item(png(), Some(" words")), false);
             assert_eq!(text, "x words\n");
+            assert_eq!(crate::clipboard_html::reads_for_test(), reads + 1);
             // HTML with an image: its Markdown.
             crate::clipboard_html::set_for_test(Some("<p><b>bold</b></p>"));
             let (text, _) = paste(&mut vcx, w, item(png(), None), false);

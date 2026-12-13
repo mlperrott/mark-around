@@ -62,11 +62,20 @@ fn platform_read() -> Option<String> {
 thread_local! {
     /// What tests put on the clipboard as HTML: they never read the real one.
     static FAKE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// How many times it was read: each read is a trip to the platform.
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn read() -> Option<String> {
+    READS.with(|r| r.set(r.get() + 1));
     FAKE.with(|f| f.borrow().clone())
+}
+
+/// How many times this thread's tests read the clipboard's HTML.
+#[cfg(test)]
+pub(crate) fn reads_for_test() -> usize {
+    READS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
