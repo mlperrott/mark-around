@@ -214,7 +214,8 @@ fn pasted_bytes(img: &Image) -> Result<std::borrow::Cow<'_, [u8]>, String> {
 pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Placed, String> {
     let why = |e: String| format!("the pasted image: {e}");
     let io = |e: std::io::Error| why(e.to_string());
-    let ext = pasted_extension(img.format).ok_or_else(|| why("not a format it can write".into()))?;
+    let ext =
+        pasted_extension(img.format).ok_or_else(|| why("not a format it can write".into()))?;
     let doc_dir = plan
         .doc_dir
         .as_ref()
@@ -1020,6 +1021,147 @@ mod tests {
 
     fn canon(p: &Path) -> PathBuf {
         fs::canonicalize(p).unwrap()
+    }
+
+    fn pasted(format: gpui_kit::ImageFormat, bytes: Vec<u8>) -> gpui_kit::Image {
+        gpui_kit::Image::from_bytes(format, bytes)
+    }
+
+    /// A 2x2 image in `format`, as the image crate writes it.
+    fn encoded(format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .write_to(&mut out, format)
+        .unwrap();
+        out.into_inner()
+    }
+
+    fn listing_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn pasted_images_are_written_as_they_are_and_never_overwrite() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let plan = Plan::new(Some(&doc), None, None);
+        let png = crate::images::tests_png(2, 2);
+        let p = place_bytes(
+            &pasted(ImageFormat::Png, png.clone()),
+            "20261213-101500",
+            &plan,
+        );
+        assert_eq!(
+            p.unwrap(),
+            Placed {
+                alt: String::new(),
+                dest: "assets/pasted-20261213-101500.png".into()
+            }
+        );
+        let first = notes.path().join("assets/pasted-20261213-101500.png");
+        assert_eq!(fs::read(&first).unwrap(), png);
+        // The same name again, even with the same bytes: `-2`, then `-3`;
+        // what is there is kept.
+        let other = encoded(image::ImageFormat::Png);
+        for n in 2..=3 {
+            let p = place_bytes(
+                &pasted(ImageFormat::Png, other.clone()),
+                "20261213-101500",
+                &plan,
+            );
+            assert_eq!(
+                p.unwrap().dest,
+                format!("assets/pasted-20261213-101500-{n}.png")
+            );
+        }
+        assert_eq!(fs::read(&first).unwrap(), png);
+        let jpg = encoded(image::ImageFormat::Jpeg);
+        let p = place_bytes(
+            &pasted(ImageFormat::Jpeg, jpg.clone()),
+            "20261213-101501",
+            &plan,
+        );
+        assert_eq!(p.unwrap().dest, "assets/pasted-20261213-101501.jpg");
+        assert_eq!(
+            fs::read(notes.path().join("assets/pasted-20261213-101501.jpg")).unwrap(),
+            jpg
+        );
+        // Nothing hidden is left behind.
+        assert_eq!(
+            listing_of(&notes.path().join("assets")),
+            [
+                "pasted-20261213-101500-2.png",
+                "pasted-20261213-101500-3.png",
+                "pasted-20261213-101500.png",
+                "pasted-20261213-101501.jpg"
+            ]
+        );
+    }
+
+    #[test]
+    fn pasted_bmp_and_tiff_become_png() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let plan = Plan::new(Some(&doc), None, None);
+        for (format, from) in [
+            (ImageFormat::Bmp, image::ImageFormat::Bmp),
+            (ImageFormat::Tiff, image::ImageFormat::Tiff),
+        ] {
+            let stamp = format!("{format:?}");
+            let p = place_bytes(&pasted(format, encoded(from)), &stamp, &plan).unwrap();
+            assert_eq!(p.dest, format!("assets/pasted-{stamp}.png"));
+            let bytes = fs::read(notes.path().join(format!("assets/pasted-{stamp}.png"))).unwrap();
+            let back = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .unwrap()
+                .to_rgba8();
+            assert_eq!(back.dimensions(), (2, 2));
+            assert_eq!(back.get_pixel(1, 1).0, [10, 20, 30, 255]);
+        }
+        // Bytes that are no BMP: refused, nothing written.
+        let bad = place_bytes(&pasted(ImageFormat::Bmp, b"nope".to_vec()), "bad", &plan);
+        assert!(bad.unwrap_err().starts_with("the pasted image: "));
+        assert_eq!(
+            listing_of(&notes.path().join("assets")),
+            ["pasted-Bmp.png", "pasted-Tiff.png"]
+        );
+    }
+
+    #[test]
+    fn pasted_images_follow_the_setting_and_refuse_untitled() {
+        use super::{pasted_extension, place_bytes};
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let p = place_bytes(&png(), "s", &Plan::new(Some(&doc), None, Some("img/x")));
+        assert_eq!(p.unwrap().dest, "img/x/pasted-s.png");
+        // An empty setting: beside the Document.
+        let p = place_bytes(&png(), "s", &Plan::new(Some(&doc), None, Some("")));
+        assert_eq!(p.unwrap().dest, "pasted-s.png");
+        assert!(place_bytes(&png(), "s", &Plan::new(None, None, None)).is_err());
+        for f in [ImageFormat::Svg, ImageFormat::Ico, ImageFormat::Pnm] {
+            assert_eq!(pasted_extension(f), None);
+            assert!(
+                place_bytes(&pasted(f, vec![1]), "t", &Plan::new(Some(&doc), None, None)).is_err()
+            );
+        }
+        assert_eq!(pasted_extension(ImageFormat::Webp), Some("webp"));
+        assert_eq!(pasted_extension(ImageFormat::Gif), Some("gif"));
     }
 
     #[test]

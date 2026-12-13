@@ -1343,4 +1343,330 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[test]
+    fn an_image_wins_only_when_it_is_all_the_clipboard_says() {
+        use super::{image_wins, lone_image};
+        let img = r#"<img src="https://x.org/a.png" alt="A">"#;
+        // Nothing else, or a browser's address and <img> tag with it.
+        assert!(image_wins(None, None));
+        assert!(image_wins(Some("  \n"), None));
+        assert!(image_wins(Some("https://x.org/a.png"), None));
+        assert!(image_wins(Some("HTTPS://x.org/a.png"), None));
+        assert!(image_wins(Some("data:image/png;base64,AAAA"), None));
+        assert!(image_wins(Some("https://x.org/a.png"), Some(img)));
+        assert!(image_wins(
+            None,
+            Some(r#"<a href="https://x.org"><img src="a.png"></a>"#)
+        ));
+        assert!(image_wins(None, Some("<span></span>")), "HTML of nothing");
+        // Text, or HTML that says more: what was copied.
+        assert!(!image_wins(Some("Name\tQty\nPear\t3\n"), None));
+        assert!(!image_wins(Some("hello"), None));
+        assert!(!image_wins(Some("see https://x.org/a.png"), None));
+        assert!(!image_wins(Some("x.org/a.png"), None));
+        assert!(!image_wins(
+            None,
+            Some("<table><tr><td>1</td></tr></table>")
+        ));
+        assert!(!image_wins(None, Some(&format!("{img} and text"))));
+        assert!(!image_wins(None, Some(&format!("{img}{img}"))));
+        assert!(!image_wins(Some("hello"), Some(img)));
+        assert!(lone_image("![a](b.png)"));
+        assert!(lone_image("[![a](b.png)](https://x)"));
+        assert!(!lone_image("![a](b.png) x"));
+        assert!(!lone_image("![a](b.png))"));
+        assert!(!lone_image("[![a](b.png)](https://x) x"));
+        assert!(!lone_image("x ![a](b.png)"));
+        assert!(!lone_image("![a](b.png)\n\n![c](d.png)"));
+    }
+
+    /// Pasting image data (a screenshot) through the keys, with a fake
+    /// clipboard.
+    mod image_data {
+        use crate::Editor;
+        use gpui_kit::{
+            ClipboardEntry, ClipboardItem, ClipboardString, Image, ImageFormat, TestAppContext,
+            VisualTestContext, WindowHandle,
+        };
+        use std::path::{Path, PathBuf};
+
+        fn key(plain: bool) -> String {
+            let m = if cfg!(target_os = "macos") {
+                "cmd"
+            } else {
+                "ctrl"
+            };
+            if plain {
+                format!("{m}-shift-v")
+            } else {
+                format!("{m}-v")
+            }
+        }
+
+        fn png() -> Image {
+            Image::from_bytes(ImageFormat::Png, crate::images::tests_png(2, 2))
+        }
+
+        fn item(img: Image, text: Option<&str>) -> ClipboardItem {
+            let mut entries = vec![ClipboardEntry::Image(img)];
+            if let Some(t) = text {
+                entries.push(ClipboardEntry::String(ClipboardString::new(t.into())));
+            }
+            ClipboardItem { entries }
+        }
+
+        /// A window on `doc.md` in `dir`, holding `bytes` (`None`:
+        /// Untitled), with `select` selected and focus.
+        fn open(
+            cx: &mut TestAppContext,
+            dir: &Path,
+            bytes: Option<&[u8]>,
+            select: std::ops::Range<usize>,
+        ) -> (WindowHandle<Editor>, VisualTestContext) {
+            cx.update(crate::bind_editor_keys);
+            // The status bar's Notice has a gpui-kit button.
+            crate::ribbon::init_for_tests(cx);
+            let doc = bytes.map(|b| {
+                let doc = dir.join("doc.md");
+                std::fs::write(&doc, b).unwrap();
+                doc
+            });
+            let w = cx.add_window(move |_, cx| {
+                let mut e = Editor::open(doc, cx.focus_handle());
+                e.select_range(select);
+                e
+            });
+            let mut vcx = VisualTestContext::from_window(w.into(), cx);
+            w.update(&mut vcx, |e, window, cx| window.focus(&e.focus, cx))
+                .unwrap();
+            (w, vcx)
+        }
+
+        fn paste(
+            vcx: &mut VisualTestContext,
+            w: WindowHandle<Editor>,
+            clip: ClipboardItem,
+            plain: bool,
+        ) -> (String, Option<String>) {
+            vcx.write_to_clipboard(clip);
+            vcx.simulate_keystrokes(&key(plain));
+            vcx.run_until_parked();
+            w.update(vcx, |e, _, _| {
+                (e.buffer.text(), e.status.text().map(str::to_owned))
+            })
+            .unwrap()
+        }
+
+        /// The files in `dir`, sorted; none when it is missing.
+        fn files(dir: &Path) -> Vec<PathBuf> {
+            let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+                .map(|d| d.map(|e| e.unwrap().path()).collect())
+                .unwrap_or_default();
+            out.sort();
+            out
+        }
+
+        /// `name` is `pasted-YYYYMMDD-HHMMSS.{ext}`.
+        fn stamped(name: &str, ext: &str) -> bool {
+            let Some(stamp) = name
+                .strip_prefix("pasted-")
+                .and_then(|r| r.strip_suffix(&format!(".{ext}")))
+            else {
+                return false;
+            };
+            let b = stamp.as_bytes();
+            b.len() == 15
+                && b[8] == b'-'
+                && b.iter()
+                    .enumerate()
+                    .all(|(i, c)| i == 8 || c.is_ascii_digit())
+        }
+
+        /// A screenshot pastes over the selection as a link to a new file
+        /// in `assets/`: only the selection's bytes change (a BOM and CRLF
+        /// kept), and one undo gives the Document's bytes back.
+        #[gpui_kit::test]
+        fn a_pasted_png_is_written_and_linked_in_one_undo_step(cx: &mut TestAppContext) {
+            let d = tempfile::tempdir().unwrap();
+            let bytes = b"\xEF\xBB\xBFsay hi\r\nmore\r\n";
+            let (w, mut vcx) = open(cx, d.path(), Some(bytes), 4..6);
+            let (_, status) = paste(&mut vcx, w, item(png(), None), false);
+            assert_eq!(status, None);
+            let written = files(&d.path().join("assets"));
+            assert_eq!(written.len(), 1, "{written:?}");
+            let name = written[0].file_name().unwrap().to_str().unwrap();
+            assert!(stamped(name, "png"), "{name}");
+            assert_eq!(
+                std::fs::read(&written[0]).unwrap(),
+                crate::images::tests_png(2, 2)
+            );
+            w.update(&mut vcx, |e, _, _| {
+                let mut want = b"\xEF\xBB\xBFsay ".to_vec();
+                want.extend_from_slice(format!("![](assets/{name})").as_bytes());
+                want.extend_from_slice(b"\r\nmore\r\n");
+                assert_eq!(e.buffer.save_bytes(), want);
+                e.undo();
+                assert_eq!(e.buffer.save_bytes(), bytes.to_vec());
+                assert!(!e.buffer.is_dirty());
+            })
+            .unwrap();
+        }
+
+        /// A Windows screenshot comes as BMP: it is written as PNG.
+        #[gpui_kit::test]
+        fn a_pasted_bmp_becomes_a_png(cx: &mut TestAppContext) {
+            let d = tempfile::tempdir().unwrap();
+            let (w, mut vcx) = open(cx, d.path(), Some(b"\n"), 0..0);
+            let mut bmp = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image::RgbImage::new(3, 2))
+                .write_to(&mut bmp, image::ImageFormat::Bmp)
+                .unwrap();
+            let img = Image::from_bytes(ImageFormat::Bmp, bmp.into_inner());
+            let (text, status) = paste(&mut vcx, w, item(img, None), false);
+            assert_eq!(status, None);
+            let written = files(&d.path().join("assets"));
+            let name = written[0].file_name().unwrap().to_str().unwrap();
+            assert!(stamped(name, "png"), "{name}");
+            // On an empty line: a block image.
+            assert_eq!(text, format!("![](assets/{name})\n"));
+            let png = std::fs::read(&written[0]).unwrap();
+            let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+            assert_eq!((back.width(), back.height()), (3, 2));
+        }
+
+        /// A name already taken (a screenshot pasted in the same second)
+        /// gives `-2`, and the file there is kept.
+        #[gpui_kit::test]
+        fn a_taken_name_gives_the_next(cx: &mut TestAppContext) {
+            let d = tempfile::tempdir().unwrap();
+            let (w, mut vcx) = open(cx, d.path(), Some(b"a\n"), 1..1);
+            // Taken for this second and the next few, whichever the paste
+            // lands in.
+            let assets = d.path().join("assets");
+            std::fs::create_dir(&assets).unwrap();
+            let now = jiff::Zoned::now();
+            let mut taken = vec![];
+            for s in 0..5 {
+                let t = now.checked_add(jiff::SignedDuration::from_secs(s)).unwrap();
+                let name = format!("pasted-{}.png", t.strftime("%Y%m%d-%H%M%S"));
+                std::fs::write(assets.join(&name), b"mine").unwrap();
+                taken.push(name);
+            }
+            let (text, status) = paste(&mut vcx, w, item(png(), None), false);
+            assert_eq!(status, None);
+            let new: Vec<PathBuf> = files(&assets)
+                .into_iter()
+                .filter(|p| !taken.iter().any(|t| p.ends_with(t)))
+                .collect();
+            assert_eq!(new.len(), 1, "{new:?}");
+            let name = new[0].file_name().unwrap().to_str().unwrap();
+            assert!(
+                taken.iter().any(|t| t.replace(".png", "-2.png") == name),
+                "{name}"
+            );
+            assert_eq!(text, format!("a![](assets/{name})\n"));
+            for t in &taken {
+                assert_eq!(std::fs::read(assets.join(t)).unwrap(), b"mine");
+            }
+        }
+
+        /// An Untitled Document has no folder: refused, with a notice.
+        #[gpui_kit::test]
+        fn untitled_documents_refuse(cx: &mut TestAppContext) {
+            let d = tempfile::tempdir().unwrap();
+            let (w, mut vcx) = open(cx, d.path(), None, 0..0);
+            let (text, status) = paste(&mut vcx, w, item(png(), None), false);
+            assert_eq!(text, "");
+            assert_eq!(
+                status.as_deref(),
+                Some("Save the Document first to paste images.")
+            );
+            assert!(files(d.path()).is_empty());
+            let pending = w.update(&mut vcx, |e, _, _| e.images_pending).unwrap();
+            assert_eq!(pending, 0, "nothing was set off to write a file");
+        }
+
+        /// Reading Mode and a read-only Document refuse, as a drop does,
+        /// and write no file.
+        #[gpui_kit::test]
+        fn reading_mode_and_read_only_refuse(cx: &mut TestAppContext) {
+            let d = tempfile::tempdir().unwrap();
+            let (w, mut vcx) = open(cx, d.path(), Some(b"hi\n"), 0..0);
+            w.update(&mut vcx, |e, _, _| {
+                e.set_view_mode(crate::live::ViewMode::Reading)
+            })
+            .unwrap();
+            let (text, status) = paste(&mut vcx, w, item(png(), None), false);
+            assert_eq!(text, "hi\n");
+            assert!(status.unwrap().contains("Reading Mode"));
+            w.update(&mut vcx, |e, _, _| {
+                e.set_view_mode(crate::live::ViewMode::Live);
+                e.read_only = Some("x".into());
+            })
+            .unwrap();
+            let (text, status) = paste(&mut vcx, w, item(png(), None), false);
+            assert_eq!(text, "hi\n");
+            assert!(status.unwrap().contains("read-only"));
+            assert_eq!(files(d.path()), [d.path().join("doc.md")]);
+        }
+
+        /// Plain paste never writes an image: the text, or nothing.
+        #[gpui_kit::test]
+        fn plain_paste_ignores_the_image(cx: &mut TestAppContext) {
+            let d = tempfile::tempdir().unwrap();
+            let (w, mut vcx) = open(cx, d.path(), Some(b"a\n"), 1..1);
+            let (text, _) = paste(&mut vcx, w, item(png(), None), true);
+            assert_eq!(text, "a\n");
+            let (text, _) = paste(&mut vcx, w, item(png(), Some("https://x.org/a.png")), true);
+            assert_eq!(text, "ahttps://x.org/a.png\n");
+            assert!(!d.path().join("assets").exists());
+        }
+
+        /// With text or HTML that says more than the image, they paste and
+        /// the image is ignored; with a browser's address and <img> tag,
+        /// the image pastes. Formats a paste doesn't write give the text.
+        #[gpui_kit::test]
+        fn image_and_text_follow_the_rule(cx: &mut TestAppContext) {
+            let d = tempfile::tempdir().unwrap();
+            let (w, mut vcx) = open(cx, d.path(), Some(b"para\n\n"), 6..6);
+            // A spreadsheet's cells, with a picture of them: the table.
+            let (text, _) = paste(
+                &mut vcx,
+                w,
+                item(png(), Some("Name\tQty\r\nPear\t3\r\n")),
+                false,
+            );
+            assert!(text.starts_with("para\n\n| Name | Qty |"), "{text:?}");
+            assert!(!d.path().join("assets").exists());
+            // Words with an image: the words.
+            w.update(&mut vcx, |e, _, _| {
+                e.buffer = markaround_text::Buffer::open(b"x\n").unwrap();
+                e.live.reset();
+                e.move_to(1, false, false);
+            })
+            .unwrap();
+            let (text, _) = paste(&mut vcx, w, item(png(), Some(" words")), false);
+            assert_eq!(text, "x words\n");
+            // HTML with an image: its Markdown.
+            crate::clipboard_html::set_for_test(Some("<p><b>bold</b></p>"));
+            let (text, _) = paste(&mut vcx, w, item(png(), None), false);
+            assert_eq!(text, "x words**bold**\n");
+            assert!(!d.path().join("assets").exists());
+            // An SVG is not written: its text pastes.
+            crate::clipboard_html::set_for_test(None);
+            let svg = Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec());
+            let (text, _) = paste(&mut vcx, w, item(svg, Some("!")), false);
+            assert_eq!(text, "x words**bold**!\n");
+            // A browser's Copy Image: its address and <img> tag, and the
+            // image, which pastes.
+            crate::clipboard_html::set_for_test(Some(r#"<img src="https://x.org/a.png">"#));
+            let (text, _) = paste(&mut vcx, w, item(png(), Some("https://x.org/a.png")), false);
+            crate::clipboard_html::set_for_test(None);
+            let written = files(&d.path().join("assets"));
+            assert_eq!(written.len(), 1, "{written:?}");
+            let name = written[0].file_name().unwrap().to_str().unwrap();
+            assert_eq!(text, format!("x words**bold**!![](assets/{name})\n"));
+        }
+    }
 }
