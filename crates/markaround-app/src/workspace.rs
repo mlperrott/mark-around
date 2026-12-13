@@ -2579,7 +2579,8 @@ mod tests {
         use gpui_kit::Action as _;
         let (_d, p) = files(&[("a.md", "hello")]);
         let (ws, mut vcx) = root_window(cx, None, p);
-        vcx.update(|_, cx| super::bind_keys(cx));
+        // Every binding, so an Editor or Ribbon key shadowing these fails.
+        vcx.update(|_, cx| crate::bind_all_keys(cx));
         let fired: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
         let log = fired.clone();
         let _watch = vcx.update(|_, cx| {
