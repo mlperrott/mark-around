@@ -92,7 +92,7 @@ impl AgentTints {
 
 /// Carry span `r` through `removed` bytes at `at` replaced by `inserted`
 /// bytes. False when the span's text was replaced, so it goes.
-fn follow_span(r: &mut Range<usize>, at: usize, removed: usize, inserted: usize) -> bool {
+pub(crate) fn follow_span(r: &mut Range<usize>, at: usize, removed: usize, inserted: usize) -> bool {
     let end = at + removed;
     if removed > 0 && at < r.end && end > r.start {
         return false;

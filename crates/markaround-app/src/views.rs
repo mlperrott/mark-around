@@ -78,6 +78,7 @@ pub(crate) struct ViewSlot {
     drop_hint: Option<usize>,
     reveal_top: bool,
     notice_focus: Option<FocusHandle>,
+    find: Option<crate::find::FindMarks>,
 }
 
 impl ViewSlot {
@@ -191,6 +192,7 @@ impl Editor {
                 drop_hint,
                 reveal_top,
                 notice_focus,
+                find,
             ]
         );
         std::mem::swap(&mut self.view, &mut s.id);
@@ -343,6 +345,7 @@ impl Editor {
             drop_hint: None,
             reveal_top: false,
             notice_focus: None,
+            find: None,
         });
         id
     }

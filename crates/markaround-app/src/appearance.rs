@@ -304,6 +304,10 @@ pub(crate) struct Palette {
     pub drop_caret: Rgba,
     /// Where an Agent Edit landed, at full strength.
     pub agent_tint: Rgba,
+    /// A Find Bar match, and the current one, under the text: the text
+    /// keeps AA contrast on either.
+    pub find_match: Rgba,
+    pub find_current: Rgba,
     /// Focus mode's veil over the lines outside the caret's block: the
     /// page colour, mostly opaque.
     pub focus_veil: Rgba,
@@ -400,6 +404,8 @@ pub(crate) const LIGHT: Palette = Palette {
     caret: hex(0x2563eb),
     drop_caret: hex(0xea580c),
     agent_tint: hex(0xf59e0b),
+    find_match: hex(0xfff5b8),
+    find_current: hex(0xffc777),
     focus_veil: hexa(0xffffffb8),
     thumb: hexa(0x8c959f80),
     thumb_hot: hexa(0x57606ab0),
@@ -460,6 +466,8 @@ pub(crate) const DARK: Palette = Palette {
     caret: hex(0x4493f8),
     drop_caret: hex(0xf0883e),
     agent_tint: hex(0xd29922),
+    find_match: hex(0x2b2a17),
+    find_current: hex(0x5a4200),
     focus_veil: hexa(0x0d1117b8),
     thumb: hexa(0x76839080),
     thumb_hot: hexa(0x9198a1b0),
@@ -652,6 +660,25 @@ mod tests {
                     "{name} {role:?}: {ratio:.2}:1 on code_block_bg, under {least}:1"
                 );
             }
+        }
+    }
+
+    /// Find Bar matches keep the text readable on them, in both
+    /// Appearances: body text at 4.5:1 (WCAG AA), links at 3:1; the
+    /// current match stands out from the others, and they from the page.
+    #[test]
+    fn find_highlights_keep_their_contrast() {
+        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            for (which, bg) in [("match", p.find_match), ("current", p.find_current)] {
+                let text = contrast(p.text, bg);
+                assert!(text >= 4.5, "{name} text on {which}: {text:.2}:1");
+                let link = contrast(p.link, bg);
+                assert!(link >= 3.0, "{name} link on {which}: {link:.2}:1");
+            }
+            let apart = contrast(p.find_match, p.find_current);
+            assert!(apart >= 1.25, "{name} current vs match: {apart:.2}:1");
+            let seen = contrast(p.find_match, p.background);
+            assert!(seen >= 1.05, "{name} match vs page: {seen:.2}:1");
         }
     }
 

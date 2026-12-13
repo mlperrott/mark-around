@@ -33,6 +33,7 @@ mod cli_install;
 mod clipboard_html;
 mod code_font;
 mod edit;
+mod find;
 mod geometry;
 mod highlight;
 mod images;
@@ -191,6 +192,9 @@ struct Editor {
     /// Where the latest Agent Edits landed, tinted in every view while
     /// they fade (`agent_edit.rs`).
     agent_tints: agent_edit::AgentTints,
+    /// This view's Find Bar matches, highlighted while it is open
+    /// (`find.rs`).
+    find: Option<find::FindMarks>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -344,6 +348,7 @@ impl Editor {
             reveal_top: false,
             outline: Default::default(),
             agent_tints: Default::default(),
+            find: None,
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();

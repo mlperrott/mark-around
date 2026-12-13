@@ -1,0 +1,807 @@
+//! Find and Replace in a Document (PRD 4.3): the Editor's side of a Pane's
+//! Find Bar (`find_bar.rs`).
+//!
+//! Matches are byte ranges of the Document's raw Markdown, in every View
+//! Mode (`markaround_search::find`). A view keeps the matches its Pane's
+//! Find Bar last found (`FindMarks`), with the text revision they were
+//! found in, and they are highlighted in its canvas: all of them dimly, the
+//! current one strongly. The current match is the one the view's selection
+//! is on: going to a match selects it, so in Live Preview its syntax shows
+//! as it does at the caret, and closing the bar leaves it selected.
+//!
+//! Matches never go stale. An edit from any source (typing, Undo, an Agent
+//! Edit, a reload) carries them through the Buffer's change log, dropping
+//! any whose text it touched, until the bar's search runs again on the new
+//! text; when the changes are unknown, or too many to follow, they are all
+//! dropped. Replace checks its match against the text as it is now before
+//! it changes anything, and Replace All finds every match again itself.
+//!
+//! Replace and Replace All change only the matched text (ADR-0002), as one
+//! undo step each. A match in a table goes through a Cell Edit, which
+//! rewrites only its row and keeps the table a table (escaping a `|` in the
+//! new text, for one); one that crosses cells or the table's structure
+//! (its pipes, the delimiter row, an Overflow Cell, a row's indent) is
+//! skipped and counted. Several matches in one row become one row patch.
+
+use crate::tables::TableModel;
+use crate::Editor;
+use markaround_search::find;
+use markaround_search::fulltext::Query;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// The most range-by-edit steps carrying matches through the edits since
+/// they were found may take; past it they are dropped until found again
+/// (as `agent_edit`'s tints are).
+const MAP_BUDGET: usize = 1 << 20;
+
+/// A view's matches: sorted, disjoint, non-empty byte ranges of the text
+/// at `revision`.
+#[derive(Debug, Clone)]
+pub(crate) struct FindMarks {
+    revision: u64,
+    ranges: Arc<Vec<Range<usize>>>,
+    /// There were more matches than these (the cap).
+    more: bool,
+}
+
+impl FindMarks {
+    pub(crate) fn new(revision: u64, ranges: Vec<Range<usize>>, more: bool) -> Self {
+        Self {
+            revision,
+            ranges: Arc::new(ranges),
+            more,
+        }
+    }
+
+    /// Carry the ranges through the Buffer's edits since `revision`,
+    /// dropping those whose text an edit replaced, even in part.
+    fn follow(&mut self, buffer: &markaround_text::Buffer) {
+        let since = std::mem::replace(&mut self.revision, buffer.revision());
+        if since == self.revision || self.ranges.is_empty() {
+            return;
+        }
+        let affordable = buffer
+            .edit_count_since(since)
+            .is_some_and(|n| n.saturating_mul(self.ranges.len()) <= MAP_BUDGET);
+        let ranges = Arc::make_mut(&mut self.ranges);
+        let Some(edits) = buffer.edits_since(since).filter(|_| affordable) else {
+            ranges.clear();
+            self.more = false;
+            return;
+        };
+        for (at, removed, inserted) in edits {
+            ranges.retain_mut(|r| {
+                // Text inserted at either end, or inside, is not part of a
+                // match: an insertion inside one ends it.
+                if removed == 0 && at > r.start && at < r.end {
+                    return false;
+                }
+                crate::agent_edit::follow_span(r, at, removed, inserted)
+            });
+        }
+    }
+}
+
+/// How a view's matches stand, for the bar's count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FindCount {
+    /// The match the selection is on, from 0.
+    pub(crate) current: Option<usize>,
+    pub(crate) total: usize,
+    /// There were more than `total`.
+    pub(crate) more: bool,
+}
+
+/// What Replace did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Replaced {
+    /// The selection was on no match: Replace went to the next one first,
+    /// changing nothing.
+    WentToMatch,
+    /// There is no match to replace.
+    NoMatch,
+    /// The current match was replaced (or, `skipped`, left alone: it
+    /// crosses a table's cells); the next one is selected.
+    Done { skipped: bool },
+}
+
+/// What Replace All did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplacedAll {
+    pub(crate) replaced: usize,
+    /// Matches in tables left alone: across cells or on the structure.
+    pub(crate) skipped: usize,
+}
+
+/// A top-level table: its span (from its first line's start to its last
+/// line's end) and its grid model, when it has one.
+pub(crate) type TableAt = (Range<usize>, Option<Rc<TableModel>>);
+
+/// The edits that replace some matches.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// Sorted, disjoint replacements of the text, each on char boundaries;
+    /// none that would change nothing.
+    pub(crate) edits: Vec<(Range<usize>, String)>,
+    pub(crate) replaced: usize,
+    pub(crate) skipped: usize,
+    /// Where the new text of the last match replaced ends, in the text
+    /// after the edits. Exact only when one match is replaced.
+    pub(crate) landed_end: Option<usize>,
+}
+
+/// Plan replacing `matches` (sorted, disjoint, on char boundaries of
+/// `text`) by what `with` gives each, `tables` being `text`'s top-level
+/// tables in order. A match `with` gives nothing for is left alone.
+pub(crate) fn plan(
+    text: &str,
+    matches: &[Range<usize>],
+    tables: &[TableAt],
+    with: impl Fn(&Range<usize>) -> Option<String>,
+) -> Plan {
+    let mut p = Plan::default();
+    // The amount the edits so far lengthened the text by, for `landed_end`.
+    let mut grown: isize = 0;
+    let mut i = 0;
+    while let Some(m) = matches.get(i) {
+        let t = tables.partition_point(|(span, _)| span.end < m.start);
+        let table = tables
+            .get(t)
+            .filter(|(span, _)| span.start <= m.start && m.end <= span.end);
+        let Some((span, model)) = table else {
+            i += 1;
+            let Some(new) = with(m) else { continue };
+            p.replaced += 1;
+            p.landed_end = Some(shift(m.start + new.len(), grown));
+            if text.get(m.clone()) != Some(new.as_str()) {
+                grown += new.len() as isize - m.len() as isize;
+                p.edits.push((m.clone(), new));
+            }
+            continue;
+        };
+        // Every match in this table: matches never span lines, so each is
+        // inside it or outside.
+        let n = matches
+            .get(i..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|r| r.end <= span.end)
+            .count();
+        let inside = matches.get(i..i + n).unwrap_or_default();
+        i += n;
+        let Some(model) = model else {
+            p.skipped += n;
+            continue;
+        };
+        let Some(table_text) = text.get(span.clone()) else {
+            p.skipped += n;
+            continue;
+        };
+        let done = table_edit(table_text, span.start, model, inside, &with);
+        p.replaced += done.replaced;
+        p.skipped += done.skipped;
+        if let Some(end) = done.landed_end {
+            p.landed_end = Some(shift(span.start + end, grown));
+        }
+        if let Some((r, new)) = done.edit {
+            grown += new.len() as isize - r.len() as isize;
+            p.edits.push((r, new));
+        }
+    }
+    p
+}
+
+fn shift(o: usize, by: isize) -> usize {
+    o.saturating_add_signed(by)
+}
+
+/// One table's matches, replaced through Cell Edits.
+struct TableDone {
+    /// The table's text changed, as its smallest replacement.
+    edit: Option<(Range<usize>, String)>,
+    replaced: usize,
+    skipped: usize,
+    /// Where the last replaced match's new text ends, from the table's
+    /// start, in its new text.
+    landed_end: Option<usize>,
+}
+
+/// Replace `matches` (document offsets, all inside the table at `start`)
+/// in `table_text` through the table's grid model, one Cell Edit per cell:
+/// each cell's raw text with its matches replaced is spliced in as typing
+/// would (escaped, re-padded), bottom row first, so the rows above keep
+/// their offsets; a row with several cells is read again after each.
+fn table_edit(
+    table_text: &str,
+    start: usize,
+    model: &TableModel,
+    matches: &[Range<usize>],
+    with: &impl Fn(&Range<usize>) -> Option<String>,
+) -> TableDone {
+    let t = &model.table;
+    let bytes = table_text.as_bytes();
+    // A boundary between `\` and the `|` it escapes splits the escape.
+    let splits_escape = |o: usize| {
+        o > 0 && bytes.get(o - 1) == Some(&b'\\') && bytes.get(o) == Some(&b'|')
+    };
+    // The matches each cell holds, in order: (row, col, its matches as
+    // table offsets, with their new text).
+    let mut cells: Vec<(usize, usize, Vec<(Range<usize>, String)>)> = vec![];
+    let mut skipped = 0;
+    for m in matches {
+        let r = m.start - start..m.end - start;
+        let place = t.cell_at(r.start).and_then(|(row, col)| {
+            let x = t.cell_extent(row, col)?;
+            (x.start <= r.start && r.end <= x.end).then_some((row, col))
+        });
+        let Some((row, col)) = place.filter(|_| !splits_escape(r.start) && !splits_escape(r.end))
+        else {
+            skipped += 1;
+            continue;
+        };
+        let Some(new) = with(m) else { continue };
+        match cells.last_mut() {
+            Some((pr, pc, list)) if (*pr, *pc) == (row, col) => list.push((r, new)),
+            _ => cells.push((row, col, vec![(r, new)])),
+        }
+    }
+    let mut out = table_text.to_string();
+    let mut current: Option<markaround_table::Table> = None;
+    let mut last_row = None;
+    let mut replaced = 0;
+    // Where the last cell's (in document order) replaced text ends, from
+    // the table's start, before the rows below it changed: rows below never
+    // move it.
+    let mut landed_end = None;
+    for (row, col, list) in cells.iter().rev() {
+        if last_row == Some(*row) {
+            // This row changed: read the table again for its offsets.
+            current = markaround_table::Table::parse(&out);
+        }
+        last_row = Some(*row);
+        let table = current.as_ref().unwrap_or(t);
+        let (Some(x), Some(old_x)) = (table.cell_extent(*row, *col), t.cell_extent(*row, *col))
+        else {
+            skipped += list.len();
+            continue;
+        };
+        // The cell's raw text, as it was, with its matches replaced.
+        let (Some(was), Some(now)) = (table_text.get(old_x.clone()), out.get(x.clone())) else {
+            skipped += list.len();
+            continue;
+        };
+        if was != now {
+            skipped += list.len();
+            continue;
+        }
+        let mut raw = String::with_capacity(was.len());
+        let mut at = old_x.start;
+        for (r, new) in list {
+            raw.push_str(table_text.get(at..r.start).unwrap_or_default());
+            raw.push_str(new);
+            at = r.end;
+        }
+        let tail = table_text.get(at..old_x.end).unwrap_or_default();
+        // The new text ends where the cell's tail begins, once escaped.
+        let Ok(patch) = table.cell_splice(*row, *col, 0..was.len(), &format!("{raw}{tail}"))
+        else {
+            skipped += list.len();
+            continue;
+        };
+        let Some(_) = out.get(patch.line.clone()) else {
+            skipped += list.len();
+            continue;
+        };
+        out.replace_range(patch.line.clone(), &patch.text);
+        replaced += list.len();
+        if landed_end.is_none() {
+            // The patch puts its whole insert (the cell's text) at
+            // `inserted`; the tail is the unchanged end of it.
+            let tail_escaped = escaped_len(tail);
+            landed_end = Some(patch.line.start + patch.inserted.end.saturating_sub(tail_escaped));
+        }
+    }
+    let edit = smallest_edit(table_text, &out).map(|(r, new)| (start + r.start..start + r.end, new));
+    TableDone {
+        edit,
+        replaced,
+        skipped,
+        landed_end,
+    }
+}
+
+/// How long `s` is with its pipes escaped as a cell writes them.
+fn escaped_len(s: &str) -> usize {
+    let mut n = 0;
+    let mut esc = false;
+    for c in s.chars() {
+        if c == '|' && !esc {
+            n += 1;
+        }
+        n += c.len_utf8();
+        esc = c == '\\' && !esc;
+    }
+    n
+}
+
+/// The smallest replacement turning `old` into `new`: their common start
+/// and end stay. `None` if they are the same.
+fn smallest_edit(old: &str, new: &str) -> Option<(Range<usize>, String)> {
+    if old == new {
+        return None;
+    }
+    let (o, n) = (old.as_bytes(), new.as_bytes());
+    let mut pre = o.iter().zip(n).take_while(|(a, b)| a == b).count();
+    while !(old.is_char_boundary(pre) && new.is_char_boundary(pre)) {
+        pre -= 1;
+    }
+    let max_suf = o.len().min(n.len()) - pre;
+    let mut suf = o
+        .iter()
+        .rev()
+        .zip(n.iter().rev())
+        .take(max_suf)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !(old.is_char_boundary(o.len() - suf) && new.is_char_boundary(n.len() - suf)) {
+        suf -= 1;
+    }
+    Some((
+        pre..o.len() - suf,
+        new.get(pre..n.len() - suf).unwrap_or_default().to_string(),
+    ))
+}
+
+impl Editor {
+    /// Give view `view` its Find Bar's matches, or none (the bar closed).
+    pub(crate) fn set_find_marks(&mut self, view: crate::views::ViewId, marks: Option<FindMarks>) {
+        self.with_view(view, |e| e.find = marks);
+    }
+
+    /// View `view`'s matches as the bar counts them, carried to the text
+    /// as it is now.
+    pub(crate) fn find_count(&mut self, view: crate::views::ViewId) -> Option<FindCount> {
+        self.with_view(view, |e| {
+            let sel = e.sel();
+            let marks = e.find_marks_now()?;
+            Some(FindCount {
+                current: current_of(&marks.ranges, &sel),
+                total: marks.ranges.len(),
+                more: marks.more,
+            })
+        })
+        .flatten()
+    }
+
+    /// The resident view's matches, carried to the current text.
+    fn find_marks_now(&mut self) -> Option<&FindMarks> {
+        let buffer = &self.buffer;
+        let marks = self.find.as_mut()?;
+        marks.follow(buffer);
+        Some(marks)
+    }
+
+    /// The resident view's matches that overlap `bytes` (the painted part
+    /// of the text), each with whether it is the current one.
+    pub(crate) fn find_highlights(&mut self, bytes: Range<usize>) -> Vec<(Range<usize>, bool)> {
+        let sel = self.sel();
+        let Some(marks) = self.find_marks_now() else {
+            return vec![];
+        };
+        let r = &marks.ranges;
+        let from = r.partition_point(|m| m.end <= bytes.start);
+        let to = r.partition_point(|m| m.start < bytes.end).max(from);
+        r.get(from..to)
+            .unwrap_or_default()
+            .iter()
+            .map(|m| (m.clone(), *m == sel))
+            .collect()
+    }
+
+    /// Go to the next (or previous) match in view `view`, from its
+    /// selection, wrapping at the end: it is selected and scrolled into
+    /// view. False when there is none.
+    pub(crate) fn find_step(&mut self, view: crate::views::ViewId, forward: bool) -> bool {
+        self.with_view(view, |e| {
+            let sel = e.sel();
+            let Some(marks) = e.find_marks_now() else {
+                return false;
+            };
+            let Some(to) = step(&marks.ranges, &sel, forward) else {
+                return false;
+            };
+            e.select_match(to);
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Select the match nearest the view's selection, at or after its
+    /// start (else the first), as typing in the Find field does. False
+    /// when there is none.
+    pub(crate) fn find_nearest(&mut self, view: crate::views::ViewId) -> bool {
+        self.with_view(view, |e| {
+            let sel = e.sel();
+            let Some(marks) = e.find_marks_now() else {
+                return false;
+            };
+            let r = &marks.ranges;
+            let i = r.partition_point(|m| m.start < sel.start);
+            let Some(to) = r.get(i).or_else(|| r.first()).cloned() else {
+                return false;
+            };
+            e.select_match(to);
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Select a match (offsets in the current text) and bring it into view.
+    fn select_match(&mut self, r: Range<usize>) {
+        if !(self.buffer.is_caret_boundary(r.start) && self.buffer.is_caret_boundary(r.end)) {
+            return;
+        }
+        self.select_range(r);
+        self.follow_caret = true;
+    }
+
+    /// Why this Document can't be changed by Replace now, if it can't.
+    fn replace_lock(&self) -> Option<String> {
+        if let Some(why) = &self.read_only {
+            return Some(why.clone());
+        }
+        if self.live.mode == crate::live::ViewMode::Reading {
+            return Some("Reading Mode is find-only.".into());
+        }
+        if self.closing || self.saving_as || self.any_view_asks_about_a_table() {
+            return Some("A dialog is open on this Document.".into());
+        }
+        None
+    }
+
+    /// Replace the current match in view `view` (the one its selection is
+    /// on, checked against the text now) with `with` (`find::expand`d),
+    /// then select the next match after its new text. With the selection on
+    /// no match, select the next one instead. `Err` says why the Document
+    /// can't be changed.
+    pub(crate) fn find_replace(
+        &mut self,
+        view: crate::views::ViewId,
+        query: &Query,
+        with: &str,
+    ) -> Result<Replaced, String> {
+        self.with_view(view, |e| e.replace_current(query, with))
+            .unwrap_or(Ok(Replaced::NoMatch))
+    }
+
+    fn replace_current(&mut self, query: &Query, with: &str) -> Result<Replaced, String> {
+        if let Some(why) = self.replace_lock() {
+            return Err(why);
+        }
+        let text = self.buffer.text();
+        let sel = self.sel();
+        if !find::is_match(query, &text, &sel) {
+            let next = find::find_at(query, &text, sel.start).or_else(|| find::find_at(query, &text, 0));
+            return Ok(match next {
+                Some(r) => {
+                    self.select_match(r);
+                    Replaced::WentToMatch
+                }
+                None => Replaced::NoMatch,
+            });
+        }
+        let tables = self.tables_now(&text);
+        let p = plan(&text, std::slice::from_ref(&sel), &tables, |m| {
+            find::expand(query, &text, m, with)
+        });
+        let skipped = p.skipped > 0;
+        let from = if skipped {
+            sel.end
+        } else {
+            self.apply_plan(&p);
+            p.landed_end.unwrap_or(sel.end)
+        };
+        let text = if skipped { text } else { self.buffer.text() };
+        let next = find::find_at(query, &text, from.min(text.len()))
+            .or_else(|| find::find_at(query, &text, 0));
+        match next {
+            Some(r) => self.select_match(r),
+            None => {
+                // Nothing left: the caret stays after the new text.
+                if !skipped {
+                    let o = self.buffer.caret_floor(from);
+                    self.select_range(o..o);
+                }
+            }
+        }
+        Ok(Replaced::Done { skipped })
+    }
+
+    /// Replace every match of `query` in the Document with `with`, as one
+    /// undo step, finding them again in the text as it is now (uncapped).
+    /// `Err` says why the Document can't be changed.
+    pub(crate) fn find_replace_all(
+        &mut self,
+        view: crate::views::ViewId,
+        query: &Query,
+        with: &str,
+    ) -> Result<ReplacedAll, String> {
+        self.with_view(view, |e| {
+            if let Some(why) = e.replace_lock() {
+                return Err(why);
+            }
+            let text = e.buffer.text();
+            let matches = find::find_all(query, &text, usize::MAX);
+            if matches.is_empty() {
+                return Ok(ReplacedAll {
+                    replaced: 0,
+                    skipped: 0,
+                });
+            }
+            let tables = e.tables_now(&text);
+            let p = plan(&text, &matches, &tables, |m| find::expand(query, &text, m, with));
+            e.apply_plan(&p);
+            Ok(ReplacedAll {
+                replaced: p.replaced,
+                skipped: p.skipped,
+            })
+        })
+        .unwrap_or(Err("This view is closed.".into()))
+    }
+
+    /// Make `p`'s edits as one undo step, as an Agent Edit is made: a
+    /// composition is committed first, every view's caret and selection
+    /// stay on their text, and the journal is written once.
+    fn apply_plan(&mut self, p: &Plan) {
+        if p.edits.is_empty() {
+            return;
+        }
+        if self.marked.take().is_some() {
+            self.buffer.commit_group();
+        }
+        let before = self.buffer.revision();
+        let removed = match p.edits.as_slice() {
+            [(r, _)] => self.buffer.slice(r.clone()),
+            _ => None,
+        };
+        let edits: Vec<_> = p.edits.iter().map(|(r, s)| (r.clone(), s.as_str())).collect();
+        // `plan` gives sorted, disjoint ranges on char boundaries of this
+        // very text, so the Buffer refuses nothing; were it to, nothing
+        // changed.
+        if self.buffer.replace_all(&edits).is_err() {
+            return;
+        }
+        let mut o = [self.caret, self.anchor];
+        self.buffer.map_offsets(before, &mut o);
+        [self.caret, self.anchor] = o;
+        match (p.edits.as_slice(), removed) {
+            ([(r, new)], Some(removed)) => {
+                self.live.lens.edited(&self.buffer, r.start, &removed, new.len());
+                self.live.note_edit(&self.buffer, r.start, removed, new.len());
+            }
+            _ => self.live.reset(),
+        }
+        self.goal_x = None;
+        self.after_edit();
+    }
+}
+
+/// The match `sel` is exactly, if any.
+fn current_of(ranges: &[Range<usize>], sel: &Range<usize>) -> Option<usize> {
+    let i = ranges.partition_point(|m| m.start < sel.start);
+    ranges.get(i).filter(|m| *m == sel).map(|_| i)
+}
+
+/// The match after (or before) the selection `sel`, wrapping around.
+fn step(ranges: &[Range<usize>], sel: &Range<usize>, forward: bool) -> Option<Range<usize>> {
+    let to = if forward {
+        // The first match starting at or after the selection's end; a
+        // match the selection is on ends there, so it is never chosen
+        // again.
+        let i = ranges.partition_point(|m| m.start < sel.end);
+        let i = if sel.is_empty() {
+            ranges.partition_point(|m| m.start < sel.start)
+        } else {
+            i
+        };
+        ranges.get(i).or_else(|| ranges.first())
+    } else {
+        let i = ranges.partition_point(|m| m.end <= sel.start);
+        // A caret inside a match: the one before it.
+        i.checked_sub(1)
+            .and_then(|i| ranges.get(i))
+            .or_else(|| ranges.last())
+    };
+    to.cloned()
+}
+
+#[cfg(test)]
+#[allow(clippy::string_slice)]
+mod tests {
+    use super::*;
+    use markaround_search::fulltext::QueryOptions;
+    use markaround_text::Buffer;
+
+    fn query(s: &str, regex: bool) -> Query {
+        Query::with_spaces(
+            s,
+            QueryOptions {
+                regex,
+                match_case: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    /// `text` with every match of `q` replaced by `with`, as `plan` makes
+    /// it, and how many were replaced and skipped.
+    fn replace_all(text: &str, q: &Query, with: &str) -> (String, usize, usize) {
+        let buffer = Buffer::open(text.as_bytes()).unwrap();
+        let text = buffer.text();
+        let tables = tables_of(&buffer);
+        let matches = find::find_all(q, &text, usize::MAX);
+        let p = plan(&text, &matches, &tables, |m| find::expand(q, &text, m, with));
+        let mut out = text.clone();
+        for (r, new) in p.edits.iter().rev() {
+            out.replace_range(r.clone(), new);
+        }
+        (out, p.replaced, p.skipped)
+    }
+
+    fn tables_of(buffer: &Buffer) -> Vec<TableAt> {
+        let blocks = markaround_syntax::BlockIndex::parse(&buffer.text());
+        blocks
+            .blocks()
+            .iter()
+            .filter(|b| b.kind == markaround_syntax::BlockKind::Table)
+            .map(|b| {
+                let first = buffer.line_of(b.range.start);
+                let last = buffer.line_of(b.range.end - 1);
+                let span = buffer.line_start(first)..buffer.line_end(last);
+                let model = TableModel::build(&buffer.slice(span.clone()).unwrap()).map(Rc::new);
+                (span, model)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plain_matches_change_only_their_bytes() {
+        let text = "\u{feff}cat cat\r\n\r\n  cat.\r\n";
+        let (out, n, s) = replace_all(text, &query("cat", false), "dog");
+        assert_eq!(out, "dog dog\r\n\r\n  dog.\r\n");
+        assert_eq!((n, s), (3, 0));
+        // A replacement equal to the match changes nothing, but counts.
+        let buffer = Buffer::open(b"a a").unwrap();
+        let q = query("a", false);
+        let m = find::find_all(&q, "a a", 9);
+        let p = plan("a a", &m, &tables_of(&buffer), |_| Some("a".into()));
+        assert_eq!((p.edits.len(), p.replaced), (0, 2));
+    }
+
+    #[test]
+    fn landed_end_is_after_the_new_text() {
+        let text = "foo x foo\n";
+        let p = plan(text, &[6..9], &[], |_| Some("foobar".into()));
+        assert_eq!(p.landed_end, Some(12));
+        let p = plan(text, &[0..3], &[], |_| Some("f".into()));
+        assert_eq!(p.landed_end, Some(1));
+    }
+
+    #[test]
+    fn a_match_in_a_cell_is_a_cell_edit() {
+        let text = "before cat\n\n| a | b |\n|---|---|\n| cat | x |\n| y | cat |\n\nafter cat\n";
+        let (out, n, s) = replace_all(text, &query("cat", false), "a|b");
+        assert_eq!(
+            out,
+            "before a|b\n\n| a | b |\n|---|---|\n| a\\|b | x |\n| y | a\\|b |\n\nafter a|b\n"
+        );
+        assert_eq!((n, s), (4, 0));
+        // Each table row is still one row of the same table.
+        let t = markaround_table::Table::parse(&out[out.find("| a |").unwrap()..out.find("\n\nafter").unwrap()])
+            .unwrap();
+        assert_eq!((t.rows(), t.cols()), (3, 2));
+    }
+
+    #[test]
+    fn matches_across_cells_or_on_the_structure_are_skipped() {
+        let text = "| ab | cd |\n|----|----|\n| ab | cd | over |\n";
+        // Across the pipe between two cells.
+        let (out, n, s) = replace_all(text, &query(r"b \| c", true), "X");
+        assert_eq!((out.as_str(), n, s), (text, 0, 2));
+        // The delimiter row and the pipes themselves.
+        let (out, n, s) = replace_all(text, &query("-", false), "=");
+        assert_eq!((out.as_str(), n, s), (text, 0, 8));
+        let (_, n, s) = replace_all(text, &query("|", false), "!");
+        assert_eq!((n, s), (0, 10));
+        // An Overflow Cell (past the header's two columns).
+        let (out, n, s) = replace_all(text, &query("over", false), "x");
+        assert_eq!((out.as_str(), n, s), (text, 0, 1));
+        // Cells are still replaced around the skipped ones.
+        let (out, n, s) = replace_all(text, &query(r"cd \| over|ab", true), "Z");
+        assert_eq!((n, s), (2, 1), "{out}");
+        assert!(out.starts_with("| Z  | cd |\n"), "{out}");
+    }
+
+    #[test]
+    fn several_matches_in_one_row_are_one_patch() {
+        let text = "| aa | a |\n|---|---|\n| a a | aaa |\n";
+        let (out, n, s) = replace_all(text, &query("a", false), "bb");
+        assert_eq!(s, 0);
+        assert_eq!(n, 8);
+        let t = markaround_table::Table::parse(&out).unwrap();
+        assert_eq!((t.rows(), t.cols()), (2, 2));
+        let cell = |r, c| out[t.cell_range(r, c).unwrap()].to_string();
+        assert_eq!(cell(0, 0), "bbbb");
+        assert_eq!(cell(0, 1), "bb");
+        assert_eq!(cell(1, 0), "bb bb");
+        assert_eq!(cell(1, 1), "bbbbbb");
+    }
+
+    #[test]
+    fn an_escaped_pipe_is_never_split() {
+        let text = "| a\\|b | c |\n|---|---|\n| x | y |\n";
+        // `\` alone would unescape the pipe.
+        let (out, n, s) = replace_all(text, &query("\\", false), "");
+        assert_eq!((out.as_str(), n, s), (text, 0, 1));
+        // The whole escape is fine, and a new pipe is escaped.
+        let (out, n, _) = replace_all(text, &query("a\\|b", false), "p|q");
+        assert_eq!(n, 1);
+        assert!(out.starts_with("| p\\|q | c |\n"), "{out}");
+    }
+
+    #[test]
+    fn landed_end_in_a_cell_is_after_the_escaped_text() {
+        let text = "| ab cd |\n|---|\n";
+        let buffer = Buffer::open(text.as_bytes()).unwrap();
+        let p = plan(text, &[2..4], &tables_of(&buffer), |_| Some("x|y".into()));
+        let mut out = text.to_string();
+        for (r, new) in p.edits.iter().rev() {
+            out.replace_range(r.clone(), new);
+        }
+        assert_eq!(out, "| x\\|y cd |\n|---|\n");
+        assert_eq!(&out[..p.landed_end.unwrap()], "| x\\|y");
+    }
+
+    #[test]
+    fn a_table_without_a_model_is_left_alone() {
+        let text = "x\n";
+        let p = plan(text, &[0..1], &[(0..1, None)], |_| Some("y".into()));
+        assert_eq!((p.replaced, p.skipped, p.edits.len()), (0, 1, 0));
+    }
+
+    #[test]
+    fn stepping_wraps_and_never_stays() {
+        let r = vec![2..4, 6..8, 10..12];
+        assert_eq!(step(&r, &(0..0), true), Some(2..4));
+        assert_eq!(step(&r, &(2..4), true), Some(6..8));
+        assert_eq!(step(&r, &(10..12), true), Some(2..4));
+        assert_eq!(step(&r, &(3..3), true), Some(6..8));
+        assert_eq!(step(&r, &(2..4), false), Some(10..12));
+        assert_eq!(step(&r, &(6..8), false), Some(2..4));
+        assert_eq!(step(&r, &(7..7), false), Some(2..4));
+        assert_eq!(step(&[], &(0..0), true), None);
+        assert_eq!(current_of(&r, &(6..8)), Some(1));
+        assert_eq!(current_of(&r, &(6..7)), None);
+    }
+
+    #[test]
+    fn marks_follow_edits_and_drop_what_they_touch() {
+        let mut b = Buffer::open(b"cat cat cat").unwrap();
+        let mut m = FindMarks::new(b.revision(), vec![0..3, 4..7, 8..11], false);
+        b.replace(0..0, "> ").unwrap();
+        b.replace(7..8, "o").unwrap();
+        m.follow(&b);
+        assert_eq!(*m.ranges, vec![2..5, 10..13]);
+        for r in m.ranges.iter() {
+            assert_eq!(&b.text()[r.clone()], "cat");
+        }
+        // An insertion inside a match ends it.
+        b.replace(11..11, "x").unwrap();
+        m.follow(&b);
+        assert_eq!(*m.ranges, vec![2..5]);
+    }
+}

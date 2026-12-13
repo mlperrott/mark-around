@@ -885,6 +885,20 @@ impl Element for EditorCanvas {
                 } else {
                     e.buffer.len_bytes()
                 };
+                // Find Bar matches (`find.rs`), under the tints: the current
+                // one strongly. They never fade, so they ask for no frames.
+                let finds: Vec<(std::ops::Range<usize>, Hsla)> = e
+                    .find_highlights(painted_bytes.clone())
+                    .into_iter()
+                    .map(|(r, current)| {
+                        let c = if current {
+                            pal().find_current
+                        } else {
+                            pal().find_match
+                        };
+                        (r, c.into())
+                    })
+                    .collect();
                 let tints: Vec<(std::ops::Range<usize>, Hsla)> = e
                     .agent_tints(std::time::Instant::now(), painted_bytes)
                     .into_iter()
@@ -997,12 +1011,14 @@ impl Element for EditorCanvas {
                             }
                             b.rows.extend(row.map(|r| (r, top, top + h)));
                         }
-                        // Agent Edit tints: the part of each cell's text
-                        // they cover.
+                        // Find matches and Agent Edit tints: the part of
+                        // each cell's text they cover.
                         let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line));
-                        for (r, tint) in tints
+                        for ((r, tint), fades) in finds
                             .iter()
-                            .filter(|(r, _)| r.start <= end && start < r.end)
+                            .map(|t| (t, false))
+                            .chain(tints.iter().map(|t| (t, true)))
+                            .filter(|((r, _), _)| r.start <= end && start < r.end)
                         {
                             let d = |o: usize| view.disp_of(o.clamp(start, end) - start);
                             let (ds, de) = (d(r.start), d(r.end));
@@ -1016,7 +1032,7 @@ impl Element for EditorCanvas {
                                         point(x(a), top),
                                         point(x(b), top + h),
                                     );
-                                    tint_shown |= tint_shows(&q, &bounds);
+                                    tint_shown |= fades && tint_shows(&q, &bounds);
                                     quads.push(fill(q, *tint));
                                 }
                             }
@@ -1194,15 +1210,21 @@ impl Element for EditorCanvas {
                         cut_right
                     });
                     let marks_from = quads.len();
-                    // Agent Edit tints, under the selection, as it is drawn.
-                    for (r, tint) in tints.iter().filter(|(r, _)| r.start < end && r.end > start) {
+                    // Find matches and Agent Edit tints, under the
+                    // selection, as it is drawn.
+                    for ((r, tint), fades) in finds
+                        .iter()
+                        .map(|t| (t, false))
+                        .chain(tints.iter().map(|t| (t, true)))
+                        .filter(|((r, _), _)| r.start < end && r.end > start)
+                    {
                         for (row, x0, x1) in rows.spans(d(r.start), d(r.end)) {
                             let y = origin.y + row_h * row as f32;
                             let q = Bounds::from_corners(
                                 point(origin.x + x0.min(x1), y),
                                 point(origin.x + x0.max(x1), y + row_h),
                             );
-                            tint_shown |= tint_shows(&q, &bounds);
+                            tint_shown |= fades && tint_shows(&q, &bounds);
                             quads.push(fill(q, *tint));
                         }
                     }
