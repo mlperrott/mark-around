@@ -701,9 +701,12 @@ impl Editor {
     ///
     /// Live Preview reads the block index; a caret in the indentation
     /// before a block, or just after the Document's last character, still
-    /// belongs to it. Source Mode keeps no block index: it takes the run of
-    /// non-blank lines around `p`, a bounded approximation (a fenced code
-    /// block with blank lines inside can fool it).
+    /// belongs to it. Here Source Mode does not read the block index, even
+    /// when it keeps one (for fences, Front Matter, the Outline, lists or
+    /// assistive technology): it takes the run of non-blank lines around
+    /// `p`, a bounded approximation (a fenced code block with blank lines
+    /// inside can fool it). Enter and Tab in lists read the index instead
+    /// (`Editor::list_index`).
     pub(crate) fn block_around(
         &mut self,
         p: usize,

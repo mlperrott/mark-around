@@ -79,7 +79,8 @@ pub fn role(index: &BlockIndex, text: &impl Lines, line: usize) -> Option<Role> 
 
 fn role_in(index: &BlockIndex, text: &impl Lines, line: usize, window: bool) -> Option<Role> {
     let ls = text.line_start(line);
-    let le = ls.checked_add(text.line_text(line).len())?;
+    let own = text.line_text(line);
+    let le = ls.checked_add(own.len())?;
     // The top-level block overlapping the line.
     let blocks = index.blocks();
     let i = blocks.partition_point(|b| b.range.end <= ls);
@@ -150,7 +151,9 @@ fn role_in(index: &BlockIndex, text: &impl Lines, line: usize, window: bool) -> 
             _ => {}
         }
     }
-    if item {
+    // An item can only start where the line has a marker (not, say, on
+    // a bare `>` line before a nested item).
+    if item && prefix(&own) == Some(Role::Item) {
         Some(Role::Item)
     } else if quote {
         Some(Role::Quote)
@@ -724,6 +727,22 @@ mod role_tests {
         );
     }
 
+    /// A table row is text to Enter, in a quote too, where the line's
+    /// prefix alone would continue it.
+    #[test]
+    fn table_rows_are_not_quote_lines() {
+        for text in [
+            "> | a | b |\n> |---|---|\n> | - c | d |",
+            "- x\n\n  | a | b |\n  |---|---|\n  | - c | d |\n",
+        ] {
+            let idx = BlockIndex::parse(text);
+            let lines = StrLines::new(text);
+            let last = lines.line_of(text.trim_end().len());
+            assert_eq!(role(&idx, &lines, last), None, "{text:?}");
+            assert_eq!(role_in(&idx, &lines, last, false), None, "{text:?}");
+        }
+    }
+
     #[test]
     fn a_quote_line_continues_only_its_quote() {
         let line = "> 2. not a list";
@@ -883,10 +902,19 @@ mod role_tests {
         }
         let upkeep = clock.elapsed() / m;
         assert_eq!(kept.blocks(), BlockIndex::parse(&new).blocks());
+        // And after typing one character in the list.
+        let mut typed = doc.clone();
+        typed.insert(caret, 'x');
+        let clock = std::time::Instant::now();
+        for _ in 0..m {
+            kept = idx.clone();
+            kept.reparse(&typed, caret, "", 1);
+        }
+        let typing = clock.elapsed() / m;
         println!(
             "{} bytes: Enter {enter_per:?}, Tab {tab_per:?} per key; \
              before: whole-block BlockFormat {old_enter:?}, Indent over the block {old_tab:?}; \
-             block index upkeep after Enter {upkeep:?}",
+             block index upkeep after Enter {upkeep:?}, after a typed character {typing:?}",
             doc.len()
         );
     }

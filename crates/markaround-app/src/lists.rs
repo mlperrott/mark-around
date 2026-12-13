@@ -389,6 +389,17 @@ mod tests {
         );
     }
 
+    /// A table row in a quote is text to Enter in Source Mode, though its
+    /// prefix is a quote's.
+    #[gpui_kit::test]
+    fn a_quoted_table_row_takes_a_plain_line_break(cx: &mut TestAppContext) {
+        let doc = "> | a | b |\n> |---|---|\n> | - c | d |\n";
+        let mut w = W::new(cx, doc, ViewMode::Source);
+        w.caret_at(doc.len() - 1);
+        w.keys("enter");
+        assert_eq!(w.text(), format!("{doc}\n"));
+    }
+
     /// Finding 3: a marker that is paragraph text or a setext underline
     /// is not an item; in a quote, only the quote continues.
     #[gpui_kit::test]
