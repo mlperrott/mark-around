@@ -816,4 +816,78 @@ mod role_tests {
             }
         }
     }
+
+    /// How long Enter's and Tab's structure lookup takes in one list of
+    /// 5 MB: `cargo test --release -p markaround-syntax -- --ignored
+    /// --nocapture time_enter_and_tab_in_a_long_list`. For comparison, the
+    /// Ribbon's whole-block parse (`BlockFormat`), which they used before.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn time_enter_and_tab_in_a_long_list() {
+        use crate::commands::{apply, Command};
+        use crate::format::BlockFormat;
+        let doc: String = (0..50_000)
+            .map(|i| {
+                format!(
+                    "- item number {i} with some text, and a bit more here to make it \
+                     longer, longer still and still more text\n"
+                )
+            })
+            .collect();
+        let idx = BlockIndex::parse(&doc);
+        let lines = StrLines::new(&doc);
+        let line = 25_000;
+        let start = lines.line_start(line);
+        let text = lines.line_text(line);
+        let caret = start + text.len();
+        let n = 1000u32;
+        let clock = std::time::Instant::now();
+        for _ in 0..n {
+            let r = role(&idx, &lines, line).unwrap();
+            let t = lines.line_text(line);
+            std::hint::black_box(enter(&t, start, caret, caret, "\n", r));
+        }
+        let enter_per = clock.elapsed() / n;
+        let clock = std::time::Instant::now();
+        for _ in 0..n {
+            let r = role(&idx, &lines, line);
+            assert_eq!(r, Some(Role::Item));
+            let t = lines.line_text(line);
+            std::hint::black_box(apply(Command::Indent, &t, start, caret, caret));
+        }
+        let tab_per = clock.elapsed() / n;
+        let m = 10u32;
+        let clock = std::time::Instant::now();
+        for _ in 0..m {
+            let f = BlockFormat::parse(&doc, 0).unwrap();
+            std::hint::black_box(f.at(caret..caret));
+        }
+        let old_enter = clock.elapsed() / m;
+        let clock = std::time::Instant::now();
+        for _ in 0..m {
+            std::hint::black_box(apply(Command::Indent, &doc, 0, caret, caret));
+        }
+        let old_tab = clock.elapsed() / m;
+        // The block index's upkeep after Enter's edit, which Live Preview
+        // pays, and Source Mode too once it keeps the index for lists.
+        let r = role(&idx, &lines, line).unwrap();
+        let out = enter(&text, start, caret, caret, "\n", r).unwrap();
+        let (range, with) = out.splice(&text, start).unwrap();
+        let mut new = doc.clone();
+        new.replace_range(range.clone(), &with);
+        let clock = std::time::Instant::now();
+        let mut kept = idx.clone();
+        for _ in 0..m {
+            kept = idx.clone();
+            kept.reparse(&new, range.start, "", with.len());
+        }
+        let upkeep = clock.elapsed() / m;
+        assert_eq!(kept.blocks(), BlockIndex::parse(&new).blocks());
+        println!(
+            "{} bytes: Enter {enter_per:?}, Tab {tab_per:?} per key; \
+             before: whole-block BlockFormat {old_enter:?}, Indent over the block {old_tab:?}; \
+             block index upkeep after Enter {upkeep:?}",
+            doc.len()
+        );
+    }
 }

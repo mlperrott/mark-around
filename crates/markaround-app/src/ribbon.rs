@@ -624,10 +624,17 @@ impl Editor {
             return false;
         }
         let sel = self.sel();
-        let context = match (self.block_around(sel.start), self.block_around(sel.end)) {
-            (Some((a, _)), Some((b, _))) => Some(a.start..b.end.max(a.end)),
-            (Some((a, _)), None) | (None, Some((a, _))) => Some(a),
-            (None, None) => None,
+        // Only inline commands read the blocks around the selection (a
+        // span may run past it); block commands act on its own lines, and
+        // a block may be a whole 5 MB list.
+        let context = if cmd.is_inline() {
+            match (self.block_around(sel.start), self.block_around(sel.end)) {
+                (Some((a, _)), Some((b, _))) => Some(a.start..b.end.max(a.end)),
+                (Some((a, _)), None) | (None, Some((a, _))) => Some(a),
+                (None, None) => None,
+            }
+        } else {
+            None
         };
         let Some((range, with, anchor, caret)) =
             plan(&self.buffer, cmd, self.anchor, self.caret, context)
