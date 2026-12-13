@@ -44,52 +44,46 @@ actions!(
 const FOLDER_POLL: Duration = Duration::from_secs(2);
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    // Cmd on macOS, Ctrl elsewhere. (GPUI's `secondary-` needs the OS passed
-    // in, which `KeyBinding::new` doesn't do.) Cmd/Ctrl+O is the Quick
-    // Switcher, Cmd/Ctrl+P the Command Palette and Cmd/Ctrl+Shift+F Folder
-    // search (PRD 4.2), so Open File takes Shift, and Open Folder
-    // Alt+Shift, as the table commands do (a bare Ctrl+Alt is AltGr on
-    // Windows). Focus File Tree is Alt+Shift+X, for eXplorer (E is
-    // taken).
-    let (o, p, sf, so, aso, n, w, tree) = if cfg!(target_os = "macos") {
-        (
-            "cmd-o",
-            "cmd-p",
-            "cmd-shift-f",
-            "cmd-shift-o",
-            "cmd-alt-shift-o",
-            "cmd-n",
-            "cmd-w",
-            "cmd-alt-shift-x",
-        )
-    } else {
-        (
-            "ctrl-o",
-            "ctrl-p",
-            "ctrl-shift-f",
-            "ctrl-shift-o",
-            "ctrl-alt-shift-o",
-            "ctrl-n",
-            "ctrl-w",
-            "ctrl-alt-shift-x",
-        )
-    };
     crate::overlay::bind_keys(cx);
     panes::bind_keys(cx);
-    cx.bind_keys([
-        KeyBinding::new(o, crate::overlay::QuickSwitcher, Some("Workspace")),
-        KeyBinding::new(p, crate::overlay::CommandPalette, Some("Workspace")),
-        KeyBinding::new(sf, crate::overlay::SearchFolder, Some("Workspace")),
-        KeyBinding::new(so, OpenFile, Some("Workspace")),
-        KeyBinding::new(aso, OpenFolder, Some("Workspace")),
-        KeyBinding::new(n, NewFile, Some("Workspace")),
-        KeyBinding::new(w, CloseTab, Some("Workspace")),
-        KeyBinding::new(tree, FocusFileTree, Some("Workspace")),
-        KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Workspace")),
-        KeyBinding::new("ctrl-pagedown", NextTab, Some("Workspace")),
-        KeyBinding::new("ctrl-pageup", PrevTab, Some("Workspace")),
-    ]);
+    cx.bind_keys(key_bindings(cfg!(target_os = "macos")));
+}
+
+/// The Workspace's own bindings, with macOS's modifiers if `mac`, else
+/// Windows' and Linux's: an argument, not `cfg!`, so a test sees both.
+///
+/// Cmd on macOS, Ctrl elsewhere. (GPUI's `secondary-` needs the OS passed
+/// in, which `KeyBinding::new` doesn't do.) The OS and VS Code scheme
+/// (PRD 4.2): Cmd/Ctrl+O is Open File and Cmd/Ctrl+Shift+O Open Folder;
+/// Cmd/Ctrl+P is the Quick Switcher, Cmd/Ctrl+Shift+P the Command Palette
+/// and Cmd/Ctrl+Shift+F Folder search. Focus File Tree is Alt+Shift+X, for
+/// eXplorer (E is taken), with Alt+Shift as the table commands have it (a
+/// bare Ctrl+Alt is AltGr on Windows).
+fn key_bindings(mac: bool) -> Vec<KeyBinding> {
+    let k = |m: &'static str, o: &'static str| if mac { m } else { o };
+    let ctx = Some("Workspace");
+    vec![
+        KeyBinding::new(k("cmd-o", "ctrl-o"), OpenFile, ctx),
+        KeyBinding::new(k("cmd-shift-o", "ctrl-shift-o"), OpenFolder, ctx),
+        KeyBinding::new(k("cmd-p", "ctrl-p"), crate::overlay::QuickSwitcher, ctx),
+        KeyBinding::new(
+            k("cmd-shift-p", "ctrl-shift-p"),
+            crate::overlay::CommandPalette,
+            ctx,
+        ),
+        KeyBinding::new(
+            k("cmd-shift-f", "ctrl-shift-f"),
+            crate::overlay::SearchFolder,
+            ctx,
+        ),
+        KeyBinding::new(k("cmd-n", "ctrl-n"), NewFile, ctx),
+        KeyBinding::new(k("cmd-w", "ctrl-w"), CloseTab, ctx),
+        KeyBinding::new(k("cmd-alt-shift-x", "ctrl-alt-shift-x"), FocusFileTree, ctx),
+        KeyBinding::new("ctrl-tab", NextTab, ctx),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, ctx),
+        KeyBinding::new("ctrl-pagedown", NextTab, ctx),
+        KeyBinding::new("ctrl-pageup", PrevTab, ctx),
+    ]
 }
 
 struct Tab {
@@ -2370,6 +2364,92 @@ mod tests {
         cx.update(|cx| cx.dispatch_action(&super::NewFile));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    }
+
+    /// The Action `keys` runs in `bindings`, the last binding winning as in
+    /// dispatch.
+    fn bound_to(bindings: &[gpui_kit::KeyBinding], keys: String) -> Option<&'static str> {
+        let norm = |k: &gpui_kit::Keystroke| format!("{:?} {}", k.modifiers, k.key);
+        let want = norm(&gpui_kit::Keystroke::parse(keys.leak()).unwrap());
+        bindings
+            .iter()
+            .filter(|b| matches!(b.keystrokes(), [k] if norm(k.inner()) == want))
+            .map(|b| b.action().name())
+            .next_back()
+    }
+
+    /// The OS and VS Code scheme, with macOS's modifiers and with Windows'
+    /// and Linux's: Cmd/Ctrl+O opens a file, +Shift+O a Folder, +P is the
+    /// Quick Switcher and +Shift+P the Command Palette. Obsidian's old keys
+    /// run nothing else, and Cmd/Ctrl+Alt+Shift+O is free.
+    #[test]
+    fn the_open_and_overlay_keys_follow_the_os_scheme() {
+        use gpui_kit::Action as _;
+        for (mac, m) in [(true, "cmd"), (false, "ctrl")] {
+            let b = super::key_bindings(mac);
+            let at = |keys: &str| bound_to(&b, format!("{m}-{keys}"));
+            assert_eq!(at("o"), Some(super::OpenFile.name()), "{m}");
+            assert_eq!(at("shift-o"), Some(super::OpenFolder.name()), "{m}");
+            assert_eq!(
+                at("p"),
+                Some(crate::overlay::QuickSwitcher.name()),
+                "{m}"
+            );
+            assert_eq!(
+                at("shift-p"),
+                Some(crate::overlay::CommandPalette.name()),
+                "{m}"
+            );
+            assert_eq!(at("alt-shift-o"), None, "{m}");
+            // The other platform's modifier binds none of them.
+            let other = if mac { "ctrl" } else { "cmd" };
+            for keys in ["o", "shift-o", "p", "shift-p"] {
+                assert_eq!(bound_to(&b, format!("{other}-{keys}")), None, "{other}-{keys}");
+            }
+        }
+    }
+
+    /// Pressed in a window, from the Document, each key dispatches its
+    /// Action, and the old Open Folder key nothing.
+    #[gpui_kit::test]
+    fn the_open_and_overlay_keys_dispatch_their_actions(cx: &mut TestAppContext) {
+        use gpui_kit::Action as _;
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        vcx.update(|_, cx| super::bind_keys(cx));
+        let fired: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let log = fired.clone();
+        let _watch = vcx.update(|_, cx| {
+            cx.observe_keystrokes(move |ev, _, _| {
+                if let Some(a) = &ev.action {
+                    log.borrow_mut().push(a.name());
+                }
+            })
+        });
+        let editor = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        for (keys, action) in [
+            ("o", Some(super::OpenFile.name())),
+            ("shift-o", Some(super::OpenFolder.name())),
+            ("p", Some(crate::overlay::QuickSwitcher.name())),
+            ("shift-p", Some(crate::overlay::CommandPalette.name())),
+            ("alt-shift-o", None),
+        ] {
+            ws.update_in(&mut vcx, |ws, window, cx| {
+                ws.close_overlay(window, cx);
+                let focus = editor.read(cx).focus.clone();
+                window.focus(&focus, cx);
+            });
+            vcx.run_until_parked();
+            fired.borrow_mut().clear();
+            vcx.simulate_keystrokes(&format!("{m}-{keys}"));
+            vcx.run_until_parked();
+            assert_eq!(fired.borrow().first().copied(), action, "{m}-{keys}");
+        }
     }
 
     /// Each pane has its own status bar, slim, under its Document.

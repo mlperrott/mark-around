@@ -301,7 +301,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
             ToggleFileTree,
             Some("Workspace"),
         ),
-        // The Outline (Cmd/Ctrl+Alt+Shift+O is Open Folder).
+        // The Outline.
         KeyBinding::new(
             k("cmd-alt-shift-g", "ctrl-alt-shift-g"),
             ToggleOutline,

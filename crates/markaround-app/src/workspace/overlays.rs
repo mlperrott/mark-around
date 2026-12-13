@@ -630,9 +630,9 @@ fn rel_string(rel: &Path) -> String {
 
 fn no_folder_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "No Folder is open: these are the open Documents. Open a Folder (Cmd+Alt+Shift+O) to find its files."
+        "No Folder is open: these are the open Documents. Open a Folder (Cmd+Shift+O) to find its files."
     } else {
-        "No Folder is open: these are the open Documents. Open a Folder (Ctrl+Alt+Shift+O) to find its files."
+        "No Folder is open: these are the open Documents. Open a Folder (Ctrl+Shift+O) to find its files."
     }
 }
 
@@ -738,7 +738,7 @@ mod tests {
     fn the_switcher_opens_a_file_or_shows_its_tab(cx: &mut TestAppContext) {
         let d = folder(&["docs/guide.md", "notes/todo.md", "readme.md", "logo.png"]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         assert_eq!(open_kind(&ws, &mut cx), Some(Kind::Switcher));
         // Every file, as in the tree; the one that doesn't open is last.
@@ -754,10 +754,10 @@ mod tests {
         assert_eq!(tab_names(&ws, &mut cx), (vec!["guide.md".into()], 0));
         assert!(editor_focused(&ws, &mut cx));
         // Another file, then back to the first: its tab, not a second one.
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         type_query(&mut cx, "todo");
         cx.simulate_keystrokes("enter");
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         // Recently shown files come first; the one shown now does not.
         assert_eq!(shown(&ws, &mut cx)[0], "guide.md");
@@ -777,7 +777,7 @@ mod tests {
     fn the_switcher_follows_the_disk_while_up(cx: &mut TestAppContext) {
         let d = folder(&["readme.md", "docs/guide.md"]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         assert_eq!(shown(&ws, &mut cx), ["guide.md", "readme.md"]);
         fs::write(d.path().join("docs/new.md"), "").unwrap();
@@ -802,7 +802,7 @@ mod tests {
     fn the_switcher_reads_a_slow_folder_less_often(cx: &mut TestAppContext) {
         let d = folder(&["readme.md"]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         // As if the last read had taken a minute.
         let poll = crate::workspace::FOLDER_POLL;
@@ -839,7 +839,7 @@ mod tests {
         use gpui_kit::Role;
         let d = folder(&["a.md", "b.md", "c.png"]);
         let (_ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         let tree = |cx: &mut VisualTestContext| {
             cx.update(|window, _| {
@@ -886,7 +886,7 @@ mod tests {
     fn arrows_move_the_highlight_past_files_that_do_not_open(cx: &mut TestAppContext) {
         let d = folder(&["a.md", "b.png", "c.md"]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         assert_eq!(shown(&ws, &mut cx), ["a.md", "c.md", "-b.png"]);
         // Down to c.md; down again skips b.png and wraps to a.md; up: c.md.
@@ -895,7 +895,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(tab_names(&ws, &mut cx), (vec!["c.md".into()], 0));
         // Enter on a file that does not open does nothing.
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         type_query(&mut cx, "png");
         assert_eq!(shown(&ws, &mut cx), ["-b.png"]);
         cx.simulate_keystrokes("enter");
@@ -914,7 +914,7 @@ mod tests {
         );
         assert!(editor_focused(&ws, &mut cx));
         // Escape closes at once, even with a query typed.
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         type_query(&mut cx, "b");
         assert!(!editor_focused(&ws, &mut cx));
         cx.simulate_keystrokes("escape");
@@ -925,14 +925,14 @@ mod tests {
             "the keyboard is back in the Editor"
         );
         // The same shortcut closes it; the other one swaps it.
-        cx.simulate_keystrokes(&format!("{M}-o"));
         cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         assert_eq!(open_kind(&ws, &mut cx), Some(Kind::Palette));
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         assert_eq!(open_kind(&ws, &mut cx), None);
         assert!(editor_focused(&ws, &mut cx));
         // A click outside the panel.
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         cx.simulate_click(
             gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(400.)),
@@ -951,7 +951,7 @@ mod tests {
             Some(d.path().to_path_buf()),
             vec![d.path().join("a.md")],
         );
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.run_until_parked();
         let view = ws.read_with(&cx, |ws, _| ws.overlay_view().unwrap());
         for key in ["tab", "tab", "shift-tab"] {
@@ -972,7 +972,7 @@ mod tests {
         let paths: Vec<PathBuf> = ["a.md", "b.md", "c.md"].map(|f| d.path().join(f)).into();
         let (ws, mut cx) = window(cx, None, paths);
         assert_eq!(tab_names(&ws, &mut cx).1, 2);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         // The most recently shown other Document first.
         assert_eq!(shown(&ws, &mut cx), ["b.md", "a.md", "c.md"]);
@@ -1001,7 +1001,7 @@ mod tests {
         let (ws, mut cx) = window(cx, None, vec![p]);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
         e.update(&mut cx, |e, _| e.move_to(2, false, false));
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.run_until_parked();
         // Every command shows its shortcut, but the View Mode already
         // shown, which does nothing.
@@ -1057,7 +1057,7 @@ mod tests {
         assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "**word**\n");
         assert!(editor_focused(&ws, &mut cx));
         // The window's own commands too.
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         type_query(&mut cx, "new file");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
@@ -1073,7 +1073,7 @@ mod tests {
         fs::write(&p, "word\n").unwrap();
         let (ws, mut cx) = window(cx, None, vec![p]);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.run_until_parked();
         let entries = ws.read_with(&cx, |ws, cx| {
             let o = ws.overlay_view().unwrap();
@@ -1128,7 +1128,7 @@ mod tests {
         let (ws, mut cx) = window(cx, None, vec![p]);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
         let entry = |cx: &mut VisualTestContext| {
-            cx.simulate_keystrokes(&format!("{M}-p"));
+            cx.simulate_keystrokes(&format!("{M}-shift-p"));
             type_query(cx, "block remote");
             let shown = shown(&ws, cx);
             shown[0].clone()
@@ -1158,14 +1158,14 @@ mod tests {
         let (ws, mut cx) = window(cx, None, vec![p]);
         use gpui_kit::component::WindowExt as _;
         let dialog = |cx: &mut VisualTestContext| cx.update(|w, cx| w.has_active_dialog(cx));
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         type_query(&mut cx, "link");
         assert_eq!(shown(&ws, &mut cx)[0], "Link");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(open_kind(&ws, &mut cx), None);
         assert!(dialog(&mut cx));
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.run_until_parked();
         assert_eq!(open_kind(&ws, &mut cx), None, "no palette over the dialog");
         cx.simulate_keystrokes("escape");
@@ -1178,7 +1178,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         type_query(&mut cx, "link");
         assert_eq!(shown(&ws, &mut cx)[0], "-Link");
         cx.simulate_keystrokes("enter");
@@ -1196,7 +1196,7 @@ mod tests {
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
         e.update(&mut cx, |e, _| e.move_to(2, false, false));
         cx.run_until_parked();
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         type_query(&mut cx, "insert row below");
         assert_eq!(shown(&ws, &mut cx)[0], "-Insert Row Below");
         cx.simulate_keystrokes("enter");
@@ -1210,7 +1210,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         type_query(&mut cx, "insert row below");
         assert_eq!(shown(&ws, &mut cx)[0], "Insert Row Below");
         cx.simulate_keystrokes("enter");
@@ -1249,7 +1249,7 @@ mod tests {
     fn later_results_keep_the_highlighted_file_everywhere(cx: &mut TestAppContext) {
         let d = folder(&["a.md", "b.md", "c.md"]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
@@ -1282,7 +1282,7 @@ mod tests {
             vec![d.path().join("a.md"), d.path().join("b.md")],
         );
         assert_eq!(tab_names(&ws, &mut cx).1, 1);
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.run_until_parked();
         cx.simulate_keystrokes("ctrl-tab");
         cx.run_until_parked();
@@ -1290,7 +1290,7 @@ mod tests {
         assert_eq!(tab_names(&ws, &mut cx).1, 0, "and the tab changed");
         assert!(editor_focused(&ws, &mut cx));
         for keys in [format!("{M}-w"), format!("{M}-n")] {
-            cx.simulate_keystrokes(&format!("{M}-o"));
+            cx.simulate_keystrokes(&format!("{M}-p"));
             cx.run_until_parked();
             cx.simulate_keystrokes(&keys);
             cx.run_until_parked();
@@ -1298,7 +1298,7 @@ mod tests {
             assert!(editor_focused(&ws, &mut cx), "{keys}");
         }
         // A file sent by the OS: dismiss, then open.
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.run_until_parked();
         let c = d.path().join("c.md");
         ws.update_in(&mut cx, |ws, window, cx| ws.open_path(c, window, cx));
@@ -1320,7 +1320,7 @@ mod tests {
             Some(d.path().to_path_buf()),
             vec![d.path().join("a.md")],
         );
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.run_until_parked();
         let trap = ws.read_with(&cx, |ws, cx| {
             ws.overlay_view().unwrap().read(cx).trap_focus()
@@ -1340,7 +1340,7 @@ mod tests {
         use crate::overlay::{OverlayEvent, Target};
         let d = folder(&["a.md", "b.md"]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         assert!(ws.read_with(&cx, |ws, _| ws.index.index.is_some()));
         let b = canonical(&d.path().join("b.md"));
@@ -1370,7 +1370,7 @@ mod tests {
         let p = d.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.md"));
         fs::write(&p, "x\n").unwrap();
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         type_query(&mut cx, "caf");
         cx.simulate_keystrokes("enter");
@@ -1390,7 +1390,7 @@ mod tests {
             "notes/cafe\u{301}.md",
         ]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         for (query, want_title, want_dir) in [
             ("a.md", vec!["a", ".", "m", "d"], vec![]),
@@ -1432,7 +1432,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(ws.read_with(&cx, |ws, _| ws.index.index.is_none()));
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         assert_eq!(shown(&ws, &mut cx), ["from-b.md"]);
         let root = ws.read_with(&cx, |ws, _| ws.index.index.as_ref().map(|p| p.root.clone()));
@@ -1473,7 +1473,7 @@ mod tests {
         let (ws, mut cx) = window(cx, None, vec![d.path().join("a.md")]);
         cx.simulate_keystrokes(&format!("{M}-n"));
         cx.simulate_keystrokes("x");
-        cx.simulate_keystrokes(&format!("{M}-o"));
+        cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         assert_eq!(shown(&ws, &mut cx), ["a.md", "Untitled.md"]);
         type_query(&mut cx, "untitled");

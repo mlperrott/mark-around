@@ -479,9 +479,9 @@ pub(super) fn type_hint(o: QueryOptions) -> &'static str {
 
 fn no_folder_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "No Folder is open: there is nothing to search. Open a Folder (Cmd+Alt+Shift+O) to search its files."
+        "No Folder is open: there is nothing to search. Open a Folder (Cmd+Shift+O) to search its files."
     } else {
-        "No Folder is open: there is nothing to search. Open a Folder (Ctrl+Alt+Shift+O) to search its files."
+        "No Folder is open: there is nothing to search. Open a Folder (Ctrl+Shift+O) to search its files."
     }
 }
 
@@ -962,7 +962,7 @@ mod tests {
             assert!(!ws.search.docs.is_empty());
             ws.search.running.as_ref().map(|r| r.cancel.clone())
         });
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.run_until_parked();
         assert_eq!(open_kind(&ws, &mut cx), Some(Kind::Palette));
         assert!(cancel.unwrap().load(std::sync::atomic::Ordering::Relaxed));
@@ -1086,7 +1086,7 @@ mod tests {
     fn the_palette_opens_folder_search(cx: &mut TestAppContext) {
         let d = folder(&[("a.md", "x\n")]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.simulate_input("search in folder");
         cx.run_until_parked();
         let first = ws.read_with(&cx, |ws, cx| {
