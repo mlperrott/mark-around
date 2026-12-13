@@ -41,6 +41,22 @@
 //! before all of this: a paste that is not plain inserts them as images
 //! (`attach.rs`), whatever HTML or text comes with them.
 //!
+//! Image data on the clipboard (a screenshot, a browser's Copy Image) in a
+//! format `attach::pasted_extension` writes comes next: a paste that is
+//! not plain writes it to a file and inserts it as an image (`attach.rs`)
+//! when it is all the clipboard says, that is when
+//!
+//! * the clipboard's text is absent, blank, or one URL (`http:`, `https:`,
+//!   `file:` or `data:`), as browsers put an image's address with it; and
+//! * its HTML is absent, shows nothing, or is that one image (linked or
+//!   not), as browsers put an `<img>` tag with it.
+//!
+//! Otherwise the text or HTML is what was copied, and the image a picture
+//! of it (a spreadsheet's cells come with one on some platforms): they
+//! paste as above, and the image is ignored. Plain paste never writes an
+//! image. On macOS GPUI gives no image when the pasteboard holds text too,
+//! so there only an image copied alone pastes as one.
+//!
 //! With split Panes (`views.rs`) a paste acts on the View of the Pane
 //! focus is in, which a pasted table leaves in its last cell; the
 //! Document's other Views follow the inserted text when next shown.
@@ -97,18 +113,30 @@ impl Editor {
         let item = cx.read_from_clipboard();
         // Image files copied in the file manager win over any HTML or
         // text with them: images, unless the paste is plain (`attach.rs`).
+        // The clipboard's HTML, once read (a trip to the platform's).
+        let mut html_read = None;
         if !plain {
             if let Some(files) = item.as_ref().and_then(image_files) {
                 let spot = self.selection_spot();
                 self.insert_image_files(&files, spot, cx);
                 return;
             }
+            // Image data, when it is all the clipboard says.
+            if let Some(img) = item.as_ref().and_then(clipboard_image) {
+                let text = item.as_ref().and_then(ClipboardItem::text);
+                let html = crate::clipboard_html::read();
+                if image_wins(text.as_deref(), html.as_deref()) {
+                    self.insert_image_data(img, cx);
+                    return;
+                }
+                html_read = Some(html);
+            }
         }
         // HTML may come without text: a clipboard of HTML alone still
         // pastes it.
         let text = item.and_then(|i| i.text());
         let html = if !plain && self.wants_html(text.as_deref().unwrap_or_default()) {
-            crate::clipboard_html::read()
+            html_read.unwrap_or_else(crate::clipboard_html::read)
         } else {
             None
         };
@@ -447,7 +475,68 @@ impl Editor {
     }
 }
 
-/// The bottom-right cell of a table made from `grid`.
+/// The first image on the clipboard in a format a paste writes
+/// (`attach::pasted_extension`).
+fn clipboard_image(item: &ClipboardItem) -> Option<gpui_kit::Image> {
+    item.entries().iter().find_map(|e| match e {
+        ClipboardEntry::Image(img) if crate::attach::pasted_extension(img.format).is_some() => {
+            Some(img.clone())
+        }
+        _ => None,
+    })
+}
+
+/// Whether a clipboard holding an image, `text` and `html` means the
+/// image: see the module's rules.
+fn image_wins(text: Option<&str>, html: Option<&str>) -> bool {
+    let text_ok = text.is_none_or(|t| {
+        let t = t.trim();
+        t.is_empty() || is_url(t)
+    });
+    let html_ok = html.is_none_or(|h| {
+        markaround_html::to_markdown(h, "\n").is_none_or(|md| lone_image(&md.markdown))
+    });
+    text_ok && html_ok
+}
+
+/// `t` is one URL of the kinds browsers put with a copied image.
+fn is_url(t: &str) -> bool {
+    let lower = t.get(..8).unwrap_or(t).to_ascii_lowercase();
+    !t.contains(char::is_whitespace)
+        && ["http://", "https://", "file:", "data:"]
+            .iter()
+            .any(|s| lower.starts_with(s))
+}
+
+/// Markdown `md` is one image and nothing else: `![alt](dest)`, or that
+/// linked, `[![alt](dest)](href)`.
+fn lone_image(md: &str) -> bool {
+    let t = md.trim();
+    let (t, linked) = match t.strip_prefix('[') {
+        Some(rest) if rest.starts_with("![") => (rest, true),
+        _ => (t, false),
+    };
+    // `![alt](dest)`, then what follows it.
+    let Some(after) = t
+        .strip_prefix("![")
+        .and_then(|r| r.split_once("]("))
+        .and_then(|(alt, r)| (!alt.contains(']')).then_some(r))
+        .and_then(|r| r.split_once(')'))
+        .map(|(_, after)| after)
+    else {
+        return false;
+    };
+    let tail = |s: &str| !s.contains(char::is_whitespace) && !s.contains("![");
+    if linked {
+        after
+            .strip_prefix("](")
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(tail)
+    } else {
+        after.is_empty()
+    }
+}
+
 /// The files on the clipboard, when any is an image (`attach::is_image`),
 /// as a file manager copies them.
 fn image_files(item: &ClipboardItem) -> Option<Vec<std::path::PathBuf>> {
@@ -460,6 +549,7 @@ fn image_files(item: &ClipboardItem) -> Option<Vec<std::path::PathBuf>> {
         .filter(|f| f.iter().any(|p| crate::attach::is_image(p)))
 }
 
+/// The bottom-right cell of a table made from `grid`.
 fn last_cell(grid: &Grid) -> (usize, usize) {
     let w = grid.iter().map(Vec::len).max().unwrap_or(1);
     (grid.len().saturating_sub(1), w.saturating_sub(1))
