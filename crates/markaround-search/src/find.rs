@@ -100,13 +100,14 @@ fn kept(text: &str, mut r: Range<usize>) -> Option<Range<usize>> {
 /// What `replacement` becomes in place of the match `at` of `query` in
 /// `text`. Without Regex it is literal. With Regex, `$1` (or `${1}`) is
 /// what the match's group 1 matched, `$name` or `${name}` what the group
-/// named `name` did, `$0` the whole match, and `$$` a `$`. A name is the
-/// longest run of letters, digits and `_` after the `$` (so `$1a` names
-/// group `1a`: write `${1}a`); a group that does not exist, or did not take
-/// part, gives nothing; a `$` that starts no name is itself. Letters and
-/// digits are Unicode ones, as in the names the pattern gives its groups
-/// (`(?<café>…)`). A group's text
-/// stops at the match's end (never a CR the match was cut before).
+/// named `name` did, `$0` the whole match, and `$$` a `$`. After a bare
+/// `$`, a name is the longest run of ASCII letters, digits and `_` (so
+/// `$1a` names group `1a`: write `${1}a`; `$1é` is group 1, then `é`), as
+/// the regex crate reads it; in braces it may hold any Unicode letters and
+/// digits, as the names the pattern gives its groups may (`${café}` for
+/// `(?<café>…)`). A group that does not exist, or did not take part, gives
+/// nothing; a `$` that starts no name is itself. A group's text stops at
+/// the match's end (never a CR the match was cut before).
 ///
 /// `None` when `at` is not a match of `query` in `text` (out of it, empty,
 /// or inside a char included).
@@ -198,6 +199,7 @@ fn expand_groups(
 /// says, `group` giving a named or numbered group's text.
 fn interpolate<'t>(replacement: &str, group: impl Fn(&str) -> Option<&'t str>) -> String {
     let is_name = |c: char| c == '_' || c.is_alphanumeric();
+    let is_bare_name = |c: char| c == '_' || c.is_ascii_alphanumeric();
     let mut out = String::with_capacity(replacement.len());
     let mut rest = replacement;
     while let Some(i) = rest.find('$') {
@@ -214,7 +216,9 @@ fn interpolate<'t>(replacement: &str, group: impl Fn(&str) -> Option<&'t str>) -
             out.push_str(group(name).unwrap_or_default());
             rest = more;
         } else {
-            let n = after.find(|c: char| !is_name(c)).unwrap_or(after.len());
+            let n = after
+                .find(|c: char| !is_bare_name(c))
+                .unwrap_or(after.len());
             match (after.get(..n), after.get(n..)) {
                 (Some(name), Some(more)) if !name.is_empty() => {
                     out.push_str(group(name).unwrap_or_default());
@@ -467,7 +471,12 @@ mod tests {
         let at = find_all(&query, text, 9);
         assert_eq!(at.len(), 1);
         assert_eq!(expand(&query, text, &at[0], "[${café}]").unwrap(), "[café]");
-        assert_eq!(expand(&query, text, &at[0], "[$café]").unwrap(), "[café]");
+        // A bare name is ASCII, as the regex crate reads it: `$1é` is
+        // group 1, then `é`.
+        assert_eq!(expand(&query, text, &at[0], "[$café]").unwrap(), "[é]");
+        let date = re(r"(\d{4})");
+        let at = find_all(&date, "2024\n", 9);
+        assert_eq!(expand(&date, "2024\n", &at[0], "$1é").unwrap(), "2024é");
     }
 
     /// The Expander gives what `expand` does at every match found.
