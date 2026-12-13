@@ -748,7 +748,8 @@ impl Editor {
         };
         // The block index already knows these blocks hold no formatting.
         match kind {
-            Some(BlockKind::CodeBlock) => return F::CODE_BLOCK,
+            // Front Matter is raw text, like code.
+            Some(BlockKind::CodeBlock | BlockKind::FrontMatter(_)) => return F::CODE_BLOCK,
             Some(BlockKind::Rule | BlockKind::Html | BlockKind::MathBlock) => return F::NONE,
             _ => {}
         }
@@ -2414,6 +2415,23 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn source_mode_front_matter_takes_no_formatting(cx: &mut TestAppContext) {
+        // Found by the Neon review: in Source Mode the Ribbon showed
+        // Heading 2 in Front Matter, and Bold wrote into its YAML.
+        let doc = "---\ntitle: x\n---\n";
+        let w = editor(cx, doc);
+        select(cx, w, 6, 6);
+        w.update(cx, |e, _, _| {
+            e.set_view_mode(ViewMode::Source);
+            assert_eq!(e.format_flags(), F::CODE_BLOCK);
+            e.run_command(Command::Bold);
+            e.run_command(Command::Italic);
+            assert_eq!(e.buffer.text(), doc);
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

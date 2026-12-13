@@ -764,3 +764,24 @@ fn a_huge_table_pastes_as_its_cells_content() {
     );
     assert!(md(&fine).starts_with("| a   | b   |"));
 }
+
+#[test]
+fn pasted_rules_never_make_front_matter() {
+    // Blocks are separated by blank lines, so a rule can't open Front
+    // Matter, even pasted at the top of an empty Document.
+    for html in [
+        "<hr><p>a</p><hr>",
+        "<hr>a<hr>",
+        "<p>+++</p><p>a</p><p>+++</p>",
+    ] {
+        let m = md(html);
+        let index = markaround_syntax::BlockIndex::parse(&m);
+        assert!(
+            index
+                .blocks()
+                .iter()
+                .all(|b| !matches!(b.kind, markaround_syntax::BlockKind::FrontMatter(_))),
+            "{html:?} -> {m:?}"
+        );
+    }
+}

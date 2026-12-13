@@ -193,6 +193,7 @@ fn spaces_from_a_tab_map_to_no_document_text() {
         open: 0..0,
         close: None,
         lang: None,
+        front_matter: false,
         code: vec![CodePiece::Spaces(2), CodePiece::Slice(0..4)],
     };
     let code = "  abc\n";
@@ -304,4 +305,18 @@ fn the_memory_budget_document_builds_every_grammar() {
         "no PHP block without <?php"
     );
     assert!(built.iter().all(|&b| b), "a grammar no block builds");
+}
+
+#[test]
+fn front_matter_is_highlighted_in_its_language() {
+    let s = doc_spans("---\ntitle: \"x\"\ncount: 3\n---\n# Body\n");
+    assert!(has(&s, "\"x\"", Role::String), "{s:?}");
+    assert!(has(&s, "3", Role::Constant), "{s:?}");
+    // Nothing outside the fences is highlighted.
+    assert!(
+        s.iter().all(|(t, _)| !t.contains('-') && !t.contains('#')),
+        "{s:?}"
+    );
+    let s = doc_spans("+++\ntitle = \"x\"\n+++\n");
+    assert!(has(&s, "\"x\"", Role::String), "{s:?}");
 }

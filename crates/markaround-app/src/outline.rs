@@ -317,6 +317,35 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn an_edit_far_below_can_make_or_unmake_front_matter(cx: &mut TestAppContext) {
+        // A rule, a setext heading and a paragraph, until a `...` line
+        // below closes Front Matter opened by the `---`.
+        let doc = "---\nname: x\n===\n\nbody\n\n# End\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            let heads = |e: &mut Editor| all(e).into_iter().map(|h| h.1).collect::<Vec<_>>();
+            assert_eq!(heads(e), ["name: x", "End"]);
+            // Away from the caret, so the rule is drawn.
+            let end = e.buffer.len_bytes();
+            e.move_to(end, false, false);
+            assert!(e.line_view(0).rule);
+            let at = e.buffer.text().find("body").unwrap();
+            e.replace_range(at..at, "...\n", true);
+            assert_eq!(heads(e), ["End"]);
+            let head = e.line_view(0);
+            assert_eq!(head.display, "---");
+            assert_eq!(head.fence.unwrap().badge.as_deref(), Some("YAML"));
+            assert!(e.line_view(1).heading.is_none());
+            // Deleting the closer brings the rule and heading back.
+            e.replace_range(at..at + 4, "", true);
+            assert_eq!(heads(e), ["name: x", "End"]);
+            assert!(e.line_view(0).rule && e.line_view(0).fence.is_none());
+            assert_eq!(e.buffer.text(), doc);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn a_collapsed_section_hides_its_headings_while_its_title_is_edited(cx: &mut TestAppContext) {
         let w = editor(cx, DOC);
         w.update(cx, |e, _, _| {

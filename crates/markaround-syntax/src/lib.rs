@@ -4,9 +4,11 @@
 pub mod commands;
 pub mod decorate;
 pub mod format;
+pub mod front_matter;
 pub mod outline;
 pub mod tree;
 
+pub use front_matter::{front_matter, FrontMatter, FrontMatterKind};
 use pulldown_cmark::{BlockQuoteKind, Event, Options, Parser, Tag};
 use std::ops::Range;
 
@@ -24,6 +26,8 @@ pub enum BlockKind {
     Html,
     Footnote,
     MathBlock,
+    /// YAML or TOML Front Matter: only ever the first block.
+    FrontMatter(FrontMatterKind),
     Other,
 }
 
@@ -33,6 +37,9 @@ pub struct Block {
     pub range: Range<usize>,
 }
 
+/// The Dialect's parser options. They never include pulldown-cmark's
+/// metadata blocks, which it would also find after a blank line anywhere:
+/// Front Matter is found at the Document's start by [`front_matter`].
 pub fn dialect_options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
@@ -48,7 +55,28 @@ pub struct BlockIndex {
 }
 
 impl BlockIndex {
+    /// Index `text`, a whole Document: its Front Matter, if any, then the
+    /// blocks after it, parsed as a Document of their own would be.
     pub fn parse(text: &str) -> Self {
+        let Some(fm) = front_matter(text) else {
+            return Self::parse_fragment(text);
+        };
+        let base = fm.range.end;
+        let mut blocks = vec![Block {
+            kind: BlockKind::FrontMatter(fm.kind),
+            range: fm.range,
+        }];
+        let rest = Self::parse_fragment(text.get(base..).unwrap_or_default());
+        blocks.extend(rest.blocks.into_iter().map(|b| Block {
+            kind: b.kind,
+            range: b.range.start + base..b.range.end + base,
+        }));
+        Self { blocks }
+    }
+
+    /// Index `text`, which starts at a top-level block boundary but not
+    /// necessarily at the Document's start: no Front Matter is looked for.
+    fn parse_fragment(text: &str) -> Self {
         let mut blocks = Vec::new();
         let mut depth = 0usize;
         for (ev, range) in Parser::new_ext(text, dialect_options()).into_offset_iter() {
@@ -126,6 +154,10 @@ impl BlockIndex {
         removed: &str,
         new_len: usize,
     ) -> bool {
+        if self.front_matter_may_change(&slice, text_len, start, new_len) {
+            *self = Self::parse(&full());
+            return false;
+        }
         if self.try_fast_reparse(&slice, start, removed, new_len) {
             return true;
         }
@@ -133,6 +165,98 @@ impl BlockIndex {
             *self = Self::parse(&full());
         }
         false
+    }
+
+    /// Whether the edit that put `new_len` bytes at `start` may have made
+    /// or moved Front Matter, whose closing fence may be any line below.
+    /// Front Matter already there ends at its first closing fence: an edit
+    /// after that cannot change it, and one in it is re-parsed from the
+    /// start by the window. Otherwise Front Matter can appear only while
+    /// the first line opens it and the second may be its first line, and
+    /// then only if the edit touches those two lines or leaves a closing
+    /// fence on a line it touched: no untouched line was one before, or
+    /// Front Matter would have been there. Unsure, it says yes.
+    fn front_matter_may_change(
+        &self,
+        slice: &impl Fn(Range<usize>) -> Option<String>,
+        text_len: usize,
+        start: usize,
+        new_len: usize,
+    ) -> bool {
+        const HEAD: usize = 1024;
+        // How far to look for the ends of the lines the edit touched.
+        const LOOK: usize = 4096;
+        if self
+            .blocks
+            .first()
+            .is_some_and(|b| matches!(b.kind, BlockKind::FrontMatter(_)))
+        {
+            return false;
+        }
+        // The head, cut at a char boundary.
+        let n = text_len.min(HEAD);
+        let Some(head) = (n.saturating_sub(3)..=n).rev().find_map(|n| slice(0..n)) else {
+            return true;
+        };
+        if !front_matter::may_open(head.as_bytes(), head.len() == text_len) {
+            return false;
+        }
+        // The edit is below the first two lines: they are unchanged.
+        let Some((c, third)) = front_matter::opening(head.as_bytes()) else {
+            return true;
+        };
+        let Some(new_end) = start.checked_add(new_len).filter(|&e| e <= text_len) else {
+            return true;
+        };
+        if start < third || new_len > 16 * LOOK {
+            return true;
+        }
+        // The lines the edit touched, from `lo` to `hi`, each cut to a
+        // char boundary inwards.
+        let lo = start.saturating_sub(LOOK).max(third);
+        let hi = new_end.saturating_add(LOOK).min(text_len);
+        let Some((lo, lines)) = (0..4).find_map(|i| {
+            (0..4).find_map(|j| {
+                let r = lo + i..hi.saturating_sub(j);
+                slice(r.clone()).map(|t| (r.start, t))
+            })
+        }) else {
+            return true;
+        };
+        let (Some(a), Some(z)) = (start.checked_sub(lo), new_end.checked_sub(lo)) else {
+            return true;
+        };
+        let bytes = lines.as_bytes();
+        let line_start = match bytes
+            .get(..a)
+            .and_then(|b| b.iter().rposition(|&b| b == b'\n'))
+        {
+            Some(p) => p + 1,
+            None if lo == third => 0,
+            None => return true,
+        };
+        let line_end = match bytes
+            .get(z..)
+            .and_then(|b| b.iter().position(|&b| b == b'\n'))
+        {
+            Some(p) => z + p,
+            None if lo + bytes.len() == text_len => bytes.len(),
+            None => return true,
+        };
+        bytes.get(line_start..line_end).is_none_or(|t| {
+            t.split(|&b| b == b'\n')
+                .any(|l| front_matter::closer(l, c).is_some())
+        })
+    }
+
+    /// Parse a window or block at `at`: the Document's start (where Front
+    /// Matter may be) or elsewhere.
+    fn parse_at(text: &str, at: usize) -> Self {
+        if at == 0 {
+            Self::parse(text)
+        } else {
+            Self::parse_fragment(text)
+        }
     }
 
     /// Re-parse only the blocks around an edit. The window runs from a
@@ -195,7 +319,13 @@ impl BlockIndex {
                 .find('\n')
                 .and_then(|p| gap.get(..p))
                 .is_some_and(is_blank);
-            if closes(prev.kind) && blank_first_line {
+            // Front Matter ends with its closing fence's line break, and
+            // nothing after it can join it.
+            let after_front_matter = matches!(prev.kind, BlockKind::FrontMatter(_))
+                && s.checked_sub(1)
+                    .and_then(|p| slice(p..s))
+                    .is_some_and(|c| c == "\n");
+            if after_front_matter || closes(prev.kind) && blank_first_line {
                 found = Some((keep, s));
                 break;
             }
@@ -217,7 +347,17 @@ impl BlockIndex {
             let Some(window) = slice(s..e) else {
                 return false;
             };
-            let fresh = Self::parse(&window).blocks;
+            let fresh = Self::parse_at(&window, s).blocks;
+            // From the start, the window must hold any Front Matter whole:
+            // its closing fence may lie after the window.
+            if s == 0
+                && !fresh
+                    .first()
+                    .is_some_and(|b| matches!(b.kind, BlockKind::FrontMatter(_)))
+                && front_matter::may_open(window.as_bytes(), e == text_len)
+            {
+                return false;
+            }
             let ok = k == n || {
                 let after_edit = window.get(new_end - s..).unwrap_or("");
                 // The line before `e`, wholly after the edit, is blank.
@@ -321,7 +461,7 @@ impl BlockIndex {
         }
         let (s0, e0) = (b.range.start, shift(b.range.end));
         let fresh = slice(s0..e0)
-            .map(|t| Self::parse(&t).blocks)
+            .map(|t| Self::parse_at(&t, s0).blocks)
             .unwrap_or_default();
         if fresh.len() == 1 && fresh[0].kind == b.kind && fresh[0].range == (0..e0 - s0) {
             self.blocks[i].range = s0..e0;
@@ -367,6 +507,7 @@ fn kind_of(tag: &Tag) -> BlockKind {
         Tag::Table(_) => BlockKind::Table,
         Tag::FootnoteDefinition(_) => BlockKind::Footnote,
         Tag::HtmlBlock => BlockKind::Html,
+        Tag::MetadataBlock(k) => BlockKind::FrontMatter((*k).into()),
         _ => BlockKind::Other,
     }
 }
@@ -398,6 +539,22 @@ mod tests {
             "*",
             "_",
             "<div>\n",
+            "+++\n",
+            "...\n",
+            "a: 1\n",
+        ])
+    }
+
+    /// How a generated Document starts: often as Front Matter might.
+    fn lead() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec![
+            "",
+            "",
+            "---\n",
+            "+++\n",
+            "---\na: 1\n",
+            "\u{FEFF}",
+            "\u{FEFF}---\n",
         ])
     }
 
@@ -429,14 +586,21 @@ mod tests {
         ))]
         #[test]
         fn incremental_matches_full(
+            lead in lead(),
             parts in prop::collection::vec(piece(), 1..30),
             a in 0usize..200, b in 0usize..8, ins in prop::collection::vec(piece(), 0..3),
         ) {
-            let old: String = parts.concat();
+            let old: String = lead.to_string() + &parts.concat();
             let mut idx = BlockIndex::parse(&old);
-            let start = a % (old.len() + 1);
-            let end = (start + b).min(old.len());
-            prop_assume!(old.is_char_boundary(start) && old.is_char_boundary(end));
+            // Snap to char boundaries: a BOM lead is three bytes.
+            let snap = |mut o: usize| {
+                while !old.is_char_boundary(o) {
+                    o -= 1;
+                }
+                o
+            };
+            let start = snap(a % (old.len() + 1));
+            let end = snap((start + b).min(old.len())).max(start);
             let ins: String = ins.concat();
             let mut new = old.clone();
             new.replace_range(start..end, &ins);
@@ -524,6 +688,9 @@ mod tests {
             "[a]:\n",
             "日本",
             "é\n\n",
+            "+++\n",
+            "...\n",
+            "a: 1\n",
         ])
     }
 
@@ -533,11 +700,12 @@ mod tests {
         ))]
         #[test]
         fn line_break_edits_match_full(
+            lead in lead(),
             parts in prop::collection::vec(big_piece(), 1..120),
             a in 0usize..2000, b in 0usize..20,
             ins in prop::collection::vec(big_piece(), 0..4),
         ) {
-            let old: String = parts.concat();
+            let old: String = lead.to_string() + &parts.concat();
             // Snap to char boundaries: the pieces include multi-byte text.
             let snap = |mut o: usize| {
                 while !old.is_char_boundary(o) {
@@ -554,6 +722,253 @@ mod tests {
             idx.reparse(&new, start, &old[start..end], ins.len());
             let full = BlockIndex::parse(&new);
             prop_assert_eq!(idx.blocks(), full.blocks());
+        }
+    }
+
+    /// Apply an edit through `reparse` and check it against a full parse.
+    fn edit_matches_full(old: &str, start: usize, end: usize, ins: &str) -> BlockIndex {
+        let mut idx = BlockIndex::parse(old);
+        let mut new = old.to_string();
+        new.replace_range(start..end, ins);
+        idx.reparse(&new, start, &old[start..end], ins.len());
+        let full = BlockIndex::parse(&new);
+        assert_eq!(idx.blocks(), full.blocks(), "{old:?} -> {new:?}");
+        idx
+    }
+
+    fn kinds(idx: &BlockIndex) -> Vec<BlockKind> {
+        idx.blocks().iter().map(|b| b.kind).collect()
+    }
+
+    #[test]
+    fn front_matter_is_the_first_block() {
+        let yaml = FrontMatterKind::Yaml;
+        let t = "---\nname: x\n---\n# Title\n";
+        let idx = BlockIndex::parse(t);
+        assert_eq!(
+            kinds(&idx),
+            [BlockKind::FrontMatter(yaml), BlockKind::Heading(1)]
+        );
+        assert_eq!(&t[idx.blocks()[0].range.clone()], "---\nname: x\n---\n");
+        let t = "+++\na = 1\n+++\n\npara\n";
+        assert_eq!(
+            kinds(&BlockIndex::parse(t)),
+            [
+                BlockKind::FrontMatter(FrontMatterKind::Toml),
+                BlockKind::Paragraph
+            ]
+        );
+        let t = "---\r\na: 1\r\n...\r\ntext\r\n";
+        let idx = BlockIndex::parse(t);
+        assert_eq!(
+            kinds(&idx),
+            [BlockKind::FrontMatter(yaml), BlockKind::Paragraph]
+        );
+        assert_eq!(idx.blocks()[0].range, 0..t.find("text").unwrap());
+        // Text right after the closing fence starts a block of its own.
+        let t = "---\na: 1\n---\nbody\n---\n";
+        assert_eq!(
+            kinds(&BlockIndex::parse(t)),
+            [BlockKind::FrontMatter(yaml), BlockKind::Heading(2)]
+        );
+    }
+
+    #[test]
+    fn front_matter_only_at_the_start_parses_as_before() {
+        // Not at the start, these parse exactly as they always have: a
+        // rule then a setext heading, or a paragraph then a heading.
+        for (t, want) in [
+            (
+                "\n---\nname: x\n---\n",
+                vec![BlockKind::Rule, BlockKind::Heading(2)],
+            ),
+            (
+                "para\n\n---\nname: x\n---\n",
+                vec![BlockKind::Paragraph, BlockKind::Rule, BlockKind::Heading(2)],
+            ),
+            (
+                "para\n---\nname: x\n---\n",
+                vec![BlockKind::Heading(2), BlockKind::Heading(2)],
+            ),
+            // An empty first line inside, or no closing fence.
+            (
+                "---\n\nname: x\n---\n",
+                vec![BlockKind::Rule, BlockKind::Heading(2)],
+            ),
+            (
+                "---\nname: x\n",
+                vec![BlockKind::Rule, BlockKind::Paragraph],
+            ),
+            ("+++\na = 1\n", vec![BlockKind::Paragraph]),
+        ] {
+            assert_eq!(kinds(&BlockIndex::parse(t)), want, "{t:?}");
+        }
+        // Later front-matter-like blocks keep their old blocks.
+        let t = "---\na: 1\n---\n\npara\n\n---\nb: 2\n---\n";
+        assert_eq!(
+            kinds(&BlockIndex::parse(t)),
+            [
+                BlockKind::FrontMatter(FrontMatterKind::Yaml),
+                BlockKind::Paragraph,
+                BlockKind::Rule,
+                BlockKind::Heading(2)
+            ]
+        );
+    }
+
+    #[test]
+    fn typing_into_front_matter_reparses_it() {
+        let mut doc = String::from("---\ntitle: x\ntags: [a]\n---\n\n");
+        for i in 0..100 {
+            doc.push_str(&format!("## H{i}\n\nPara {i}.\n\n"));
+        }
+        let at = doc.find("x\n").unwrap() + 1;
+        let idx = edit_matches_full(&doc, at, at, "y");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+        // A new line inside, then one that closes it early.
+        edit_matches_full(&doc, at, at, "\nmore: 2");
+        let idx = edit_matches_full(&doc, at + 1, at + 1, "---\n");
+        assert_eq!(&idx.blocks()[0].range.end, &(at + 5));
+        // The window takes the edit; no full parse is needed.
+        let (idx, new) = window_edit(&doc, at, at, "\nmore: 2").expect("window declined");
+        assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+    }
+
+    #[test]
+    fn deleting_the_closing_fence_unmakes_front_matter() {
+        let doc = "---\ntitle: x\n---\n\npara\n\n---\n\nend\n";
+        let close = doc.find("\n---\n").unwrap() + 1;
+        // The closing fence goes: the next `---` closes it instead.
+        let idx = edit_matches_full(doc, close, close + 4, "");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+        // One dash goes: nothing closes it.
+        let doc = "---\ntitle: x\n---\n\npara\n";
+        let idx = edit_matches_full(doc, close, close + 1, "");
+        assert_eq!(idx.blocks()[0].kind, BlockKind::Rule);
+        // And typed back, it is Front Matter again.
+        let new = doc.replacen("\n---\n", "\n--\n", 1);
+        let idx = edit_matches_full(&new, close, close, "-");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+    }
+
+    #[test]
+    fn an_edit_far_below_can_close_front_matter() {
+        // `..x` becomes `...`, closing Front Matter opened at the top.
+        let doc = "---\ntitle\n\npara\n\n..x\n\nend\n";
+        let at = doc.find("x\n").unwrap();
+        let idx = edit_matches_full(doc, at, at + 1, ".");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+        // And the other way round.
+        let doc = "---\ntitle\n\npara\n\n...\n\nend\n";
+        let at = doc.find("...").unwrap();
+        let idx = edit_matches_full(doc, at, at, "x");
+        assert_eq!(idx.blocks()[0].kind, BlockKind::Rule);
+    }
+
+    /// A 50,000-line Document whose first line opens Front Matter that
+    /// nothing closes.
+    fn unclosed_front_matter_doc(c: char) -> String {
+        let fence: String = std::iter::repeat_n(c, 3).collect();
+        let mut doc = format!("{fence}\ntitle: x\n\n");
+        while doc.len() < 5_000_000 {
+            doc.push_str(
+                "A paragraph line of text that runs on for a while to fill out a big Document.\n\n",
+            );
+        }
+        doc
+    }
+
+    #[test]
+    fn an_edit_below_unclosed_front_matter_takes_the_fast_path() {
+        // Found by the Neon review: every edit parsed the whole Document.
+        for c in ['-', '+'] {
+            let old = unclosed_front_matter_doc(c);
+            let at = old.len() / 2;
+            let at = at + old[at..].find("text").unwrap();
+            let mut idx = BlockIndex::parse(&old);
+            let mut new = old.clone();
+            new.insert(at, 'x');
+            let fast = idx.reparse_with(
+                |r| new.get(r).map(str::to_owned),
+                || panic!("a full parse for a one-char edit"),
+                new.len(),
+                at,
+                "",
+                1,
+            );
+            assert!(fast, "{c}");
+            assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+            // A line break too: the window, not a full parse.
+            let mut idx = BlockIndex::parse(&old);
+            let mut new = old.clone();
+            new.insert(at, '\n');
+            idx.reparse_with(
+                |r| new.get(r).map(str::to_owned),
+                || panic!("a full parse for a line break"),
+                new.len(),
+                at,
+                "",
+                1,
+            );
+            assert_eq!(idx.blocks(), BlockIndex::parse(&new).blocks());
+        }
+    }
+
+    #[test]
+    fn an_edit_that_makes_a_closing_fence_far_below_is_seen() {
+        let old = unclosed_front_matter_doc('-');
+        let at = old.len() / 2;
+        let at = at + old[at..].find("A paragraph").unwrap();
+        // A new line that closes it, typed whole or finished at its end.
+        let idx = edit_matches_full(&old, at, at, "...\n\n");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+        let with_dots = format!("{}..\n{}", &old[..at], &old[at..]);
+        let idx = edit_matches_full(&with_dots, at + 2, at + 2, ".");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+        // Joining lines can make one too.
+        let joined = format!("{}--\n-\n{}", &old[..at], &old[at..]);
+        let idx = edit_matches_full(&joined, at + 2, at + 3, "");
+        assert!(matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+        // Edits to the first two lines still count.
+        let idx = edit_matches_full(&old, 4, 9, "");
+        assert!(!matches!(idx.blocks()[0].kind, BlockKind::FrontMatter(_)));
+    }
+
+    /// How long a one-char edit below unclosed Front Matter takes:
+    /// `cargo test --release -p markaround-syntax -- --ignored --nocapture
+    /// time_edits_below_unclosed_front_matter`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn time_edits_below_unclosed_front_matter() {
+        // The same Document without the opening fence is the baseline;
+        // only the reparse is timed, not the insert into the String.
+        let doc = unclosed_front_matter_doc('-');
+        for text in [doc.clone(), doc.replacen("---\n", "\n", 1)] {
+            let mut text = text;
+            let mut idx = BlockIndex::parse(&text);
+            let mut at = text.len() / 2;
+            at += text[at..].find("text").unwrap();
+            let n = 1000;
+            let mut fast = 0;
+            let mut spent = std::time::Duration::ZERO;
+            for _ in 0..n {
+                text.insert(at, 'x');
+                let t = &text;
+                let clock = std::time::Instant::now();
+                fast += usize::from(idx.reparse_with(
+                    |r| t.get(r).map(str::to_owned),
+                    || t.clone(),
+                    t.len(),
+                    at,
+                    "",
+                    1,
+                ));
+                spent += clock.elapsed();
+                at += 1;
+            }
+            let per = spent / n;
+            println!("{:?}: {per:?} per edit, fast path {fast}/{n}", &text[..4]);
+            assert_eq!(idx.blocks(), BlockIndex::parse(&text).blocks());
         }
     }
 
