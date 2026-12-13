@@ -50,6 +50,7 @@ Linux builds and runs from source — see [Building from source](#building-from-
 - **Word-like table editor** — GFM pipe tables render as an interactive grid with `Tab`/`Shift+Tab` cell navigation, row and column grips, reordering, rectangular multi-cell selection, TSV/CSV spreadsheet paste, and a contextual **Table Tools** Ribbon tab. A Cell Edit rewrites only its row; a Structural Table Edit formats the table cleanly and asks before dropping Overflow Cells.
 - **Light and dark Appearance** — Follows the system's light or dark appearance live, or stays Light or Dark as picked from the View tab, the View menu or the Command Palette.
 - **Keyboard-first Ribbon & navigation** — Home, Insert, View, and contextual Table Tools tabs in **Compact** (default), **Classic**, **Collapsed**, or **Hidden** display modes, with KeyTips. Includes tabs, split Panes, a live-watched Folder tree, collapsible Outline panel, Open File (`Cmd/Ctrl+O`), Open Folder (`Cmd/Ctrl+Shift+O`), Quick Switcher (`Cmd/Ctrl+P`), Command Palette (`Cmd/Ctrl+Shift+P`), and full-text Folder search (`Cmd/Ctrl+Shift+F`).
+- **Find and Replace** — A Find Bar in each Pane (`Cmd/Ctrl+F`; Replace with `Cmd+Alt+F` on macOS, `Ctrl+H` on Windows and Linux) searches the raw Markdown in every View Mode, with Match Case, Whole Word and Regular Expression toggles (`Cmd+Alt+C/W/R` on macOS, `Alt+C/W/R` elsewhere), a live "3 of 17" count, `Enter`/`Shift+Enter` or `Cmd/Ctrl+G`/`Cmd/Ctrl+Shift+G` for the next and previous match, and `$1`/`${name}` replacements. Replace All is one undo step, leaves every other byte untouched, and edits table cells as Cell Edits.
 - **Rich paste & privacy-respecting images** — Pastes HTML from browsers or editors as clean Markdown (`Cmd/Ctrl+Shift+V` for plain text), renders local images, saves dropped and pasted images (screenshots too) as attachments, and blocks remote images by default until you allow them (once, per file, per Folder, or always).
 - **Agent CLI (`markaround`)** — A lightweight companion CLI that lets coding agents (Claude Code, Codex, Gemini CLI, Cursor, and others) work directly with your open Documents ([ADR-0004](docs/adr/0004-agents-through-a-cli-into-the-live-document.md)).
 
@@ -134,7 +135,7 @@ MarkAround separates its core editor crates from the UI shell ([ADR-0001](docs/a
 | `markaround-syntax` | `pulldown-cmark` Dialect parser wrapper and incremental block index | No |
 | `markaround-highlight` | Fenced code blocks' syntax highlighting: `tree-sitter` and its compiled-in grammars, each built on first use | No |
 | `markaround-table` | GFM table grid model, Cell Edit and Structural Table Edit serialization | No |
-| `markaround-search` | Fuzzy matching (`nucleo`), Folder file index, and full-text search | No |
+| `markaround-search` | Fuzzy matching (`nucleo`), Folder file index, full-text search, and in-Document find and replacement expansion | No |
 | `markaround-html` | HTML-to-Markdown clipboard paste conversion | No |
 | `markaround-ipc` | Per-user socket / named-pipe transport and JSON-lines protocol | No |
 | `markaround-cli` | The `markaround` command-line tool and bundled Agent Skill | No |

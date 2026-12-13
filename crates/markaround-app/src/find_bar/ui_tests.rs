@@ -622,3 +622,68 @@ fn replace_all_on_five_megabytes_times(cx: &mut TestAppContext) {
     eprintln!("its Undo: {:?}", t.elapsed());
     assert_eq!(w.text(), doc);
 }
+
+/// With the keyboard in the Find field, each of the bar's keys reaches its
+/// own Action, past the field's own bindings (gpui-kit's Search, Replace
+/// and Escape), with every other binding of the app in place.
+#[gpui_kit::test]
+fn the_bar_keys_work_in_the_find_field(cx: &mut TestAppContext) {
+    use gpui_kit::Action;
+    let mut w = window(cx, b"cat\n");
+    w.keys(&format!("{M}-f"));
+    let (q, _) = w.bar().read_with(&w.cx, |b, _| b.fields_for_tests());
+    let focus = w.cx.update(|_, cx| q.read(cx).focus_handle(cx));
+    let fired: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+    let log = fired.clone();
+    let _watch = w.cx.update(|_, cx| {
+        cx.observe_keystrokes(move |ev, _, _| {
+            if let Some(a) = &ev.action {
+                log.borrow_mut().push(a.name());
+            }
+        })
+    });
+    let actions: Vec<Box<dyn Action>> = vec![
+        Box::new(super::Find),
+        Box::new(super::FindReplace),
+        Box::new(super::FindNext),
+        Box::new(super::FindPrevious),
+        Box::new(crate::overlay::ToggleMatchCase),
+        Box::new(super::ToggleWholeWord),
+        Box::new(crate::overlay::ToggleRegex),
+        Box::new(super::CloseFind),
+    ];
+    for action in actions {
+        // The last binding takes precedence.
+        let binding = w
+            .cx
+            .update(|window, _| window.bindings_for_action_in(&*action, &focus).pop())
+            .unwrap_or_else(|| panic!("{}: no key binding in the field", action.name()));
+        w.cx.update(|window, cx| window.focus(&focus, cx));
+        fired.borrow_mut().clear();
+        let keys: Vec<String> = binding
+            .keystrokes()
+            .iter()
+            .map(|k| {
+                let (m, mut s) = (k.inner().modifiers, String::new());
+                for (on, name) in [
+                    (m.control, "ctrl-"),
+                    (m.alt, "alt-"),
+                    (m.shift, "shift-"),
+                    (m.platform, "cmd-"),
+                ] {
+                    if on {
+                        s.push_str(name);
+                    }
+                }
+                s + &k.inner().key
+            })
+            .collect();
+        w.keys(&keys.join(" "));
+        assert_eq!(
+            fired.borrow().last().copied(),
+            Some(action.name()),
+            "{} ({keys:?})",
+            action.name()
+        );
+    }
+}

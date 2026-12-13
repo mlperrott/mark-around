@@ -60,7 +60,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 /// and Cmd/Ctrl+Shift+F Folder search. Focus File Tree is Alt+Shift+X, for
 /// eXplorer (E is taken), with Alt+Shift as the table commands have it (a
 /// bare Ctrl+Alt is AltGr on Windows).
-fn key_bindings(mac: bool) -> Vec<KeyBinding> {
+pub(crate) fn key_bindings(mac: bool) -> Vec<KeyBinding> {
     let k = |m: &'static str, o: &'static str| if mac { m } else { o };
     let ctx = Some("Workspace");
     vec![
