@@ -655,9 +655,10 @@ fn shape_runs(
 const TAB_COLUMNS: f32 = 4.0;
 
 /// `layout` with the glyph at each byte of `tabs` (ascending, each shaped
-/// as one glyph) widened to reach the next multiple of `stop` at least half
-/// a column on (as a monospace editor's tab is never narrower than a
-/// column), and every glyph after it moved along. Only x changes: each glyph keeps its byte
+/// as one glyph) widened to reach the next multiple of `stop` about a
+/// column on at least (a monospace editor's tab is never narrower than a
+/// column; a little under one, so a monospace tab one column short of a
+/// stop still goes only to it), and every glyph after it moved along. Only x changes: each glyph keeps its byte
 /// index, so offset-to-x and x-to-offset still agree.
 fn with_tab_stops(layout: &LineLayout, tabs: &[usize], stop: Pixels) -> LineLayout {
     let mut shifts: Vec<(usize, Pixels)> = Vec::with_capacity(tabs.len());
@@ -666,7 +667,7 @@ fn with_tab_stops(layout: &LineLayout, tabs: &[usize], stop: Pixels) -> LineLayo
         for &t in tabs {
             let start = layout.x_for_index(t) + shift;
             let end = layout.x_for_index(t + 1) + shift;
-            let min = f32::from(stop) / TAB_COLUMNS / 2.0;
+            let min = f32::from(stop) / TAB_COLUMNS * 0.95;
             let stops = ((f32::from(start) + min) / f32::from(stop)).floor() + 1.0;
             shift += stop * stops - end;
             shifts.push((t, shift));
@@ -4229,7 +4230,7 @@ mod tests {
                 assert_eq!(shaped.text.as_ref(), text, "the text as it is");
                 let c = shaped.x_for_index(1) - shaped.x_for_index(0);
                 let (tab, col2) = (shaped.x_for_index(4), shaped.x_for_index(5));
-                assert!(col2 - tab >= c * 0.5, "prose {prose}: {tab:?} {col2:?}");
+                assert!(col2 - tab >= c * 0.9, "prose {prose}: {tab:?} {col2:?}");
                 let (tab2, col3) = (shaped.x_for_index(9), shaped.x_for_index(10));
                 assert!(col3 > tab2);
                 // Col2 and Col3 start on tab stops: a leading tab reaches
