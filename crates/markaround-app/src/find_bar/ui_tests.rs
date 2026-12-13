@@ -609,6 +609,38 @@ fn the_count_is_capped(cx: &mut TestAppContext) {
     assert_eq!(w.count(), "1 of 10,000+");
 }
 
+/// Past the cap every match is still walked to, both ways round, and
+/// painted; the count stays "10,000+".
+#[gpui_kit::test]
+fn matches_past_the_cap_are_walked_and_painted(cx: &mut TestAppContext) {
+    let n = MAX_MATCHES + 5;
+    let doc = "a ".repeat(n);
+    let at = |i: usize| (2 * i, 2 * i + 1);
+    let mut w = window(cx, doc.as_bytes());
+    w.keys(&format!("{M}-f"));
+    w.typed("a");
+    assert_eq!(w.selected(), at(0));
+    // Previous from the first wraps to the Document's last match.
+    w.keys(&format!("{M}-shift-g"));
+    assert_eq!(w.selected(), at(n - 1));
+    assert_eq!(w.count(), "10,000+ matches");
+    w.keys(&format!("{M}-shift-g"));
+    assert_eq!(w.selected(), at(n - 2));
+    w.keys(&format!("{M}-g"));
+    w.keys(&format!("{M}-g"));
+    assert_eq!(w.selected(), at(0), "Next from the last wraps to the first");
+    // From the last match kept, Next goes on past it.
+    w.edit(|e| e.select_range(2 * (MAX_MATCHES - 1)..2 * (MAX_MATCHES - 1) + 1));
+    assert_eq!(w.count(), "10,000 of 10,000+");
+    w.keys(&format!("{M}-g"));
+    assert_eq!(w.selected(), at(MAX_MATCHES));
+    // Every match is painted, past the cap too, the current one marked.
+    let lit = w.highlights();
+    assert_eq!(lit.len(), n);
+    assert_eq!(lit.iter().filter(|(_, current)| *current).count(), 1);
+    assert!(lit[MAX_MATCHES].1);
+}
+
 /// Replace All on a 5 MB Document with many matches is one edit made in
 /// one pass. Run with `--ignored --nocapture` for the time it takes.
 #[gpui_kit::test]

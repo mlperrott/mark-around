@@ -38,21 +38,38 @@ const MAP_BUDGET: usize = 1 << 20;
 
 /// A view's matches: sorted, disjoint, non-empty byte ranges of the text
 /// at `revision`.
+///
+/// Past the cap (`more`), the matches after the last one kept are found in
+/// the text as it is now, with `query`, only where they are wanted: the
+/// lines painted, or the lines walked to the next or previous one.
 #[derive(Debug, Clone)]
 pub(crate) struct FindMarks {
     revision: u64,
     ranges: Arc<Vec<Range<usize>>>,
     /// There were more matches than these (the cap).
     more: bool,
+    /// The query they were found with, for those past the cap.
+    query: Option<Arc<Query>>,
 }
 
 impl FindMarks {
-    pub(crate) fn new(revision: u64, ranges: Vec<Range<usize>>, more: bool) -> Self {
+    pub(crate) fn new(
+        revision: u64,
+        ranges: Vec<Range<usize>>,
+        more: bool,
+        query: Option<Arc<Query>>,
+    ) -> Self {
         Self {
             revision,
             ranges: Arc::new(ranges),
             more,
+            query,
         }
+    }
+
+    /// The query, when there are matches past the ones kept.
+    fn past_cap(&self) -> Option<Arc<Query>> {
+        self.query.clone().filter(|_| self.more)
     }
 
     /// Carry the ranges through the Buffer's edits since `revision`,
@@ -419,19 +436,39 @@ impl Editor {
 
     /// The resident view's matches that overlap `bytes` (the painted part
     /// of the text), each with whether it is the current one.
+    /// Sorted by start.
     pub(crate) fn find_highlights(&mut self, bytes: Range<usize>) -> Vec<(Range<usize>, bool)> {
         let sel = self.sel();
         let Some(marks) = self.find_marks_now() else {
             return vec![];
         };
-        let r = &marks.ranges;
+        let (r, past) = (marks.ranges.clone(), marks.past_cap());
         let from = r.partition_point(|m| m.end <= bytes.start);
         let to = r.partition_point(|m| m.start < bytes.end).max(from);
-        r.get(from..to)
+        let mut out: Vec<_> = r
+            .get(from..to)
             .unwrap_or_default()
             .iter()
             .map(|m| (m.clone(), *m == sel))
-            .collect()
+            .collect();
+        // Past the cap: those in the painted lines, found now.
+        let last_end = r.last().map_or(0, |m| m.end);
+        let end = bytes.end.min(self.buffer.len_bytes());
+        if let Some(q) = past.filter(|_| end > last_end) {
+            let start = bytes.start.max(last_end);
+            let a = lf_line_start(&self.buffer, start);
+            let z = lf_line_after(&self.buffer, end.saturating_sub(1).max(start));
+            out.extend(
+                matches_in(&self.buffer, &q, a..z)
+                    .into_iter()
+                    .filter(|m| m.start >= last_end && m.start < end && m.end > bytes.start)
+                    .map(|m| {
+                        let current = m == sel;
+                        (m, current)
+                    }),
+            );
+        }
+        out
     }
 
     /// Go to the next (or previous) match in view `view`, from its
@@ -443,7 +480,12 @@ impl Editor {
             let Some(marks) = e.find_marks_now() else {
                 return false;
             };
-            let Some(to) = step(&marks.ranges, &sel, forward) else {
+            let (ranges, past) = (marks.ranges.clone(), marks.past_cap());
+            let to = match past {
+                Some(q) => step_past_cap(&e.buffer, &ranges, &q, &sel, forward),
+                None => step(&ranges, &sel, forward),
+            };
+            let Some(to) = to else {
                 return false;
             };
             e.select_match(to);
@@ -461,9 +503,15 @@ impl Editor {
             let Some(marks) = e.find_marks_now() else {
                 return false;
             };
-            let r = &marks.ranges;
+            let (r, past) = (marks.ranges.clone(), marks.past_cap());
             let i = r.partition_point(|m| m.start < sel.start);
-            let Some(to) = r.get(i).or_else(|| r.first()).cloned() else {
+            let last_end = r.last().map_or(0, |m| m.end);
+            let to = r
+                .get(i)
+                .cloned()
+                .or_else(|| past.and_then(|q| next_from(&e.buffer, &q, sel.start.max(last_end))))
+                .or_else(|| r.first().cloned());
+            let Some(to) = to else {
                 return false;
             };
             e.select_match(to);
@@ -629,6 +677,132 @@ impl Editor {
         }
         self.goal_x = None;
         self.after_edit();
+    }
+}
+
+/// The start of the line (as a match reads lines: up to a `\n`) holding
+/// `o`. The Buffer's lines also end at a lone CR, which a match may cross.
+fn lf_line_start(b: &markaround_text::Buffer, o: usize) -> usize {
+    let mut line = b.line_of(o.min(b.len_bytes()));
+    loop {
+        let s = b.line_start(line);
+        if line == 0 || s == 0 || b.slice(s - 1..s).as_deref() == Some("\n") {
+            return s;
+        }
+        line -= 1;
+    }
+}
+
+/// The start of the line after the one holding `o` (as `lf_line_start`
+/// reads lines), or the text's end.
+fn lf_line_after(b: &markaround_text::Buffer, o: usize) -> usize {
+    let mut line = b.line_of(o.min(b.len_bytes())) + 1;
+    loop {
+        if line >= b.len_lines() {
+            return b.len_bytes();
+        }
+        let s = b.line_start(line);
+        if b.slice(s - 1..s).as_deref() == Some("\n") {
+            return s;
+        }
+        line += 1;
+    }
+}
+
+/// The matches of `q` in `lines`, which start and end at line starts (as
+/// `lf_line_start` reads lines), as offsets of the whole text. A match
+/// never crosses a line and reads no text before its line's start, so
+/// these are exactly the whole text's matches there (a property test
+/// holds it to that).
+fn matches_in(b: &markaround_text::Buffer, q: &Query, lines: Range<usize>) -> Vec<Range<usize>> {
+    let a = lines.start;
+    let Some(s) = b.slice(lines) else {
+        return vec![];
+    };
+    find::find_all(q, &s, usize::MAX)
+        .into_iter()
+        .map(|r| r.start + a..r.end + a)
+        .collect()
+}
+
+/// The first bytes read at once looking for a match past the cap; each
+/// further look reads twice as many.
+const SCAN_FIRST: usize = 64 << 10;
+
+/// The first match of `q` starting at or after `from`, read from the text
+/// now a growing run of lines at a time.
+fn next_from(b: &markaround_text::Buffer, q: &Query, from: usize) -> Option<Range<usize>> {
+    let len = b.len_bytes();
+    let mut a = lf_line_start(b, from);
+    let mut w = SCAN_FIRST;
+    while a < len {
+        let z = lf_line_after(b, a.saturating_add(w).min(len).saturating_sub(1).max(a));
+        if let Some(m) = matches_in(b, q, a..z).into_iter().find(|m| m.start >= from) {
+            return Some(m);
+        }
+        a = z;
+        w = w.saturating_mul(2);
+    }
+    None
+}
+
+/// The last match of `q` ending at or before `before` and starting at or
+/// after `floor`, read back from `before` a growing run of lines at a
+/// time, never before `floor`'s line.
+fn prev_before(
+    b: &markaround_text::Buffer,
+    q: &Query,
+    before: usize,
+    floor: usize,
+) -> Option<Range<usize>> {
+    let floor_line = lf_line_start(b, floor);
+    let mut z = lf_line_after(b, before);
+    let mut w = SCAN_FIRST;
+    while z > floor_line {
+        let a = lf_line_start(b, z.saturating_sub(w).max(floor_line).min(z - 1));
+        let found = matches_in(b, q, a..z)
+            .into_iter()
+            .rfind(|m| m.end <= before && m.start >= floor);
+        if found.is_some() {
+            return found;
+        }
+        z = a;
+        w = w.saturating_mul(2);
+    }
+    None
+}
+
+/// `step` when there are matches past the ones kept (`ranges`): those
+/// after the last one kept are found in `b`'s text now, so every match is
+/// reached, in order, and the walk wraps at the Document's ends.
+fn step_past_cap(
+    b: &markaround_text::Buffer,
+    ranges: &[Range<usize>],
+    q: &Query,
+    sel: &Range<usize>,
+    forward: bool,
+) -> Option<Range<usize>> {
+    let last_end = ranges.last().map_or(0, |m| m.end);
+    if forward {
+        let from = if sel.is_empty() { sel.start } else { sel.end };
+        let i = ranges.partition_point(|m| m.start < from);
+        ranges
+            .get(i)
+            .cloned()
+            .or_else(|| next_from(b, q, from.max(last_end)))
+            .or_else(|| ranges.first().cloned())
+    } else {
+        if sel.start > last_end {
+            if let Some(m) = prev_before(b, q, sel.start, last_end) {
+                return Some(m);
+            }
+        }
+        let i = ranges.partition_point(|m| m.end <= sel.start);
+        if let Some(m) = i.checked_sub(1).and_then(|i| ranges.get(i)) {
+            return Some(m.clone());
+        }
+        // Before the first: wrap to the Document's last match.
+        prev_before(b, q, b.len_bytes(), last_end).or_else(|| ranges.last().cloned())
     }
 }
 
@@ -882,9 +1056,79 @@ mod tests {
     }
 
     #[test]
+    fn past_the_cap_every_match_is_walked_in_order() {
+        let text = "a a\nb a\r\na";
+        let b = Buffer::open(text.as_bytes()).unwrap();
+        let q = query("a", false);
+        let all = find::find_all(&q, &b.text(), 99);
+        assert_eq!(all, vec![0..1, 2..3, 6..7, 9..10]);
+        // Only the first two kept, as the cap would.
+        let kept = &all[..2];
+        let walk = |sel: Range<usize>, forward| step_past_cap(&b, kept, &q, &sel, forward);
+        assert_eq!(walk(2..3, true), Some(6..7));
+        assert_eq!(walk(6..7, true), Some(9..10));
+        assert_eq!(walk(9..10, true), Some(0..1), "wraps at the end");
+        assert_eq!(walk(4..4, true), Some(6..7));
+        assert_eq!(walk(9..10, false), Some(6..7));
+        assert_eq!(walk(6..7, false), Some(2..3));
+        assert_eq!(walk(0..1, false), Some(9..10), "wraps to the last");
+        assert_eq!(walk(8..8, false), Some(6..7));
+        // A caret inside a match past the cap: the next after it.
+        let b2 = Buffer::open(b"x x\nabc abc").unwrap();
+        let q2 = query("abc", false);
+        let kept2 = [0..0; 0];
+        assert_eq!(step_past_cap(&b2, &kept2, &q2, &(5..5), true), Some(8..11));
+        assert_eq!(step_past_cap(&b2, &kept2, &q2, &(9..9), false), Some(4..7));
+    }
+
+    proptest::proptest! {
+        /// Finding matches in a run of whole lines gives exactly the whole
+        /// text's matches there, CRs and lone CRs included, and so do the
+        /// walks forward and back from any offset.
+        #[test]
+        fn matches_in_lines_are_the_whole_texts(
+            chars in proptest::collection::vec(
+                proptest::sample::select(vec!['a', 'b', ' ', '\n', '\r', 'é', '|', '_']),
+                0..48,
+            ),
+            which in 0usize..7,
+            x in 0usize..64,
+            y in 0usize..64,
+        ) {
+            let text: String = chars.into_iter().collect();
+            let q = match which {
+                0 => query("a", false),
+                1 => query("a b", false),
+                2 => query(r"\w+", true),
+                3 => query(r"b$", true),
+                4 => query(r"^a|\s+", true),
+                5 => Query::with_spaces(
+                    "a",
+                    QueryOptions { whole_word: true, ..Default::default() },
+                ).unwrap().unwrap(),
+                _ => query(r"[^b]", true),
+            };
+            let b = Buffer::open(text.as_bytes()).unwrap();
+            let text = b.text();
+            let all = find::find_all(&q, &text, usize::MAX);
+            let len = text.len();
+            let (x, y) = (x.min(len), y.min(len));
+            let (lo, hi) = (x.min(y), x.max(y));
+            let (a, z) = (lf_line_start(&b, lo), lf_line_after(&b, hi));
+            proptest::prop_assert!(a <= lo && (z >= hi || z == len));
+            let want: Vec<_> = all.iter().filter(|m| m.start >= a && m.end <= z).cloned().collect();
+            proptest::prop_assert_eq!(matches_in(&b, &q, a..z), want);
+            let next = all.iter().find(|m| m.start >= x).cloned();
+            proptest::prop_assert_eq!(next_from(&b, &q, x), next);
+            let prev = all.iter().rev().find(|m| m.end <= hi && m.start >= lo).cloned();
+            proptest::prop_assert_eq!(prev_before(&b, &q, hi, lo), prev);
+        }
+    }
+
+    #[test]
     fn marks_follow_edits_and_drop_what_they_touch() {
         let mut b = Buffer::open(b"cat cat cat").unwrap();
-        let mut m = FindMarks::new(b.revision(), vec![0..3, 4..7, 8..11], false);
+        let mut m = FindMarks::new(b.revision(), vec![0..3, 4..7, 8..11], false, None);
         b.replace(0..0, "> ").unwrap();
         b.replace(7..8, "o").unwrap();
         m.follow(&b);

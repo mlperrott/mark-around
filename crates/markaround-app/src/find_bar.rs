@@ -431,11 +431,12 @@ impl FindBar {
             Ok((text, query, mut found)) => {
                 let more = found.len() > MAX_MATCHES;
                 found.truncate(MAX_MATCHES);
-                self.built = Some((text, options, query));
+                self.built = Some((text, options, query.clone()));
                 self.state = State::Found;
                 let go = self.go.take();
                 editor.update(cx, |e, cx| {
-                    e.set_find_marks(view, Some(FindMarks::new(revision, found, more)));
+                    let marks = FindMarks::new(revision, found, more, Some(query));
+                    e.set_find_marks(view, Some(marks));
                     match go {
                         Some(Go::Nearest) => {
                             e.find_nearest(view);
