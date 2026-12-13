@@ -605,32 +605,57 @@ pub(crate) struct FormatCache {
 impl Editor {
     /// Run a Home command as one undo step.
     pub(crate) fn run_command(&mut self, cmd: Command) {
+        self.try_command(cmd);
+    }
+
+    /// `run_command`, returning whether it changed the text.
+    pub(crate) fn try_command(&mut self, cmd: Command) -> bool {
         if self.locked() {
-            return;
+            return false;
         }
         self.end_composition();
         // Inside a code block, Markdown delimiters are text.
         if cmd.is_inline() && self.format_flags().contains(F::CODE_BLOCK) {
-            return;
+            return false;
         }
         // In a table cell, a block command would write at the row's line
         // start (into the cell, or breaking the table): only inline ones.
         if !cmd.is_inline() && self.cell_cursor().is_some() {
-            return;
+            return false;
         }
         let sel = self.sel();
-        let context = match (self.block_around(sel.start), self.block_around(sel.end)) {
-            (Some((a, _)), Some((b, _))) => Some(a.start..b.end.max(a.end)),
-            (Some((a, _)), None) | (None, Some((a, _))) => Some(a),
-            (None, None) => None,
+        // Only inline commands read the blocks around the selection (a
+        // span may run past it); block commands act on its own lines, and
+        // a block may be a whole 5 MB list.
+        let context = if cmd.is_inline() {
+            match (self.block_around(sel.start), self.block_around(sel.end)) {
+                (Some((a, _)), Some((b, _))) => Some(a.start..b.end.max(a.end)),
+                (Some((a, _)), None) | (None, Some((a, _))) => Some(a),
+                (None, None) => None,
+            }
+        } else {
+            None
         };
         let Some((range, with, anchor, caret)) =
             plan(&self.buffer, cmd, self.anchor, self.caret, context)
         else {
-            return;
+            return false;
         };
-        let Some(landed) = self.splice(range.clone(), &with, true) else {
-            return;
+        self.apply_planned(range, &with, anchor, caret)
+    }
+
+    /// Replace `range` with `with` as one undo step, then select
+    /// `anchor`/`caret`, offsets in the text as planned. Returns whether
+    /// the text changed.
+    pub(crate) fn apply_planned(
+        &mut self,
+        range: std::ops::Range<usize>,
+        with: &str,
+        anchor: usize,
+        caret: usize,
+    ) -> bool {
+        let Some(landed) = self.splice(range.clone(), with, true) else {
+            return false;
         };
         // Typing after the command is a new undo step.
         self.buffer.commit_group();
@@ -654,6 +679,7 @@ impl Editor {
             self.anchor = anchor;
             self.caret = caret;
         }
+        true
     }
 
     /// The formatting at the selection, for the Ribbon. Cached until the
@@ -675,9 +701,12 @@ impl Editor {
     ///
     /// Live Preview reads the block index; a caret in the indentation
     /// before a block, or just after the Document's last character, still
-    /// belongs to it. Source Mode keeps no block index: it takes the run of
-    /// non-blank lines around `p`, a bounded approximation (a fenced code
-    /// block with blank lines inside can fool it).
+    /// belongs to it. Here Source Mode does not read the block index, even
+    /// when it keeps one (for fences, Front Matter, the Outline, lists or
+    /// assistive technology): it takes the run of non-blank lines around
+    /// `p`, a bounded approximation (a fenced code block with blank lines
+    /// inside can fool it). Enter and Tab in lists read the index instead
+    /// (`Editor::list_index`).
     pub(crate) fn block_around(
         &mut self,
         p: usize,

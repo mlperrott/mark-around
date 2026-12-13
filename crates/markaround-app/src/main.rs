@@ -37,6 +37,7 @@ mod geometry;
 mod highlight;
 mod images;
 mod insert;
+mod lists;
 mod live;
 mod notice;
 mod paste;
@@ -874,9 +875,13 @@ impl Editor {
             }
             (false, "backspace") => self.delete(false),
             (false, "delete") => self.delete(true),
+            // In a list item or quote, Enter continues it (`lists.rs`);
+            // Shift+Enter is a plain line break.
             (false, "enter") => {
-                let nl = self.buffer.line_ending().as_str();
-                self.insert(nl, true);
+                if shift || !self.list_enter() {
+                    let nl = self.buffer.line_ending().as_str();
+                    self.insert(nl, true);
+                }
             }
             // Text arrives through the platform input handler (`ime.rs`),
             // which also carries IME composition; let the key through to it.
@@ -1013,7 +1018,8 @@ impl Editor {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
             .on_action(cx.listener(|this, _: &InsertTab, _, cx| {
-                if !this.cell_tab(false) {
+                // A table cell's next cell, a list line's Indent, or a tab.
+                if !this.cell_tab(false) && !this.list_tab(false) {
                     this.insert("\t", true);
                 }
                 cx.notify();
@@ -1033,10 +1039,10 @@ impl Editor {
                 }
             }))
             .on_action(cx.listener(|this, _: &CellBack, _, cx| {
-                if this.cell_tab(true) {
+                if this.cell_tab(true) || this.list_tab(true) {
                     cx.notify();
                 } else {
-                    // Outside a table, Shift+Tab is focus navigation.
+                    // Outside a table or list, Shift+Tab is focus navigation.
                     cx.propagate();
                 }
             }))

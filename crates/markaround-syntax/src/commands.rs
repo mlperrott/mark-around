@@ -160,9 +160,9 @@ pub fn map(edits: &[TextEdit], pos: usize, after: bool) -> usize {
 /// One line of the region: its Document offset and text without the
 /// terminator.
 #[derive(Debug, Clone, Copy)]
-struct Line<'a> {
-    start: usize,
-    text: &'a str,
+pub(crate) struct Line<'a> {
+    pub(crate) start: usize,
+    pub(crate) text: &'a str,
 }
 
 impl Line<'_> {
@@ -196,21 +196,21 @@ fn lines<'a>(region: &'a str, base: usize, sel: &Range<usize>) -> Vec<Line<'a>> 
 
 /// A line's Markdown prefixes, as byte offsets within the line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Anatomy {
+pub(crate) struct Anatomy {
     /// After the block quote markers (and the one space each may take).
-    quote_end: usize,
+    pub(crate) quote_end: usize,
     /// After the indentation that follows the quote markers.
-    indent_end: usize,
+    pub(crate) indent_end: usize,
     /// A list marker: its range, and whether it is ordered.
-    marker: Option<(Range<usize>, bool)>,
+    pub(crate) marker: Option<(Range<usize>, bool)>,
     /// After the marker and the spaces following it.
-    marker_end: usize,
+    pub(crate) marker_end: usize,
     /// A task box `[ ]` plus the space after it.
-    task: Option<Range<usize>>,
+    pub(crate) task: Option<Range<usize>>,
     /// An ATX heading's `#`s plus the spaces after them.
-    heading: Option<Range<usize>>,
+    pub(crate) heading: Option<Range<usize>>,
     /// Where the line's inline content starts.
-    content: usize,
+    pub(crate) content: usize,
 }
 
 fn spaces(b: &[u8], from: usize) -> usize {
@@ -236,7 +236,7 @@ fn is_rule(rest: &[u8]) -> bool {
     n >= 3
 }
 
-fn anatomy(line: &str) -> Anatomy {
+pub(crate) fn anatomy(line: &str) -> Anatomy {
     let b = line.as_bytes();
     let mut a = Anatomy::default();
     // Quote markers: up to three spaces, `>`, and one optional space.
@@ -439,7 +439,7 @@ fn toggle_list(lines: &[Line], kind: ListKind) -> Vec<TextEdit> {
 /// is the width of the first selected item's marker and its spacing, which
 /// is how far a child item must be indented under a sibling like it. Lines
 /// with no list item among them are left alone.
-fn indent(lines: &[Line], deeper: bool) -> Vec<TextEdit> {
+pub(crate) fn indent(lines: &[Line], deeper: bool) -> Vec<TextEdit> {
     let targets: Vec<(Line, Anatomy)> = lines
         .iter()
         .filter(|l| !l.is_blank())
