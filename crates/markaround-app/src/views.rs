@@ -118,6 +118,11 @@ impl Editor {
         }
     }
 
+    /// Parked view `id` shows Find Bar matches (`find.rs`).
+    pub(crate) fn parked_find(&self, id: ViewId) -> bool {
+        self.parked.iter().any(|s| s.id == id && s.find.is_some())
+    }
+
     /// How many views show this Document.
     pub(crate) fn view_count(&self) -> usize {
         1 + self.parked.len()

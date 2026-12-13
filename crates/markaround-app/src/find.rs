@@ -223,9 +223,8 @@ fn table_edit(
     let t = &model.table;
     let bytes = table_text.as_bytes();
     // A boundary between `\` and the `|` it escapes splits the escape.
-    let splits_escape = |o: usize| {
-        o > 0 && bytes.get(o - 1) == Some(&b'\\') && bytes.get(o) == Some(&b'|')
-    };
+    let splits_escape =
+        |o: usize| o > 0 && bytes.get(o - 1) == Some(&b'\\') && bytes.get(o) == Some(&b'|');
     // The matches each cell holds, in order: (row, col, its matches as
     // table offsets, with their new text).
     let mut cells: Vec<(usize, usize, Vec<(Range<usize>, String)>)> = vec![];
@@ -285,8 +284,7 @@ fn table_edit(
         }
         let tail = table_text.get(at..old_x.end).unwrap_or_default();
         // The new text ends where the cell's tail begins, once escaped.
-        let Ok(patch) = table.cell_splice(*row, *col, 0..was.len(), &format!("{raw}{tail}"))
-        else {
+        let Ok(patch) = table.cell_splice(*row, *col, 0..was.len(), &format!("{raw}{tail}")) else {
             skipped += list.len();
             continue;
         };
@@ -303,7 +301,8 @@ fn table_edit(
             landed_end = Some(patch.line.start + patch.inserted.end.saturating_sub(tail_escaped));
         }
     }
-    let edit = smallest_edit(table_text, &out).map(|(r, new)| (start + r.start..start + r.end, new));
+    let edit =
+        smallest_edit(table_text, &out).map(|(r, new)| (start + r.start..start + r.end, new));
     TableDone {
         edit,
         replaced,
@@ -358,6 +357,15 @@ impl Editor {
     /// Give view `view` its Find Bar's matches, or none (the bar closed).
     pub(crate) fn set_find_marks(&mut self, view: crate::views::ViewId, marks: Option<FindMarks>) {
         self.with_view(view, |e| e.find = marks);
+    }
+
+    /// View `view` shows Find Bar matches.
+    pub(crate) fn has_find_marks(&self, view: crate::views::ViewId) -> bool {
+        if view == self.view {
+            self.find.is_some()
+        } else {
+            self.parked_find(view)
+        }
     }
 
     /// View `view`'s matches as the bar counts them, carried to the text
@@ -483,7 +491,8 @@ impl Editor {
         let text = self.buffer.text();
         let sel = self.sel();
         if !find::is_match(query, &text, &sel) {
-            let next = find::find_at(query, &text, sel.start).or_else(|| find::find_at(query, &text, 0));
+            let next =
+                find::find_at(query, &text, sel.start).or_else(|| find::find_at(query, &text, 0));
             return Ok(match next {
                 Some(r) => {
                     self.select_match(r);
@@ -541,7 +550,9 @@ impl Editor {
                 });
             }
             let tables = e.tables_now(&text);
-            let p = plan(&text, &matches, &tables, |m| find::expand(query, &text, m, with));
+            let p = plan(&text, &matches, &tables, |m| {
+                find::expand(query, &text, m, with)
+            });
             e.apply_plan(&p);
             Ok(ReplacedAll {
                 replaced: p.replaced,
@@ -566,7 +577,11 @@ impl Editor {
             [(r, _)] => self.buffer.slice(r.clone()),
             _ => None,
         };
-        let edits: Vec<_> = p.edits.iter().map(|(r, s)| (r.clone(), s.as_str())).collect();
+        let edits: Vec<_> = p
+            .edits
+            .iter()
+            .map(|(r, s)| (r.clone(), s.as_str()))
+            .collect();
         // `plan` gives sorted, disjoint ranges on char boundaries of this
         // very text, so the Buffer refuses nothing; were it to, nothing
         // changed.
@@ -578,8 +593,11 @@ impl Editor {
         [self.caret, self.anchor] = o;
         match (p.edits.as_slice(), removed) {
             ([(r, new)], Some(removed)) => {
-                self.live.lens.edited(&self.buffer, r.start, &removed, new.len());
-                self.live.note_edit(&self.buffer, r.start, removed, new.len());
+                self.live
+                    .lens
+                    .edited(&self.buffer, r.start, &removed, new.len());
+                self.live
+                    .note_edit(&self.buffer, r.start, removed, new.len());
             }
             _ => self.live.reset(),
         }
@@ -644,7 +662,9 @@ mod tests {
         let text = buffer.text();
         let tables = tables_of(&buffer);
         let matches = find::find_all(q, &text, usize::MAX);
-        let p = plan(&text, &matches, &tables, |m| find::expand(q, &text, m, with));
+        let p = plan(&text, &matches, &tables, |m| {
+            find::expand(q, &text, m, with)
+        });
         let mut out = text.clone();
         for (r, new) in p.edits.iter().rev() {
             out.replace_range(r.clone(), new);
@@ -701,8 +721,10 @@ mod tests {
         );
         assert_eq!((n, s), (4, 0));
         // Each table row is still one row of the same table.
-        let t = markaround_table::Table::parse(&out[out.find("| a |").unwrap()..out.find("\n\nafter").unwrap()])
-            .unwrap();
+        let t = markaround_table::Table::parse(
+            &out[out.find("| a |").unwrap()..out.find("\n\nafter").unwrap()],
+        )
+        .unwrap();
         assert_eq!((t.rows(), t.cols()), (3, 2));
     }
 

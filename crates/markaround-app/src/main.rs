@@ -34,6 +34,7 @@ mod clipboard_html;
 mod code_font;
 mod edit;
 mod find;
+mod find_bar;
 mod geometry;
 mod highlight;
 mod images;

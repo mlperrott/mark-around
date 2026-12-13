@@ -468,6 +468,18 @@ impl Workspace {
                 Box::new(crate::overlay::SearchFolder),
                 true,
             ),
+            ("Find", Box::new(crate::find_bar::Find), tabs > 0),
+            (
+                "Find and Replace",
+                Box::new(crate::find_bar::FindReplace),
+                tabs > 0,
+            ),
+            ("Find Next", Box::new(crate::find_bar::FindNext), tabs > 0),
+            (
+                "Find Previous",
+                Box::new(crate::find_bar::FindPrevious),
+                tabs > 0,
+            ),
             ("Open File…", Box::new(OpenFile), true),
             ("Open Folder…", Box::new(OpenFolder), true),
             ("New File", Box::new(NewFile), true),

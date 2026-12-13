@@ -67,6 +67,8 @@ pub(crate) enum SplitAxis {
 pub(super) struct Pane {
     pub(super) tabs: Vec<Tab>,
     pub(super) active: usize,
+    /// Its Find Bar, once opened (`find_bar.rs`).
+    pub(super) find: Option<Entity<crate::find_bar::FindBar>>,
 }
 
 /// One view of a Document, drawn as an element of its own so the same
@@ -121,6 +123,7 @@ impl Workspace {
         if let Some(other) = self.other.as_mut() {
             std::mem::swap(&mut self.tabs, &mut other.tabs);
             std::mem::swap(&mut self.active, &mut other.active);
+            std::mem::swap(&mut self.find, &mut other.find);
             self.second_focused = !self.second_focused;
         }
     }
@@ -223,6 +226,7 @@ impl Workspace {
         self.other = Some(Pane {
             tabs: first,
             active: self.active,
+            find: self.find.take(),
         });
         self.tabs = vec![tab];
         self.active = 0;
@@ -273,6 +277,7 @@ impl Workspace {
             self.other = Some(Pane {
                 tabs: vec![],
                 active: 0,
+                find: None,
             });
         }
         self.swap_panes();
@@ -299,6 +304,7 @@ impl Workspace {
             if let Some(p) = self.other.take() {
                 self.tabs = p.tabs;
                 self.active = p.active;
+                self.find = p.find;
             }
         }
         if self.other.is_none() {
