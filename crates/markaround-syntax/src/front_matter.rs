@@ -185,7 +185,7 @@ pub(crate) fn may_open(head: &[u8], complete: bool) -> bool {
         return !complete
             && bytes
                 .iter()
-                .all(|&b| matches!(b, b'-' | b'+' | b' ' | b'\t' | b'\r'));
+                .all(|&b| matches!(b, b'-' | b'+') || b.is_ascii_whitespace());
     }
     let Some(c) = bytes.get(..first_end).and_then(opener) else {
         return false;
@@ -329,6 +329,9 @@ mod tests {
         assert!(may_open(b"---\n", false));
         assert!(may_open(b"---", false));
         assert!(!may_open(b"---", true));
+        // Any whitespace `opener` takes, a form feed too.
+        assert!(may_open(b"---\x0c", false));
+        assert!(opener(b"---\x0c\n").is_some());
     }
 
     fn piece() -> impl Strategy<Value = &'static str> {
