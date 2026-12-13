@@ -94,6 +94,63 @@ pub struct Buffer {
     changes_base: u64,
 }
 
+/// One splice: where, how many bytes it removes, and what it inserts.
+type Splice<'a> = (usize, usize, &'a str);
+
+/// How many splices at once are made in one pass (`Buffer::splice_all`).
+#[cfg(not(test))]
+fn batch_from() -> usize {
+    64
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `batch_from`, which a test may change to compare the two ways.
+    static BATCH_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(64) };
+}
+
+#[cfg(test)]
+fn batch_from() -> usize {
+    BATCH_FROM.with(|b| b.get())
+}
+
+/// `splices`, made in order each in the text the ones before left, as
+/// spans of the text before any of them, in text order (a tie in the
+/// order made), each with its index: `None` unless they all run right to
+/// left (each ends at or before the start of the one before) or all left
+/// to right (each starts at or after the end of what the one before
+/// inserted).
+fn disjoint_spans(splices: &[Splice]) -> Option<Vec<(Range<usize>, usize)>> {
+    let leftward = splices
+        .windows(2)
+        .all(|w| matches!(w, [a, b] if b.0.checked_add(b.1).is_some_and(|e| e <= a.0)));
+    if leftward {
+        // Each is left of the ones before, which never moved it.
+        return Some(
+            splices
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, &(start, len, _))| (start..start + len, i))
+                .collect(),
+        );
+    }
+    // Rightward: each is where it was, less what the ones before grew by.
+    let mut grown: isize = 0;
+    let mut end = 0;
+    let mut out = Vec::with_capacity(splices.len());
+    for (i, &(start, len, with)) in splices.iter().enumerate() {
+        let at = start.checked_add_signed(grown.checked_neg()?)?;
+        if at < end {
+            return None;
+        }
+        end = at.checked_add(len)?;
+        out.push((at..end, i));
+        grown += with.len() as isize - len as isize;
+    }
+    Some(out)
+}
+
 /// How many text changes `map_offsets` can follow back.
 const CHANGE_LOG: usize = 256;
 
@@ -255,8 +312,19 @@ impl Buffer {
     /// in bounds and on a char boundary. Otherwise nothing changes. Other
     /// views follow it as one change (`map_offsets`).
     pub fn replace_all(&mut self, edits: &[(Range<usize>, &str)]) -> Result<(), RangeError> {
+        // Many ranges are checked against one copy of the text, which the
+        // one-pass splice then reads too, not looked up in the rope each.
+        let text = (edits.len() >= batch_from()).then(|| self.rope.to_string());
         for (i, (r, _)) in edits.iter().enumerate() {
-            self.check_range(r)?;
+            match &text {
+                Some(t) => {
+                    if !(r.start <= r.end && t.is_char_boundary(r.start) && t.is_char_boundary(r.end))
+                    {
+                        return Err(RangeError);
+                    }
+                }
+                None => self.check_range(r)?,
+            }
             if let Some((p, _)) = i.checked_sub(1).and_then(|j| edits.get(j)) {
                 if r.start < p.end || (r.start == p.start && p.is_empty() && r.is_empty()) {
                     return Err(RangeError);
@@ -269,8 +337,13 @@ impl Buffer {
         self.commit_group();
         let mut log = Vec::with_capacity(edits.len());
         // Right to left, so each range is still where it was given.
-        for (r, with) in edits.iter().rev() {
-            let removed = self.splice(r.clone(), with, &mut log);
+        let splices: Vec<Splice> = edits
+            .iter()
+            .rev()
+            .map(|(r, with)| (r.start, r.len(), *with))
+            .collect();
+        let removed = self.splice_all(&splices, &mut log, true, text);
+        for ((r, with), removed) in edits.iter().rev().zip(removed) {
             self.open_group.push(Edit {
                 start: r.start,
                 removed,
@@ -304,6 +377,79 @@ impl Buffer {
             inserted: with.len(),
         });
         removed
+    }
+
+    /// Make `splices` in order, each in the text as the ones before it left
+    /// it, adding their pieces to `log` as `splice` would, and give what
+    /// each removed (nothing, unless `removed`). Many splices that run
+    /// right to left, or left to right, without overlapping (Replace All,
+    /// its Undo and its Redo) are made in one pass over the text, which is
+    /// rebuilt once instead of edited once each; anything else, or a range
+    /// off a char boundary, is spliced one at a time. A property test holds
+    /// the two to the same text, log and undo history. `text` is the text
+    /// now, if the caller has it.
+    fn splice_all(
+        &mut self,
+        splices: &[Splice],
+        log: &mut Vec<Piece>,
+        removed: bool,
+        text: Option<String>,
+    ) -> Vec<String> {
+        if splices.len() >= batch_from() {
+            if let Some(out) = self.rebuild(splices, log, removed, text) {
+                return out;
+            }
+        }
+        splices
+            .iter()
+            .map(|&(start, len, with)| {
+                let r = self.splice(start..start + len, with, log);
+                if removed {
+                    r
+                } else {
+                    String::new()
+                }
+            })
+            .collect()
+    }
+
+    /// `splice_all` in one pass: `None`, changing nothing, unless the
+    /// splices are disjoint spans of the text now (`disjoint_spans`) on
+    /// char boundaries.
+    fn rebuild(
+        &mut self,
+        splices: &[Splice],
+        log: &mut Vec<Piece>,
+        removed: bool,
+        text: Option<String>,
+    ) -> Option<Vec<String>> {
+        let spans = disjoint_spans(splices)?;
+        let old = text.unwrap_or_else(|| self.rope.to_string());
+        let grown: isize = splices
+            .iter()
+            .map(|&(_, len, with)| with.len() as isize - len as isize)
+            .sum();
+        let mut new = String::with_capacity(old.len().saturating_add_signed(grown));
+        let mut out = vec![String::new(); if removed { splices.len() } else { 0 }];
+        let mut at = 0;
+        for (r, i) in spans {
+            let &(_, _, with) = splices.get(i)?;
+            new.push_str(old.get(at..r.start)?);
+            let gone = old.get(r.clone())?;
+            if let Some(o) = out.get_mut(i) {
+                *o = gone.to_string();
+            }
+            new.push_str(with);
+            at = r.end;
+        }
+        new.push_str(old.get(at..)?);
+        self.rope = Rope::from_str(&new);
+        log.extend(splices.iter().map(|&(start, len, with)| Piece {
+            start,
+            removed: len,
+            inserted: with.len(),
+        }));
+        Some(out)
     }
 
     /// Record `pieces`, made in order, as one change with a new revision.
@@ -568,12 +714,15 @@ impl Buffer {
     pub fn undo(&mut self) -> Option<usize> {
         self.commit_group();
         let group = self.undo.pop()?;
-        let mut caret = 0;
+        let caret = group.edits.first().map_or(0, |e| e.start + e.removed.len());
         let mut log = Vec::with_capacity(group.edits.len());
-        for e in group.edits.iter().rev() {
-            self.splice(e.start..e.start + e.inserted.len(), &e.removed, &mut log);
-            caret = e.start + e.removed.len();
-        }
+        let splices: Vec<Splice> = group
+            .edits
+            .iter()
+            .rev()
+            .map(|e| (e.start, e.inserted.len(), e.removed.as_str()))
+            .collect();
+        self.splice_all(&splices, &mut log, false, None);
         self.log_change(log);
         if let Some((before, _)) = group.format {
             self.set_format(before);
@@ -588,12 +737,14 @@ impl Buffer {
         }
         self.commit_group();
         let group = self.redo.pop()?;
-        let mut caret = 0;
+        let caret = group.edits.last().map_or(0, |e| e.start + e.inserted.len());
         let mut log = Vec::with_capacity(group.edits.len());
-        for e in &group.edits {
-            self.splice(e.start..e.start + e.removed.len(), &e.inserted, &mut log);
-            caret = e.start + e.inserted.len();
-        }
+        let splices: Vec<Splice> = group
+            .edits
+            .iter()
+            .map(|e| (e.start, e.removed.len(), e.inserted.as_str()))
+            .collect();
+        self.splice_all(&splices, &mut log, false, None);
         self.log_change(log);
         if let Some((_, after)) = group.format {
             self.set_format(after);
@@ -1074,12 +1225,131 @@ mod tests {
         assert_eq!(b.revision(), r);
     }
 
+    /// Runs `f` with `splice_all`'s one-pass threshold at `from`.
+    fn batching<T>(from: usize, f: impl FnOnce() -> T) -> T {
+        let was = BATCH_FROM.with(|b| b.replace(from));
+        let out = f();
+        BATCH_FROM.with(|b| b.set(was));
+        out
+    }
+
+    /// What a Buffer went through, to compare two: its text after each
+    /// step, and where some offsets landed across each step.
+    fn history(
+        text: &str,
+        edits: &[(Range<usize>, String)],
+        typed: &[(usize, String)],
+    ) -> Vec<(String, Vec<usize>, Vec<(usize, usize, usize)>)> {
+        let mut b = Buffer::open(text.as_bytes()).unwrap();
+        let mut out = vec![];
+        let probe: Vec<usize> = (0..=b.len_bytes()).collect();
+        let mut step = |b: &mut Buffer, f: &mut dyn FnMut(&mut Buffer)| {
+            let r = b.revision();
+            f(b);
+            let mut o = probe.clone();
+            assert!(b.map_offsets(r, &mut o));
+            let edits = b.edits_since(r).map(|e| e.collect()).unwrap_or_default();
+            out.push((b.text(), o, edits));
+        };
+        let refs: Vec<(Range<usize>, &str)> =
+            edits.iter().map(|(r, w)| (r.clone(), w.as_str())).collect();
+        step(&mut b, &mut |b| b.replace_all(&refs).unwrap());
+        // A typing group, typed left to right.
+        step(&mut b, &mut |b| {
+            for (at, t) in typed {
+                let at = (*at).min(b.len_bytes());
+                if b.replace(at..at, t).is_err() {
+                    break;
+                }
+            }
+            b.commit_group();
+        });
+        for _ in 0..2 {
+            step(&mut b, &mut |b| {
+                b.undo();
+            });
+        }
+        for _ in 0..2 {
+            step(&mut b, &mut |b| {
+                b.redo();
+            });
+        }
+        out
+    }
+
+    /// Checked against one copy of the text, many ranges are still refused
+    /// off a char boundary or past the end, changing nothing.
+    #[test]
+    fn many_edits_are_checked_as_few_are() {
+        for from in [0, usize::MAX] {
+            batching(from, || {
+                let mut b = Buffer::open("aé b".as_bytes()).unwrap();
+                let r0 = b.revision();
+                for bad in [2..3, 0..9, 3..2] {
+                    assert_eq!(b.replace_all(&[(0..1, "x"), (bad, "y")]), Err(RangeError));
+                }
+                assert_eq!((b.text().as_str(), b.revision()), ("aé b", r0));
+                b.replace_all(&[(0..1, "x"), (1..3, "e")]).unwrap();
+                assert_eq!(b.text(), "xe b");
+            });
+        }
+    }
+
     proptest! {
         #[test]
         fn open_save_is_identity(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
             if let Ok(b) = Buffer::open(&bytes) {
                 prop_assert_eq!(b.save_bytes(), bytes);
             }
+        }
+
+        /// Replace All, Undo and Redo made in one pass give the same text,
+        /// change log and undo history as made a splice at a time.
+        #[test]
+        fn one_pass_splices_are_the_same_as_one_at_a_time(
+            text in "(é|a|b|\r\n|\n|\r)*",
+            picks in proptest::collection::vec(
+                (any::<prop::sample::Index>(), 0..3usize, "(é|x|\r\n|)"),
+                0..10,
+            ),
+            typed in proptest::collection::vec((0..40usize, "(é|t|\n)"), 0..6),
+        ) {
+            let b = Buffer::open(text.as_bytes()).unwrap();
+            let text = b.text();
+            // Sorted, disjoint ranges on char boundaries.
+            let bounds: Vec<usize> = (0..=text.len()).filter(|&o| text.is_char_boundary(o)).collect();
+            let mut starts: Vec<(usize, usize, String)> = picks
+                .into_iter()
+                .map(|(i, n, w)| {
+                    let k = i.index(bounds.len());
+                    (k, (k + n).min(bounds.len() - 1), w)
+                })
+                .collect();
+            starts.sort_by_key(|p| p.0);
+            let mut edits = vec![];
+            let mut end = 0;
+            for (k, e, w) in starts {
+                let (a, z) = (bounds[k], bounds[e]);
+                if a < end || (a == end && !edits.is_empty() && a == z) {
+                    continue;
+                }
+                edits.push((a..z, w));
+                end = z;
+            }
+            // Typed text goes at increasing places, as typing does.
+            let mut at = 0;
+            let typed: Vec<(usize, String)> = typed
+                .into_iter()
+                .map(|(skip, t)| {
+                    at += skip % 3;
+                    let here = at;
+                    at += t.len();
+                    (here, t)
+                })
+                .collect();
+            let one_pass = batching(0, || history(&text, &edits, &typed));
+            let piecewise = batching(usize::MAX, || history(&text, &edits, &typed));
+            prop_assert_eq!(one_pass, piecewise);
         }
 
         #[test]

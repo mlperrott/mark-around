@@ -27,6 +27,8 @@
 
 use crate::fulltext::{Query, QueryOptions};
 use grep_matcher::{Captures as _, Matcher as _};
+use grep_regex::RegexMatcher;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -120,15 +122,65 @@ pub fn expand(query: &Query, text: &str, at: &Range<usize>, replacement: &str) -
     if !regex || !replacement.contains('$') {
         return is_match(query, text, at).then(|| replacement.to_string());
     }
-    let m = &query.matcher;
-    let mut caps = m.new_captures().ok()?;
-    if !m.captures_at(text.as_bytes(), at.start, &mut caps).ok()? {
+    let mut caps = query.matcher.new_captures().ok()?;
+    expand_groups(&query.matcher, &mut caps, text, at, replacement)
+}
+
+/// `expand` at many matches, all found in one text by `find_all` and not
+/// checked again: a literal replacement is the same text at each, and
+/// groups are read with one buffer for them all.
+pub struct Expander<'q> {
+    query: &'q Query,
+    replacement: &'q str,
+    /// For a replacement with groups to expand.
+    caps: Option<<RegexMatcher as grep_matcher::Matcher>::Captures>,
+}
+
+impl<'q> Expander<'q> {
+    pub fn new(query: &'q Query, replacement: &'q str) -> Self {
+        let caps = (query.options().regex && replacement.contains('$'))
+            .then(|| query.matcher.new_captures().ok())
+            .flatten();
+        Self {
+            query,
+            replacement,
+            caps,
+        }
+    }
+
+    /// What the replacement becomes at `at`, a match `find_all` found in
+    /// `text` (as `expand`, but not checked unless groups are read).
+    pub fn at(&mut self, text: &str, at: &Range<usize>) -> Option<Cow<'q, str>> {
+        match &mut self.caps {
+            None => Some(Cow::Borrowed(self.replacement)),
+            Some(caps) => {
+                if !(at.start < at.end && at.end <= text.len()) {
+                    return None;
+                }
+                expand_groups(&self.query.matcher, caps, text, at, self.replacement)
+                    .map(Cow::Owned)
+            }
+        }
+    }
+}
+
+/// `replacement` with its groups read at the match `at` of `m` in `text`,
+/// in `caps`. `None` if `at` is not a match there.
+fn expand_groups(
+    m: &RegexMatcher,
+    caps: &mut <RegexMatcher as grep_matcher::Matcher>::Captures,
+    text: &str,
+    at: &Range<usize>,
+    replacement: &str,
+) -> Option<String> {
+    if !m.captures_at(text.as_bytes(), at.start, caps).ok()? {
         return None;
     }
     let whole = caps.get(0)?;
     if kept(text, whole.start()..whole.end()).as_ref() != Some(at) {
         return None;
     }
+    let caps = &*caps;
     let group = |name: &str| -> Option<Range<usize>> {
         let i = match name.parse::<usize>() {
             Ok(i) => i,
@@ -416,6 +468,27 @@ mod tests {
         assert_eq!(at.len(), 1);
         assert_eq!(expand(&query, text, &at[0], "[${café}]").unwrap(), "[café]");
         assert_eq!(expand(&query, text, &at[0], "[$café]").unwrap(), "[café]");
+    }
+
+    /// The Expander gives what `expand` does at every match found.
+    #[test]
+    fn the_expander_is_expand_at_each_match() {
+        let text = "2024-12-13 and 1999-01-02, x\r\n";
+        for (query, with) in [
+            (re(r"(\d{4})-(?P<m>\d\d)"), "$m/$1 $$"),
+            (re(r"\d+"), "#"),
+            (plain("and"), "$1 &"),
+            (re(r"\s+"), "<$0>"),
+        ] {
+            let mut x = Expander::new(&query, with);
+            for at in find_all(&query, text, 99) {
+                assert_eq!(
+                    x.at(text, &at).map(|c| c.into_owned()),
+                    expand(&query, text, &at, with),
+                    "{with} at {at:?}"
+                );
+            }
+        }
     }
 
     #[test]

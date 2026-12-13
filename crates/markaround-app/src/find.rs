@@ -27,6 +27,7 @@ use crate::tables::TableModel;
 use crate::Editor;
 use markaround_search::find;
 use markaround_search::fulltext::Query;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -138,10 +139,11 @@ pub(crate) type TableAt = (Range<usize>, Option<Rc<TableModel>>);
 
 /// The edits that replace some matches.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Plan {
+pub(crate) struct Plan<'w> {
     /// Sorted, disjoint replacements of the text, each on char boundaries;
-    /// none that would change nothing.
-    pub(crate) edits: Vec<(Range<usize>, String)>,
+    /// none that would change nothing. A literal replacement is borrowed,
+    /// not copied for each match.
+    pub(crate) edits: Vec<(Range<usize>, Cow<'w, str>)>,
     pub(crate) replaced: usize,
     pub(crate) skipped: usize,
     /// Where the new text of the last match replaced ends, in the text
@@ -152,12 +154,12 @@ pub(crate) struct Plan {
 /// Plan replacing `matches` (sorted, disjoint, on char boundaries of
 /// `text`) by what `with` gives each, `tables` being `text`'s top-level
 /// tables in order. A match `with` gives nothing for is left alone.
-pub(crate) fn plan(
+pub(crate) fn plan<'w>(
     text: &str,
     matches: &[Range<usize>],
     tables: &[TableAt],
-    with: impl Fn(&Range<usize>) -> Option<String>,
-) -> Plan {
+    mut with: impl FnMut(&Range<usize>) -> Option<Cow<'w, str>>,
+) -> Plan<'w> {
     let mut p = Plan::default();
     // The amount the edits so far lengthened the text by, for `landed_end`.
     let mut grown: isize = 0;
@@ -172,7 +174,7 @@ pub(crate) fn plan(
             let Some(new) = with(m) else { continue };
             p.replaced += 1;
             p.landed_end = Some(shift(m.start + new.len(), grown));
-            if text.get(m.clone()) != Some(new.as_str()) {
+            if text.get(m.clone()) != Some(&*new) {
                 grown += new.len() as isize - m.len() as isize;
                 p.edits.push((m.clone(), new));
             }
@@ -196,7 +198,7 @@ pub(crate) fn plan(
             p.skipped += n;
             continue;
         };
-        let done = table_edit(table_text, span.start, model, inside, &with);
+        let done = table_edit(table_text, span.start, model, inside, &mut with);
         p.replaced += done.replaced;
         p.skipped += done.skipped;
         if let Some(end) = done.landed_end {
@@ -204,7 +206,7 @@ pub(crate) fn plan(
         }
         if let Some((r, new)) = done.edit {
             grown += new.len() as isize - r.len() as isize;
-            p.edits.push((r, new));
+            p.edits.push((r, Cow::Owned(new)));
         }
     }
     p
@@ -235,12 +237,12 @@ type Piece = (Range<usize>, String);
 /// bottom row first, so the rows above keep their offsets; a row with
 /// several cells is read again after each, and if it no longer reads as a
 /// table row its remaining matches are skipped.
-fn table_edit(
+fn table_edit<'w>(
     table_text: &str,
     start: usize,
     model: &TableModel,
     matches: &[Range<usize>],
-    with: &impl Fn(&Range<usize>) -> Option<String>,
+    with: &mut impl FnMut(&Range<usize>) -> Option<Cow<'w, str>>,
 ) -> TableDone {
     let t = &model.table;
     let bytes = table_text.as_bytes();
@@ -274,7 +276,9 @@ fn table_edit(
             skipped += 1;
             continue;
         };
-        let Some(new) = with(m) else { continue };
+        let Some(new) = with(m).map(Cow::into_owned) else {
+            continue;
+        };
         match cells.last_mut() {
             Some((pr, pc, list)) if (*pr, *pc) == (row, col) => list.push((r, new)),
             _ => cells.push((row, col, vec![(r, new)])),
@@ -575,20 +579,25 @@ impl Editor {
                 None => Replaced::NoMatch,
             });
         }
-        let tables = self.tables_now(&text);
+        let tables = self.tables_around(&text, sel.start);
         let p = plan(&text, std::slice::from_ref(&sel), &tables, |m| {
-            find::expand(query, &text, m, with)
+            find::expand(query, &text, m, with).map(Cow::Owned)
         });
         let skipped = p.skipped > 0;
+        let next = if skipped {
+            find::find_at(query, &text, sel.end).or_else(|| find::find_at(query, &text, 0))
+        } else {
+            self.apply_plan(&p);
+            // The text changed: read it again only around the next match,
+            // a run of lines at a time.
+            let from = p.landed_end.unwrap_or(sel.end).min(self.buffer.len_bytes());
+            next_from(&self.buffer, query, from).or_else(|| next_from(&self.buffer, query, 0))
+        };
         let from = if skipped {
             sel.end
         } else {
-            self.apply_plan(&p);
             p.landed_end.unwrap_or(sel.end)
         };
-        let text = if skipped { text } else { self.buffer.text() };
-        let next = find::find_at(query, &text, from.min(text.len()))
-            .or_else(|| find::find_at(query, &text, 0));
         match next {
             Some(r) => self.select_match(r),
             None => {
@@ -624,9 +633,9 @@ impl Editor {
                 });
             }
             let tables = e.tables_now(&text);
-            let p = plan(&text, &matches, &tables, |m| {
-                find::expand(query, &text, m, with)
-            });
+            // The matches were found in this very text: not checked again.
+            let mut expander = find::Expander::new(query, with);
+            let p = plan(&text, &matches, &tables, |m| expander.at(&text, m));
             e.apply_plan(&p);
             Ok(ReplacedAll {
                 replaced: p.replaced,
@@ -634,6 +643,41 @@ impl Editor {
             })
         })
         .unwrap_or(Err("This view is closed.".into()))
+    }
+
+    /// The top-level tables, as `tables_now` gives them, that may hold
+    /// offset `at`. In Source Mode, where no tables are kept, `tables_now`
+    /// parses the whole Document; that is skipped when no line of the
+    /// paragraph-like run holding `at` (its line and the non-blank lines
+    /// straight above it, where a table's header and delimiter row would
+    /// be: a table's later rows need no pipe) has a `|`.
+    fn tables_around(&mut self, text: &str, at: usize) -> Vec<TableAt> {
+        const LOOK_BACK: usize = 512;
+        if !self.tables_kept() {
+            let mut line = self.buffer.line_of(at.min(text.len()));
+            let mut piped = false;
+            for _ in 0..LOOK_BACK {
+                let (a, z) = (self.buffer.line_start(line), self.buffer.line_end(line));
+                let l = text.get(a..z).unwrap_or_default();
+                if l.contains('|') {
+                    piped = true;
+                    break;
+                }
+                if l.trim().is_empty() || line == 0 {
+                    break;
+                }
+                line -= 1;
+            }
+            // Ran out of lines to look at without an answer: parse.
+            let unsure = !piped && line > 0 && {
+                let (a, z) = (self.buffer.line_start(line), self.buffer.line_end(line));
+                !text.get(a..z).unwrap_or_default().trim().is_empty()
+            };
+            if !piped && !unsure {
+                return vec![];
+            }
+        }
+        self.tables_now(text)
     }
 
     /// Make `p`'s edits as one undo step, as an Agent Edit is made: a
@@ -651,11 +695,7 @@ impl Editor {
             [(r, _)] => self.buffer.slice(r.clone()),
             _ => None,
         };
-        let edits: Vec<_> = p
-            .edits
-            .iter()
-            .map(|(r, s)| (r.clone(), s.as_str()))
-            .collect();
+        let edits: Vec<_> = p.edits.iter().map(|(r, s)| (r.clone(), &**s)).collect();
         // `plan` gives sorted, disjoint ranges on char boundaries of this
         // very text, so the Buffer refuses nothing; were it to, nothing
         // changed.
@@ -863,7 +903,7 @@ mod tests {
         let tables = tables_of(&buffer);
         let matches = find::find_all(q, &text, usize::MAX);
         let p = plan(&text, &matches, &tables, |m| {
-            find::expand(q, &text, m, with)
+            find::expand(q, &text, m, with).map(Cow::Owned)
         });
         let mut out = text.clone();
         for (r, new) in p.edits.iter().rev() {

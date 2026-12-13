@@ -116,6 +116,15 @@ enum Go {
     Previous,
 }
 
+/// A Replace asked for before its query was built, with the replacement
+/// as it was then: made once the search in flight, which builds the query
+/// off the UI thread, is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    Replace(String),
+    ReplaceAll(String),
+}
+
 /// What the bar's search has to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
@@ -157,6 +166,8 @@ pub(crate) struct FindBar {
     built: Option<(String, QueryOptions, Arc<Query>)>,
     /// Where to go once the search in flight is in.
     go: Option<Go>,
+    /// The Replace to make once the search in flight is in.
+    pending: Option<Pending>,
     /// What the last Replace or Replace All did, or why it could not:
     /// shown after the count until the query changes.
     note: Option<(String, bool)>,
@@ -200,6 +211,7 @@ impl FindBar {
             state: State::Empty,
             built: None,
             go: None,
+            pending: None,
             note: None,
             focus: cx.focus_handle(),
             _subscriptions: subs,
@@ -252,6 +264,12 @@ impl FindBar {
         self.clear_marks(cx);
         self.target = None;
         cx.notify();
+    }
+
+    /// Whether a query is built, and a Replace waits for one.
+    #[cfg(test)]
+    pub(crate) fn built_for_tests(&self, cx: &App) -> (bool, bool) {
+        (self.query_built(cx).is_some(), self.pending.is_some())
     }
 
     /// Whether a search is in flight.
@@ -341,6 +359,7 @@ impl FindBar {
         self.open = false;
         self.running = None;
         self.go = None;
+        self.pending = None;
         self.watch = None;
         self.clear_marks(cx);
         if let Some((e, view)) = self.editor() {
@@ -376,6 +395,7 @@ impl FindBar {
         if text.is_empty() {
             self.state = State::Empty;
             self.go = None;
+            self.pending = None;
             editor.update(cx, |e, cx| {
                 e.set_find_marks(view, None);
                 cx.notify();
@@ -444,6 +464,7 @@ impl FindBar {
                     None => State::Empty,
                 };
                 self.go = None;
+                self.pending = None;
                 editor.update(cx, |e, cx| {
                     e.set_find_marks(view, None);
                     cx.notify();
@@ -455,8 +476,12 @@ impl FindBar {
                 self.built = Some((text, options, query.clone()));
                 self.state = State::Found;
                 let go = self.go.take();
+                // A Replace waiting for the query goes instead: it selects
+                // the match after it itself.
+                let pending = self.pending.take();
+                let go = go.filter(|_| pending.is_none());
                 editor.update(cx, |e, cx| {
-                    let marks = FindMarks::new(revision, found, more, Some(query));
+                    let marks = FindMarks::new(revision, found, more, Some(query.clone()));
                     e.set_find_marks(view, Some(marks));
                     match go {
                         Some(Go::Nearest) => {
@@ -472,6 +497,9 @@ impl FindBar {
                     }
                     cx.notify();
                 });
+                if let Some(op) = pending {
+                    self.make(op, &query, cx);
+                }
             }
         }
         cx.notify();
@@ -517,18 +545,32 @@ impl FindBar {
         cx.notify();
     }
 
-    /// The query as built now, for Replace: the one the matches were found
-    /// with when it is still the query, else built here.
-    fn query_now(&mut self, cx: &App) -> Option<Arc<Query>> {
+    /// The query the matches shown were found with, if it is still the
+    /// query typed.
+    fn query_built(&self, cx: &App) -> Option<Arc<Query>> {
         let text = self.query_text(cx);
-        if let Some((t, o, q)) = &self.built {
-            if *t == text && *o == self.options {
-                return Some(q.clone());
+        self.built
+            .as_ref()
+            .filter(|(t, o, _)| *t == text && *o == self.options)
+            .map(|(_, _, q)| q.clone())
+    }
+
+    /// Make `op` now if its query is built, else once the search building
+    /// it is in (starting one if none is in flight): the UI thread never
+    /// builds a query.
+    fn when_built(&mut self, op: Pending, cx: &mut Context<Self>) {
+        if self.query_text(cx).is_empty() {
+            return;
+        }
+        match self.query_built(cx) {
+            Some(q) => self.make(op, &q, cx),
+            None => {
+                self.pending = Some(op);
+                if self.running.is_none() {
+                    self.search(None, cx);
+                }
             }
         }
-        let q = Arc::new(Query::with_spaces(&text, self.options).ok()??);
-        self.built = Some((text, self.options, q.clone()));
-        Some(q)
     }
 
     /// Replace can change the target now: not in Reading Mode.
@@ -543,54 +585,60 @@ impl FindBar {
 
     /// Replace the current match and go to the next.
     pub(crate) fn replace(&mut self, cx: &mut Context<Self>) {
-        let Some((e, view)) = self.editor() else {
-            return;
-        };
-        if !self.replace_allowed(cx) {
+        if self.editor().is_none() || !self.replace_allowed(cx) {
             return;
         }
-        let Some(q) = self.query_now(cx) else { return };
         let with = self.replacement.read(cx).value().to_string();
-        let done = e.update(cx, |e, cx| {
-            let r = e.find_replace(view, &q, &with);
-            cx.notify();
-            r
-        });
-        self.note = match done {
-            Err(why) => Some((why, true)),
-            Ok(Replaced::Done { skipped: true }) => {
-                Some(("Skipped: the match crosses table cells".into(), false))
-            }
-            Ok(_) => None,
-        };
-        cx.notify();
+        self.when_built(Pending::Replace(with), cx);
     }
 
     /// Replace every match, as one undo step.
     pub(crate) fn replace_all(&mut self, cx: &mut Context<Self>) {
+        if self.editor().is_none() || !self.replace_allowed(cx) {
+            return;
+        }
+        let with = self.replacement.read(cx).value().to_string();
+        self.when_built(Pending::ReplaceAll(with), cx);
+    }
+
+    /// Make a Replace or Replace All with query `q`, and note what it did.
+    fn make(&mut self, op: Pending, q: &Query, cx: &mut Context<Self>) {
         let Some((e, view)) = self.editor() else {
             return;
         };
-        if !self.replace_allowed(cx) {
-            return;
-        }
-        let Some(q) = self.query_now(cx) else { return };
-        let with = self.replacement.read(cx).value().to_string();
-        let done = e.update(cx, |e, cx| {
-            let r = e.find_replace_all(view, &q, &with);
-            cx.notify();
-            r
-        });
-        self.note = Some(match done {
-            Err(why) => (why, true),
-            Ok(r) => {
-                let mut s = format!("Replaced {}", thousands(r.replaced));
-                if r.skipped > 0 {
-                    s.push_str(&format!(", {} skipped in tables", thousands(r.skipped)));
+        self.note = match op {
+            Pending::Replace(with) => {
+                let done = e.update(cx, |e, cx| {
+                    let r = e.find_replace(view, q, &with);
+                    cx.notify();
+                    r
+                });
+                match done {
+                    Err(why) => Some((why, true)),
+                    Ok(Replaced::Done { skipped: true }) => {
+                        Some(("Skipped: the match crosses table cells".into(), false))
+                    }
+                    Ok(_) => None,
                 }
-                (s, false)
             }
-        });
+            Pending::ReplaceAll(with) => {
+                let done = e.update(cx, |e, cx| {
+                    let r = e.find_replace_all(view, q, &with);
+                    cx.notify();
+                    r
+                });
+                Some(match done {
+                    Err(why) => (why, true),
+                    Ok(r) => {
+                        let mut s = format!("Replaced {}", thousands(r.replaced));
+                        if r.skipped > 0 {
+                            s.push_str(&format!(", {} skipped in tables", thousands(r.skipped)));
+                        }
+                        (s, false)
+                    }
+                })
+            }
+        };
         cx.notify();
     }
 

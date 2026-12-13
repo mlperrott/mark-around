@@ -735,6 +735,55 @@ fn the_count_is_capped(cx: &mut TestAppContext) {
     assert_eq!(w.count(), "1 of 10,000+");
 }
 
+/// Replace pressed before the query is built waits for the search in
+/// flight to build it, off the UI thread, then replaces with the text the
+/// Replace field held when it was pressed.
+#[gpui_kit::test]
+fn replace_waits_for_the_query_being_built(cx: &mut TestAppContext) {
+    // Large enough to be searched only after a pause in typing.
+    let doc = "cat\n".repeat(80_000);
+    let mut w = window(cx, doc.as_bytes());
+    w.keys(REPLACE);
+    w.cx.simulate_input("cat");
+    w.cx.run_until_parked();
+    w.set_replacement("dog");
+    let bar = w.bar();
+    bar.update(&mut w.cx, |b, cx| b.replace_all(cx));
+    assert_eq!(
+        bar.read_with(&w.cx, |b, cx| b.built_for_tests(cx)),
+        (false, true),
+        "not built on the UI thread: waiting"
+    );
+    w.set_replacement("emu");
+    assert_eq!(w.text(), doc);
+    w.settle();
+    assert_eq!(w.text(), "dog\n".repeat(80_000));
+    assert_eq!(w.count(), "No results · Replaced 80,000");
+}
+
+/// In Source Mode, Replace looks for a table only around its match: a
+/// table row without a pipe (GFM continues the table) is still a Cell
+/// Edit, and a match in plain text far from any table is replaced as text.
+#[gpui_kit::test]
+fn source_mode_replace_finds_a_table_row_without_pipes(cx: &mut TestAppContext) {
+    let doc = "| a |\n|---|\nbee\n\nplain bee\n";
+    let mut w = window(cx, doc.as_bytes());
+    w.edit(|e| e.set_view_mode(ViewMode::Source));
+    let e = w.editor();
+    let view = e.read_with(&w.cx, |e, _| e.view_id());
+    let q = markaround_search::fulltext::Query::new("bee").unwrap();
+    let row = doc.find("bee").unwrap();
+    w.edit(|e| e.select_range(row..row + 3));
+    let done = e.update(&mut w.cx, |e, _| e.find_replace(view, &q, "x|y"));
+    assert_eq!(done, Ok(super::Replaced::Done { skipped: false }));
+    assert!(w.text().starts_with("| a |\n|---|\nx\\|y"), "{}", w.text());
+    let plain = w.text().find("plain bee").unwrap() + "plain ".len();
+    assert_eq!(w.selected(), (plain, plain + 3), "on to the next match");
+    let done = e.update(&mut w.cx, |e, _| e.find_replace(view, &q, "x|y"));
+    assert_eq!(done, Ok(super::Replaced::Done { skipped: false }));
+    assert!(w.text().ends_with("\n\nplain x|y\n"), "{}", w.text());
+}
+
 /// Past the cap every match is still walked to, both ways round, and
 /// painted; the count stays "10,000+".
 #[gpui_kit::test]

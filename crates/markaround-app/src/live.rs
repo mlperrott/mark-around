@@ -934,6 +934,13 @@ impl Editor {
     /// in one through a Cell Edit, `find.rs`). Those kept for drawing when
     /// some view is rendered; otherwise read from a fresh parse of `text`,
     /// the Buffer's text now, which a Document with no `|` needs none of.
+    /// The top-level tables are kept current (some view draws them), so
+    /// `tables_now` reads them without parsing the Document.
+    pub(crate) fn tables_kept(&mut self) -> bool {
+        self.refresh_live();
+        self.live.drawing
+    }
+
     pub(crate) fn tables_now(&mut self, text: &str) -> Vec<(Range<usize>, Option<Rc<TableModel>>)> {
         self.refresh_live();
         let spans = if self.live.drawing {
