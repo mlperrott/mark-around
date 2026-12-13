@@ -169,8 +169,11 @@ pub(crate) struct FindBar {
     /// The Replace to make once the search in flight is in.
     pending: Option<Pending>,
     /// What the last Replace or Replace All did, or why it could not:
-    /// shown after the count until the query changes.
+    /// shown after the count until the query or the Document changes, or
+    /// the Document is edited another way (Undo, typing).
     note: Option<(String, bool)>,
+    /// The text revision just after the note's Replace.
+    noted: Option<u64>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -213,6 +216,7 @@ impl FindBar {
             go: None,
             pending: None,
             note: None,
+            noted: None,
             focus: cx.focus_handle(),
             _subscriptions: subs,
         }
@@ -244,6 +248,10 @@ impl FindBar {
             return;
         }
         self.clear_marks(cx);
+        // What was said, and where to go, was about the view before.
+        self.note = None;
+        self.go = None;
+        self.pending = None;
         self.target = Some((editor.downgrade(), view));
         if self.open {
             self.watch_target(cx);
@@ -296,6 +304,11 @@ impl FindBar {
                 let revision = e.read(cx).buffer.revision();
                 if bar.open && bar.searched.is_some_and(|r| r != revision) {
                     bar.search(None, cx);
+                }
+                // An edit other than the note's Replace: the note is old.
+                if bar.noted.is_some_and(|r| r != revision) {
+                    bar.note = None;
+                    bar.noted = None;
                 }
                 cx.notify();
             })
@@ -639,6 +652,7 @@ impl FindBar {
                 })
             }
         };
+        self.noted = Some(e.read(cx).buffer.revision());
         cx.notify();
     }
 
@@ -723,7 +737,9 @@ impl Focusable for FindBar {
 impl Render for FindBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::appearance::current();
-        let replace_row = self.replace_shown && self.replace_allowed(cx);
+        // Where Replace can't be (Reading Mode), neither can its toggle.
+        let allowed = self.replace_allowed(cx);
+        let replace_row = self.replace_shown && allowed;
         let (count, count_error) = self.count_text(cx);
         let invalid = matches!(self.state, State::Invalid(_));
         let o = self.options;
@@ -771,7 +787,8 @@ impl Render for FindBar {
         let close = icon_button("find-close", assets::IconName::Close, "Close Find Bar")
             .tooltip_with_action("Close", &CloseFind, Some("FindBar"))
             .on_click(cx.listener(|b, _, window, cx| b.close(window, cx)));
-        let expand = icon_button(
+        let expand = allowed.then(|| {
+            icon_button(
             "find-toggle-replace",
             if replace_row {
                 assets::IconName::ChevronDown
@@ -784,12 +801,13 @@ impl Render for FindBar {
                 "Show Replace"
             },
         )
-        .tooltip_with_action("Replace", &FindReplace, Some("Workspace"))
-        .toggled(replace_row)
-        .on_click(cx.listener(|b, _, _, cx| {
-            b.replace_shown = !b.replace_shown;
-            cx.notify();
-        }));
+            .tooltip_with_action("Replace", &FindReplace, Some("Workspace"))
+            .toggled(replace_row)
+            .on_click(cx.listener(|b, _, _, cx| {
+                b.replace_shown = !b.replace_shown;
+                cx.notify();
+            }))
+        });
         // An invalid query is shown in its field: a red border.
         let field = div()
             .flex_1()
@@ -806,7 +824,7 @@ impl Render for FindBar {
             .flex()
             .items_center()
             .gap_1()
-            .child(expand)
+            .children(expand)
             .child(field)
             .child(
                 Announced::status("find-count", count)

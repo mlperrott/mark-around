@@ -605,6 +605,7 @@ impl Editor {
                 if !skipped {
                     let o = self.buffer.caret_floor(from);
                     self.select_range(o..o);
+                    self.settle_in_cell();
                 }
             }
         }
@@ -717,6 +718,8 @@ impl Editor {
         }
         self.goal_x = None;
         self.after_edit();
+        // A lone caret stays in a cell, off a pipe a Cell Edit added.
+        self.settle_in_cell();
     }
 }
 

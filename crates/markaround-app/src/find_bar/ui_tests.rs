@@ -784,6 +784,84 @@ fn source_mode_replace_finds_a_table_row_without_pipes(cx: &mut TestAppContext) 
     assert!(w.text().ends_with("\n\nplain x|y\n"), "{}", w.text());
 }
 
+/// In Reading Mode the bar has no Show Replace toggle: Replace can't be.
+#[gpui_kit::test]
+fn reading_mode_has_no_replace_toggle(cx: &mut TestAppContext) {
+    let mut w = window(cx, b"cat\n");
+    w.keys(&format!("{M}-f"));
+    assert!(w.cx.debug_bounds("find-toggle-replace").is_some());
+    w.edit(|e| e.set_view_mode(ViewMode::Reading));
+    w.settle();
+    assert!(w.cx.debug_bounds("find-toggle-replace").is_none());
+}
+
+/// After Replace All adds a table row's leading pipe, a lone caret that
+/// was at the row's start is in the cell, not before the pipe.
+#[gpui_kit::test]
+fn a_lone_caret_settles_in_its_cell_after_replace(cx: &mut TestAppContext) {
+    let doc = "a | b\n--|--\nxy | z\n";
+    let mut w = window(cx, doc.as_bytes());
+    let row = doc.find("xy |").unwrap();
+    // Inside the match: the edit replacing it starts at the row's start.
+    w.edit(|e| e.select_range(row + 1..row + 1));
+    let e = w.editor();
+    let view = e.read_with(&w.cx, |e, _| e.view_id());
+    let q = markaround_search::fulltext::Query::new("xy").unwrap();
+    let r = e
+        .update(&mut w.cx, |e, _| e.find_replace_all(view, &q, "# q"))
+        .unwrap();
+    assert_eq!(r.replaced, 1);
+    assert!(w.text().contains("\n|# q"), "{}", w.text());
+    assert_eq!(w.selected(), (row + 1, row + 1), "inside the cell");
+}
+
+/// What the last Replace did is said until the Document is edited some
+/// other way, or the bar searches another Document; and where the bar was
+/// about to go is not taken to the next Document.
+#[gpui_kit::test]
+fn the_replace_note_and_a_pending_go_do_not_outlive_their_document(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.md");
+    let small = dir.path().join("small.md");
+    // Large enough to be searched only after a pause in typing.
+    std::fs::write(&big, "cat\n".repeat(80_000)).unwrap();
+    std::fs::write(&small, "x cat cat\n").unwrap();
+    let mut w = window_on(cx, vec![big, small], dir);
+    if !w.text().starts_with("x cat") {
+        w.keys("ctrl-tab");
+    }
+    assert!(w.text().starts_with("x cat"));
+    w.keys(REPLACE);
+    w.typed("cat");
+    w.set_replacement("dog");
+    w.bar().update(&mut w.cx, |b, cx| b.replace_all(cx));
+    w.settle();
+    assert!(w.count().ends_with("Replaced 2"), "{}", w.count());
+    w.edit(|e| {
+        e.undo();
+    });
+    assert_eq!(w.count(), "2 matches");
+    w.bar().update(&mut w.cx, |b, cx| b.replace_all(cx));
+    w.settle();
+    assert!(w.count().ends_with("Replaced 2"), "{}", w.count());
+    w.edit(|e| {
+        e.undo();
+        e.select_range(0..0);
+    });
+    // To the big Document with a search for "ca" pending there, then back
+    // before it lands: the small one's caret stays where it was.
+    w.keys("ctrl-tab");
+    assert!(!w.count().contains("Replaced"), "{}", w.count());
+    let bar = w.bar();
+    let (q, _) = bar.read_with(&w.cx, |b, _| b.fields_for_tests());
+    w.cx.update(|window, cx| q.update(cx, |q, cx| q.set_value("ca", window, cx)));
+    w.cx.run_until_parked();
+    w.keys("ctrl-tab");
+    assert!(w.text().starts_with("x cat"));
+    w.settle();
+    assert_eq!(w.selected(), (0, 0));
+}
+
 /// Past the cap every match is still walked to, both ways round, and
 /// painted; the count stays "10,000+".
 #[gpui_kit::test]
@@ -882,6 +960,12 @@ fn the_bar_keys_work_in_the_find_field(cx: &mut TestAppContext) {
         Box::new(crate::overlay::ToggleMatchCase),
         Box::new(super::ToggleWholeWord),
         Box::new(crate::overlay::ToggleRegex),
+        // gpui-kit binds Cmd+Shift+F in a field to its own Replace on
+        // macOS, but a field that is not searchable (the bar's are not)
+        // passes it on, so it is Folder search here as everywhere. It
+        // opens an overlay, over the bar.
+        Box::new(crate::overlay::SearchFolder),
+        // Last: it closes the bar.
         Box::new(super::CloseFind),
     ];
     for action in actions {
@@ -917,4 +1001,6 @@ fn the_bar_keys_work_in_the_find_field(cx: &mut TestAppContext) {
             action.name()
         );
     }
+    // Folder search opened, not gpui-kit's Replace in the field.
+    assert!(w.ws.read_with(&w.cx, |ws, _| ws.overlay_open_for_tests()));
 }
