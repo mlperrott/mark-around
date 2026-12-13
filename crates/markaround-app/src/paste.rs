@@ -501,11 +501,13 @@ fn image_wins(text: Option<&str>, html: Option<&str>) -> bool {
 
 /// `t` is one URL of the kinds browsers put with a copied image.
 fn is_url(t: &str) -> bool {
-    let lower = t.get(..8).unwrap_or(t).to_ascii_lowercase();
-    !t.contains(char::is_whitespace)
-        && ["http://", "https://", "file:", "data:"]
-            .iter()
-            .any(|s| lower.starts_with(s))
+    // The scheme first: no copy of the text, and no scan of a long one
+    // that is not a URL.
+    ["http://", "https://", "file:", "data:"].iter().any(|p| {
+        t.as_bytes()
+            .get(..p.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
+    }) && !t.contains(char::is_whitespace)
 }
 
 /// Markdown `md` is one image and nothing else: `![alt](dest)`, or that
@@ -1390,6 +1392,21 @@ mod tests {
         assert!(!lone_image("[![a](b.png)](https://x) x"));
         assert!(!lone_image("x ![a](b.png)"));
         assert!(!lone_image("![a](b.png)\n\n![c](d.png)"));
+    }
+
+    #[test]
+    fn a_url_is_told_by_its_scheme_whatever_the_text_around_it() {
+        use super::is_url;
+        assert!(is_url("FILE:///tmp/a.png"));
+        assert!(is_url("Data:image/png;base64,AA"));
+        // A multi-byte character across where a scheme would end.
+        assert!(!is_url("httpé://x"));
+        assert!(!is_url("ééééé"));
+        assert!(!is_url("http"));
+        assert!(!is_url(""));
+        // Long text that is no URL: refused by its first bytes.
+        assert!(!is_url(&"é".repeat(1 << 20)));
+        assert!(!is_url("https://x.org/a b.png"));
     }
 
     /// Pasting image data (a screenshot) through the keys, with a fake
