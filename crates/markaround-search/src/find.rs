@@ -448,7 +448,8 @@ mod tests {
         for query in [re(r"(a)"), re("a"), plain("a")] {
             for with in ["$1", "x"] {
                 assert_eq!(expand(&query, text, &(99..100), with), None);
-                assert_eq!(expand(&query, text, &(2..1), with), None);
+                let inverted = Range { start: 2, end: 1 };
+                assert_eq!(expand(&query, text, &inverted, with), None);
                 assert_eq!(expand(&query, text, &(0..0), with), None);
                 assert_eq!(expand(&query, text, &(text.len()..text.len()), with), None);
                 // Inside the `é`.

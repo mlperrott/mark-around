@@ -964,11 +964,6 @@ fn the_bar_keys_work_in_the_find_field(cx: &mut TestAppContext) {
         Box::new(crate::overlay::ToggleMatchCase),
         Box::new(super::ToggleWholeWord),
         Box::new(crate::overlay::ToggleRegex),
-        // gpui-kit binds Cmd+Shift+F in a field to its own Replace on
-        // macOS, but a field that is not searchable (the bar's are not)
-        // passes it on, so it is Folder search here as everywhere. It
-        // opens an overlay, over the bar.
-        Box::new(crate::overlay::SearchFolder),
         // Last: it closes the bar.
         Box::new(super::CloseFind),
     ];
@@ -1005,6 +1000,20 @@ fn the_bar_keys_work_in_the_find_field(cx: &mut TestAppContext) {
             action.name()
         );
     }
-    // Folder search opened, not gpui-kit's Replace in the field.
+    // Folder search's own key, pressed in the Find field, opens Folder
+    // search, though gpui-kit binds it to its field's Replace on macOS.
+    w.keys(&format!("{M}-f"));
+    assert!(w.query_focused());
+    fired.borrow_mut().clear();
+    let folder = if cfg!(target_os = "macos") {
+        "cmd-shift-f"
+    } else {
+        "ctrl-shift-f"
+    };
+    w.keys(folder);
+    assert_eq!(
+        fired.borrow().last().copied(),
+        Some(crate::overlay::SearchFolder.name())
+    );
     assert!(w.ws.read_with(&w.cx, |ws, _| ws.overlay_open_for_tests()));
 }

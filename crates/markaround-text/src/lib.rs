@@ -1235,13 +1235,17 @@ mod tests {
         out
     }
 
+    /// A Buffer after one step: its text, where every offset before the
+    /// step landed, and the step's edits.
+    type Step = (String, Vec<usize>, Vec<(usize, usize, usize)>);
+
     /// What a Buffer went through, to compare two: its text after each
     /// step, and where some offsets landed across each step.
     fn history(
         text: &str,
         edits: &[(Range<usize>, String)],
         typed: &[(usize, String)],
-    ) -> Vec<(String, Vec<usize>, Vec<(usize, usize, usize)>)> {
+    ) -> Vec<Step> {
         let mut b = Buffer::open(text.as_bytes()).unwrap();
         let mut out = vec![];
         let probe: Vec<usize> = (0..=b.len_bytes()).collect();
@@ -1287,7 +1291,7 @@ mod tests {
             batching(from, || {
                 let mut b = Buffer::open("aé b".as_bytes()).unwrap();
                 let r0 = b.revision();
-                for bad in [2..3, 0..9, 3..2] {
+                for bad in [2..3, 0..9, Range { start: 3, end: 2 }] {
                     assert_eq!(b.replace_all(&[(0..1, "x"), (bad, "y")]), Err(RangeError));
                 }
                 assert_eq!((b.text().as_str(), b.revision()), ("aé b", r0));
