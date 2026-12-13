@@ -624,8 +624,10 @@ fn split_with_the_first_bar_open(w: &mut Win) -> (Entity<FindBar>, crate::views:
 /// The selection of view `view`.
 fn selection_of(w: &mut Win, view: crate::views::ViewId) -> (usize, usize) {
     let e = w.editor();
-    e.update(&mut w.cx, |e, _| e.with_view(view, |e| (e.sel().start, e.sel().end)))
-        .unwrap()
+    e.update(&mut w.cx, |e, _| {
+        e.with_view(view, |e| (e.sel().start, e.sel().end))
+    })
+    .unwrap()
 }
 
 /// With the keyboard in the other pane's Find field, that pane is the
@@ -642,7 +644,10 @@ fn keys_in_the_other_panes_bar_act_on_that_pane(cx: &mut TestAppContext) {
     w.keys(&format!("{M}-g"));
     assert_eq!(selection_of(&mut w, view), (4, 7));
     assert!(!w.ws.read_with(&w.cx, |ws, _| ws.second_focused_for_tests()));
-    assert!(w.cx.update(|window, _| f.is_focused(window)), "the field keeps the keyboard");
+    assert!(
+        w.cx.update(|window, _| f.is_focused(window)),
+        "the field keeps the keyboard"
+    );
     let (second_bar, _) = w.ws.read_with(&w.cx, |ws, _| ws.pane_for_tests(true));
     assert!(second_bar.is_none(), "no bar opened in the other pane");
 }
@@ -658,9 +663,8 @@ fn a_click_in_the_other_panes_bar_keeps_the_keyboard_there(cx: &mut TestAppConte
     w.settle();
     assert_eq!(selection_of(&mut w, view), (4, 7));
     assert!(!w.ws.read_with(&w.cx, |ws, _| ws.second_focused_for_tests()));
-    let in_bar = w.cx.update(|window, cx| {
-        bar.read(cx).focus_handle(cx).contains_focused(window, cx)
-    });
+    let in_bar =
+        w.cx.update(|window, cx| bar.read(cx).focus_handle(cx).contains_focused(window, cx));
     assert!(in_bar);
     let e = w.editor();
     let in_view = w.cx.update(|window, cx| {

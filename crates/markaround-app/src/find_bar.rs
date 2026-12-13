@@ -789,18 +789,18 @@ impl Render for FindBar {
             .on_click(cx.listener(|b, _, window, cx| b.close(window, cx)));
         let expand = allowed.then(|| {
             icon_button(
-            "find-toggle-replace",
-            if replace_row {
-                assets::IconName::ChevronDown
-            } else {
-                assets::IconName::ChevronRight
-            },
-            if replace_row {
-                "Hide Replace"
-            } else {
-                "Show Replace"
-            },
-        )
+                "find-toggle-replace",
+                if replace_row {
+                    assets::IconName::ChevronDown
+                } else {
+                    assets::IconName::ChevronRight
+                },
+                if replace_row {
+                    "Hide Replace"
+                } else {
+                    "Show Replace"
+                },
+            )
             .tooltip_with_action("Replace", &FindReplace, Some("Workspace"))
             .toggled(replace_row)
             .on_click(cx.listener(|b, _, _, cx| {

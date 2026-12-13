@@ -157,8 +157,7 @@ impl<'q> Expander<'q> {
                 if !(at.start < at.end && at.end <= text.len()) {
                     return None;
                 }
-                expand_groups(&self.query.matcher, caps, text, at, self.replacement)
-                    .map(Cow::Owned)
+                expand_groups(&self.query.matcher, caps, text, at, self.replacement).map(Cow::Owned)
             }
         }
     }

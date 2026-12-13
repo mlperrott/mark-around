@@ -318,7 +318,9 @@ impl Buffer {
         for (i, (r, _)) in edits.iter().enumerate() {
             match &text {
                 Some(t) => {
-                    if !(r.start <= r.end && t.is_char_boundary(r.start) && t.is_char_boundary(r.end))
+                    if !(r.start <= r.end
+                        && t.is_char_boundary(r.start)
+                        && t.is_char_boundary(r.end))
                     {
                         return Err(RangeError);
                     }

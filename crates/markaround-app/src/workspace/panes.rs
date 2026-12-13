@@ -176,19 +176,20 @@ impl Workspace {
         let Some(other) = self.other.as_ref() else {
             return;
         };
-        let focused = |tabs: &[Tab], active: usize, bar: Option<&Entity<crate::find_bar::FindBar>>| {
-            let in_view = tabs.get(active).is_some_and(|t| {
-                t.editor
-                    .read(cx)
-                    .focus_of(t.view)
-                    .is_some_and(|f| f.contains_focused(window, cx))
-            });
-            in_view
-                || bar.is_some_and(|b| {
-                    let b = b.read(cx);
-                    b.is_open() && b.focus_handle(cx).contains_focused(window, cx)
-                })
-        };
+        let focused =
+            |tabs: &[Tab], active: usize, bar: Option<&Entity<crate::find_bar::FindBar>>| {
+                let in_view = tabs.get(active).is_some_and(|t| {
+                    t.editor
+                        .read(cx)
+                        .focus_of(t.view)
+                        .is_some_and(|f| f.contains_focused(window, cx))
+                });
+                in_view
+                    || bar.is_some_and(|b| {
+                        let b = b.read(cx);
+                        b.is_open() && b.focus_handle(cx).contains_focused(window, cx)
+                    })
+            };
         if focused(&other.tabs, other.active, other.find.as_ref())
             && !focused(&self.tabs, self.active, self.find.as_ref())
         {
