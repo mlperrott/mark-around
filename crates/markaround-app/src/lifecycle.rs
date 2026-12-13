@@ -1470,6 +1470,48 @@ mod tests {
         .unwrap();
     }
 
+    /// E2E bug: saving through a symbolic link replaced the link with a
+    /// regular file and left its target as it was. Also a link to a link,
+    /// and one to a file not created yet.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn saving_through_a_link_writes_its_target(cx: &mut TestAppContext) {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::create_dir(d.join("sub")).unwrap();
+        fs::write(d.join("sub/real.md"), b"Real target\n").unwrap();
+        symlink("sub/real.md", d.join("link.md")).unwrap();
+        symlink("link.md", d.join("chain.md")).unwrap();
+        symlink("sub/later.md", d.join("dangling.md")).unwrap();
+        for (name, target, want) in [
+            ("link.md", "sub/real.md", &b"Real target\n_A"[..]),
+            ("chain.md", "sub/real.md", b"Real target\n_A_B"),
+            ("dangling.md", "sub/later.md", b"_C"),
+        ] {
+            let p = d.join(name);
+            let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+            w.update(cx, |e, _, _| {
+                let tail = &want[want.len() - 2..];
+                type_at_end(e, std::str::from_utf8(tail).unwrap());
+                assert!(e.try_save().is_ok());
+                assert_eq!(e.path.as_deref(), Some(d.join(name).as_path()));
+            })
+            .unwrap();
+            assert!(fs::symlink_metadata(d.join(name))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(d.join(target)).unwrap(), want, "{name}");
+        }
+        let mut names: Vec<_> = fs::read_dir(d.join("sub"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["later.md", "real.md"], "no temp file left");
+    }
+
     /// E2E bug: UTF-16 without a BOM opened writable (it is valid UTF-8
     /// full of NULs) and Save corrupted it. It opens read-only in Source
     /// Mode, as UTF-16 with a BOM does (PRD 4.1).

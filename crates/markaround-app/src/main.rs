@@ -243,6 +243,24 @@ pub(crate) fn open_text(bytes: &[u8]) -> (Buffer, Option<String>) {
     }
 }
 
+/// Where saving to `path` writes: the file a symbolic link (or a chain of
+/// them) leads to, so the link stays a link. The target need not exist.
+fn save_target(path: &std::path::Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    // A loop of links never ends: give up and write `path` as named.
+    for _ in 0..40 {
+        let is_link = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            return p;
+        }
+        match std::fs::read_link(&p) {
+            Ok(to) => p = p.parent().map_or(to.clone(), |dir| dir.join(&to)),
+            Err(_) => return p,
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Apply the recovery journal to a Document just opened from `bytes` (the
 /// file's, or none for a file not created yet): its unsaved work comes back
 /// if it was based on these bytes, and is kept aside if the file changed
@@ -796,22 +814,24 @@ impl Editor {
         }
         self.end_composition();
         self.buffer.commit_group();
+        // Through a link, the file it leads to is replaced, never the link.
+        let target = save_target(path);
         let bytes = self.buffer.save_bytes();
         // Write a sibling temp file, fsync, then rename over the original so a
         // crash mid-save cannot truncate the user's file.
-        let tmp = path.with_extension(format!("mdsave.{}.tmp", std::process::id()));
+        let tmp = target.with_extension(format!("mdsave.{}.tmp", std::process::id()));
         let result = (|| -> std::io::Result<DiskStamp> {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
-            if let Ok(meta) = std::fs::metadata(path) {
+            if let Ok(meta) = std::fs::metadata(&target) {
                 let _ = std::fs::set_permissions(&tmp, meta.permissions());
             }
             // Stamp our own write before the rename: a later write by
             // someone else then always looks different.
             let stamp = DiskStamp::from_meta(&f.metadata()?);
-            std::fs::rename(&tmp, path)?;
+            std::fs::rename(&tmp, &target)?;
             Ok(stamp)
         })();
         match result {
