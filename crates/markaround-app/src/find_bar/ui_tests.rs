@@ -522,6 +522,31 @@ fn edits_while_open_keep_the_matches_current(cx: &mut TestAppContext) {
     }
 }
 
+/// Reloading from disk is an edit like any other: the matches are found
+/// again, whether the reload edits the text or, for a file no longer
+/// UTF-8, starts a new Buffer.
+#[gpui_kit::test]
+fn a_reload_finds_the_matches_again(cx: &mut TestAppContext) {
+    let mut w = window(cx, b"cat cat cat\n");
+    w.keys(&format!("{M}-f"));
+    w.typed("cat");
+    w.keys(&format!("{M}-g {M}-g"));
+    assert_eq!(w.count(), "3 of 3");
+    let path = w.editor().read_with(&w.cx, |e, _| e.path.clone()).unwrap();
+    std::fs::write(&path, b"cat\n").unwrap();
+    w.edit(|e| e.reload());
+    assert_eq!(w.text(), "cat\n");
+    assert_eq!(w.highlights().len(), 1);
+    w.keys(&format!("{M}-g"));
+    assert_eq!(w.count(), "1 of 1");
+    std::fs::write(&path, b"\xff cat cat\n").unwrap();
+    w.edit(|e| e.reload());
+    assert!(w.text().ends_with(" cat cat\n"));
+    assert_eq!(w.highlights().len(), 2);
+    w.keys(&format!("{M}-g"));
+    assert_eq!(w.count(), "1 of 2");
+}
+
 /// Each Pane has its own bar: the other Pane's View of the same Document
 /// shows none of its matches.
 #[gpui_kit::test]

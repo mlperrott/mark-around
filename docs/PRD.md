@@ -162,7 +162,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - In Regex mode the replacement expands `$1`, `$name` and `${name}`, and `$$` is a literal `$`; otherwise it is literal. *Replace* replaces the current match and goes to the next; *Replace All* is one undo step and reports "Replaced N". Both make the Document Dirty and leave every other byte as it was (ADR-0002).
   - A match inside one table cell is replaced as a Cell Edit, escaping any `|` it brings, in every View Mode. A match that spans cells or takes a structural pipe is found but not replaced, and is reported ("2 skipped in tables").
   - Reading Mode is find-only: the replace row is hidden. A read-only Document refuses Replace with its read-only message.
-  - Typing never waits on the search: on a large Document it runs in the background after a short pause, and a newer query cancels it. After any edit (typing, Undo, an Agent Edit) the matches are found again, and a match an edit touched is never shown or replaced. Replace All builds its edit in one pass (section 3).
+  - Typing never waits on the search: on a large Document it runs in the background after a short pause, and a newer query cancels it. After any edit (typing, Undo, an Agent Edit, a reload) the matches are found again, and a match an edit touched is never shown or replaced. Replace All builds its edit in one pass (section 3).
 - **Scrollbar:** a slim vertical scrollbar at the canvas's right edge. Drag the thumb to scroll; click the track to scroll a page.
 
 ### 4.4 Table editor
