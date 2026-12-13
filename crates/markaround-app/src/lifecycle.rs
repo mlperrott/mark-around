@@ -9,7 +9,7 @@
 use crate::{journal_dir, Editor};
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
-use markaround_text::{Buffer, Replaced};
+use markaround_text::Replaced;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -461,13 +461,7 @@ impl Editor {
             Some(None) => {}
             None => {
                 // Read-only before or after: start over from the bytes.
-                let (buffer, read_only) = match Buffer::open(bytes) {
-                    Ok(b) => (b, None),
-                    Err(_) => (
-                        Buffer::open(String::from_utf8_lossy(bytes).as_bytes()).unwrap_or_default(),
-                        Some("Not UTF-8 text: opened read-only.".to_string()),
-                    ),
-                };
+                let (buffer, read_only) = crate::open_text(bytes);
                 if read_only.is_some() {
                     self.source_mode_in_every_view();
                 }
@@ -1474,6 +1468,27 @@ mod tests {
             assert!(!journal.exists());
         })
         .unwrap();
+    }
+
+    /// E2E bug: UTF-16 without a BOM opened writable (it is valid UTF-8
+    /// full of NULs) and Save corrupted it. It opens read-only in Source
+    /// Mode, as UTF-16 with a BOM does (PRD 4.1).
+    #[gpui_kit::test]
+    fn utf16_without_a_bom_opens_read_only(cx: &mut TestAppContext) {
+        use crate::live::ViewMode;
+        let bytes = b"H\x00i\x00\n\x00";
+        let d = open(cx, bytes);
+        with(cx, &d, |e, _, _| {
+            assert_eq!(
+                e.read_only.as_deref(),
+                Some("Not UTF-8 text: opened read-only.")
+            );
+            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.buffer.text(), "H\u{2400}i\u{2400}\n\u{2400}");
+            e.insert("X", true);
+            assert!(e.try_save().is_err());
+        });
+        assert_eq!(fs::read(&d.path).unwrap(), bytes);
     }
 
     #[cfg(unix)]

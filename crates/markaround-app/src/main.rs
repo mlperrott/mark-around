@@ -227,6 +227,22 @@ pub(crate) fn state_dir() -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join("markaround")
 }
 
+/// A file's bytes as a Buffer, or, for bytes that are not editable text
+/// (not UTF-8, or UTF-16 without a BOM, which is UTF-8 full of NULs), a
+/// stand-in to show read-only and the reason. NULs show as `␀` there.
+pub(crate) fn open_text(bytes: &[u8]) -> (Buffer, Option<String>) {
+    match Buffer::open(bytes) {
+        Ok(b) => (b, None),
+        Err(_) => {
+            let shown = String::from_utf8_lossy(bytes).replace('\0', "\u{2400}");
+            (
+                Buffer::open(shown.as_bytes()).unwrap_or_default(),
+                Some("Not UTF-8 text: opened read-only.".to_string()),
+            )
+        }
+    }
+}
+
 /// Apply the recovery journal to a Document just opened from `bytes` (the
 /// file's, or none for a file not created yet): its unsaved work comes back
 /// if it was based on these bytes, and is kept aside if the file changed
@@ -276,16 +292,11 @@ impl Editor {
             match std::fs::read(p) {
                 Ok(bytes) => {
                     base_hash = content_hash(&bytes);
-                    match Buffer::open(&bytes) {
-                        Ok(b) => {
-                            buffer = b;
-                            recover(journal.as_ref(), &bytes, &mut buffer, &mut status);
-                        }
-                        Err(_) => {
-                            buffer = Buffer::open(String::from_utf8_lossy(&bytes).as_bytes())
-                                .unwrap_or_default();
-                            read_only = Some("Not UTF-8 text: opened read-only.".to_string());
-                        }
+                    let (b, not_text) = open_text(&bytes);
+                    buffer = b;
+                    read_only = not_text;
+                    if read_only.is_none() {
+                        recover(journal.as_ref(), &bytes, &mut buffer, &mut status);
                     }
                 }
                 // A missing file is a new document to be created on save; its
