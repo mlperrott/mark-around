@@ -1377,7 +1377,16 @@ impl Element for EditorCanvas {
                     }
                     if let Some(b) = &image {
                         let at = point(origin.x, origin.y + row_h + px(crate::images::GAP));
-                        let r = block_image(e, b, at, window, &mut quads, &mut lines, &mut images);
+                        let r = block_image(
+                            e,
+                            b,
+                            at,
+                            window,
+                            &mut quads,
+                            &mut lines,
+                            &mut over,
+                            &mut images,
+                        );
                         remote_buttons.extend(r);
                     }
                     painted.push(PaintedLine {
@@ -1860,9 +1869,22 @@ impl Element for EditorCanvas {
     }
 }
 
+/// Padding on each side of a chip's text.
+const CHIP_PAD: f32 = 10.0;
+
+/// A chip at `at` for text `text_w` wide, no wider than the column
+/// (`col_w`): its box, and where its text is cut off (its inner right
+/// edge) when the text is too long to fit.
+fn chip_bounds(at: Point<Pixels>, text_w: Pixels, col_w: Pixels) -> (Bounds<Pixels>, Option<Pixels>) {
+    let want = text_w + px(2. * CHIP_PAD);
+    let b = Bounds::new(at, size(want.min(col_w), px(crate::images::CHIP_H)));
+    (b, (want > col_w).then(|| b.right() - px(CHIP_PAD)))
+}
+
 /// Draw block image `b` with its top left at `at`: its pixels, a
 /// placeholder its size, or a chip. Returns the bounds of a blocked remote
 /// image's placeholder, which loads it when clicked.
+#[allow(clippy::too_many_arguments)]
 fn block_image(
     e: &mut Editor,
     b: &crate::images::BlockImage,
@@ -1870,6 +1892,7 @@ fn block_image(
     window: &Window,
     quads: &mut Vec<PaintQuad>,
     lines: &mut Vec<TextRow>,
+    over: &mut Vec<PaintQuad>,
     images: &mut Vec<(Bounds<Pixels>, std::sync::Arc<RenderImage>)>,
 ) -> Option<Bounds<Pixels>> {
     use crate::images::{label, Look, CHIP_H};
@@ -1877,18 +1900,27 @@ fn block_image(
     let (col_w, scale) = e.images.metrics;
     let (w, h) = look.fit(col_w, scale);
     let r = Bounds::new(at, size(px(w), px(h)));
-    // A chip's text, `w` wide, in its own colour.
-    let mut chip = |text: &str, color: Rgba| {
+    // A chip's text in its own colour on `bg`, no wider than the column:
+    // a longer text is cut off inside the chip and fades out there.
+    let mut chip = |text: &str, color: Rgba, bg: Rgba| {
         let sl = shape_colored(text, color, window);
-        let w = (sl.width + px(20.)).min(px(col_w));
-        lines.push((point(at.x + px(10.), at.y), px(CHIP_H), sl, None));
-        Bounds::new(at, size(w, px(CHIP_H)))
+        let (r, cut) = chip_bounds(at, sl.width, px(col_w));
+        if let Some(cut) = cut {
+            // Inside the border, which stays drawn.
+            over.push(cut_fade(cut, at.y + px(1.), px(CHIP_H - 2.), bg));
+        }
+        lines.push((point(at.x + px(CHIP_PAD), at.y), px(CHIP_H), sl, cut));
+        r
     };
     match look {
         Look::Pixels(image, _) => images.push((r, image)),
         Look::Sized(_) | Look::Loading => quads.push(fill(r, pal().code_block_bg)),
         Look::Failed(why) => {
-            let r = chip(&format!("{} \u{2014} image {why}", label(b)), pal().error);
+            let r = chip(
+                &format!("{} \u{2014} image {why}", label(b)),
+                pal().error,
+                pal().error_chip_bg,
+            );
             quads.push(quad(
                 r,
                 px(4.),
@@ -1902,6 +1934,7 @@ fn block_image(
             let r = chip(
                 &format!("Remote image: {} \u{2014} Load remote images", label(b)),
                 pal().link,
+                pal().surface,
             );
             quads.push(quad(
                 r,
@@ -4216,6 +4249,20 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    /// An image chip is no wider than the column, and a text too long for
+    /// it is cut off at its inner edge (bug: a long decode error ran past
+    /// the chip's border and off the window).
+    #[test]
+    fn a_long_chip_text_is_cut_off_inside_the_chip() {
+        let at = point(px(100.), px(50.));
+        let (b, cut) = super::chip_bounds(at, px(900.), px(400.));
+        assert_eq!(b.size.width, px(400.));
+        assert_eq!(cut, Some(px(490.)));
+        let (b, cut) = super::chip_bounds(at, px(100.), px(400.));
+        assert_eq!(b.size.width, px(120.));
+        assert_eq!(cut, None, "a text that fits is drawn whole");
     }
 
     #[gpui_kit::test]
