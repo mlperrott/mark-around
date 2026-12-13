@@ -28,10 +28,24 @@ const MAX_DIGITS: usize = 9;
 ///   line in the quote around it or blank. An empty quote line loses its
 ///   innermost `>`.
 ///
-/// `None` when the line has no list marker or quote marker, or the offsets
-/// are not on the line (out of it, or not on a char boundary).
+/// `None` when the line has no list marker or quote marker, holds a line
+/// break, or the offsets are not on the line (out of it, or not on a char
+/// boundary), or so near `usize::MAX` that the new line would overflow.
 pub fn enter(line: &str, start: usize, anchor: usize, caret: usize, eol: &str) -> Option<Outcome> {
-    if line.contains('\n') {
+    if line.contains(['\n', '\r']) {
+        return None;
+    }
+    // No Document is longer than `isize::MAX` bytes (Rust's allocation
+    // limit): refuse offsets where the line and what Enter adds to it
+    // (at most the line again, the line ending and a few markers) would
+    // not fit, so no sum below overflows, nor `map`'s signed arithmetic.
+    let room = line
+        .len()
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(eol.len()))
+        .and_then(|n| n.checked_add(16))
+        .and_then(|n| start.checked_add(n))?;
+    if room > isize::MAX as usize {
         return None;
     }
     let rel = |o: usize| {
@@ -111,7 +125,7 @@ pub fn enter(line: &str, start: usize, anchor: usize, caret: usize, eol: &str) -
             text.push_str("[ ] ");
         }
     }
-    let c = start + cut + text.len();
+    let c = start.checked_add(cut)?.checked_add(text.len())?;
     Some(Outcome {
         edits: vec![at(cut..end, text)],
         anchor: c,
@@ -271,6 +285,32 @@ mod tests {
         assert_eq!(enter("- é", 0, 3, 3, "\n"), None, "inside a char");
         assert_eq!(enter("- a\n- b", 0, 3, 3, "\n"), None, "two lines");
         assert_eq!(enter("- a", usize::MAX, 0, 0, "\n"), None);
+        assert_eq!(enter("- a\rb", 0, 3, 3, "\n"), None, "a bare CR");
+        assert_eq!(enter("- a\r", 0, 3, 3, "\n"), None, "a CR at the end");
+    }
+
+    /// Offsets near `usize::MAX` are refused, never overflowed: on the
+    /// split path, the empty-item path and the nested empty-item path.
+    #[test]
+    fn offsets_near_the_top_are_refused() {
+        for (line, at) in [("- abc", 5), ("  - abc", 7), ("- ab", 3), ("- ", 2), ("    - ", 6), ("> ", 2)] {
+            for start in [
+                usize::MAX - line.len(),
+                usize::MAX - line.len() - 1,
+                usize::MAX / 2,
+                isize::MAX as usize - line.len(),
+            ] {
+                assert_eq!(
+                    enter(line, start, start + at, start + at, "\n"),
+                    None,
+                    "{line:?} at {start}"
+                );
+            }
+        }
+        // Far enough below, the same lines are continued.
+        let start = isize::MAX as usize / 2;
+        assert!(enter("- abc", start, start + 5, start + 5, "\n").is_some());
+        assert!(enter("  - ", start, start + 4, start + 4, "\n").is_some());
     }
 
     proptest! {
