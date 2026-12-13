@@ -90,10 +90,11 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 
 ### 4.2 Windows, Folders and opening files
 
-- **Open Folder** gives a live-watched file tree. It shows all files, but only Markdown files (`.md`, `.markdown`, `.mdown` and `.mkd`, in any case) open in the editor; the Quick Switcher, full-text search, drag-and-drop and links use the same rule.
+- **Open File** (`Cmd/Ctrl+O`) opens the file the user picks, whatever its extension.
+- **Open Folder** (`Cmd/Ctrl+Shift+O`) gives a live-watched file tree. It shows all files, but only Markdown files (`.md`, `.markdown`, `.mdown` and `.mkd`, in any case) open in the editor; the Quick Switcher, full-text search, drag-and-drop and links use the same rule.
   - The tree works from the keyboard as the Outline panel does: *Focus File Tree* (`Cmd/Ctrl+Alt+Shift+X`, or the Command Palette) gives it the keyboard, showing it if hidden; Up, Down, Home and End move; Right expands a folder or goes into it, Left collapses it or goes to its parent; `Enter` opens a file or toggles a folder; `Escape` returns to the Document. For assistive technology it is a tree whose active descendant is the keyboard's row.
-- **Quick Switcher** (`Cmd/Ctrl+O`): fuzzy search over filenames in the Folder.
-- **Command Palette** (`Cmd/Ctrl+P`): fuzzy search over commands.
+- **Quick Switcher** (`Cmd/Ctrl+P`): fuzzy search over filenames in the Folder.
+- **Command Palette** (`Cmd/Ctrl+Shift+P`): fuzzy search over commands.
 - **Full-text search** (`Cmd/Ctrl+Shift+F`): across the Folder's Markdown files, with match previews.
 - **OS file open:** if the file is inside a Folder already open in a window, it opens as a tab there. Otherwise it opens as a **Loose Document** in its own window.
 - Documents open in tabs. A **+** after each Pane's tabs opens an Untitled Document in that Pane, as *New File* (`Cmd/Ctrl+N`) does in the focused one.

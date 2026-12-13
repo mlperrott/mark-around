@@ -44,52 +44,46 @@ actions!(
 const FOLDER_POLL: Duration = Duration::from_secs(2);
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    // Cmd on macOS, Ctrl elsewhere. (GPUI's `secondary-` needs the OS passed
-    // in, which `KeyBinding::new` doesn't do.) Cmd/Ctrl+O is the Quick
-    // Switcher, Cmd/Ctrl+P the Command Palette and Cmd/Ctrl+Shift+F Folder
-    // search (PRD 4.2), so Open File takes Shift, and Open Folder
-    // Alt+Shift, as the table commands do (a bare Ctrl+Alt is AltGr on
-    // Windows). Focus File Tree is Alt+Shift+X, for eXplorer (E is
-    // taken).
-    let (o, p, sf, so, aso, n, w, tree) = if cfg!(target_os = "macos") {
-        (
-            "cmd-o",
-            "cmd-p",
-            "cmd-shift-f",
-            "cmd-shift-o",
-            "cmd-alt-shift-o",
-            "cmd-n",
-            "cmd-w",
-            "cmd-alt-shift-x",
-        )
-    } else {
-        (
-            "ctrl-o",
-            "ctrl-p",
-            "ctrl-shift-f",
-            "ctrl-shift-o",
-            "ctrl-alt-shift-o",
-            "ctrl-n",
-            "ctrl-w",
-            "ctrl-alt-shift-x",
-        )
-    };
     crate::overlay::bind_keys(cx);
     panes::bind_keys(cx);
-    cx.bind_keys([
-        KeyBinding::new(o, crate::overlay::QuickSwitcher, Some("Workspace")),
-        KeyBinding::new(p, crate::overlay::CommandPalette, Some("Workspace")),
-        KeyBinding::new(sf, crate::overlay::SearchFolder, Some("Workspace")),
-        KeyBinding::new(so, OpenFile, Some("Workspace")),
-        KeyBinding::new(aso, OpenFolder, Some("Workspace")),
-        KeyBinding::new(n, NewFile, Some("Workspace")),
-        KeyBinding::new(w, CloseTab, Some("Workspace")),
-        KeyBinding::new(tree, FocusFileTree, Some("Workspace")),
-        KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Workspace")),
-        KeyBinding::new("ctrl-pagedown", NextTab, Some("Workspace")),
-        KeyBinding::new("ctrl-pageup", PrevTab, Some("Workspace")),
-    ]);
+    cx.bind_keys(key_bindings(cfg!(target_os = "macos")));
+}
+
+/// The Workspace's own bindings, with macOS's modifiers if `mac`, else
+/// Windows' and Linux's: an argument, not `cfg!`, so a test sees both.
+///
+/// Cmd on macOS, Ctrl elsewhere. (GPUI's `secondary-` needs the OS passed
+/// in, which `KeyBinding::new` doesn't do.) The OS and VS Code scheme
+/// (PRD 4.2): Cmd/Ctrl+O is Open File and Cmd/Ctrl+Shift+O Open Folder;
+/// Cmd/Ctrl+P is the Quick Switcher, Cmd/Ctrl+Shift+P the Command Palette
+/// and Cmd/Ctrl+Shift+F Folder search. Focus File Tree is Alt+Shift+X, for
+/// eXplorer (E is taken), with Alt+Shift as the table commands have it (a
+/// bare Ctrl+Alt is AltGr on Windows).
+fn key_bindings(mac: bool) -> Vec<KeyBinding> {
+    let k = |m: &'static str, o: &'static str| if mac { m } else { o };
+    let ctx = Some("Workspace");
+    vec![
+        KeyBinding::new(k("cmd-o", "ctrl-o"), OpenFile, ctx),
+        KeyBinding::new(k("cmd-shift-o", "ctrl-shift-o"), OpenFolder, ctx),
+        KeyBinding::new(k("cmd-p", "ctrl-p"), crate::overlay::QuickSwitcher, ctx),
+        KeyBinding::new(
+            k("cmd-shift-p", "ctrl-shift-p"),
+            crate::overlay::CommandPalette,
+            ctx,
+        ),
+        KeyBinding::new(
+            k("cmd-shift-f", "ctrl-shift-f"),
+            crate::overlay::SearchFolder,
+            ctx,
+        ),
+        KeyBinding::new(k("cmd-n", "ctrl-n"), NewFile, ctx),
+        KeyBinding::new(k("cmd-w", "ctrl-w"), CloseTab, ctx),
+        KeyBinding::new(k("cmd-alt-shift-x", "ctrl-alt-shift-x"), FocusFileTree, ctx),
+        KeyBinding::new("ctrl-tab", NextTab, ctx),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, ctx),
+        KeyBinding::new("ctrl-pagedown", NextTab, ctx),
+        KeyBinding::new("ctrl-pageup", PrevTab, ctx),
+    ]
 }
 
 struct Tab {
@@ -316,22 +310,85 @@ pub(crate) fn new_window(cx: &mut App) {
     crate::window_queue::queued(cx, |cx| open_window_or_report(None, vec![], cx)).detach();
 }
 
-/// Open File (`folder` false) or Open Folder with no window open: ask,
-/// then open what was chosen as the OS's open would.
+/// Open File (`folder` false) or Open Folder when no Workspace took it:
+/// with no window open (macOS keeps running), or from the menu bar over a
+/// window whose dialog has the keyboard. Ask, then open what was chosen as
+/// the OS's open would; not while a window has a dialog or a "Save
+/// changes?" up, which the Open panel would cover, nor while an Open panel
+/// is already up.
 pub(crate) fn open_anywhere(folder: bool, cx: &mut App) {
-    let chosen = cx.prompt_for_paths(PathPromptOptions {
-        files: !folder,
-        directories: folder,
-        multiple: !folder,
-        prompt: None,
+    // The Action runs inside the active window's update, where that
+    // window cannot be read: look once the update is over.
+    cx.defer(move |cx| {
+        if busy_anywhere(cx) {
+            return;
+        }
+        let Some(up) = open_panel(cx) else {
+            return;
+        };
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: !folder,
+            prompt: None,
+        });
+        cx.spawn(async move |cx| {
+            let chosen = chosen.await;
+            drop(up);
+            match chosen {
+                Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open_in_turn(paths, cx)),
+                Ok(Ok(None)) => {} // cancelled
+                Ok(Err(e)) => eprintln!("markaround: cannot show the Open dialog: {e}"),
+                Err(_) => eprintln!("markaround: the Open dialog closed unexpectedly"),
+            }
+        })
+        .detach();
     });
-    cx.spawn(async move |cx| match chosen.await {
-        Ok(Ok(Some(paths))) => cx.update(|cx| crate::os_open::open_in_turn(paths, cx)),
-        Ok(Ok(None)) => {} // cancelled
-        Ok(Err(e)) => eprintln!("markaround: cannot show the Open dialog: {e}"),
-        Err(_) => eprintln!("markaround: the Open dialog closed unexpectedly"),
-    })
-    .detach();
+}
+
+/// Some window has a dialog up, or is asking "Save changes?" (or the Save
+/// As it led to). Call it outside any window's update.
+fn busy_anywhere(cx: &mut App) -> bool {
+    all(cx)
+        .iter()
+        .any(|(_, ws)| ws.read(cx).prompting.is_some())
+        || cx.windows().into_iter().any(|h| {
+            h.update(cx, |_, window, cx| dialog_up(window, cx))
+                .unwrap_or(false)
+        })
+}
+
+/// `window` shows a dialog (a window without the dialog layer has none).
+fn dialog_up(window: &mut Window, cx: &mut App) -> bool {
+    use gpui_kit::component::WindowExt as _;
+    window.root::<gpui_kit::base::Root>().flatten().is_some() && window.has_active_dialog(cx)
+}
+
+/// Whether an Open panel is up, app-wide. GPUI's panel is not modal, so a
+/// second Open (another window's, or the menu bar's) would stack a second
+/// panel over the first.
+#[derive(Default)]
+struct OpenPanel(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl Global for OpenPanel {}
+
+/// Held while an Open panel is up: dropping it, once the panel answers or
+/// its task is dropped, lets the next one open.
+struct OpenPanelUp(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl Drop for OpenPanelUp {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// Claim the app's one Open panel; None while one is already up.
+fn open_panel(cx: &mut App) -> Option<OpenPanelUp> {
+    let up = cx.default_global::<OpenPanel>().0.clone();
+    if up.replace(true) {
+        return None;
+    }
+    Some(OpenPanelUp(up))
 }
 
 /// Open `path` as a tab in the Workspace of window `handle` (a followed
@@ -574,9 +631,13 @@ impl Workspace {
 
     fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
-        if self.opening {
+        // Not over a dialog or a "Save changes?", nor a second panel.
+        if self.opening || self.prompting.is_some() || dialog_up(window, cx) {
             return;
         }
+        let Some(up) = open_panel(cx) else {
+            return;
+        };
         self.opening = true;
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -586,6 +647,7 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let chosen = chosen.await;
+            drop(up);
             let _ = this.update_in(cx, |ws, _, cx| {
                 ws.opening = false;
                 ws.notice.clear();
@@ -1045,9 +1107,13 @@ impl Workspace {
 
     fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
-        if self.opening {
+        // Not over a dialog or a "Save changes?", nor a second panel.
+        if self.opening || self.prompting.is_some() || dialog_up(window, cx) {
             return;
         }
+        let Some(up) = open_panel(cx) else {
+            return;
+        };
         self.opening = true;
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1057,6 +1123,7 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let chosen = chosen.await;
+            drop(up);
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.opening = false;
                 ws.notice.clear();
@@ -2370,6 +2437,188 @@ mod tests {
         cx.update(|cx| cx.dispatch_action(&super::NewFile));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    }
+
+    /// Open File and Open Folder from the menu bar over a dialog (About)
+    /// show no Open panel: the dialog has the keyboard, so the app-wide
+    /// handler takes them, and the panel would cover the dialog.
+    #[gpui_kit::test]
+    fn the_menu_bars_open_does_not_go_over_a_dialog(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (_ws, mut vcx) = root_window(cx, None, p);
+        vcx.update(|_, cx| crate::app_menu::init(cx));
+        vcx.update(crate::about::open);
+        vcx.run_until_parked();
+        assert!(vcx.update(|w, cx| w.has_active_dialog(cx)));
+        for a in [
+            Box::new(super::OpenFile) as Box<dyn gpui_kit::Action>,
+            Box::new(super::OpenFolder),
+        ] {
+            vcx.update(|window, cx| window.dispatch_action(a.boxed_clone(), cx));
+            vcx.run_until_parked();
+            assert!(!vcx.did_prompt_for_paths(), "{}", a.name());
+            // Nor straight from the app, as the menu bar's item runs it.
+            vcx.update(|_, cx| cx.dispatch_action(a.as_ref()));
+            vcx.run_until_parked();
+            assert!(!vcx.did_prompt_for_paths(), "{}", a.name());
+        }
+    }
+
+    /// A Workspace's Open File and Open Folder wait while a dialog or a
+    /// "Save changes?" is up, as Save does.
+    #[gpui_kit::test]
+    fn a_workspaces_open_waits_for_a_dialog_or_save_changes(cx: &mut TestAppContext) {
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        vcx.update(crate::about::open);
+        vcx.run_until_parked();
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.open_dialog(window, cx);
+            ws.open_folder_dialog(window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.did_prompt_for_paths(), "over a dialog");
+        vcx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.close_dialog(cx)
+        });
+        vcx.run_until_parked();
+        let id = ws.read_with(&vcx, |ws, _| ws.tabs[0].id);
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.prompting = Some(id);
+            ws.open_dialog(window, cx);
+            ws.open_folder_dialog(window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.did_prompt_for_paths(), "over a Save changes?");
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            ws.prompting = None;
+            ws.open_dialog(window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(vcx.did_prompt_for_paths(), "once nothing is up");
+    }
+
+    /// One Open panel at a time, app-wide: GPUI's is not modal, so Open
+    /// again (from the menu bar with no window, or from a window) while one
+    /// is up stacks nothing; once it answers, Open asks again.
+    #[gpui_kit::test]
+    fn only_one_open_panel_is_up_at_a_time(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::app_menu::init);
+        for _ in 0..3 {
+            cx.update(|cx| cx.dispatch_action(&super::OpenFile));
+        }
+        cx.update(|cx| cx.dispatch_action(&super::OpenFolder));
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert!(!cx.did_prompt_for_paths(), "only the first asked");
+        cx.update(|cx| cx.dispatch_action(&super::OpenFolder));
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths(), "the answer let the next one ask");
+        // A window's Open waits for the app's panel too.
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        ws.update_in(&mut vcx, |ws, window, cx| ws.open_dialog(window, cx));
+        vcx.run_until_parked();
+        vcx.simulate_path_prompt_response(|_| None);
+        vcx.run_until_parked();
+        assert!(
+            !vcx.did_prompt_for_paths(),
+            "the window's Open stacked none"
+        );
+        ws.update_in(&mut vcx, |ws, window, cx| ws.open_dialog(window, cx));
+        vcx.run_until_parked();
+        assert!(vcx.did_prompt_for_paths());
+    }
+
+    /// The Action `keys` runs in `bindings`, the last binding winning as in
+    /// dispatch.
+    fn bound_to(bindings: &[gpui_kit::KeyBinding], keys: String) -> Option<&'static str> {
+        let norm = |k: &gpui_kit::Keystroke| format!("{:?} {}", k.modifiers, k.key);
+        let want = norm(&gpui_kit::Keystroke::parse(keys.leak()).unwrap());
+        bindings
+            .iter()
+            .filter(|b| matches!(b.keystrokes(), [k] if norm(k.inner()) == want))
+            .map(|b| b.action().name())
+            .next_back()
+    }
+
+    /// The OS and VS Code scheme, with macOS's modifiers and with Windows'
+    /// and Linux's: Cmd/Ctrl+O opens a file, +Shift+O a Folder, +P is the
+    /// Quick Switcher and +Shift+P the Command Palette. Obsidian's old keys
+    /// run nothing else, and Cmd/Ctrl+Alt+Shift+O is free.
+    #[test]
+    fn the_open_and_overlay_keys_follow_the_os_scheme() {
+        use gpui_kit::Action as _;
+        for (mac, m) in [(true, "cmd"), (false, "ctrl")] {
+            let b = super::key_bindings(mac);
+            let at = |keys: &str| bound_to(&b, format!("{m}-{keys}"));
+            assert_eq!(at("o"), Some(super::OpenFile.name()), "{m}");
+            assert_eq!(at("shift-o"), Some(super::OpenFolder.name()), "{m}");
+            assert_eq!(at("p"), Some(crate::overlay::QuickSwitcher.name()), "{m}");
+            assert_eq!(
+                at("shift-p"),
+                Some(crate::overlay::CommandPalette.name()),
+                "{m}"
+            );
+            assert_eq!(at("alt-shift-o"), None, "{m}");
+            // The other platform's modifier binds none of them.
+            let other = if mac { "ctrl" } else { "cmd" };
+            for keys in ["o", "shift-o", "p", "shift-p"] {
+                assert_eq!(
+                    bound_to(&b, format!("{other}-{keys}")),
+                    None,
+                    "{other}-{keys}"
+                );
+            }
+        }
+    }
+
+    /// Pressed in a window, from the Document, each key dispatches its
+    /// Action, and the old Open Folder key nothing.
+    #[gpui_kit::test]
+    fn the_open_and_overlay_keys_dispatch_their_actions(cx: &mut TestAppContext) {
+        use gpui_kit::Action as _;
+        let (_d, p) = files(&[("a.md", "hello")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        // Every binding, so an Editor or Ribbon key shadowing these fails.
+        vcx.update(|_, cx| crate::bind_all_keys(cx));
+        let fired: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let log = fired.clone();
+        let _watch = vcx.update(|_, cx| {
+            cx.observe_keystrokes(move |ev, _, _| {
+                if let Some(a) = &ev.action {
+                    log.borrow_mut().push(a.name());
+                }
+            })
+        });
+        let editor = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        for (keys, action) in [
+            ("o", Some(super::OpenFile.name())),
+            ("shift-o", Some(super::OpenFolder.name())),
+            ("p", Some(crate::overlay::QuickSwitcher.name())),
+            ("shift-p", Some(crate::overlay::CommandPalette.name())),
+            ("alt-shift-o", None),
+        ] {
+            ws.update_in(&mut vcx, |ws, window, cx| {
+                ws.close_overlay(window, cx);
+                let focus = editor.read(cx).focus.clone();
+                window.focus(&focus, cx);
+            });
+            vcx.run_until_parked();
+            fired.borrow_mut().clear();
+            vcx.simulate_keystrokes(&format!("{m}-{keys}"));
+            vcx.run_until_parked();
+            assert_eq!(fired.borrow().first().copied(), action, "{m}-{keys}");
+        }
     }
 
     /// Each pane has its own status bar, slim, under its Document.

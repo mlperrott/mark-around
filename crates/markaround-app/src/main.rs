@@ -1434,11 +1434,11 @@ mod key_tests {
     }
 
     /// No keystroke runs two different Actions where focus can be: in the
-    /// Editor (inside the Workspace) or in an overlay (also inside it). A
-    /// binding in an inner context shadows an outer one silently, so a
-    /// clash would leave one command without its shortcut. Nor does a
-    /// binding take a key the Editor handles itself (`Editor::on_key`),
-    /// since bindings run first.
+    /// Editor (inside the Workspace), in an overlay or in the Ribbon (also
+    /// inside it). A binding in an inner context shadows an outer one
+    /// silently, so a clash would leave one command without its shortcut.
+    /// Nor does a binding take a key the Editor handles itself
+    /// (`Editor::on_key`), since bindings run first.
     #[gpui_kit::test]
     fn no_two_actions_share_a_keystroke(cx: &mut TestAppContext) {
         cx.update(super::bind_all_keys);
@@ -1468,6 +1468,7 @@ mod key_tests {
             vec!["Workspace", "Editor"],
             vec!["Workspace", "Overlay"],
             vec!["Workspace", "Overlay", "Command"],
+            vec!["Workspace", "Ribbon"],
         ];
         cx.update(|cx| {
             let keymap = cx.key_bindings();
