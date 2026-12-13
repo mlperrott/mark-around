@@ -242,7 +242,7 @@ impl Editor {
                 return Some(false);
             }
             match reach {
-                Reach::Char => self.buffer.next_char(caret),
+                Reach::Char => self.buffer.next_grapheme(caret),
                 Reach::Word => self.buffer.next_word_end(caret).clamp(caret, text.end),
                 Reach::RowEdge => text.end,
             }
@@ -253,7 +253,7 @@ impl Editor {
             // A word or more stops at the cell's text: the padding before
             // it is the row's, not the cell's.
             match reach {
-                Reach::Char => self.buffer.prev_char(caret),
+                Reach::Char => self.buffer.prev_grapheme(caret),
                 Reach::Word => self
                     .buffer
                     .prev_word_start(caret)
@@ -428,7 +428,7 @@ impl Editor {
             }
             "left" => match &text {
                 Some(t) if caret > t.start => {
-                    let to = self.buffer.prev_char(caret).max(t.start);
+                    let to = self.buffer.prev_grapheme(caret).max(t.start);
                     self.move_to(to, false, false);
                 }
                 _ => match cur.prev(row, col) {
@@ -442,7 +442,7 @@ impl Editor {
             },
             "right" => match &text {
                 Some(t) if caret < t.end => {
-                    let to = self.buffer.next_char(caret).min(t.end);
+                    let to = self.buffer.next_grapheme(caret).min(t.end);
                     self.move_to(to, false, false);
                 }
                 _ => match cur.next(row, col) {

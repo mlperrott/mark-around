@@ -261,8 +261,8 @@ impl Editor {
             };
             self.anchor = match (ahead, forward) {
                 (true, _) => to,
-                (false, true) => self.buffer.next_char(self.caret),
-                (false, false) => self.buffer.prev_char(self.caret),
+                (false, true) => self.buffer.next_grapheme(self.caret),
+                (false, false) => self.buffer.prev_grapheme(self.caret),
             };
         }
         if self.sel().is_empty() {
@@ -404,6 +404,43 @@ mod tests {
 
     fn put(cx: &mut VisualTestContext, e: &Entity<Editor>, at: usize) {
         e.update(cx, |e, _| e.move_to(at, false, false));
+    }
+
+    /// Arrows, Shift+arrows, Backspace and Delete step over a whole
+    /// grapheme cluster: an emoji with its skin tone, a flag, a ZWJ family,
+    /// a letter with a combining accent (the e2e repro, `A 👋🏽 🇦🇺`).
+    #[gpui_kit::test]
+    fn arrows_and_deletes_take_whole_grapheme_clusters(cx: &mut TestAppContext) {
+        let (e, mut cx, _d) = window(cx, "A \u{1F44B}\u{1F3FD} \u{1F1E6}\u{1F1FA}\n");
+        put(&mut cx, &e, 0);
+        for at in [1, 2, 10, 11, 19] {
+            press(&mut cx, &e, "right");
+            assert_eq!(sel(&cx, &e), (at, at));
+        }
+        for at in [11, 10, 2] {
+            press(&mut cx, &e, "left");
+            assert_eq!(sel(&cx, &e), (at, at));
+        }
+        press(&mut cx, &e, "shift-right");
+        assert_eq!(sel(&cx, &e), (2, 10));
+        put(&mut cx, &e, 19);
+        press(&mut cx, &e, "backspace");
+        assert_eq!(text(&cx, &e), "A \u{1F44B}\u{1F3FD} \n");
+        put(&mut cx, &e, 2);
+        press(&mut cx, &e, "delete");
+        assert_eq!(text(&cx, &e), "A  \n");
+    }
+
+    #[gpui_kit::test]
+    fn deletes_take_a_zwj_family_and_an_accented_letter_whole(cx: &mut TestAppContext) {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let (e, mut cx, _d) = window(cx, &format!("{family} cafe\u{301}\n"));
+        put(&mut cx, &e, family.len());
+        press(&mut cx, &e, "backspace");
+        assert_eq!(text(&cx, &e), " cafe\u{301}\n");
+        put(&mut cx, &e, 4);
+        press(&mut cx, &e, "delete");
+        assert_eq!(text(&cx, &e), " caf\n");
     }
 
     #[gpui_kit::test]

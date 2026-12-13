@@ -2389,7 +2389,8 @@ impl Editor {
             disp -= 1;
         }
         let buf = pl.view.buf_of(disp);
-        Some(self.line_offset(line, buf))
+        // Never inside a cluster drawn as one (a flag, an accented letter).
+        Some(self.buffer.grapheme_floor(self.line_offset(line, buf)))
     }
 
     /// The grip or `+` button at window position `p`: (its table's first

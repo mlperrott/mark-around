@@ -8,6 +8,7 @@ pub mod agent;
 pub mod journal;
 
 use ropey::Rope;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -820,6 +821,110 @@ impl Buffer {
         self.rope.char_to_byte(c + step)
     }
 
+    /// Where a caret at `offset` moves left (and Backspace deletes back
+    /// to): the start of the extended grapheme cluster before it, so an
+    /// emoji with its modifiers, a flag, a ZWJ sequence, a letter with its
+    /// combining marks or a CRLF is one step. Only the rope's chunks around
+    /// `offset` are read, however long the line. An offset inside a char
+    /// is first moved down onto its start.
+    ///
+    /// This is the caret's unit only: offsets from elsewhere (agent edits,
+    /// find and replace, tables) need only be on a char boundary
+    /// (`is_caret_boundary`).
+    pub fn prev_grapheme(&self, offset: usize) -> usize {
+        let o = self.char_floor(offset);
+        if o == 0 {
+            return 0;
+        }
+        let mut cursor = GraphemeCursor::new(o, self.rope.len_bytes(), true);
+        let (mut chunk, mut chunk_start, _, _) = self.rope.chunk_at_byte(o);
+        loop {
+            match cursor.prev_boundary(chunk, chunk_start) {
+                Ok(Some(b)) => return b,
+                Ok(None) => return 0,
+                Err(GraphemeIncomplete::PrevChunk) if chunk_start > 0 => {
+                    (chunk, chunk_start, _, _) = self.rope.chunk_at_byte(chunk_start - 1);
+                }
+                Err(GraphemeIncomplete::PreContext(n)) if n > 0 => {
+                    let (c, s, _, _) = self.rope.chunk_at_byte(n - 1);
+                    cursor.provide_context(c, s);
+                }
+                Err(_) => return self.prev_char(o),
+            }
+        }
+    }
+
+    /// Where a caret at `offset` moves right (and Delete deletes to): the
+    /// end of the extended grapheme cluster after it, as `prev_grapheme`
+    /// goes left. At the end, the end.
+    pub fn next_grapheme(&self, offset: usize) -> usize {
+        let o = self.char_floor(offset);
+        let len = self.rope.len_bytes();
+        if o >= len {
+            return len;
+        }
+        let mut cursor = GraphemeCursor::new(o, len, true);
+        let (mut chunk, mut chunk_start, _, _) = self.rope.chunk_at_byte(o);
+        loop {
+            match cursor.next_boundary(chunk, chunk_start) {
+                Ok(Some(b)) => return b,
+                Ok(None) => return len,
+                Err(GraphemeIncomplete::NextChunk) if chunk_start + chunk.len() < len => {
+                    (chunk, chunk_start, _, _) = self.rope.chunk_at_byte(chunk_start + chunk.len());
+                }
+                Err(GraphemeIncomplete::PreContext(n)) if n > 0 => {
+                    let (c, s, _, _) = self.rope.chunk_at_byte(n - 1);
+                    cursor.provide_context(c, s);
+                }
+                Err(_) => return self.next_char(o),
+            }
+        }
+    }
+
+    /// True if `offset` is a char boundary that does not split an extended
+    /// grapheme cluster (nor a CRLF): where a caret the user places may
+    /// rest. Stricter than `is_caret_boundary`, which edits from elsewhere
+    /// are checked against.
+    pub fn is_grapheme_boundary(&self, offset: usize) -> bool {
+        if !self.is_caret_boundary(offset) {
+            return false;
+        }
+        let len = self.rope.len_bytes();
+        if offset == 0 || offset == len {
+            return true;
+        }
+        let mut cursor = GraphemeCursor::new(offset, len, true);
+        let (chunk, chunk_start, _, _) = self.rope.chunk_at_byte(offset);
+        loop {
+            match cursor.is_boundary(chunk, chunk_start) {
+                Ok(b) => return b,
+                Err(GraphemeIncomplete::PreContext(n)) if n > 0 => {
+                    let (c, s, _, _) = self.rope.chunk_at_byte(n - 1);
+                    cursor.provide_context(c, s);
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+
+    /// The start of the extended grapheme cluster holding `offset` (which
+    /// may be past the end or inside a char): where a click or a vertical
+    /// move that lands inside a cluster puts the caret.
+    pub fn grapheme_floor(&self, offset: usize) -> usize {
+        let o = self.caret_floor(offset);
+        if self.is_grapheme_boundary(o) {
+            o
+        } else {
+            self.prev_grapheme(o)
+        }
+    }
+
+    /// The start of the char holding byte `offset`, clamped to the end.
+    fn char_floor(&self, offset: usize) -> usize {
+        let o = offset.min(self.rope.len_bytes());
+        self.rope.char_to_byte(self.rope.byte_to_char(o))
+    }
+
     /// Offset on `line` at character column `col` (clamped to the line).
     pub fn offset_at(&self, line: usize, col: usize) -> usize {
         let line = line.min(self.len_lines() - 1);
@@ -933,28 +1038,32 @@ impl Buffer {
         while !text.is_char_boundary(at) {
             at -= 1;
         }
-        let class = word_class;
-        // The char the offset sits on, or the one before it at line end.
+        // Inside a cluster (between a letter and its accent): its start.
+        let mut cursor = GraphemeCursor::new(at, text.len(), true);
+        if cursor.is_boundary(&text, 0) == Ok(false) {
+            at = cursor.prev_boundary(&text, 0).ok().flatten().unwrap_or(0);
+        }
+        // The cluster the offset sits on, or the one before it at line end.
         let pivot = text
             .get(at..)
-            .and_then(|t| t.chars().next())
-            .or_else(|| text.get(..at).and_then(|t| t.chars().next_back()));
+            .and_then(|t| t.graphemes(true).next())
+            .or_else(|| text.get(..at).and_then(|t| t.graphemes(true).next_back()));
         let Some(pivot) = pivot else {
             return start + at..start + at;
         };
-        let k = class(pivot);
+        let k = grapheme_class(pivot);
         let before = text.get(..at).unwrap_or("");
         let after = text.get(at..).unwrap_or("");
         let left: usize = before
-            .chars()
+            .graphemes(true)
             .rev()
-            .take_while(|&c| class(c) == k)
-            .map(char::len_utf8)
+            .take_while(|&g| grapheme_class(g) == k)
+            .map(str::len)
             .sum();
         let right: usize = after
-            .chars()
-            .take_while(|&c| class(c) == k)
-            .map(char::len_utf8)
+            .graphemes(true)
+            .take_while(|&g| grapheme_class(g) == k)
+            .map(str::len)
             .sum();
         start + at - left..start + at + right
     }
@@ -1012,15 +1121,15 @@ pub fn next_word_end_in(line: &str, at: usize) -> usize {
     let Some(rest) = line.get(at..) else {
         return at.min(line.len());
     };
-    let mut chars = rest.chars().peekable();
+    let mut graphemes = rest.graphemes(true).peekable();
     let mut moved = 0;
-    while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
-        moved += c.len_utf8();
+    while let Some(g) = graphemes.next_if(|&g| grapheme_class(g) == 1) {
+        moved += g.len();
     }
-    if let Some(&first) = chars.peek() {
-        let k = word_class(first);
-        while let Some(c) = chars.next_if(|&c| word_class(c) == k) {
-            moved += c.len_utf8();
+    if let Some(&first) = graphemes.peek() {
+        let k = grapheme_class(first);
+        while let Some(g) = graphemes.next_if(|&g| grapheme_class(g) == k) {
+            moved += g.len();
         }
     }
     at + moved
@@ -1034,15 +1143,15 @@ pub fn prev_word_start_in(line: &str, at: usize) -> usize {
     let Some(before) = line.get(..at) else {
         return at;
     };
-    let mut chars = before.chars().rev().peekable();
+    let mut graphemes = before.graphemes(true).rev().peekable();
     let mut moved = 0;
-    while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
-        moved += c.len_utf8();
+    while let Some(g) = graphemes.next_if(|&g| grapheme_class(g) == 1) {
+        moved += g.len();
     }
-    if let Some(&last) = chars.peek() {
-        let k = word_class(last);
-        while let Some(c) = chars.next_if(|&c| word_class(c) == k) {
-            moved += c.len_utf8();
+    if let Some(&last) = graphemes.peek() {
+        let k = grapheme_class(last);
+        while let Some(g) = graphemes.next_if(|&g| grapheme_class(g) == k) {
+            moved += g.len();
         }
     }
     at - moved
@@ -1058,6 +1167,12 @@ fn word_class(c: char) -> u8 {
     } else {
         2
     }
+}
+
+/// An extended grapheme cluster's kind, as `word_class`, by its first
+/// char: a letter's combining marks stay in its word.
+fn grapheme_class(g: &str) -> u8 {
+    g.chars().next().map_or(1, word_class)
 }
 
 #[cfg(test)]
@@ -1743,6 +1858,97 @@ mod tests {
         assert_eq!(u.prev_word_start(9), 7); // inside 'ö' snaps down first
         assert_eq!(u.prev_word_start(7), 0);
         assert_eq!(Buffer::new().prev_word_start(3), 0);
+    }
+
+    /// Caret steps and Backspace/Delete take a whole extended grapheme
+    /// cluster: an emoji with a skin tone, a flag, a ZWJ family, a letter
+    /// with a combining accent, a CRLF.
+    #[test]
+    fn caret_steps_take_whole_grapheme_clusters() {
+        let text = "A \u{1F44B}\u{1F3FD} \u{1F1E6}\u{1F1FA}";
+        let b = Buffer::open(text.as_bytes()).unwrap();
+        let stops = [0, 1, 2, 10, 11, 19];
+        for w in stops.windows(2) {
+            assert_eq!(b.next_grapheme(w[0]), w[1], "right from {}", w[0]);
+            assert_eq!(b.prev_grapheme(w[1]), w[0], "left from {}", w[1]);
+        }
+        assert_eq!(b.next_grapheme(19), 19);
+        assert_eq!(b.prev_grapheme(0), 0);
+        // Between the two regional indicators, or the hand and its tone.
+        assert!(!b.is_grapheme_boundary(15));
+        assert!(!b.is_grapheme_boundary(6));
+        assert!(b.is_caret_boundary(15), "still a char boundary for edits");
+        assert_eq!(b.grapheme_floor(15), 11);
+        assert_eq!(b.grapheme_floor(16), 11, "inside a char too");
+        assert_eq!(b.grapheme_floor(99), 19);
+
+        let family = "x\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}y";
+        let f = Buffer::open(family.as_bytes()).unwrap();
+        let end = family.len() - 1;
+        assert_eq!(f.next_grapheme(1), end);
+        assert_eq!(f.prev_grapheme(end), 1);
+        for o in 2..end {
+            assert_eq!(f.grapheme_floor(o), 1, "{o}");
+        }
+
+        let cafe = Buffer::open("cafe\u{301}!".as_bytes()).unwrap();
+        assert_eq!(cafe.next_grapheme(3), 6);
+        assert_eq!(cafe.prev_grapheme(6), 3);
+        assert!(!cafe.is_grapheme_boundary(4));
+
+        let crlf = Buffer::open("a\r\nb".as_bytes()).unwrap();
+        assert_eq!(crlf.next_grapheme(1), 3);
+        assert_eq!(crlf.prev_grapheme(3), 1);
+        assert_eq!(crlf.grapheme_floor(2), 1);
+    }
+
+    /// Backspace from the end of `A 👋🏽 🇦🇺` deletes the flag whole, not
+    /// one regional indicator of it.
+    #[test]
+    fn backspace_over_a_flag_deletes_it_whole() {
+        let mut b = Buffer::open("A \u{1F44B}\u{1F3FD} \u{1F1E6}\u{1F1FA}".as_bytes()).unwrap();
+        let end = b.len_bytes();
+        let from = b.prev_grapheme(end);
+        b.replace(from..end, "").unwrap();
+        assert_eq!(b.text(), "A \u{1F44B}\u{1F3FD} ");
+        let o = b.prev_grapheme(b.prev_grapheme(b.len_bytes()));
+        assert_eq!(o, 2);
+    }
+
+    /// The steps agree with segmenting the whole text, in any chunking the
+    /// rope picks: a long text crosses many chunks.
+    #[test]
+    fn grapheme_steps_match_whole_text_segmentation_across_chunks() {
+        let unit = "ab\u{1F44B}\u{1F3FD} \u{1F1E6}\u{1F1FA}\u{1F1F3}\u{1F1FF}e\u{301}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\r\n";
+        let text = unit.repeat(400);
+        let b = Buffer::open(text.as_bytes()).unwrap();
+        let bounds: Vec<usize> = text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain([text.len()])
+            .collect();
+        for w in bounds.windows(2) {
+            assert_eq!(b.next_grapheme(w[0]), w[1], "right from {}", w[0]);
+            assert_eq!(b.prev_grapheme(w[1]), w[0], "left from {}", w[1]);
+        }
+        for o in (0..=text.len()).filter(|&o| text.is_char_boundary(o)) {
+            assert_eq!(b.is_grapheme_boundary(o), bounds.contains(&o), "{o}");
+        }
+    }
+
+    /// A word move or double-click keeps a letter's combining accent and a
+    /// ZWJ emoji whole.
+    #[test]
+    fn words_keep_combining_marks_and_emoji_whole() {
+        let line = "cafe\u{301} x";
+        assert_eq!(next_word_end_in(line, 0), 6);
+        assert_eq!(prev_word_start_in(line, 6), 0);
+        let b = Buffer::open(line.as_bytes()).unwrap();
+        assert_eq!(b.word_at(2), 0..6);
+        assert_eq!(b.word_at(4), 0..6, "between the letter and its accent");
+        let emoji = "\u{1F468}\u{200D}\u{1F469} a";
+        assert_eq!(next_word_end_in(emoji, 0), 11);
+        assert_eq!(prev_word_start_in(emoji, 11), 0);
     }
 
     #[test]
