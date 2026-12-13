@@ -65,7 +65,9 @@
 //! The file is written to a hidden name and then takes its own, off the
 //! UI thread, like a copy. An Untitled Document has no folder to write
 //! to: the paste is refused, with a status message, and no file is
-//! written.
+//! written. A paste that fails, or whose image is not inserted after all
+//! (the Document saved elsewhere, closed or locked meanwhile), leaves
+//! neither its file nor a folder it made.
 
 use crate::Editor;
 use gpui_kit::*;
@@ -132,6 +134,10 @@ impl Plan {
 pub(crate) struct Placed {
     pub alt: String,
     pub dest: String,
+    /// The file a paste of image data wrote for it, which is no one
+    /// else's: removed again if the image is not inserted. None for a
+    /// dropped or pasted file and its copy, which are kept.
+    pub written: Option<PathBuf>,
 }
 
 impl Placed {
@@ -165,6 +171,7 @@ fn place(src: &Path, plan: &Plan) -> Result<Placed, String> {
         return Ok(Placed {
             alt,
             dest: absolute_dest(&src).map_err(|e| format!("{name}: {e}"))?,
+            written: None,
         });
     };
     let doc_dir = std::fs::canonicalize(doc_dir).map_err(why)?;
@@ -175,7 +182,11 @@ fn place(src: &Path, plan: &Plan) -> Result<Placed, String> {
         _ => src,
     };
     let dest = link_dest(&target, &doc_dir).map_err(|e| format!("{name}: {e}"))?;
-    Ok(Placed { alt, dest })
+    Ok(Placed {
+        alt,
+        dest,
+        written: None,
+    })
 }
 
 /// The extension a pasted image of `format` is written with, if it is one
@@ -299,36 +310,71 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
         .doc_dir
         .as_ref()
         .ok_or_else(|| why("the Document is Untitled".into()))?;
+    // Everything that can fail without touching the disk, first: nothing
+    // is made for a paste that is refused.
     let bytes = pasted_bytes(img, crate::images::MAX_FILE).map_err(why)?;
-    let dir = plan.attachments.as_ref().unwrap_or(doc_dir);
-    std::fs::create_dir_all(dir).map_err(io)?;
-    let dir = std::fs::canonicalize(dir).map_err(io)?;
-    let tmp = Temp::of_bytes(&bytes, &dir).map_err(io)?;
-    let mut links = true;
-    let mut target = None;
-    for n in 1..MAX_NAMES {
-        let name = if n == 1 {
+    let doc_dir = std::fs::canonicalize(doc_dir).map_err(io)?;
+    let dir = plan.attachments.as_ref().unwrap_or(&doc_dir);
+    let name = |n: u32| {
+        if n == 1 {
             format!("pasted-{stamp}.{ext}")
         } else {
             format!("pasted-{stamp}-{n}.{ext}")
-        };
-        let to = dir.join(name);
-        match publish(&tmp.0, &to, &mut links) {
-            Ok(()) => {
-                target = Some(to);
-                break;
+        }
+    };
+    // The folders this paste makes, deepest first, taken away again (if
+    // still empty) when it fails.
+    let made: Vec<PathBuf> = dir
+        .ancestors()
+        .take_while(|p| {
+            !p.as_os_str().is_empty()
+                && matches!(std::fs::symlink_metadata(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(Path::to_path_buf)
+        .collect();
+    let unmake = || {
+        for d in &made {
+            // Best effort, and only ever an empty folder this paste made.
+            let _ = std::fs::remove_dir(d);
+        }
+    };
+    let written = (|| -> Result<PathBuf, String> {
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let dir = std::fs::canonicalize(dir).map_err(io)?;
+        // The other names differ by ASCII alone: if the first can be
+        // linked, so can they.
+        link_dest(&dir.join(name(1)), &doc_dir).map_err(why)?;
+        let tmp = Temp::of_bytes(&bytes, &dir).map_err(io)?;
+        let mut links = true;
+        for n in 1..MAX_NAMES {
+            let to = dir.join(name(n));
+            match publish(&tmp.0, &to, &mut links) {
+                Ok(()) => return Ok(to),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io(e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io(e)),
+        }
+        Err(why("too many files of that name".into()))
+    })();
+    let dest = written.and_then(|target| match link_dest(&target, &doc_dir) {
+        Ok(dest) => Ok((dest, target)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&target);
+            Err(why(e))
+        }
+    });
+    match dest {
+        Ok((dest, target)) => Ok(Placed {
+            alt: String::new(),
+            dest,
+            written: Some(target),
+        }),
+        Err(e) => {
+            unmake();
+            Err(e)
         }
     }
-    let target = target.ok_or_else(|| why("too many files of that name".into()))?;
-    let doc_dir = std::fs::canonicalize(doc_dir).map_err(io)?;
-    let dest = link_dest(&target, &doc_dir).map_err(why)?;
-    Ok(Placed {
-        alt: String::new(),
-        dest,
-    })
 }
 
 /// Copy `src` (canonical) into folder `dir` (made if missing) under the
@@ -835,11 +881,24 @@ impl Editor {
         self.images_pending += 1;
         cx.spawn(async move |this, cx| {
             let placed = work.await;
-            let _ = this.update(cx, |e, cx| {
-                e.images_pending -= 1;
-                e.finish_in_view(view, placed, spot, revision, path);
-                cx.notify();
-            });
+            let written: Vec<PathBuf> = placed
+                .iter()
+                .filter_map(|p| p.as_ref().ok()?.written.clone())
+                .collect();
+            let closed = this
+                .update(cx, |e, cx| {
+                    e.images_pending -= 1;
+                    e.finish_in_view(view, placed, spot, revision, path);
+                    cx.notify();
+                })
+                .is_err();
+            // The Document closed meanwhile: what a paste wrote for it is
+            // no one's (best effort: the image is still on the clipboard).
+            if closed {
+                for f in &written {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
         })
         .detach();
     }
@@ -880,19 +939,32 @@ impl Editor {
         path: Option<PathBuf>,
     ) {
         let mut images = vec![];
+        let mut written = vec![];
         let mut failed = vec![];
         for p in placed {
             match p {
-                Ok(p) => images.push(p.markdown()),
+                Ok(p) => {
+                    images.push(p.markdown());
+                    written.extend(p.written);
+                }
                 Err(e) => failed.push(e),
             }
         }
+        // Files a paste wrote for images that are not inserted are no
+        // one's: taken away again (best effort: the image is still on the
+        // clipboard).
+        let unwrite = |written: &[PathBuf]| {
+            for f in written {
+                let _ = std::fs::remove_file(f);
+            }
+        };
         let refused = if self.path != path {
             Some("the Document was saved elsewhere meanwhile")
         } else {
             self.image_lock()
         };
         if let Some(why) = refused.filter(|_| !images.is_empty()) {
+            unwrite(&written);
             self.status.set(crate::notice::Notice::error(format!(
                 "Images not inserted: {why}."
             )));
@@ -911,6 +983,7 @@ impl Editor {
             _ => Spot::At(self.caret),
         };
         if !images.is_empty() && !self.insert_images(&images, spot) {
+            unwrite(&written);
             failed.push("images can't go there".into());
         }
         if !failed.is_empty() {
@@ -1062,6 +1135,7 @@ mod tests {
             let md = Placed {
                 alt: "a".into(),
                 dest: dest.clone(),
+                written: None,
             }
             .markdown();
             // The destination pulldown-cmark reads back from the link.
@@ -1143,14 +1217,15 @@ mod tests {
             "20261213-101500",
             &plan,
         );
+        let first = notes.path().join("assets/pasted-20261213-101500.png");
         assert_eq!(
             p.unwrap(),
             Placed {
                 alt: String::new(),
-                dest: "assets/pasted-20261213-101500.png".into()
+                dest: "assets/pasted-20261213-101500.png".into(),
+                written: Some(canon(&first)),
             }
         );
-        let first = notes.path().join("assets/pasted-20261213-101500.png");
         assert_eq!(fs::read(&first).unwrap(), png);
         // The same name again, even with the same bytes: `-2`, then `-3`;
         // what is there is kept.
@@ -1253,6 +1328,43 @@ mod tests {
             "the pasted image: too large to show (16385 x 1)"
         );
         assert!(!notes.path().join("assets").exists());
+    }
+
+    /// A paste that fails leaves nothing behind: no file, and no folder
+    /// it made.
+    #[test]
+    fn a_failed_paste_leaves_no_file_or_folder() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        // A folder setting a link can't name (`\` on Unix): refused once
+        // the folders exist, and they are taken away again.
+        #[cfg(unix)]
+        for setting in ["a\\b", "x/y\\z"] {
+            let plan = Plan::new(Some(&doc), None, Some(setting));
+            let e = place_bytes(&png(), "s", &plan).unwrap_err();
+            assert!(e.contains("can't name"), "{e}");
+            assert!(listing_of(notes.path()).is_empty(), "{setting}");
+        }
+        // Larger than MAX_FILE (a header, then padding): refused before
+        // `assets/` is made.
+        let mut big = crate::images::tests_png(1, 1);
+        big.resize(crate::images::MAX_FILE as usize + 1, 0);
+        let plan = Plan::new(Some(&doc), None, None);
+        let e = place_bytes(&pasted(ImageFormat::Png, big), "s", &plan).unwrap_err();
+        assert!(e.contains("larger than 64 MiB"), "{e}");
+        assert!(listing_of(notes.path()).is_empty());
+        // A folder that was there already is kept, even empty.
+        fs::create_dir(notes.path().join("kept")).unwrap();
+        #[cfg(unix)]
+        {
+            let plan = Plan::new(Some(&doc), None, Some("kept/a\\b"));
+            assert!(place_bytes(&png(), "s", &plan).is_err());
+            assert_eq!(listing_of(notes.path()), ["kept"]);
+            assert!(listing_of(&notes.path().join("kept")).is_empty());
+        }
     }
 
     #[test]
@@ -1586,6 +1698,7 @@ mod tests {
                 vec![Ok(Placed {
                     alt: "a".into(),
                     dest: "a.png".into(),
+                    written: None,
                 })],
                 Spot::At(0),
                 e.buffer.revision(),
@@ -1601,6 +1714,45 @@ mod tests {
         .unwrap();
     }
 
+    /// A pasted image's file, when the image is not inserted, is taken
+    /// away again; a dropped file never is.
+    #[gpui_kit::test]
+    fn a_refused_paste_removes_the_file_it_wrote(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let (pasted, dropped) = (d.path().join("pasted.png"), d.path().join("dropped.png"));
+        fs::write(&pasted, b"p").unwrap();
+        fs::write(&dropped, b"d").unwrap();
+        let placed = || {
+            vec![
+                Ok(Placed {
+                    alt: String::new(),
+                    dest: "pasted.png".into(),
+                    written: Some(pasted.clone()),
+                }),
+                Ok(Placed {
+                    alt: "d".into(),
+                    dest: "dropped.png".into(),
+                    written: None,
+                }),
+            ]
+        };
+        let w = editor(cx, "x\n");
+        w.update(cx, |e, _, _| {
+            // Saved elsewhere meanwhile: refused.
+            let other = Some(d.path().join("other.md"));
+            e.finish_image_files(placed(), Spot::At(0), e.buffer.revision(), other);
+            assert!(e.status.text().unwrap().contains("saved elsewhere"));
+            assert!(!pasted.exists());
+            assert!(dropped.exists());
+            // Inserted: kept.
+            fs::write(&pasted, b"p").unwrap();
+            e.finish_image_files(placed(), Spot::At(0), e.buffer.revision(), None);
+            assert_eq!(e.buffer.text(), "![](pasted.png) ![d](dropped.png)x\n");
+            assert!(pasted.exists());
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn an_edit_before_the_copy_ends_moves_the_images_to_the_caret(cx: &mut TestAppContext) {
         let w = editor(cx, "abc\n");
@@ -1612,6 +1764,7 @@ mod tests {
                 Ok(Placed {
                     alt: "a".into(),
                     dest: "a.png".into(),
+                    written: None,
                 }),
                 Err("gone.png: not found".into()),
             ];
@@ -1630,6 +1783,7 @@ mod tests {
             vec![Ok(Placed {
                 alt: "a".into(),
                 dest: "a.png".into(),
+                written: None,
             })]
         };
         let w = editor(cx, "say hi\n");
