@@ -84,6 +84,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - An external reload is one undoable step.
   - History is not kept across restarts.
   - Typing is grouped by word and by pauses of about 300 ms.
+  - Deleting a word or to a line's edge (the platforms' text keys, section 4.3) is one undo step of its own, never merged with typing or another deletion.
   - Each Cell Edit or Structural Table Edit is one undo step.
 
 ### 4.2 Windows, Folders and opening files
@@ -139,6 +140,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - Live Preview and Reading Mode keep prose to a readable measure (about 80 characters), centred in a wide window. Source Mode uses the full width.
   - Tables and fenced code blocks don't wrap in Live Preview and Reading Mode: a line wider than the room is cut off with a fade at its edge (code at the column's edge, tables at the window's). Source Mode wraps every line, code included.
   - Up and Down move by visual line, keeping the caret's x. Home and End go to the start and end of the caret's visual line (a wrapped visual line ends before the space it broke at; one broken inside a word too long for the column ends before its last character, as the offset at the break is drawn at the next visual line's start); `Cmd/Ctrl+Home/End` go to the Document's start and end.
+  - The platforms' standard text keys, with Shift extending the selection for the moves. On macOS, `Cmd+Left/Right` go to the start and end of the caret's visual line, as Home and End do; `Cmd+Up/Down` go to the Document's start and end; `Option+Left/Right` move by a word; `Option+Backspace/Delete` delete the previous or next word; `Cmd+Backspace/Delete` delete to the visual line's start or end (at its start or end, they delete a character, joining lines as Backspace and Delete do). On Windows and Linux, `Ctrl+Left/Right` move by a word and `Ctrl+Backspace/Delete` delete the previous or next word. With a selection, every delete key deletes the selection. Each word or line-edge deletion is one undo step of its own (section 4.1). In Live Preview a word or line-edge deletion acts on the text as drawn: the word is found in the drawn text; a token whose drawn text all goes goes whole, its hidden delimiters and a link's destination included; a token partly deleted keeps its hidden delimiters; and revealed delimiters (the caret's token) are deleted as text, but when one goes the token's others go too, so none is left orphaned. Source Mode deletes the raw text. These are caret keys, not commands: they have no Action, menu item or Command Palette entry.
 - **Scrollbar:** a slim vertical scrollbar at the canvas's right edge. Drag the thumb to scroll; click the track to scroll a page.
 
 ### 4.4 Table editor
@@ -150,6 +152,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - **Keyboard:**
   - `Tab` / `Shift+Tab` moves between cells. `Tab` in the last cell appends a row.
   - Arrow keys cross cell boundaries.
+  - The text keys act within the cell: Home and End (and `Cmd+Left/Right` on macOS) go to the cell's text's start and end, and deleting a word or to the line's edge stops at the cell's text, as a Cell Edit.
   - `Enter` moves down a row. `Shift+Enter` inserts `<br>`; this is configurable.
 - **Live Preview inside cells:** bold, links and inline code render inside cells.
 - **Structure:** row and column grips, `+` buttons to append, drag to reorder, and rectangular multi-cell selection.

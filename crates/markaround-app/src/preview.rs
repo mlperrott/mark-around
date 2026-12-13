@@ -100,6 +100,23 @@ pub(crate) struct LineView {
     pub table: Option<TableRow>,
     /// The line is in a fenced code block (Live Preview, Reading Mode).
     pub fence: Option<FenceRow>,
+    /// The line's inline syntax (Live Preview): each mark of a token, and
+    /// the token, in line offsets. A token reaching past the line is None:
+    /// it is never deleted whole from here (`deletion`).
+    syntax: Vec<(Range<usize>, Option<Range<usize>>)>,
+    /// The marks of tokens reaching past the line, in line offsets, with
+    /// each token in document offsets.
+    crossing: Vec<(Range<usize>, Range<usize>)>,
+}
+
+/// What deleting a drawn range of a line takes (`LineView::deletion`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Deletion {
+    /// Line ranges, sorted and disjoint.
+    pub bytes: Vec<Range<usize>>,
+    /// Tokens reaching past the line (document offsets) one of whose
+    /// shown delimiters goes: their delimiters on other lines go too.
+    pub partners: Vec<Range<usize>>,
 }
 
 /// A line of a fenced code block, fences included.
@@ -149,6 +166,8 @@ impl LineView {
             tasks: vec![],
             table: None,
             fence: None,
+            syntax: vec![],
+            crossing: vec![],
         }
     }
 
@@ -171,6 +190,8 @@ impl LineView {
         let mut spans: Vec<&Span> = vec![];
         let mut marks: Vec<(Range<usize>, Show)> = vec![];
         let mut fence = None;
+        let mut syntax = vec![];
+        let mut crossing = vec![];
         for d in decos {
             if let Some(f) = d.fences.iter().find(|f| covers(&f.range)) {
                 let header = f.open.start >= start && f.open.start <= end;
@@ -203,6 +224,17 @@ impl LineView {
             // starting inside it.
             let lo = d.marks.partition_point(|m| m.range.start < start);
             let hi = d.marks.partition_point(|m| m.range.start < end);
+            for m in d.marks.get(lo..hi.max(lo)).unwrap_or_default() {
+                if let Reveal::Token(t) = &m.reveal {
+                    let token =
+                        (t.start >= start && t.end <= end).then(|| t.start - start..t.end - start);
+                    let r = m.range.start - start..m.range.end.min(end) - start;
+                    if token.is_none() {
+                        crossing.push((r.clone(), t.clone()));
+                    }
+                    syntax.push((r, token));
+                }
+            }
             marks.extend(
                 d.marks
                     .get(lo..hi.max(lo))
@@ -266,6 +298,8 @@ impl LineView {
             tasks: vec![],
             table: None,
             fence,
+            syntax,
+            crossing,
         };
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
@@ -450,6 +484,116 @@ impl LineView {
         out
     }
 
+    /// The line bytes drawn in line range `buf`, as line ranges in order.
+    fn shown(&self, buf: &Range<usize>) -> Vec<Range<usize>> {
+        self.segs
+            .iter()
+            .map(|s| s.buf.max(buf.start)..(s.buf + s.len).min(buf.end))
+            .filter(|r| r.start < r.end)
+            .collect()
+    }
+
+    /// The line bytes that deleting display range `disp` (as the user sees
+    /// the line) takes, as sorted, disjoint line ranges (Live Preview,
+    /// PRD 4.3). They are the bytes drawn in `disp`, and:
+    /// - a token whose drawn text all goes goes whole, its hidden
+    ///   delimiters and a link's destination included;
+    /// - a token only partly deleted keeps its hidden delimiters;
+    /// - a token one of whose shown (revealed) delimiters goes loses the
+    ///   others too, so none is left orphaned: on other lines too, for a
+    ///   token reaching past this one (`Deletion::partners`).
+    ///
+    /// Source Mode shows every byte, so there the bytes are `disp` itself.
+    pub(crate) fn deletion(&self, disp: Range<usize>) -> Deletion {
+        let mut del: Vec<Range<usize>> = vec![];
+        for s in &self.segs {
+            let (a, b) = (disp.start.max(s.disp), disp.end.min(s.disp + s.disp_len));
+            if a >= b {
+                continue;
+            }
+            del.push(if s.glyph {
+                s.buf..s.buf + s.len
+            } else {
+                s.buf + (a - s.disp)..s.buf + (b - s.disp)
+            });
+        }
+        merge(&mut del);
+        if del.is_empty() {
+            return Deletion {
+                bytes: del,
+                partners: vec![],
+            };
+        }
+        // Each token with its marks, in line order.
+        let mut tokens: Vec<(Range<usize>, Vec<Range<usize>>)> = vec![];
+        for (m, t) in &self.syntax {
+            let Some(t) = t else { continue };
+            match tokens.iter_mut().find(|(o, _)| o == t) {
+                Some((_, marks)) => marks.push(m.clone()),
+                None => tokens.push((t.clone(), vec![m.clone()])),
+            }
+        }
+        let covered = |del: &[Range<usize>], r: &Range<usize>| {
+            del.iter().any(|d| d.start <= r.start && r.end <= d.end)
+        };
+        let touched = |del: &[Range<usize>], r: &Range<usize>| {
+            del.iter().any(|d| d.start < r.end && r.start < d.end)
+        };
+        // Taking a token whole can cover another's text (nesting): repeat
+        // until nothing more goes.
+        let mut done = vec![false; tokens.len()];
+        loop {
+            let mut more = false;
+            for (i, (t, marks)) in tokens.iter().enumerate() {
+                if done[i] {
+                    continue;
+                }
+                let shown = self.shown(t);
+                let whole = if shown.is_empty() {
+                    let (first, last) = (del[0].start, del[del.len() - 1].end);
+                    first <= t.start && t.end <= last
+                } else {
+                    shown.iter().all(|r| covered(&del, r))
+                };
+                let add: Vec<Range<usize>> = if whole {
+                    vec![t.clone()]
+                } else if marks
+                    .iter()
+                    .any(|m| self.shown(m).iter().any(|r| touched(&del, r)))
+                {
+                    marks.clone()
+                } else {
+                    continue;
+                };
+                del.extend(add);
+                merge(&mut del);
+                done[i] = true;
+                more = true;
+            }
+            if !more {
+                break;
+            }
+        }
+        // A token reaching past the line is never whole here; but when one
+        // of its shown delimiters goes, so do all of them.
+        let mut partners: Vec<Range<usize>> = vec![];
+        for (m, t) in &self.crossing {
+            if self.shown(m).iter().any(|r| touched(&del, r)) && !partners.contains(t) {
+                partners.push(t.clone());
+            }
+        }
+        for (m, t) in &self.crossing {
+            if partners.contains(t) {
+                del.push(m.clone());
+            }
+        }
+        merge(&mut del);
+        Deletion {
+            bytes: del,
+            partners,
+        }
+    }
+
     /// Line offset of the character drawn at display offset `disp` (a
     /// glyph: the start of its text). None past the end.
     pub(crate) fn buf_at(&self, disp: usize) -> Option<usize> {
@@ -503,6 +647,20 @@ impl LineView {
         }
         self.buf_len
     }
+}
+
+/// Sort `v` and join ranges that overlap or touch.
+pub(crate) fn merge(v: &mut Vec<Range<usize>>) {
+    v.retain(|r| r.start < r.end);
+    v.sort_by_key(|r| r.start);
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(v.len());
+    for r in v.drain(..) {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    *v = out;
 }
 
 #[cfg(test)]
@@ -877,6 +1035,133 @@ mod tests {
         assert_eq!(bold, [(2, false), (1, true), (2, false)]);
         assert!(v.runs_in(3..3).is_empty());
         assert!(v.runs_in(50..60).is_empty());
+    }
+
+    /// Where `sub` starts in `text`.
+    fn at(text: &str, sub: &str) -> usize {
+        text.find(sub).unwrap()
+    }
+
+    /// `text` with `ranges` deleted.
+    fn without(text: &str, ranges: &[Range<usize>]) -> String {
+        let mut out = text.to_string();
+        for r in ranges.iter().rev() {
+            out.replace_range(r.clone(), "");
+        }
+        out
+    }
+
+    /// Deleting what is drawn takes hidden syntax whose token's drawn text
+    /// all goes, and keeps the hidden syntax of a token only partly
+    /// deleted.
+    #[test]
+    fn a_deletion_takes_whole_tokens_and_keeps_partial_ones() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            // (line, caret after, drawn text deleted, line after)
+            (
+                "[click](https://example.com) here",
+                "here",
+                "click ",
+                "here",
+            ),
+            ("**bold** text", "text", "bold ", "text"),
+            ("see **bold**", "see", " bold", "see"),
+            ("**ab cd** x", " x", "cd ", "**ab **x"),
+            ("a `code` b", " b", "code", "a  b"),
+            ("a `code` b", " b", "a code", " b"),
+            ("*em* b", " b", "em", " b"),
+            ("[**x**](u) y", " y", "x ", "y"),
+            ("[a **x**](u) y", " y", "x", "[a ](u) y"),
+        ];
+        for &(line, caret, gone, want) in cases {
+            let v = view(line, at(line, caret) + caret.len());
+            let d = at(&v.display, gone);
+            let del = v.deletion(d..d + gone.len()).bytes;
+            assert_eq!(without(line, &del), want, "{line:?} less {gone:?}");
+        }
+    }
+
+    /// Revealed syntax (the caret's token) is drawn, so it is deleted as
+    /// text; but when one of a token's delimiters goes, the others go too.
+    #[test]
+    fn a_deletion_leaves_no_revealed_delimiter_orphaned() {
+        let cases: &[(&str, usize, &str, &str)] = &[
+            // (line, caret, drawn text deleted, line after)
+            ("**bold**", 8, "**", "bold"),
+            ("**bold text**", 11, "text", "**bold **"),
+            ("[label](url) x", 3, "[la", "bel x"),
+            ("[label](url) x", 3, "bel](url)", "la x"),
+            ("**bold**", 8, "**bold**", ""),
+        ];
+        for &(line, caret, gone, want) in cases {
+            let v = view(line, caret);
+            assert_eq!(v.display, line, "revealed");
+            let d = line.find(gone).unwrap();
+            let del = v.deletion(d..d + gone.len()).bytes;
+            assert_eq!(without(line, &del), want, "{line:?} less {gone:?}");
+        }
+    }
+
+    proptest::proptest! {
+        /// For any line of inline syntax, caret and drawn range, a
+        /// deletion is sorted, disjoint ranges on char boundaries within
+        /// the line, takes every byte drawn in the range, and leaves each
+        /// token whole, gone, or with none of its delimiters cut: a token
+        /// either keeps all its marks or loses them all.
+        #[test]
+        fn a_deletion_never_orphans_a_delimiter(
+            parts in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "**b**", "*i*", "`c`", "[l](u)", "[**x** y](z)", "~~s~~",
+                    "![a](p)", "word", " ", "é", "x",
+                ]),
+                1..8,
+            ),
+            caret in 0usize..64,
+            a in 0usize..64,
+            b in 0usize..64,
+        ) {
+            let line: String = parts.concat();
+            let mut caret = caret.min(line.len());
+            while !line.is_char_boundary(caret) {
+                caret -= 1;
+            }
+            let v = view(&line, caret);
+            let n = v.display.len();
+            let (mut a, mut b) = (a.min(b).min(n), a.max(b).min(n));
+            while !v.display.is_char_boundary(a) {
+                a -= 1;
+            }
+            while !v.display.is_char_boundary(b) {
+                b += 1;
+            }
+            let del = v.deletion(a..b).bytes;
+            let mut last = 0;
+            for r in &del {
+                proptest::prop_assert!(last <= r.start && r.start < r.end && r.end <= line.len());
+                proptest::prop_assert!(line.is_char_boundary(r.start) && line.is_char_boundary(r.end));
+                last = r.end + 1;
+            }
+            let gone = |r: &Range<usize>| del.iter().any(|d| d.start <= r.start && r.end <= d.end);
+            for r in v.shown(&(0..line.len())) {
+                let (da, db) = (v.disp_of(r.start), v.disp_of(r.end));
+                if a <= da && db <= b && da < db {
+                    proptest::prop_assert!(gone(&r), "drawn {r:?} in {a}..{b} kept: {del:?}");
+                }
+            }
+            for (m, t) in &v.syntax {
+                let Some(t) = t else { continue };
+                if gone(t) {
+                    continue;
+                }
+                let marks: Vec<_> = v.syntax.iter().filter(|(_, o)| o.as_ref() == Some(t)).collect();
+                let cut = marks.iter().filter(|(m, _)| del.iter().any(|d| d.start < m.end && m.start < d.end)).count();
+                proptest::prop_assert!(
+                    cut == 0 || marks.iter().all(|(m, _)| gone(m)),
+                    "{line:?} caret {caret} less {a}..{b}: {del:?} cuts {m:?} of {t:?}"
+                );
+            }
+        }
     }
 
     #[test]

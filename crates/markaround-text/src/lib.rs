@@ -739,19 +739,7 @@ impl Buffer {
                 self.rope.len_bytes()
             };
         }
-        let rest = text.get(at..).unwrap_or("");
-        let mut chars = rest.chars().peekable();
-        let mut moved = 0;
-        while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
-            moved += c.len_utf8();
-        }
-        if let Some(&first) = chars.peek() {
-            let k = word_class(first);
-            while let Some(c) = chars.next_if(|&c| word_class(c) == k) {
-                moved += c.len_utf8();
-            }
-        }
-        start + at + moved
+        start + next_word_end_in(&text, at)
     }
 
     /// Where moving left by a word (Ctrl+Left, Alt+Left on macOS) takes a
@@ -764,19 +752,7 @@ impl Buffer {
         if at == 0 {
             return self.prev_char(start);
         }
-        let before = text.get(..at).unwrap_or("");
-        let mut chars = before.chars().rev().peekable();
-        let mut moved = 0;
-        while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
-            moved += c.len_utf8();
-        }
-        if let Some(&last) = chars.peek() {
-            let k = word_class(last);
-            while let Some(c) = chars.next_if(|&c| word_class(c) == k) {
-                moved += c.len_utf8();
-            }
-        }
-        start + at - moved
+        start + prev_word_start_in(&text, at)
     }
 
     /// The line holding `offset` (clamped to the document), the offset's
@@ -872,6 +848,51 @@ impl Default for Buffer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Within one line's text `line` (no line break), where moving right by
+/// a word from byte `at` goes: past any whitespace, then to the end of the
+/// run that follows, as `Buffer::next_word_end` does. Live Preview runs it
+/// on the text as drawn. `at` past the end gives the end; off a char
+/// boundary, `at` unchanged.
+pub fn next_word_end_in(line: &str, at: usize) -> usize {
+    let Some(rest) = line.get(at..) else {
+        return at.min(line.len());
+    };
+    let mut chars = rest.chars().peekable();
+    let mut moved = 0;
+    while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
+        moved += c.len_utf8();
+    }
+    if let Some(&first) = chars.peek() {
+        let k = word_class(first);
+        while let Some(c) = chars.next_if(|&c| word_class(c) == k) {
+            moved += c.len_utf8();
+        }
+    }
+    at + moved
+}
+
+/// Within one line's text `line` (no line break), where moving left by a
+/// word from byte `at` goes: back over any whitespace, then to the start
+/// of the run before it, as `Buffer::prev_word_start` does. `at` past the
+/// end or off a char boundary is returned unchanged.
+pub fn prev_word_start_in(line: &str, at: usize) -> usize {
+    let Some(before) = line.get(..at) else {
+        return at;
+    };
+    let mut chars = before.chars().rev().peekable();
+    let mut moved = 0;
+    while let Some(c) = chars.next_if(|c| c.is_whitespace()) {
+        moved += c.len_utf8();
+    }
+    if let Some(&last) = chars.peek() {
+        let k = word_class(last);
+        while let Some(c) = chars.next_if(|&c| word_class(c) == k) {
+            moved += c.len_utf8();
+        }
+    }
+    at - moved
 }
 
 /// A char's kind for word movement and selection: a word character
@@ -1335,6 +1356,24 @@ mod tests {
         assert!(!b.is_dirty());
         assert_eq!(b.undo(), None);
         assert_eq!(b.cancel_open_group(), None);
+    }
+
+    /// The word moves within a line's text, as Live Preview runs them on
+    /// the text as drawn; out-of-range offsets never panic.
+    #[test]
+    fn word_moves_within_a_line() {
+        let l = "ab, cd  é";
+        assert_eq!(next_word_end_in(l, 0), 2);
+        assert_eq!(next_word_end_in(l, 2), 3); // punctuation is a run
+        assert_eq!(next_word_end_in(l, 3), 6);
+        assert_eq!(next_word_end_in(l, 6), l.len());
+        assert_eq!(next_word_end_in(l, 99), l.len());
+        assert_eq!(prev_word_start_in(l, l.len()), 8);
+        assert_eq!(prev_word_start_in(l, 8), 4);
+        assert_eq!(prev_word_start_in(l, 3), 2);
+        assert_eq!(prev_word_start_in(l, 0), 0);
+        assert_eq!(prev_word_start_in(l, 99), 99);
+        assert_eq!(prev_word_start_in(l, 9), 9, "inside 'é'");
     }
 
     #[test]

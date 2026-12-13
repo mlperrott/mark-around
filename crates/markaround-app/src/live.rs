@@ -1042,6 +1042,32 @@ impl Editor {
         v
     }
 
+    /// The marks (document offsets) of inline token `t`, a token of a
+    /// mark Live Preview drew: on every line it reaches.
+    pub(crate) fn token_marks(&mut self, t: &Range<usize>) -> Vec<Range<usize>> {
+        self.refresh_live();
+        let blocks = self.live.blocks.blocks();
+        let i = blocks.partition_point(|b| b.range.end <= t.start);
+        let ranges: Vec<_> = blocks[i..]
+            .iter()
+            .take_while(|b| b.range.start <= t.end)
+            .map(|b| b.range.clone())
+            .collect();
+        self.decorate_blocks(&ranges);
+        let token = markaround_syntax::decorate::Reveal::Token(t.clone());
+        ranges
+            .iter()
+            .filter_map(|r| self.live.decos.get(&r.start))
+            .flat_map(|d| {
+                let lo = d.marks.partition_point(|m| m.range.start < t.start);
+                let hi = d.marks.partition_point(|m| m.range.start < t.end);
+                d.marks.get(lo..hi.max(lo)).unwrap_or_default().iter()
+            })
+            .filter(|m| m.reveal == token)
+            .map(|m| m.range.clone())
+            .collect()
+    }
+
     /// The highlighted code on the line from `start` to `end`, in line
     /// offsets, of the fenced blocks in the (decorated) blocks `ranges`.
     fn code_on_line(
