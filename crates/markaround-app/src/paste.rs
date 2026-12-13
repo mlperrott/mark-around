@@ -117,6 +117,9 @@ impl Editor {
         // The clipboard's HTML, once read (a trip to the platform's).
         let mut html_read = None;
         if !plain {
+            // A composition in progress is committed first, as for text:
+            // the selection and revision the images go by come after it.
+            self.end_composition();
             if let Some(files) = item.as_ref().and_then(image_files) {
                 let spot = self.selection_spot();
                 self.insert_image_files(&files, spot, cx);
@@ -1517,6 +1520,36 @@ mod tests {
                 e.undo();
                 assert_eq!(e.buffer.save_bytes(), bytes.to_vec());
                 assert!(!e.buffer.is_dirty());
+            })
+            .unwrap();
+        }
+
+        /// A composition in progress is committed before the image's
+        /// spot is taken, as for pasted text: its text is one undo step,
+        /// the image another.
+        #[gpui_kit::test]
+        fn a_paste_ends_the_composition_first(cx: &mut TestAppContext) {
+            use gpui_kit::EntityInputHandler;
+            let d = tempfile::tempdir().unwrap();
+            let (w, mut vcx) = open(cx, d.path(), Some(b"ab\n"), 2..2);
+            vcx.write_to_clipboard(item(png(), None));
+            w.update(&mut vcx, |e, win, cx| {
+                e.replace_and_mark_text_in_range(None, "n", None, win, cx);
+                assert!(e.marked.is_some());
+                e.paste(false, win, cx);
+                assert!(e.marked.is_none(), "ended before the image is written");
+            })
+            .unwrap();
+            vcx.run_until_parked();
+            let name = files(&d.path().join("assets"))[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            w.update(&mut vcx, |e, _, _| {
+                assert_eq!(e.buffer.text(), format!("abn![](assets/{name})\n"));
+                e.undo();
+                assert_eq!(e.buffer.text(), "abn\n");
             })
             .unwrap();
         }
