@@ -605,18 +605,23 @@ pub(crate) struct FormatCache {
 impl Editor {
     /// Run a Home command as one undo step.
     pub(crate) fn run_command(&mut self, cmd: Command) {
+        self.try_command(cmd);
+    }
+
+    /// `run_command`, returning whether it changed the text.
+    pub(crate) fn try_command(&mut self, cmd: Command) -> bool {
         if self.locked() {
-            return;
+            return false;
         }
         self.end_composition();
         // Inside a code block, Markdown delimiters are text.
         if cmd.is_inline() && self.format_flags().contains(F::CODE_BLOCK) {
-            return;
+            return false;
         }
         // In a table cell, a block command would write at the row's line
         // start (into the cell, or breaking the table): only inline ones.
         if !cmd.is_inline() && self.cell_cursor().is_some() {
-            return;
+            return false;
         }
         let sel = self.sel();
         let context = match (self.block_around(sel.start), self.block_around(sel.end)) {
@@ -627,10 +632,23 @@ impl Editor {
         let Some((range, with, anchor, caret)) =
             plan(&self.buffer, cmd, self.anchor, self.caret, context)
         else {
-            return;
+            return false;
         };
-        let Some(landed) = self.splice(range.clone(), &with, true) else {
-            return;
+        self.apply_planned(range, &with, anchor, caret)
+    }
+
+    /// Replace `range` with `with` as one undo step, then select
+    /// `anchor`/`caret`, offsets in the text as planned. Returns whether
+    /// the text changed.
+    pub(crate) fn apply_planned(
+        &mut self,
+        range: std::ops::Range<usize>,
+        with: &str,
+        anchor: usize,
+        caret: usize,
+    ) -> bool {
+        let Some(landed) = self.splice(range.clone(), with, true) else {
+            return false;
         };
         // Typing after the command is a new undo step.
         self.buffer.commit_group();
@@ -654,6 +672,7 @@ impl Editor {
             self.anchor = anchor;
             self.caret = caret;
         }
+        true
     }
 
     /// The formatting at the selection, for the Ribbon. Cached until the
