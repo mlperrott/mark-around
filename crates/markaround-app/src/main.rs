@@ -227,6 +227,39 @@ pub(crate) fn state_dir() -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join("markaround")
 }
 
+/// Apply the recovery journal to a Document just opened from `bytes` (the
+/// file's, or none for a file not created yet): its unsaved work comes back
+/// if it was based on these bytes, and is kept aside if the file changed
+/// since.
+fn recover(
+    journal: Option<&Journal>,
+    bytes: &[u8],
+    buffer: &mut Buffer,
+    status: &mut notice::NoticeSlot,
+) {
+    let Some(j) = journal else { return };
+    let Ok(Some(rec)) = j.read() else { return };
+    if rec.bytes == bytes {
+        // Nothing unsaved; the journal is redundant.
+    } else if rec.base_hash == content_hash(bytes) {
+        if let Ok(b) = Buffer::open(&rec.bytes) {
+            *buffer = b;
+            buffer.mark_unsaved();
+            status.set(notice::Notice::info("Recovered unsaved changes."));
+        }
+    } else {
+        // The file changed on disk since the journal was written: keep the
+        // old work aside, never apply it.
+        let stale = j.path().with_extension("stale");
+        let _ = std::fs::rename(j.path(), &stale);
+        // It names where the work went: it stays.
+        status.set(notice::Notice::error(format!(
+            "File changed on disk; older unsaved work kept in {}",
+            stale.display()
+        )));
+    }
+}
+
 impl Editor {
     fn open(path: Option<PathBuf>, focus: FocusHandle) -> Self {
         let mut read_only = None;
@@ -234,12 +267,11 @@ impl Editor {
         let mut buffer = Buffer::new();
         let mut base_hash = content_hash(b"");
         let disk = path.as_deref().and_then(|p| DiskStamp::of(p).ok());
-        let journal = path.as_ref().map(|p| {
-            Journal::new(
-                &journal_dir(),
-                &std::fs::canonicalize(p).unwrap_or(p.clone()),
-            )
-        });
+        // Keyed as everywhere else (`adopt_path`), so a file not created yet
+        // finds its journal again, before and after its first save.
+        let journal = path
+            .as_ref()
+            .map(|p| Journal::new(&journal_dir(), &lifecycle::canonical_path(p)));
         if let Some(p) = &path {
             match std::fs::read(p) {
                 Ok(bytes) => {
@@ -247,29 +279,7 @@ impl Editor {
                     match Buffer::open(&bytes) {
                         Ok(b) => {
                             buffer = b;
-                            if let Some(Ok(Some(rec))) = journal.as_ref().map(|j| j.read()) {
-                                if rec.bytes == bytes {
-                                    // Nothing unsaved; the journal is redundant.
-                                } else if rec.base_hash == base_hash {
-                                    if let Ok(b) = Buffer::open(&rec.bytes) {
-                                        buffer = b;
-                                        buffer.mark_unsaved();
-                                        status.set(notice::Notice::info(
-                                            "Recovered unsaved changes.",
-                                        ));
-                                    }
-                                } else if let Some(j) = &journal {
-                                    // The file changed on disk since the journal was
-                                    // written: keep the old work aside, never apply it.
-                                    let stale = j.path().with_extension("stale");
-                                    let _ = std::fs::rename(j.path(), &stale);
-                                    // It names where the work went: it stays.
-                                    status.set(notice::Notice::error(format!(
-                                        "File changed on disk; older unsaved work kept in {}",
-                                        stale.display()
-                                    )));
-                                }
-                            }
+                            recover(journal.as_ref(), &bytes, &mut buffer, &mut status);
                         }
                         Err(_) => {
                             buffer = Buffer::open(String::from_utf8_lossy(&bytes).as_bytes())
@@ -278,8 +288,11 @@ impl Editor {
                         }
                     }
                 }
-                // A missing file is a new document to be created on save.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // A missing file is a new document to be created on save; its
+                // unsaved text may still be in the journal, based on no bytes.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    recover(journal.as_ref(), b"", &mut buffer, &mut status);
+                }
                 Err(e) => {
                     read_only = Some(format!("Cannot read file ({e}); read-only."));
                 }

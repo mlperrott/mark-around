@@ -1433,6 +1433,49 @@ mod tests {
         });
     }
 
+    /// E2E bug: unsaved text in a file not created yet was journaled but
+    /// not recovered after a crash, because only a file that exists read
+    /// its journal. Opened through a linked folder, so the key must be the
+    /// canonical one `adopt_path` uses after the first save.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_new_files_unsaved_text_is_recovered(cx: &mut TestAppContext) {
+        // The recovery notice draws a themed button.
+        crate::ribbon::init_for_tests(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let path = link.join("new.md");
+        let p = path.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        let journal = w
+            .update(cx, |e, _, _| {
+                e.insert("UNSAVED", true);
+                e.sync_journal();
+                e.journal.as_ref().unwrap().path().to_path_buf()
+            })
+            .unwrap();
+        let expected = markaround_text::journal::Journal::new(
+            &crate::journal_dir(),
+            &super::canonical_path(&real.join("new.md")),
+        );
+        assert_eq!(journal, expected.path());
+        // A crash: the window never closes. The next launch opens the file.
+        let p = path.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.buffer.text(), "UNSAVED");
+            assert!(e.buffer.is_dirty());
+            assert_eq!(e.status.text(), Some("Recovered unsaved changes."));
+            e.save();
+            assert_eq!(fs::read(&path).unwrap(), b"UNSAVED");
+            assert!(!journal.exists());
+        })
+        .unwrap();
+    }
+
     #[cfg(unix)]
     #[gpui_kit::test]
     fn a_new_file_is_journaled_under_its_canonical_path(cx: &mut TestAppContext) {
