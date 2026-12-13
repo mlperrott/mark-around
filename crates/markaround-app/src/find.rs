@@ -208,14 +208,16 @@ struct TableDone {
     landed_end: Option<usize>,
 }
 
-/// Replace `matches` (document offsets, all inside the table at `start`)
-/// in `table_text` through the table's grid model, one Cell Edit per cell:
-/// each cell's raw text with its matches replaced is spliced in as typing
-/// would (escaped, re-padded), bottom row first, so the rows above keep
-/// their offsets; a row with several cells is read again after each.
 /// A match as table offsets, with its new text.
 type Piece = (Range<usize>, String);
 
+/// Replace `matches` (document offsets, all inside the table at `start`)
+/// in `table_text` through the table's grid model, one Cell Edit per cell:
+/// each cell's text (without its padding, which is structure) with its
+/// matches replaced is spliced in as typing would (escaped, re-padded),
+/// bottom row first, so the rows above keep their offsets; a row with
+/// several cells is read again after each, and if it no longer reads as a
+/// table row its remaining matches are skipped.
 fn table_edit(
     table_text: &str,
     start: usize,
@@ -225,17 +227,29 @@ fn table_edit(
 ) -> TableDone {
     let t = &model.table;
     let bytes = table_text.as_bytes();
-    // A boundary between `\` and the `|` it escapes splits the escape.
-    let splits_escape =
-        |o: usize| o > 0 && bytes.get(o - 1) == Some(&b'\\') && bytes.get(o) == Some(&b'|');
+    // A boundary just before a `|` that an odd run of backslashes escapes
+    // splits the escape (as `markaround_table` reads escapes).
+    let splits_escape = |o: usize| {
+        bytes.get(o) == Some(&b'|')
+            && bytes
+                .get(..o)
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count()
+                % 2
+                == 1
+    };
     // The matches each cell holds, in order: (row, col, its matches as
     // table offsets, with their new text).
     let mut cells: Vec<(usize, usize, Vec<Piece>)> = vec![];
     let mut skipped = 0;
     for m in matches {
         let r = m.start - start..m.end - start;
+        // Inside the cell's text: its padding is the table's structure.
         let place = t.cell_at(r.start).and_then(|(row, col)| {
-            let x = t.cell_extent(row, col)?;
+            let x = t.cell_range(row, col)?;
             (x.start <= r.start && r.end <= x.end).then_some((row, col))
         });
         let Some((row, col)) = place.filter(|_| !splits_escape(r.start) && !splits_escape(r.end))
@@ -250,7 +264,6 @@ fn table_edit(
         }
     }
     let mut out = table_text.to_string();
-    let mut current: Option<markaround_table::Table> = None;
     let mut last_row = None;
     let mut replaced = 0;
     // Where the last cell's (in document order) replaced text ends, from
@@ -258,18 +271,28 @@ fn table_edit(
     // move it.
     let mut landed_end = None;
     for (row, col, list) in cells.iter().rev() {
-        if last_row == Some(*row) {
-            // This row changed: read the table again for its offsets.
-            current = markaround_table::Table::parse(&out);
-        }
+        // Rows above the ones changed keep their offsets, so the model
+        // still reads them; a row already changed is read again.
+        let reread;
+        let table = if last_row == Some(*row) {
+            reread = markaround_table::Table::parse(&out);
+            match &reread {
+                Some(table) => table,
+                None => {
+                    skipped += list.len();
+                    continue;
+                }
+            }
+        } else {
+            t
+        };
         last_row = Some(*row);
-        let table = current.as_ref().unwrap_or(t);
-        let (Some(x), Some(old_x)) = (table.cell_extent(*row, *col), t.cell_extent(*row, *col))
+        let (Some(x), Some(old_x)) = (table.cell_range(*row, *col), t.cell_range(*row, *col))
         else {
             skipped += list.len();
             continue;
         };
-        // The cell's raw text, as it was, with its matches replaced.
+        // The cell's text, as it was, with its matches replaced.
         let (Some(was), Some(now)) = (table_text.get(old_x.clone()), out.get(x.clone())) else {
             skipped += list.len();
             continue;
@@ -780,6 +803,40 @@ mod tests {
         let (out, n, _) = replace_all(text, &query("a\\|b", false), "p|q");
         assert_eq!(n, 1);
         assert!(out.starts_with("| p\\|q | c |\n"), "{out}");
+    }
+
+    #[test]
+    fn padding_is_structure_not_cell_text() {
+        // Two spaces of padding are no match to replace: nothing changes,
+        // and nothing is counted replaced.
+        let text = "| a     | b |\n|---|---|\n";
+        let (out, n, s) = replace_all(text, &query("  ", false), " ");
+        assert_eq!((out.as_str(), n, s), (text, 0, 2));
+        // A space inside the text is replaced; the padding on either side
+        // is left as it was, never turned into text.
+        let text = "| a b   | c |\n|---|---|\n";
+        let (out, n, s) = replace_all(text, &query(" ", false), "-");
+        assert_eq!(out, "| a-b   | c |\n|---|---|\n");
+        assert_eq!((n, s), (1, 6));
+        let t = markaround_table::Table::parse(&out).unwrap();
+        assert_eq!(out[t.cell_range(0, 0).unwrap()].to_string(), "a-b");
+    }
+
+    #[test]
+    fn an_escaped_backslash_before_a_pipe_is_no_escape() {
+        // `\\|`: the backslashes escape each other and the pipe is the
+        // cell's, so a match ending before it splits nothing.
+        let text = "| ab\\\\ | c |\n|---|---|\n| ab\\\\| c |\n";
+        let (out, n, s) = replace_all(text, &query("b\\\\", false), "X");
+        assert_eq!((n, s), (2, 0), "{out}");
+        assert!(out.starts_with("| aX "), "{out}");
+        let t = markaround_table::Table::parse(&out).unwrap();
+        assert_eq!((t.rows(), t.cols()), (2, 2));
+        assert_eq!(out[t.cell_range(1, 0).unwrap()].to_string(), "aX");
+        // Three: the last one escapes the pipe, which stays whole.
+        let text = "| a\\\\\\|b | c |\n|---|---|\n";
+        let (out, n, s) = replace_all(text, &query("a\\\\\\", false), "");
+        assert_eq!((out.as_str(), n, s), (text, 0, 1));
     }
 
     #[test]
