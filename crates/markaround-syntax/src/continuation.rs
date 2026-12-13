@@ -9,9 +9,6 @@
 
 use crate::commands::{anatomy, indent, map, Line, Outcome, TextEdit};
 
-/// The longest front matter looked for, in lines.
-const FRONT_MATTER_LINES: usize = 1000;
-
 /// Largest list number CommonMark allows: nine digits.
 const MAX_DIGITS: usize = 9;
 
@@ -122,28 +119,9 @@ pub fn enter(line: &str, start: usize, anchor: usize, caret: usize, eol: &str) -
     })
 }
 
-/// Whether line `n` (from 0) is in YAML front matter: from a first line
-/// `---` to the next line that is `---` or `...`, which must come within
-/// the first thousand lines. `lines` yields the Document's lines from the
-/// first, without terminators, and is read only as far as that closing
-/// line.
-pub fn in_front_matter<S: AsRef<str>>(lines: impl IntoIterator<Item = S>, n: usize) -> bool {
-    let trimmed = |l: &S| l.as_ref().trim_end_matches([' ', '\t', '\r']).to_owned();
-    let mut it = lines.into_iter();
-    if !it.next().is_some_and(|l| trimmed(&l) == "---") {
-        return false;
-    }
-    for (i, l) in it.take(FRONT_MATTER_LINES).enumerate() {
-        if matches!(trimmed(&l).as_str(), "---" | "...") {
-            return n <= i + 1;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{enter, in_front_matter};
+    use super::enter;
     use proptest::prelude::*;
 
     /// Press Enter on `src`, one line with the caret at `|`, and give the
@@ -293,30 +271,6 @@ mod tests {
         assert_eq!(enter("- é", 0, 3, 3, "\n"), None, "inside a char");
         assert_eq!(enter("- a\n- b", 0, 3, 3, "\n"), None, "two lines");
         assert_eq!(enter("- a", usize::MAX, 0, 0, "\n"), None);
-    }
-
-    #[test]
-    fn front_matter_runs_from_the_first_line_to_its_closer() {
-        let doc = ["---", "tags:", "- a", "---", "- b"];
-        let fm: Vec<bool> = (0..doc.len()).map(|n| in_front_matter(doc, n)).collect();
-        assert_eq!(fm, [true, true, true, true, false]);
-        let dots = ["---", "- a", "...", "- b"];
-        assert!(in_front_matter(dots, 1));
-        assert!(!in_front_matter(dots, 3));
-        // CRLF lines and trailing spaces still close it.
-        assert!(in_front_matter(["--- ", "- a\r", "---\r"], 1));
-        // Not on the first line, or never closed: no front matter.
-        assert!(!in_front_matter(["", "---", "- a", "---"], 2));
-        assert!(!in_front_matter(["---", "- a", "- b"], 1));
-        assert!(!in_front_matter(["- a"], 0));
-        let fm = |n: usize| -> Vec<&str> {
-            std::iter::once("---")
-                .chain(std::iter::repeat_n("- a", n))
-                .chain(["---"])
-                .collect()
-        };
-        assert!(in_front_matter(fm(999), 999), "closed in time");
-        assert!(!in_front_matter(fm(1000), 1), "closed too late");
     }
 
     proptest! {

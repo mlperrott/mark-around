@@ -20,7 +20,7 @@ fn in_list(f: F) -> bool {
 impl Editor {
     /// Enter (without Shift) in a list item or block quote, as one undo
     /// step. Returns false where Enter is a plain line break: outside them,
-    /// in code, math, HTML, a table cell or front matter, or with the
+    /// in code, math, HTML, a table cell or Front Matter, or with the
     /// selection over more than one line.
     pub(crate) fn list_enter(&mut self) -> bool {
         if self.locked() || self.cell_cursor().is_some() {
@@ -34,9 +34,6 @@ impl Editor {
         }
         let f = self.format_flags_at(sel.start..sel.start);
         if f.contains(F::CODE_BLOCK) || !(in_list(f) || f.contains(F::BLOCKQUOTE)) {
-            return false;
-        }
-        if self.in_front_matter(line) {
             return false;
         }
         let text = self.buffer.line_text(line);
@@ -67,13 +64,6 @@ impl Editor {
             Command::Indent
         };
         self.try_command(cmd)
-    }
-
-    /// Whether `line` is in the Document's YAML front matter, where a `- `
-    /// is YAML, not a list.
-    fn in_front_matter(&self, line: usize) -> bool {
-        let lines = (0..self.buffer.len_lines()).map(|l| self.buffer.line_text(l));
-        continuation::in_front_matter(lines, line)
     }
 }
 
@@ -271,7 +261,7 @@ mod tests {
     }
 
     /// Where Enter is a plain line break: outside lists and quotes, and in
-    /// code, math, HTML and front matter, where a `- ` is text.
+    /// code, math, HTML and Front Matter, where a `- ` is text.
     #[gpui_kit::test]
     fn enter_is_a_line_break_outside_lists(cx: &mut TestAppContext) {
         check(
@@ -288,11 +278,24 @@ mod tests {
                 ("$$\n2. x|\n$$\n", "$$\n2. x\n|\n$$\n"),
                 ("para\n2. x|\n", "para\n2. x\n|\n"),
                 ("<div>\n- a|\n</div>\n", "<div>\n- a\n|\n</div>\n"),
+                // Front Matter is YAML or TOML, not Markdown.
                 ("---\ntags:\n- a|\n---\n", "---\ntags:\n- a\n|\n---\n"),
+                ("+++\n# - a|\n+++\n", "+++\n# - a\n|\n+++\n"),
                 // A lazy continuation line has no marker of its own.
                 ("- a\nlazy|\n", "- a\nlazy\n|\n"),
             ],
         );
+    }
+
+    /// Live Preview knows Front Matter from the block index, blank lines
+    /// and all. (Source Mode reads the run of non-blank lines around the
+    /// caret, as the Ribbon does, so a blank line in Front Matter fools it.)
+    #[gpui_kit::test]
+    fn front_matter_with_a_blank_line_is_not_a_list(cx: &mut TestAppContext) {
+        let mut w = W::new(cx, "---\ntags:\n\n- a\n---\n", ViewMode::Live);
+        w.put("---\ntags:\n\n- a|\n---\n");
+        w.keys("enter");
+        assert_eq!(w.shown(), "---\ntags:\n\n- a\n|\n---\n");
     }
 
     #[gpui_kit::test]
