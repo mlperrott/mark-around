@@ -1,4 +1,4 @@
-//! Image drag-and-drop and pasted image files (PRD 4.6).
+//! Image drag-and-drop, pasted image files and pasted images (PRD 4.6).
 //!
 //! Image files dropped from the OS file manager onto the canvas become
 //! Markdown images at the drop point; image files on the clipboard (as
@@ -50,8 +50,18 @@
 //! that view closed meanwhile, the images go at the caret of the view
 //! that is resident then.
 //!
-//! Raw image data on the clipboard (a screenshot) is not pasted: it would
-//! need a file written for it, named and in a format MarkAround chose.
+//! Image data on the clipboard (a screenshot, a browser's Copy Image) is
+//! pasted the same way, when `paste.rs` says the image is what the paste
+//! means: it is written to the attachments folder (beside the Document
+//! when that setting is empty) as `pasted-YYYYMMDD-HHMMSS.png`, in local
+//! time, or `-2`, `-3`, ... when that name is taken, never overwriting or
+//! reusing a file, and linked with no alt text, as `![](assets/pasted-…)`.
+//! PNG, JPEG, GIF and WebP are written as they are (`.png`, `.jpg`, `.gif`,
+//! `.webp`); BMP and TIFF, as Windows and macOS screenshots come, are
+//! re-encoded as PNG. The file is written to a hidden name and then takes
+//! its own, off the UI thread, like a copy. An Untitled Document has no
+//! folder to write to: the paste is refused, with a status message, and
+//! no file is written.
 
 use crate::Editor;
 use gpui_kit::*;
@@ -164,6 +174,83 @@ fn place(src: &Path, plan: &Plan) -> Result<Placed, String> {
     Ok(Placed { alt, dest })
 }
 
+/// The extension a pasted image of `format` is written with, if it is one
+/// a paste writes: PNG, JPEG, GIF and WebP as they are, BMP and TIFF (a
+/// Windows or macOS screenshot) as PNG. Other formats (SVG, ICO, ...) are
+/// not pasted as images.
+pub(crate) fn pasted_extension(format: ImageFormat) -> Option<&'static str> {
+    match format {
+        ImageFormat::Png | ImageFormat::Bmp | ImageFormat::Tiff => Some("png"),
+        ImageFormat::Jpeg => Some("jpg"),
+        ImageFormat::Gif => Some("gif"),
+        ImageFormat::Webp => Some("webp"),
+        _ => None,
+    }
+}
+
+/// The bytes of the file written for pasted image `img`: its own, or
+/// re-encoded as PNG (see `pasted_extension`).
+fn pasted_bytes(img: &Image) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    let from = match img.format {
+        ImageFormat::Bmp => ::image::ImageFormat::Bmp,
+        ImageFormat::Tiff => ::image::ImageFormat::Tiff,
+        _ => return Ok(std::borrow::Cow::Borrowed(&img.bytes)),
+    };
+    let unreadable = |e: ::image::ImageError| format!("it can't be read ({e})");
+    let decoded = ::image::load_from_memory_with_format(&img.bytes, from).map_err(unreadable)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut png, ::image::ImageFormat::Png)
+        .map_err(|e| format!("it can't be written as PNG ({e})"))?;
+    Ok(std::borrow::Cow::Owned(png.into_inner()))
+}
+
+/// Write pasted image `img` (a screenshot) to the attachments folder of
+/// `plan`, or beside the Document when that setting is empty, as
+/// `pasted-{stamp}.png` (`-2`, `-3`, ... when that name is taken: a file
+/// already there is never overwritten, nor reused), and link it with no
+/// alt text. Writes a file: run it off the UI thread. An Untitled
+/// Document, with no folder to write to, is refused.
+pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Placed, String> {
+    let why = |e: String| format!("the pasted image: {e}");
+    let io = |e: std::io::Error| why(e.to_string());
+    let ext = pasted_extension(img.format).ok_or_else(|| why("not a format it can write".into()))?;
+    let doc_dir = plan
+        .doc_dir
+        .as_ref()
+        .ok_or_else(|| why("the Document is Untitled".into()))?;
+    let bytes = pasted_bytes(img).map_err(why)?;
+    let dir = plan.attachments.as_ref().unwrap_or(doc_dir);
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let dir = std::fs::canonicalize(dir).map_err(io)?;
+    let tmp = Temp::of_bytes(&bytes, &dir).map_err(io)?;
+    let mut links = true;
+    let mut target = None;
+    for n in 1..MAX_NAMES {
+        let name = if n == 1 {
+            format!("pasted-{stamp}.{ext}")
+        } else {
+            format!("pasted-{stamp}-{n}.{ext}")
+        };
+        let to = dir.join(name);
+        match publish(&tmp.0, &to, &mut links) {
+            Ok(()) => {
+                target = Some(to);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io(e)),
+        }
+    }
+    let target = target.ok_or_else(|| why("too many files of that name".into()))?;
+    let doc_dir = std::fs::canonicalize(doc_dir).map_err(io)?;
+    let dest = link_dest(&target, &doc_dir).map_err(why)?;
+    Ok(Placed {
+        alt: String::new(),
+        dest,
+    })
+}
+
 /// Copy `src` (canonical) into folder `dir` (made if missing) under the
 /// name of `dropped`, the path it was dropped as (a symlink's own name and
 /// extension, not its target's), and return the copy: a file there of the
@@ -225,7 +312,32 @@ impl Temp {
             return Err(too_large());
         }
         let from = std::fs::File::open(src)?;
-        let (path, mut out) = (0..MAX_NAMES)
+        let (tmp, mut out) = Self::create(dir)?;
+        // It may have grown since its metadata was read.
+        let n = std::io::copy(&mut from.take(crate::images::MAX_FILE + 1), &mut out)?;
+        if n > crate::images::MAX_FILE {
+            return Err(too_large());
+        }
+        Self::finish(tmp, out)
+    }
+
+    /// `bytes`, at most `MAX_FILE` of them, in a new hidden file in `dir`,
+    /// synced and closed.
+    fn of_bytes(bytes: &[u8], dir: &Path) -> std::io::Result<Self> {
+        if bytes.len() as u64 > crate::images::MAX_FILE {
+            return Err(std::io::Error::other(format!(
+                "larger than {} MiB, which is not written",
+                crate::images::MAX_FILE >> 20
+            )));
+        }
+        let (tmp, mut out) = Self::create(dir)?;
+        out.write_all(bytes)?;
+        Self::finish(tmp, out)
+    }
+
+    /// A new, empty hidden file in `dir`, open for writing.
+    fn create(dir: &Path) -> std::io::Result<(Self, std::fs::File)> {
+        let (path, out) = (0..MAX_NAMES)
             .find_map(|k| {
                 let p = dir.join(format!(".markaround-{}-{k}.part", std::process::id()));
                 match std::fs::OpenOptions::new()
@@ -238,12 +350,11 @@ impl Temp {
                 }
             })
             .unwrap_or_else(|| Err(std::io::Error::other("no name free for a copy")))?;
-        let tmp = Self(path);
-        // It may have grown since its metadata was read.
-        let n = std::io::copy(&mut from.take(crate::images::MAX_FILE + 1), &mut out)?;
-        if n > crate::images::MAX_FILE {
-            return Err(too_large());
-        }
+        Ok((Self(path), out))
+    }
+
+    /// Sync and close `out`, the file of `tmp`: the copy is finished.
+    fn finish(tmp: Self, mut out: std::fs::File) -> std::io::Result<Self> {
         out.flush()?;
         out.sync_all()?;
         // Closed before it is linked, renamed or removed (Windows).
@@ -583,16 +694,62 @@ impl Editor {
             )));
             return false;
         }
-        let setting = crate::settings::get(cx, FOLDER_KEY);
-        let plan = Plan::new(
-            self.path.as_deref(),
-            self.images.folder.as_deref(),
-            setting.as_deref(),
-        );
-        let (revision, path, view) = (self.buffer.revision(), self.path.clone(), self.view);
+        let plan = self.attach_plan(cx);
         let work = cx
             .background_executor()
             .spawn(async move { place_all(&images, &plan) });
+        self.insert_when_placed(work, spot, cx);
+        true
+    }
+
+    /// Insert pasted image data `img` (a screenshot) in place of the
+    /// selection, writing it to the attachments folder first (see
+    /// `place_bytes`), as `insert_image_files` inserts files. Refused, with
+    /// a status message and no file written, where images can't go or
+    /// when the Document is Untitled.
+    pub(crate) fn insert_image_data(&mut self, img: Image, cx: &mut Context<Self>) -> bool {
+        if let Some(why) = self.image_lock() {
+            self.status.set(crate::notice::Notice::error(format!(
+                "Image not inserted: {why}."
+            )));
+            return false;
+        }
+        if self.path.is_none() {
+            self.status.set(crate::notice::Notice::error(
+                "Save the Document first to paste images.",
+            ));
+            return false;
+        }
+        let plan = self.attach_plan(cx);
+        // Local time, when the paste was made.
+        let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
+        let work = cx
+            .background_executor()
+            .spawn(async move { vec![place_bytes(&img, &stamp, &plan)] });
+        let spot = self.selection_spot();
+        self.insert_when_placed(work, spot, cx);
+        true
+    }
+
+    /// Where this Document's images go, by the attachments folder setting.
+    fn attach_plan(&self, cx: &App) -> Plan {
+        let setting = crate::settings::get(cx, FOLDER_KEY);
+        Plan::new(
+            self.path.as_deref(),
+            self.images.folder.as_deref(),
+            setting.as_deref(),
+        )
+    }
+
+    /// Insert the images `work` places, once it has, at `spot` in this
+    /// view, as `finish_in_view` says.
+    fn insert_when_placed(
+        &mut self,
+        work: Task<Vec<Result<Placed, String>>>,
+        spot: Spot,
+        cx: &mut Context<Self>,
+    ) {
+        let (revision, path, view) = (self.buffer.revision(), self.path.clone(), self.view);
         // A Markdown file dropped with them must not replace this tab
         // before they land in it.
         self.images_pending += 1;
@@ -605,7 +762,6 @@ impl Editor {
             });
         })
         .detach();
-        true
     }
 
     /// `finish_image_files` in view `view`, the one dropped on or pasted
