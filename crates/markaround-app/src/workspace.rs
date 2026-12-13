@@ -349,7 +349,9 @@ pub(crate) fn open_anywhere(folder: bool, cx: &mut App) {
 /// Some window has a dialog up, or is asking "Save changes?" (or the Save
 /// As it led to). Call it outside any window's update.
 fn busy_anywhere(cx: &mut App) -> bool {
-    all(cx).iter().any(|(_, ws)| ws.read(cx).prompting.is_some())
+    all(cx)
+        .iter()
+        .any(|(_, ws)| ws.read(cx).prompting.is_some())
         || cx.windows().into_iter().any(|h| {
             h.update(cx, |_, window, cx| dialog_up(window, cx))
                 .unwrap_or(false)
@@ -2523,7 +2525,10 @@ mod tests {
         vcx.run_until_parked();
         vcx.simulate_path_prompt_response(|_| None);
         vcx.run_until_parked();
-        assert!(!vcx.did_prompt_for_paths(), "the window's Open stacked none");
+        assert!(
+            !vcx.did_prompt_for_paths(),
+            "the window's Open stacked none"
+        );
         ws.update_in(&mut vcx, |ws, window, cx| ws.open_dialog(window, cx));
         vcx.run_until_parked();
         assert!(vcx.did_prompt_for_paths());
