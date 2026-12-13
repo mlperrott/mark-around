@@ -3,11 +3,180 @@
 //! text edits on the caret's line alone (ADR-0002). Lines below are never
 //! touched, so an ordered list is not renumbered.
 //!
-//! The caller decides from the block index (ADR-0003) that the caret is in
-//! a list item or block quote and not in code, math or HTML; this reads
-//! the caret's line with the Ribbon commands' prefix parsing.
+//! Whether a line is a list item or quote line comes from pulldown-cmark
+//! (ADR-0003), never from the line's prefix alone: [`role`] parses the
+//! top-level block around the line (or, in a long list, a window of it)
+//! and says whether a list item starts on the line, or the line is only in
+//! a quote, or neither (code, HTML, math, a table, a heading, or a line
+//! that merely looks like an item). [`prefix`] is the cheap check that
+//! comes first, so plain lines never reach the parser. [`enter`] then
+//! reads the caret's line with the Ribbon commands' prefix parsing.
 
 use crate::commands::{anatomy, indent, map, Line, Outcome, TextEdit};
+use crate::{dialect_options, BlockIndex, BlockKind};
+use pulldown_cmark::{Event, Parser, Tag};
+use std::ops::Range;
+
+/// What a line is to Enter and Tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// A list item starts on the line: Enter continues the list, Tab and
+    /// Shift+Tab indent and outdent it.
+    Item,
+    /// The line is in a block quote and no list item starts on it: Enter
+    /// continues only the quote markers (and indentation).
+    Quote,
+}
+
+/// What the line's prefix alone suggests: a list marker (`Item`), quote
+/// markers only (`Quote`), or neither (`None`), for which Enter and Tab
+/// need not look further. Only [`role`] says what the line really is.
+pub fn prefix(line: &str) -> Option<Role> {
+    let a = anatomy(line);
+    if a.marker.is_some() {
+        Some(Role::Item)
+    } else if a.quote_end > 0 {
+        Some(Role::Quote)
+    } else {
+        None
+    }
+}
+
+/// The Document, line by line, as [`role`] reads it. Lines are numbered
+/// from 0; a line's text has no terminator.
+pub trait Lines {
+    fn line_of(&self, offset: usize) -> usize;
+    fn line_start(&self, line: usize) -> usize;
+    fn line_text(&self, line: usize) -> String;
+    /// The text in `range`, `None` if it is not on char boundaries.
+    fn slice(&self, range: Range<usize>) -> Option<String>;
+}
+
+/// How far [`role`] looks, in lines, above and below the line for a
+/// top-level item of a long list to start its window at. Past it, the
+/// whole list is parsed.
+const WINDOW_SCAN: usize = 256;
+
+/// What `line` of `text` is to Enter and Tab, from `index`, the block
+/// index of `text` (ADR-0003):
+///
+/// - `Item` when a list item starts on the line, and the line is in no
+///   code block, HTML block, display math, table or heading;
+/// - `Quote` when it is in a block quote (or alert) instead, under the
+///   same conditions;
+/// - `None` otherwise: in Front Matter, code, HTML, math, a table or a
+///   heading (a setext underline `- ` included) at any depth, or where a
+///   marker is only text (`2.` that cannot interrupt a paragraph, a lazy
+///   continuation line).
+///
+/// Only the top-level block holding the line is parsed. In a list, that
+/// is a window from the nearest line above that starts one of its
+/// top-level items to the next one below, so a keystroke in a 5 MB list
+/// parses a few lines, not the list.
+pub fn role(index: &BlockIndex, text: &impl Lines, line: usize) -> Option<Role> {
+    role_in(index, text, line, true)
+}
+
+fn role_in(index: &BlockIndex, text: &impl Lines, line: usize, window: bool) -> Option<Role> {
+    let ls = text.line_start(line);
+    let le = ls.checked_add(text.line_text(line).len())?;
+    // The top-level block overlapping the line.
+    let blocks = index.blocks();
+    let i = blocks.partition_point(|b| b.range.end <= ls);
+    let block = blocks.get(i).filter(|b| b.range.start <= le)?;
+    if !matches!(
+        block.kind,
+        BlockKind::List | BlockKind::BlockQuote | BlockKind::Alert | BlockKind::Footnote
+    ) {
+        return None;
+    }
+    let first = text.line_of(block.range.start);
+    let last = text.line_of(block.range.end.saturating_sub(1).max(block.range.start));
+    let mut from = text.line_start(first);
+    let mut to = block.range.end;
+    if window && block.kind == BlockKind::List {
+        if let Some(kind) = marker_kind(&text.line_text(first)) {
+            let starts_item = |l: usize| top_level_item(&text.line_text(l), kind);
+            // Above: the nearest line at or above `line` starting a
+            // top-level item; else the list's start.
+            if let Some(l) = (first..=line)
+                .rev()
+                .take(WINDOW_SCAN)
+                .find(|&l| starts_item(l))
+            {
+                from = text.line_start(l);
+            }
+            // Below: the next one; else the list's end.
+            if let Some(l) = (line + 1..=last)
+                .take(WINDOW_SCAN)
+                .find(|&l| starts_item(l))
+            {
+                to = text.line_start(l);
+            }
+        }
+    }
+    let src = text.slice(from..to)?;
+    let overlaps = |r: &Range<usize>| r.start <= le && r.end > ls;
+    let (mut item, mut quote) = (false, false);
+    for (ev, r) in Parser::new_ext(&src, dialect_options()).into_offset_iter() {
+        let r = from + r.start..from + r.end;
+        if r.start > le {
+            // Events come in Document order: nothing later is on the line.
+            break;
+        }
+        match ev {
+            Event::Start(
+                Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Heading { .. } | Tag::Table(_),
+            ) if overlaps(&r) => return None,
+            // `$$` math over several lines; `$$x$$` within the line is
+            // inline.
+            Event::DisplayMath(_) if overlaps(&r) && !(ls <= r.start && r.end <= le) => {
+                return None
+            }
+            // An item starts on the line. pulldown-cmark may start an
+            // item's range at the blank line before it: only blank lines
+            // (and their quote markers) may come between.
+            Event::Start(Tag::Item)
+                if overlaps(&r)
+                    && (ls <= r.start
+                        || src.get(r.start - from..ls - from).is_some_and(|gap| {
+                            gap.bytes()
+                                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>'))
+                        })) =>
+            {
+                item = true
+            }
+            Event::Start(Tag::BlockQuote(_)) if overlaps(&r) => quote = true,
+            _ => {}
+        }
+    }
+    if item {
+        Some(Role::Item)
+    } else if quote {
+        Some(Role::Quote)
+    } else {
+        None
+    }
+}
+
+/// A list marker's kind: its bullet, or an ordered marker's delimiter.
+fn marker_kind(line: &str) -> Option<u8> {
+    let a = anatomy(line);
+    let (m, _) = a.marker?;
+    line.as_bytes().get(m.end.checked_sub(1)?).copied()
+}
+
+/// Whether `line`, in a top-level list whose markers are of `kind`,
+/// starts one of its top-level items: its marker is in column 0 and of
+/// the list's kind. Such a line never continues an item above it (it is
+/// not indented enough to), so the list's structure from it on does not
+/// depend on the lines above.
+fn top_level_item(line: &str, kind: u8) -> bool {
+    !line.starts_with([' ', '\t', '>'])
+        && anatomy(line)
+            .marker
+            .is_some_and(|(m, _)| m.start == 0 && line.as_bytes().get(m.end - 1) == Some(&kind))
+}
 
 /// Largest list number CommonMark allows: nine digits.
 const MAX_DIGITS: usize = 9;
@@ -28,10 +197,22 @@ const MAX_DIGITS: usize = 9;
 ///   line in the quote around it or blank. An empty quote line loses its
 ///   innermost `>`.
 ///
-/// `None` when the line has no list marker or quote marker, holds a line
-/// break, or the offsets are not on the line (out of it, or not on a char
-/// boundary), or so near `usize::MAX` that the new line would overflow.
-pub fn enter(line: &str, start: usize, anchor: usize, caret: usize, eol: &str) -> Option<Outcome> {
+/// `role` is what [`role`] says the line is. As a `Quote` line, a list
+/// marker on it is text: the new line gets only the quote markers and
+/// indentation.
+///
+/// `None` when the line has no list marker (as an `Item`) or quote marker
+/// (as a `Quote`), holds a line break, or the offsets are not on the line
+/// (out of it, or not on a char boundary), or so near `usize::MAX` that
+/// the new line would overflow.
+pub fn enter(
+    line: &str,
+    start: usize,
+    anchor: usize,
+    caret: usize,
+    eol: &str,
+    role: Role,
+) -> Option<Outcome> {
     if line.contains(['\n', '\r']) {
         return None;
     }
@@ -54,19 +235,20 @@ pub fn enter(line: &str, start: usize, anchor: usize, caret: usize, eol: &str) -
     };
     let (s, e) = (rel(anchor.min(caret))?, rel(anchor.max(caret))?);
     let a = anatomy(line);
-    if a.marker.is_none() && a.quote_end == 0 {
-        return None;
-    }
     // Where the item's text starts: after the marker (and task box), or
     // after a quote line's markers and indentation.
-    let content = a.marker_end;
+    let (marker, task, content) = match role {
+        Role::Item => (Some(a.marker.clone()?), a.task.clone(), a.marker_end),
+        Role::Quote if a.quote_end > 0 => (None, None, a.indent_end),
+        Role::Quote => return None,
+    };
     let rest = line.get(content..)?;
     let at = |r: std::ops::Range<usize>, text: String| TextEdit {
         range: start + r.start..start + r.end,
         text,
     };
     if s == e && rest.trim_matches([' ', '\t']).is_empty() {
-        let edits = match &a.marker {
+        let edits = match &marker {
             Some(_) if a.indent_end > a.quote_end => {
                 let l = Line { start, text: line };
                 let out = indent(&[l], false);
@@ -102,7 +284,7 @@ pub fn enter(line: &str, start: usize, anchor: usize, caret: usize, eol: &str) -
             .count();
     let mut text = String::from(eol);
     text.push_str(line.get(..a.indent_end)?);
-    if let Some((m, ordered)) = &a.marker {
+    if let Some((m, ordered)) = &marker {
         let marker = line.get(m.clone())?;
         if *ordered {
             let digits = marker.get(..marker.len() - 1)?;
@@ -119,9 +301,9 @@ pub fn enter(line: &str, start: usize, anchor: usize, caret: usize, eol: &str) -
         } else {
             text.push_str(marker);
         }
-        let spacing = line.get(m.end..a.task.as_ref().map_or(content, |t| t.start))?;
+        let spacing = line.get(m.end..task.as_ref().map_or(content, |t| t.start))?;
         text.push_str(if spacing.is_empty() { " " } else { spacing });
-        if a.task.is_some() {
+        if task.is_some() {
             text.push_str("[ ] ");
         }
     }
@@ -135,8 +317,20 @@ pub fn enter(line: &str, start: usize, anchor: usize, caret: usize, eol: &str) -
 
 #[cfg(test)]
 mod tests {
-    use super::enter;
+    use super::prefix;
     use proptest::prelude::*;
+
+    /// `super::enter` with the role the prefix suggests: these tests are
+    /// about the edits, not the structure.
+    fn enter(
+        line: &str,
+        start: usize,
+        anchor: usize,
+        caret: usize,
+        eol: &str,
+    ) -> Option<crate::commands::Outcome> {
+        super::enter(line, start, anchor, caret, eol, prefix(line)?)
+    }
 
     /// Press Enter on `src`, one line with the caret at `|`, and give the
     /// result with the caret at `|`; `None` when Enter is a plain line
@@ -293,7 +487,14 @@ mod tests {
     /// split path, the empty-item path and the nested empty-item path.
     #[test]
     fn offsets_near_the_top_are_refused() {
-        for (line, at) in [("- abc", 5), ("  - abc", 7), ("- ab", 3), ("- ", 2), ("    - ", 6), ("> ", 2)] {
+        for (line, at) in [
+            ("- abc", 5),
+            ("  - abc", 7),
+            ("- ab", 3),
+            ("- ", 2),
+            ("    - ", 6),
+            ("> ", 2),
+        ] {
             for start in [
                 usize::MAX - line.len(),
                 usize::MAX - line.len() - 1,
@@ -353,6 +554,265 @@ mod tests {
                     prop_assert!(new.ends_with(&tail));
                     prop_assert!(!moved.starts_with([' ', '\t']));
                 }
+            }
+        }
+    }
+}
+
+/// [`role`] read against the Document as a whole: the structure of
+/// findings from the Neon review, in every kind of block.
+#[cfg(test)]
+mod role_tests {
+    use super::{enter, role, role_in, Lines, Role};
+    use crate::BlockIndex;
+    use proptest::prelude::*;
+    use std::ops::Range;
+
+    /// A `&str` Document, line by line (LF, CRLF or bare CR line breaks
+    /// are not distinguished here: the tests use LF).
+    pub(crate) struct StrLines<'a> {
+        text: &'a str,
+        starts: Vec<usize>,
+    }
+
+    impl<'a> StrLines<'a> {
+        pub(crate) fn new(text: &'a str) -> Self {
+            let mut starts = vec![0];
+            starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+            Self { text, starts }
+        }
+    }
+
+    impl Lines for StrLines<'_> {
+        fn line_of(&self, offset: usize) -> usize {
+            self.starts.partition_point(|&s| s <= offset) - 1
+        }
+        fn line_start(&self, line: usize) -> usize {
+            self.starts[line]
+        }
+        fn line_text(&self, line: usize) -> String {
+            let end = self
+                .starts
+                .get(line + 1)
+                .map_or(self.text.len(), |&e| e - 1);
+            self.text.get(self.starts[line]..end).unwrap().to_string()
+        }
+        fn slice(&self, range: Range<usize>) -> Option<String> {
+            self.text.get(range).map(str::to_owned)
+        }
+    }
+
+    /// The role of the line holding `|` in `doc`.
+    fn role_of(doc: &str) -> Option<Role> {
+        let at = doc.find('|').unwrap();
+        let text = doc.replace('|', "");
+        let idx = BlockIndex::parse(&text);
+        let lines = StrLines::new(&text);
+        let line = lines.line_of(at);
+        let windowed = role(&idx, &lines, line);
+        assert_eq!(windowed, role_in(&idx, &lines, line, false), "{doc:?}");
+        windowed
+    }
+
+    fn check(want: Option<Role>, docs: &[&str]) {
+        for doc in docs {
+            assert_eq!(role_of(doc), want, "{doc:?}");
+        }
+    }
+
+    #[test]
+    fn items_start_on_the_line() {
+        check(
+            Some(Role::Item),
+            &[
+                "- a|",
+                "1. a|",
+                "9) a|",
+                "- [ ] t|",
+                "> - a|",
+                "> > - [x] a|",
+                "- a\n  - b|",
+                "- a\n- |",
+                "  - indented|",
+                "text\n\n- a|\n\nmore\n",
+                // Loose nested lists: the isolated line would be code.
+                "- parent\n\n    - child|",
+                "- parent\n\n\t- child|",
+                "1. parent\n\n   - child|",
+                // A list in a footnote.
+                "[^1]: first\n\n    - item|",
+                // Inline `$$` math on the item's own line.
+                "- see $$x$$ here|",
+            ],
+        );
+    }
+
+    #[test]
+    fn quote_lines_without_an_item_continue_the_quote() {
+        check(
+            Some(Role::Quote),
+            &[
+                "> quote|",
+                "> > deep|",
+                "> [!NOTE]\n> alert|",
+                "> a\n> |",
+                // `2.` cannot interrupt a paragraph: text in the quote.
+                "> some para\n> 2. not a list|",
+                // The item's continuation line, in the quote.
+                "> - a\n>   b|",
+            ],
+        );
+    }
+
+    /// Finding 1: blocks that a run of non-blank lines would misread.
+    #[test]
+    fn raw_blocks_with_blank_lines_are_not_lists() {
+        let long = format!("```\n{}- a|\n```\n", "x\n".repeat(70));
+        check(
+            None,
+            &[
+                "```\n- a|\n```",
+                "```\n\n- a|\n```\n",
+                &long,
+                "---\ntags:\n\n- a|\n---\n",
+                "+++\n\n# - a|\n+++\n",
+                "<!--\n\n- a|\n-->\n",
+                "    - code|",
+                "- item\n\n  ```\n\n  - x|\n  ```\n",
+            ],
+        );
+    }
+
+    /// Finding 2: raw blocks nested in lists and quotes.
+    #[test]
+    fn nested_raw_blocks_are_not_lists() {
+        check(
+            None,
+            &[
+                "- item\n\n  <div>\n  - a|\n  </div>\n",
+                "> <div>\n> - a|\n> </div>\n",
+                "- item\n\n  $$\n  2. x|\n  $$\n",
+                "> $$\n> 2. x|\n> $$\n",
+                "> |    - code\n",
+                "> a\n>\n>     - code|\n",
+                "- ```\n  - x|\n  ```\n",
+                // Indented four past the item's text: code in the item.
+                "1. parent\n\n       - child|",
+            ],
+        );
+    }
+
+    /// Finding 3: markers that are text or a setext underline, and
+    /// headings.
+    #[test]
+    fn continuation_lines_and_headings_are_not_items() {
+        check(
+            None,
+            &[
+                "- first item\n  2. not a list|",
+                "> some para\n> - |",
+                "- heading\n  - |",
+                "- heading\n  ---|",
+                "para\n2. x|",
+                "- a\nlazy|",
+                "# - h|",
+                "- # h|",
+                "> # h|",
+                "- heading|\n  ---\n",
+                "plain|",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_quote_line_continues_only_its_quote() {
+        let line = "> 2. not a list";
+        let out = enter(line, 0, line.len(), line.len(), "\n", Role::Quote).unwrap();
+        assert_eq!(out.splice(line, 0).unwrap(), (15..15, "\n> ".into()));
+        let line = ">   indented";
+        let out = enter(line, 0, line.len(), line.len(), "\n", Role::Quote).unwrap();
+        assert_eq!(out.splice(line, 0).unwrap(), (12..12, "\n>   ".into()));
+        // Empty: the innermost `>` goes, not a "marker".
+        let line = "> > - ";
+        let out = enter(line, 0, line.len(), line.len(), "\n", Role::Quote);
+        assert!(out.is_some());
+        let line = "> ";
+        let out = enter(line, 0, 2, 2, "\n", Role::Quote).unwrap();
+        assert_eq!(out.splice(line, 0).unwrap(), (0..2, String::new()));
+        // A line without quote markers is no quote line; one without a
+        // marker no item.
+        assert_eq!(enter("- a", 0, 3, 3, "\n", Role::Quote), None);
+        assert_eq!(enter("> a", 0, 3, 3, "\n", Role::Item), None);
+    }
+
+    /// Lines a long list is made of, and the things that may hide in it.
+    const PIECES: &[&str] = &[
+        "- a",
+        "- b",
+        "* c",
+        "+ d",
+        "1. e",
+        "2. f",
+        "2) g",
+        "10. h",
+        "-",
+        "- ",
+        "---",
+        "***",
+        "  - i",
+        "    - j",
+        "  2. k",
+        "lazy",
+        "",
+        "",
+        "  ```",
+        "```",
+        "~~~",
+        "  $$",
+        "$$",
+        "  <div>",
+        "<div>",
+        "  </div>",
+        "</div>",
+        "> q",
+        "> - r",
+        "  > s",
+        "  ---",
+        "  ===",
+        "- [ ] t",
+        "    code",
+        "\t- u",
+        "[^1]: v",
+        "<!--",
+        "-->",
+        "- # h",
+        "  | a | b |",
+        "  |---|---|",
+        "- ```",
+        "1. ```",
+        "   - w",
+        "     x",
+        "  - ",
+        "- $$",
+        "2.",
+    ];
+
+    proptest! {
+        /// The window `role` parses in a list gives what parsing the
+        /// whole top-level block gives, on every line.
+        #[test]
+        fn the_window_agrees_with_the_whole_block(
+            lines in prop::collection::vec(prop::sample::select(PIECES), 1..48),
+        ) {
+            let text = lines.join("\n");
+            let idx = BlockIndex::parse(&text);
+            let l = StrLines::new(&text);
+            for line in 0..lines.len() {
+                prop_assert_eq!(
+                    role(&idx, &l, line),
+                    role_in(&idx, &l, line, false),
+                    "line {} of {:?}", line, text
+                );
             }
         }
     }

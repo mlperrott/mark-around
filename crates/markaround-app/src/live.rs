@@ -230,6 +230,10 @@ pub(crate) struct LiveState {
     keep_index: bool,
     /// Keep it for the Outline panel too, which is showing this Document.
     pub(crate) outline_index: bool,
+    /// Keep it for Enter and Tab in lists and quotes, which read the
+    /// structure around the caret from it (PRD 4.3): set the first time
+    /// one of them meets a line that may be a list item or quote line.
+    list_index: bool,
     /// The Document may hold a fenced code block (it has a run of three
     /// backticks or tildes), so Source Mode keeps the index to highlight
     /// its code. Edits keep it current around where they land; None: to
@@ -338,6 +342,7 @@ impl LiveState {
             cell_hint: None,
             keep_index: false,
             outline_index: false,
+            list_index: false,
             fences: None,
             front_matter: false,
             #[cfg(test)]
@@ -354,11 +359,12 @@ impl LiveState {
     }
 
     /// The block index is kept in Source Mode: for assistive technology,
-    /// the Outline, or the highlighting of fenced code blocks, which a
-    /// Document may have (`fences`).
+    /// the Outline, lists and quotes, or the highlighting of fenced code
+    /// blocks, which a Document may have (`fences`).
     fn wants_index(&self) -> bool {
         self.keep_index
             || self.outline_index
+            || self.list_index
             || (self.mode == ViewMode::Source && (self.fences == Some(true) || self.front_matter))
     }
 
@@ -706,7 +712,11 @@ impl Editor {
             self.live.geometry_key = None;
             self.live.generation += 1;
             let l = &mut self.live;
-            if l.fences.is_none() && l.mode == ViewMode::Source && !l.keep_index && !l.outline_index
+            if l.fences.is_none()
+                && l.mode == ViewMode::Source
+                && !l.keep_index
+                && !l.outline_index
+                && !l.list_index
             {
                 // Whether Source Mode needs the index for fenced code.
                 l.fences = Some(has_fence(self.buffer.bytes_from(0)));
@@ -1264,6 +1274,24 @@ impl Editor {
         if !self.live.outline_index {
             let had = self.live.wants_index();
             self.live.outline_index = true;
+            if !had && !self.any_view_rendered() {
+                // The Source Mode index was dropped: build it again.
+                self.live.pending = Pending::Full;
+                self.live.fresh = false;
+            }
+        }
+        self.refresh_live();
+        &self.live.blocks
+    }
+
+    /// The block index, current with the buffer, in any View Mode, for
+    /// Enter and Tab in lists and quotes: the same structure in Source
+    /// Mode as in Live Preview. Once asked for, Source Mode keeps it
+    /// current for this Document, edit by edit, as for the Outline.
+    pub(crate) fn list_index(&mut self) -> &BlockIndex {
+        if !self.live.list_index {
+            let had = self.live.wants_index();
+            self.live.list_index = true;
             if !had && !self.any_view_rendered() {
                 // The Source Mode index was dropped: build it again.
                 self.live.pending = Pending::Full;

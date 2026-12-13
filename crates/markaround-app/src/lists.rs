@@ -1,29 +1,49 @@
 //! Enter, Tab and Shift+Tab in lists and block quotes (PRD 4.3). Enter on
 //! a list item or quote line carries its prefix to the new line, or ends
 //! the list on an empty item (`markaround_syntax::continuation`); Tab and
-//! Shift+Tab on list lines run Indent and Outdent. The block index says
-//! whether the caret is in a list or quote (ADR-0003), so code, math, HTML
-//! and tables are left alone; each is one undo step of minimal edits to
-//! the caret's lines (ADR-0002). In Source Mode the block is the run of
-//! non-blank lines around the caret, as for the Ribbon's commands
-//! (`Editor::block_around`).
+//! Shift+Tab on list lines run Indent and Outdent. Whether a line is a
+//! list item or quote line comes from pulldown-cmark through the block
+//! index (ADR-0003), in Source Mode as in Live Preview, so code, math,
+//! HTML, tables, headings and Front Matter are left alone; each is one
+//! undo step of minimal edits to the caret's lines (ADR-0002). A line
+//! whose prefix has no list or quote marker never reaches the index.
 
 use crate::Editor;
 use markaround_syntax::commands::Command;
-use markaround_syntax::continuation;
-use markaround_syntax::format::ActiveFormatFlags as F;
+use markaround_syntax::continuation::{self, Lines, Role};
+use markaround_text::Buffer;
 
-fn in_list(f: F) -> bool {
-    !f.contains(F::CODE_BLOCK) && (f.contains(F::BULLETED_LIST) || f.contains(F::NUMBERED_LIST))
+/// The buffer, line by line, for `continuation::role`.
+struct BufferLines<'a>(&'a Buffer);
+
+impl Lines for BufferLines<'_> {
+    fn line_of(&self, offset: usize) -> usize {
+        self.0.line_of(offset)
+    }
+    fn line_start(&self, line: usize) -> usize {
+        self.0.line_start(line)
+    }
+    fn line_text(&self, line: usize) -> String {
+        self.0.line_text(line)
+    }
+    fn slice(&self, range: std::ops::Range<usize>) -> Option<String> {
+        self.0.slice(range)
+    }
 }
 
 impl Editor {
+    /// What `line` is to Enter and Tab, from the block index.
+    fn line_role(&mut self, line: usize) -> Option<Role> {
+        self.list_index();
+        continuation::role(self.live.blocks(), &BufferLines(&self.buffer), line)
+    }
+
     /// Enter (without Shift) in a list item or block quote, as one undo
     /// step. Returns false where Enter is a plain line break: outside them,
-    /// in code, math, HTML, a table cell or Front Matter, or with the
-    /// selection over more than one line.
+    /// in code, math, HTML, a table, a heading or Front Matter, or with
+    /// the selection over more than one line.
     pub(crate) fn list_enter(&mut self) -> bool {
-        if self.locked() || self.cell_cursor().is_some() {
+        if self.locked() {
             return false;
         }
         self.end_composition();
@@ -32,14 +52,18 @@ impl Editor {
         if self.buffer.line_of(sel.end) != line {
             return false;
         }
-        let f = self.format_flags_at(sel.start..sel.start);
-        if f.contains(F::CODE_BLOCK) || !(in_list(f) || f.contains(F::BLOCKQUOTE)) {
+        // The cheap check first: most lines have no marker.
+        let text = self.buffer.line_text(line);
+        if continuation::prefix(&text).is_none() || self.cell_cursor().is_some() {
             return false;
         }
-        let text = self.buffer.line_text(line);
+        let Some(role) = self.line_role(line) else {
+            return false;
+        };
         let start = self.buffer.line_start(line);
         let eol = self.buffer.line_ending().as_str();
-        let Some(out) = continuation::enter(&text, start, self.anchor, self.caret, eol) else {
+        let Some(out) = continuation::enter(&text, start, self.anchor, self.caret, eol, role)
+        else {
             return false;
         };
         let Some((range, with)) = out.splice(&text, start) else {
@@ -48,14 +72,21 @@ impl Editor {
         self.apply_planned(range, &with, out.anchor, out.caret)
     }
 
-    /// Tab (Shift+Tab, `back`) with the selection starting on a list line:
-    /// Indent (Outdent). Returns false when it is not on a list line, or
-    /// changed nothing there (a top-level item has nothing to outdent), so
-    /// the key does what it does elsewhere: Shift+Tab still leaves the
-    /// Document, the only way the keyboard reaches the external-change
-    /// banner.
+    /// Tab (Shift+Tab, `back`) with the selection starting on a line where
+    /// a list item starts: Indent (Outdent). Returns false when it is not
+    /// on one, or changed nothing there (a top-level item has nothing to
+    /// outdent), so the key does what it does elsewhere: Shift+Tab still
+    /// leaves the Document, the only way the keyboard reaches the
+    /// external-change banner.
     pub(crate) fn list_tab(&mut self, back: bool) -> bool {
-        if self.locked() || self.cell_cursor().is_some() || !in_list(self.format_flags()) {
+        if self.locked() {
+            return false;
+        }
+        let line = self.buffer.line_of(self.sel().start);
+        if continuation::prefix(&self.buffer.line_text(line)) != Some(Role::Item)
+            || self.cell_cursor().is_some()
+            || self.line_role(line) != Some(Role::Item)
+        {
             return false;
         }
         let cmd = if back {
@@ -287,15 +318,102 @@ mod tests {
         );
     }
 
-    /// Live Preview knows Front Matter from the block index, blank lines
-    /// and all. (Source Mode reads the run of non-blank lines around the
-    /// caret, as the Ribbon does, so a blank line in Front Matter fools it.)
+    /// Finding 1 of the Neon review: Source Mode reads the same block
+    /// index as Live Preview, so blank lines and long blocks do not fool
+    /// it, either way.
     #[gpui_kit::test]
-    fn front_matter_with_a_blank_line_is_not_a_list(cx: &mut TestAppContext) {
-        let mut w = W::new(cx, "---\ntags:\n\n- a\n---\n", ViewMode::Live);
-        w.put("---\ntags:\n\n- a|\n---\n");
-        w.keys("enter");
-        assert_eq!(w.shown(), "---\ntags:\n\n- a\n|\n---\n");
+    fn blank_lines_and_long_blocks_do_not_fool_either_mode(cx: &mut TestAppContext) {
+        let long = format!("```\n{}- a|\n```\n", "x\n".repeat(70));
+        let long_after = long.replace("- a|", "- a\n|");
+        check(
+            cx,
+            "enter",
+            &[
+                ("---\ntags:\n\n- a|\n---\n", "---\ntags:\n\n- a\n|\n---\n"),
+                ("```\n\n- a|\n```\n", "```\n\n- a\n|\n```\n"),
+                (&long, &long_after),
+                ("<!--\n\n- a|\n-->\n", "<!--\n\n- a\n|\n-->\n"),
+                // The other way: loose nested lists and footnote lists,
+                // whose lines alone would be indented code.
+                (
+                    "- parent\n\n    - child|\n",
+                    "- parent\n\n    - child\n    - |\n",
+                ),
+                ("- parent\n\n\t- child|\n", "- parent\n\n\t- child\n\t- |\n"),
+                (
+                    "[^1]: first\n\n    - item|\n",
+                    "[^1]: first\n\n    - item\n    - |\n",
+                ),
+            ],
+        );
+        check(
+            cx,
+            "tab",
+            &[
+                ("```\n\n- a|\n```\n", "```\n\n- a\t|\n```\n"),
+                (
+                    "- parent\n\n    - a\n    - b|\n",
+                    "- parent\n\n    - a\n      - b|\n",
+                ),
+            ],
+        );
+        check(
+            cx,
+            "shift-tab",
+            &[("- parent\n\n    - child|\n", "- parent\n\n  - child|\n")],
+        );
+    }
+
+    /// Finding 2: HTML, math and code nested in lists and quotes.
+    #[gpui_kit::test]
+    fn nested_raw_blocks_take_a_plain_line_break(cx: &mut TestAppContext) {
+        check(
+            cx,
+            "enter",
+            &[
+                (
+                    "- item\n\n  <div>\n  - a|\n  </div>\n",
+                    "- item\n\n  <div>\n  - a\n|\n  </div>\n",
+                ),
+                (
+                    "> <div>\n> - a|\n> </div>\n",
+                    "> <div>\n> - a\n|\n> </div>\n",
+                ),
+                (
+                    "- item\n\n  $$\n  2. x|\n  $$\n",
+                    "- item\n\n  $$\n  2. x\n|\n  $$\n",
+                ),
+                ("> $$\n> 2. x|\n> $$\n", "> $$\n> 2. x\n|\n> $$\n"),
+                ("> |    - code\n", "> \n|    - code\n"),
+            ],
+        );
+    }
+
+    /// Finding 3: a marker that is paragraph text or a setext underline
+    /// is not an item; in a quote, only the quote continues.
+    #[gpui_kit::test]
+    fn continuation_lines_and_setext_underlines_are_not_items(cx: &mut TestAppContext) {
+        check(
+            cx,
+            "enter",
+            &[
+                (
+                    "- first item\n  2. not a list|\n",
+                    "- first item\n  2. not a list\n|\n",
+                ),
+                (
+                    "> some para\n> 2. not a list|\n",
+                    "> some para\n> 2. not a list\n> |\n",
+                ),
+                ("> some para\n> - |\n", "> some para\n> - \n|\n"),
+                ("- heading\n  - |\n", "- heading\n  - \n|\n"),
+            ],
+        );
+        check(
+            cx,
+            "tab",
+            &[("- first item\n  2. not|\n", "- first item\n  2. not\t|\n")],
+        );
     }
 
     #[gpui_kit::test]
