@@ -2611,6 +2611,75 @@ mod tests {
         assert!(!e.read_with(&vcx, |e, _| e.buffer.is_dirty()));
     }
 
+    /// Cmd/Ctrl+S pressed in the Find Bar's field saves the active
+    /// Document, and Cmd/Ctrl+Shift+S there asks where: the keys are the
+    /// window's, not only the Editor's. In the Document, Save is still the
+    /// Editor's own.
+    #[gpui_kit::test]
+    fn the_save_keys_work_from_the_find_bar(cx: &mut TestAppContext) {
+        use gpui_kit::Action as _;
+        let (_d, p) = files(&[("a.md", "foo bar")]);
+        let path = p[0].clone();
+        let (ws, mut vcx) = root_window(cx, None, p);
+        vcx.update(|_, cx| crate::bind_all_keys(cx));
+        vcx.update(|window, _| window.activate_window());
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        e.update(&mut vcx, |e, _| {
+            e.move_to(7, false, false);
+            e.insert("!", true);
+        });
+        vcx.simulate_keystrokes(&format!("{m}-f"));
+        vcx.run_until_parked();
+        let bar = ws.read_with(&vcx, |ws, _| ws.find_bar().cloned().unwrap());
+        let (query, _) = bar.read_with(&vcx, |b, _| b.fields_for_tests());
+        assert!(
+            vcx.update(|window, cx| {
+                use gpui_kit::Focusable as _;
+                query.read(cx).focus_handle(cx).is_focused(window)
+            }),
+            "the Find Bar's field has the keyboard"
+        );
+        let fired: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let log = fired.clone();
+        let _watch = vcx.update(|_, cx| {
+            cx.observe_keystrokes(move |ev, _, _| {
+                if let Some(a) = &ev.action {
+                    log.borrow_mut().push(a.name());
+                }
+            })
+        });
+        vcx.simulate_keystrokes(&format!("{m}-s"));
+        vcx.run_until_parked();
+        assert_eq!(fired.borrow().as_slice(), [crate::edit::Save.name()]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "foo bar!");
+        assert!(!e.read_with(&vcx, |e, _| e.buffer.is_dirty()));
+        // Save As asks where, and writes there.
+        let copy = path.with_file_name("b.md");
+        vcx.simulate_keystrokes(&format!("{m}-shift-s"));
+        vcx.run_until_parked();
+        let to = copy.clone();
+        vcx.simulate_new_path_selection(move |_| Some(to));
+        vcx.run_until_parked();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "foo bar!");
+        // From the Document, Save is the Editor's own, and runs once.
+        e.update_in(&mut vcx, |e, window, cx| {
+            e.insert("?", true);
+            let focus = e.focus.clone();
+            window.focus(&focus, cx);
+        });
+        vcx.run_until_parked();
+        fired.borrow_mut().clear();
+        vcx.simulate_keystrokes(&format!("{m}-s"));
+        vcx.run_until_parked();
+        assert_eq!(fired.borrow().as_slice(), [crate::edit::Save.name()]);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "foo bar!?");
+    }
+
     /// With no window open (macOS), New File opens one; Minimize and Zoom
     /// have no window to act on, so the menu greys them out.
     #[gpui_kit::test]

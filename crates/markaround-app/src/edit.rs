@@ -1,7 +1,9 @@
 //! The Document's core commands as GPUI Actions: Save, Save As, Undo,
 //! Redo, Cut, Copy and Select All (Paste and Paste as Plain Text are in
-//! `paste.rs`). Each is bound to its usual shortcut in the Editor's
-//! context, Cmd on macOS and Ctrl elsewhere, so the Command Palette lists
+//! `paste.rs`). Each is bound to its usual shortcut, Cmd on macOS and Ctrl
+//! elsewhere: Save and Save As in the Workspace's context, so they work
+//! from anywhere in the window (the Find Bar, the Outline, the file tree),
+//! the rest in the Editor's. The Command Palette lists
 //! it with its shortcut and the menus (`app_menu.rs`, the Ribbon's File
 //! menu) run the same command as the key. They act on the View they were
 //! dispatched to, as a keystroke does.
@@ -30,12 +32,19 @@ actions!(
 pub(crate) const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The bindings: Cmd on macOS, Ctrl elsewhere. Redo is also Cmd/Ctrl+Y.
+///
+/// Save and Save As are the Workspace's: the Editor is inside it, so with
+/// the Document focused its own handler takes them first (and does not
+/// propagate), and elsewhere `Workspace::save_active` does. Undo, Cut,
+/// Copy and Select All stay the Editor's: a text field (the Find Bar's)
+/// has its own.
 pub(crate) fn bind_keys(cx: &mut App) {
     let k = |m: &'static str, o: &'static str| if cfg!(target_os = "macos") { m } else { o };
     let ctx = Some("Editor");
+    let window = Some("Workspace");
     cx.bind_keys([
-        KeyBinding::new(k("cmd-s", "ctrl-s"), Save, ctx),
-        KeyBinding::new(k("cmd-shift-s", "ctrl-shift-s"), SaveAs, ctx),
+        KeyBinding::new(k("cmd-s", "ctrl-s"), Save, window),
+        KeyBinding::new(k("cmd-shift-s", "ctrl-shift-s"), SaveAs, window),
         KeyBinding::new(k("cmd-z", "ctrl-z"), Undo, ctx),
         KeyBinding::new(k("cmd-shift-z", "ctrl-shift-z"), Redo, ctx),
         KeyBinding::new(k("cmd-y", "ctrl-y"), Redo, ctx),
