@@ -677,7 +677,8 @@ mod tests {
             options(&ws, &mut cx),
             QueryOptions {
                 match_case: true,
-                regex: true
+                regex: true,
+                ..Default::default()
             }
         );
         search(&mut cx, "(");

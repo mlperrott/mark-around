@@ -58,6 +58,11 @@ pub struct QueryOptions {
     pub match_case: bool,
     /// The text is a regular expression, not plain text.
     pub regex: bool,
+    /// A match must be a whole word: the character before it and the one
+    /// after it, if any, are not word characters (Unicode `\w`). Unlike
+    /// `\b`, a query that starts or ends with a non-word character
+    /// (`-2`) still matches as a word (`foo -2 bar`).
+    pub whole_word: bool,
 }
 
 /// Why a query's text cannot be searched for.
@@ -83,7 +88,7 @@ impl std::fmt::Display for QueryError {
 pub struct Query {
     text: String,
     options: QueryOptions,
-    matcher: RegexMatcher,
+    pub(crate) matcher: RegexMatcher,
 }
 
 impl Query {
@@ -101,13 +106,28 @@ impl Query {
     /// large pattern takes a while, up to `MAX_PATTERN_BYTES`: not on the UI
     /// thread.
     pub fn with_options(text: &str, options: QueryOptions) -> Result<Option<Self>, QueryError> {
-        let text = text.lines().next().unwrap_or_default();
         if is_blank(text) {
             return Ok(None);
         }
+        Self::build(text, options).map(Some)
+    }
+
+    /// `with_options`, except that only an empty first line is nothing to
+    /// look for: spaces alone are a query (Find in a Document looks for
+    /// double spaces and trailing whitespace too).
+    pub fn with_spaces(text: &str, options: QueryOptions) -> Result<Option<Self>, QueryError> {
+        if text.lines().next().unwrap_or_default().is_empty() {
+            return Ok(None);
+        }
+        Self::build(text, options).map(Some)
+    }
+
+    fn build(text: &str, options: QueryOptions) -> Result<Self, QueryError> {
+        let text = text.lines().next().unwrap_or_default();
         let matcher = RegexMatcherBuilder::new()
             .fixed_strings(!options.regex)
             .case_insensitive(!options.match_case)
+            .word(options.whole_word)
             // `^` and `$` at line ends, a CRLF's too; then lines end at
             // `\n`, so no match spans one (in this order: `crlf` sets the
             // line terminator, which must be the searcher's).
@@ -126,11 +146,11 @@ impl Query {
                     QueryError::Invalid(why)
                 }
             })?;
-        Ok(Some(Self {
+        Ok(Self {
             text: text.to_string(),
             options,
             matcher,
-        }))
+        })
     }
 
     pub fn text(&self) -> &str {
@@ -510,9 +530,16 @@ mod tests {
     }
 
     fn opts(s: &str, match_case: bool, regex: bool) -> Query {
-        Query::with_options(s, QueryOptions { match_case, regex })
-            .unwrap()
-            .unwrap()
+        Query::with_options(
+            s,
+            QueryOptions {
+                match_case,
+                regex,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap()
     }
 
     #[test]
@@ -555,6 +582,7 @@ mod tests {
         let o = QueryOptions {
             match_case: false,
             regex: true,
+            ..Default::default()
         };
         let err = Query::with_options("(unclosed", o).unwrap_err();
         assert!(matches!(err, QueryError::Invalid(ref why) if !why.is_empty()));
@@ -571,6 +599,7 @@ mod tests {
         let o = QueryOptions {
             match_case: false,
             regex: true,
+            ..Default::default()
         };
         for p in [r"\w{1000}", r"\w{100}{100}", r"(\w{50}|\d{50}){200}"] {
             let t = std::time::Instant::now();

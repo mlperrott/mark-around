@@ -48,6 +48,10 @@ _Avoid_: Group, split (for the area)
 One Pane's presentation of a Document: its caret, selection, scroll position, View Mode and Focus mode. A Document open in both Panes has two Views but one text, one undo history and one Dirty state.
 _Avoid_: Editor (for one Pane's state), cursor set
 
+**Find Bar**:
+The bar across the top of a Pane's Document that finds text in the raw Markdown of that Pane's active Document and replaces it. Each Pane has its own, with its own query and toggles; Reading Mode shows it without its replace row.
+_Avoid_: Search (that is Folder search), find panel, find widget
+
 **Active Document**:
 The Document in the focused Pane of the MarkAround window the user activated most recently, whether or not MarkAround is frontmost: the one the user was last looking at, and the one an Agent means when it says "active".
 _Avoid_: Current document, focused file

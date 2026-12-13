@@ -158,6 +158,10 @@ fn edit_menu() -> Menu {
         item("Paste as Plain Text", Box::new(crate::PasteAsPlainText)),
         os("Select All", SelectAll, OsAction::SelectAll),
         MenuItem::separator(),
+        item("Find…", Box::new(crate::find_bar::Find)),
+        item("Find and Replace…", Box::new(crate::find_bar::FindReplace)),
+        item("Find Next", Box::new(crate::find_bar::FindNext)),
+        item("Find Previous", Box::new(crate::find_bar::FindPrevious)),
         item("Search in Folder…", Box::new(crate::overlay::SearchFolder)),
     ])
 }

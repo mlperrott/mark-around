@@ -67,6 +67,8 @@ pub(crate) enum SplitAxis {
 pub(super) struct Pane {
     pub(super) tabs: Vec<Tab>,
     pub(super) active: usize,
+    /// Its Find Bar, once opened (`find_bar.rs`).
+    pub(super) find: Option<Entity<crate::find_bar::FindBar>>,
 }
 
 /// One view of a Document, drawn as an element of its own so the same
@@ -121,6 +123,7 @@ impl Workspace {
         if let Some(other) = self.other.as_mut() {
             std::mem::swap(&mut self.tabs, &mut other.tabs);
             std::mem::swap(&mut self.active, &mut other.active);
+            std::mem::swap(&mut self.find, &mut other.find);
             self.second_focused = !self.second_focused;
         }
     }
@@ -136,22 +139,60 @@ impl Workspace {
         }
     }
 
+    /// Focus the first or the second pane for a click in its Find Bar:
+    /// the keyboard goes to the bar (the field clicked takes it from
+    /// there), never to the pane's Document.
+    pub(super) fn focus_pane_bar(
+        &mut self,
+        second: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !(self.is_split() && second != self.second_focused) {
+            return;
+        }
+        self.swap_panes();
+        if let Some(bar) = &self.find {
+            let f = bar.read(cx).focus_handle(cx);
+            if !f.contains_focused(window, cx) {
+                window.focus(&f, cx);
+            }
+        }
+        if let Some(t) = self.tabs.get(self.active) {
+            let view = t.view;
+            t.editor.update(cx, |e, cx| {
+                if e.view_id() != view && e.make_resident(view) {
+                    cx.notify();
+                }
+            });
+        }
+        cx.notify();
+    }
+
     /// Keyboard focus moved into the other pane by a path the Workspace
-    /// did not take (a click on its text, Tab, assistive technology): it
-    /// becomes the focused pane.
+    /// did not take (a click on its text or in its Find Bar, Tab,
+    /// assistive technology): it becomes the focused pane.
     pub(super) fn follow_focus(&mut self, window: &Window, cx: &App) {
         let Some(other) = self.other.as_ref() else {
             return;
         };
-        let focused = |tabs: &[Tab], active: usize| {
-            tabs.get(active).is_some_and(|t| {
-                t.editor
-                    .read(cx)
-                    .focus_of(t.view)
-                    .is_some_and(|f| f.contains_focused(window, cx))
-            })
-        };
-        if focused(&other.tabs, other.active) && !focused(&self.tabs, self.active) {
+        let focused =
+            |tabs: &[Tab], active: usize, bar: Option<&Entity<crate::find_bar::FindBar>>| {
+                let in_view = tabs.get(active).is_some_and(|t| {
+                    t.editor
+                        .read(cx)
+                        .focus_of(t.view)
+                        .is_some_and(|f| f.contains_focused(window, cx))
+                });
+                in_view
+                    || bar.is_some_and(|b| {
+                        let b = b.read(cx);
+                        b.is_open() && b.focus_handle(cx).contains_focused(window, cx)
+                    })
+            };
+        if focused(&other.tabs, other.active, other.find.as_ref())
+            && !focused(&self.tabs, self.active, self.find.as_ref())
+        {
             self.swap_panes();
         }
     }
@@ -223,6 +264,7 @@ impl Workspace {
         self.other = Some(Pane {
             tabs: first,
             active: self.active,
+            find: self.find.take(),
         });
         self.tabs = vec![tab];
         self.active = 0;
@@ -273,6 +315,7 @@ impl Workspace {
             self.other = Some(Pane {
                 tabs: vec![],
                 active: 0,
+                find: None,
             });
         }
         self.swap_panes();
@@ -299,6 +342,7 @@ impl Workspace {
             if let Some(p) = self.other.take() {
                 self.tabs = p.tabs;
                 self.active = p.active;
+                self.find = p.find;
             }
         }
         if self.other.is_none() {

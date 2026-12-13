@@ -45,6 +45,7 @@ const FOLDER_POLL: Duration = Duration::from_secs(2);
 
 pub(crate) fn bind_keys(cx: &mut App) {
     crate::overlay::bind_keys(cx);
+    crate::find_bar::bind_keys(cx);
     panes::bind_keys(cx);
     cx.bind_keys(key_bindings(cfg!(target_os = "macos")));
 }
@@ -59,7 +60,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 /// and Cmd/Ctrl+Shift+F Folder search. Focus File Tree is Alt+Shift+X, for
 /// eXplorer (E is taken), with Alt+Shift as the table commands have it (a
 /// bare Ctrl+Alt is AltGr on Windows).
-fn key_bindings(mac: bool) -> Vec<KeyBinding> {
+pub(crate) fn key_bindings(mac: bool) -> Vec<KeyBinding> {
     let k = |m: &'static str, o: &'static str| if mac { m } else { o };
     let ctx = Some("Workspace");
     vec![
@@ -113,6 +114,11 @@ pub(crate) struct Workspace {
     /// The focused pane's tabs and active tab (`panes.rs`).
     tabs: Vec<Tab>,
     active: usize,
+    /// The focused pane's Find Bar, once opened (`find_bar.rs`).
+    find: Option<Entity<crate::find_bar::FindBar>>,
+    /// Where each pane's Find Bar was last drawn (first pane, then second),
+    /// so a click in it is told apart from one on the pane's Document.
+    find_bounds: [std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>; 2],
     /// The other pane, while the editor area is split.
     other: Option<Pane>,
     /// The focused pane is the second one: right, or bottom.
@@ -448,6 +454,8 @@ impl Workspace {
         let mut ws = Self {
             tabs: vec![],
             active: 0,
+            find: None,
+            find_bounds: Default::default(),
             other: None,
             second_focused: false,
             split_axis: SplitAxis::Right,
@@ -1155,6 +1163,14 @@ impl Workspace {
         }
     }
 
+    /// The Find Bar of the first or the `second` pane, once opened.
+    fn pane_find(&self, second: bool) -> Option<&Entity<crate::find_bar::FindBar>> {
+        match &self.other {
+            Some(p) if second != self.second_focused => p.find.as_ref(),
+            _ => self.find.as_ref(),
+        }
+    }
+
     /// The tab strip of the first or the `second` pane. A click on a tab
     /// of the other pane focuses that pane too.
     fn tab_strip(&self, second: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1316,6 +1332,27 @@ impl Workspace {
         let ribbon = self.ribbon.clone();
         let focus = t.editor.read(cx).focus_of(t.view);
         let me = cx.entity().downgrade();
+        // The Pane's Find Bar, across the top of its editor, before the
+        // View in the keyboard order. Its bounds are kept as it is drawn.
+        let bar_bounds = self.find_bounds[usize::from(second)].clone();
+        bar_bounds.set(None);
+        let keep = bar_bounds.clone();
+        let find = self
+            .pane_find(second)
+            .filter(|f| f.read(cx).is_open())
+            .map(|f| {
+                div()
+                    .relative()
+                    .tab_section(crate::tab_order::FIND_BAR)
+                    .child(f.clone())
+                    .child(
+                        canvas(move |b, _, _| keep.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
+            });
         div()
             .flex_1()
             .min_h(px(0.))
@@ -1326,15 +1363,34 @@ impl Workspace {
             // A click in a pane focuses it. A click that closes the
             // Collapsed overlay only closes it: it neither moves the caret
             // nor starts a selection, but the keyboard comes here.
-            .capture_any_mouse_down(move |_, window, cx| {
+            .capture_any_mouse_down(move |ev: &MouseDownEvent, window, cx| {
                 if crate::ribbon::Ribbon::dismiss_overlay(&ribbon, window, cx) {
                     if let Some(f) = &focus {
                         window.focus(f, cx);
                     }
                 }
-                let _ = me.update(cx, |ws, cx| ws.focus_pane(second, window, cx));
+                // A click in the Find Bar focuses the pane but leaves the
+                // keyboard to the bar, never moving it to the Document.
+                let on_bar = bar_bounds.get().is_some_and(|b| b.contains(&ev.position));
+                let _ = me.update(cx, |ws, cx| {
+                    if on_bar {
+                        ws.focus_pane_bar(second, window, cx)
+                    } else {
+                        ws.focus_pane(second, window, cx)
+                    }
+                });
             })
-            .child(t.pane.clone())
+            .children(find)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .tab_section(crate::tab_order::VIEW)
+                    .child(t.pane.clone()),
+            )
             .into_any_element()
     }
 
@@ -1416,6 +1472,130 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Open the focused pane's Find Bar on its active tab (`find_bar.rs`),
+    /// seeded with the selection if it is on one line; with `replace`, its
+    /// replace row too.
+    pub(crate) fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() || self.prompting.is_some() {
+            return;
+        }
+        let Some(t) = self.tabs.get(self.active) else {
+            return;
+        };
+        let (editor, view) = (t.editor.clone(), t.view);
+        let seed = editor.update(cx, |e, _| e.with_view(view, |e| e.selected_text()));
+        let bar = self
+            .find
+            .get_or_insert_with(|| cx.new(|cx| crate::find_bar::FindBar::new(window, cx)))
+            .clone();
+        bar.update(cx, |b, cx| b.open(&editor, view, replace, seed, window, cx));
+        cx.notify();
+    }
+
+    /// The focused pane's Find Bar, once opened.
+    #[cfg(test)]
+    pub(crate) fn find_bar(&self) -> Option<&Entity<crate::find_bar::FindBar>> {
+        self.find.as_ref()
+    }
+
+    /// The Find Bar of the first or the `second` pane, and that pane's
+    /// active view.
+    #[cfg(test)]
+    pub(crate) fn pane_for_tests(
+        &self,
+        second: bool,
+    ) -> (
+        Option<Entity<crate::find_bar::FindBar>>,
+        Option<crate::views::ViewId>,
+    ) {
+        let (tabs, active) = self.pane_tabs(second);
+        (
+            self.pane_find(second).cloned(),
+            tabs.get(active).map(|t| t.view),
+        )
+    }
+
+    /// An overlay (Quick Switcher, Command Palette, ...) is open.
+    #[cfg(test)]
+    pub(crate) fn overlay_open_for_tests(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// The second pane is the focused one.
+    #[cfg(test)]
+    pub(crate) fn second_focused_for_tests(&self) -> bool {
+        self.second_focused
+    }
+
+    /// Every tab's view, in both panes.
+    #[cfg(test)]
+    pub(crate) fn all_view_ids(&self) -> Vec<crate::views::ViewId> {
+        self.all_tabs().map(|t| t.view).collect()
+    }
+
+    /// Go to the next (or previous) match of the focused pane's Find Bar.
+    /// With the bar closed, it opens again on its last query without
+    /// taking the keyboard; with no query yet, Find opens.
+    pub(crate) fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() || self.prompting.is_some() || self.tabs.is_empty() {
+            return;
+        }
+        let Some(bar) = self.find.clone().filter(|b| b.read(cx).has_query(cx)) else {
+            return self.open_find(false, window, cx);
+        };
+        if let Some(t) = self.tabs.get(self.active) {
+            let (editor, view) = (t.editor.clone(), t.view);
+            bar.update(cx, |b, cx| b.set_target(&editor, view, cx));
+        }
+        bar.update(cx, |b, cx| {
+            if b.is_open() {
+                b.step(forward, window, cx)
+            } else {
+                b.reopen_and_step(forward, cx)
+            }
+        });
+        cx.notify();
+    }
+
+    /// Point each pane's Find Bar at the view its pane shows, and drop the
+    /// matches from any view no open bar is searching (its pane closed, or
+    /// the tab moved), so none are ever shown that nothing keeps current.
+    fn sync_find(&mut self, cx: &mut Context<Self>) {
+        let mut searched = vec![];
+        for second in [false, true] {
+            if second && !self.is_split() {
+                break;
+            }
+            let (tabs, active) = self.pane_tabs(second);
+            let Some(bar) = self.pane_find(second).cloned() else {
+                continue;
+            };
+            let Some(t) = tabs.get(active) else {
+                // The pane shows no Document: nothing to search.
+                bar.update(cx, |b, cx| b.clear_target(cx));
+                continue;
+            };
+            let (editor, view) = (t.editor.clone(), t.view);
+            bar.update(cx, |b, cx| b.set_target(&editor, view, cx));
+            if bar.read(cx).is_open() {
+                searched.push(view);
+            }
+        }
+        let stale: Vec<_> = self
+            .all_tabs()
+            .filter(|t| !searched.contains(&t.view) && t.editor.read(cx).has_find_marks(t.view))
+            .map(|t| (t.editor.clone(), t.view))
+            .collect();
+        for (editor, view) in stale {
+            editor.update(cx, |e, cx| {
+                e.set_find_marks(view, None);
+                cx.notify();
+            });
+        }
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.tabs.is_empty() {
@@ -1428,6 +1608,7 @@ impl Render for Workspace {
         }
         self.follow_focus(window, cx);
         self.title_panes(cx);
+        self.sync_find(cx);
         // The focused pane's Document; none for an Untitled one or no tab.
         // Its canonical path: AppKit needs an absolute one, and the path it
         // was opened by may be relative or hold `..`.
@@ -1563,6 +1744,22 @@ impl Render for Workspace {
             .on_action(Self::act(cx, |ws, _: &MoveTabToOtherPane, window, cx| {
                 ws.move_tab_to_other_pane(window, cx)
             }))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::find_bar::Find, window, cx| ws.open_find(false, window, cx),
+            ))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::find_bar::FindReplace, window, cx| ws.open_find(true, window, cx),
+            ))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::find_bar::FindNext, window, cx| ws.find_step(true, window, cx),
+            ))
+            .on_action(Self::act(
+                cx,
+                |ws, _: &crate::find_bar::FindPrevious, window, cx| ws.find_step(false, window, cx),
+            ))
             .on_action(Self::act(
                 cx,
                 |ws, _: &crate::ribbon::ToggleFileTree, window, cx| ws.toggle_tree(window, cx),

@@ -173,6 +173,39 @@ struct TableSpan {
     model: Option<Rc<TableModel>>,
 }
 
+/// The top-level tables among `blocks`, each from the start of its first
+/// line to the end of its last, with its grid model when `markaround-table`
+/// reads it as a table covering every line. `reuse` may give a model
+/// already built for a span and line count.
+fn read_tables(
+    blocks: &[markaround_syntax::Block],
+    buffer: &markaround_text::Buffer,
+    reuse: impl Fn(&Range<usize>, usize) -> Option<Rc<TableModel>>,
+) -> Vec<TableSpan> {
+    blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Table)
+        .map(|b| {
+            let first = buffer.line_of(b.range.start);
+            let last = buffer.line_of(b.range.end.saturating_sub(1).max(b.range.start));
+            let span = buffer.line_start(first)..buffer.line_end(last);
+            let n = last + 1 - first;
+            let model = reuse(&span, n).or_else(|| {
+                buffer
+                    .slice(span.clone())
+                    .and_then(|t| TableModel::build(&t))
+                    .filter(|m| m.lines.len() == n)
+                    .map(Rc::new)
+            });
+            TableSpan {
+                span,
+                lines: first..last + 1,
+                model,
+            }
+        })
+        .collect()
+}
+
 /// A table drawn as a grid.
 pub(crate) struct GridTable {
     /// From the start of its first line to the end of its last; the
@@ -896,6 +929,38 @@ impl Editor {
         })
     }
 
+    /// The top-level tables as the text is now, each with its grid model
+    /// when it has one, in every View Mode (Find and Replace routes a match
+    /// in one through a Cell Edit, `find.rs`). Those kept for drawing when
+    /// some view is rendered; otherwise read from a fresh parse of `text`,
+    /// the Buffer's text now, which a Document with no `|` needs none of.
+    /// The top-level tables are kept current (some view draws them), so
+    /// `tables_now` reads them without parsing the Document.
+    pub(crate) fn tables_kept(&mut self) -> bool {
+        self.refresh_live();
+        self.live.drawing
+    }
+
+    pub(crate) fn tables_now(&mut self, text: &str) -> Vec<(Range<usize>, Option<Rc<TableModel>>)> {
+        self.refresh_live();
+        let spans = if self.live.drawing {
+            self.live
+                .tables
+                .iter()
+                .map(|t| (t.span.clone(), t.model.clone()))
+                .collect()
+        } else if !text.as_bytes().contains(&b'|') {
+            vec![]
+        } else {
+            let blocks = BlockIndex::parse(text);
+            read_tables(blocks.blocks(), &self.buffer, |_, _| None)
+                .into_iter()
+                .map(|t| (t.span, t.model))
+                .collect()
+        };
+        spans
+    }
+
     /// Read every top-level table block again.
     fn rebuild_tables(&mut self) {
         self.rebuild_tables_after(None);
@@ -921,35 +986,11 @@ impl Editor {
                 kept.insert(span.start, (span.end, m.clone()));
             }
         }
-        let buffer = &self.buffer;
-        self.live.tables = self
-            .live
-            .blocks
-            .blocks()
-            .iter()
-            .filter(|b| b.kind == BlockKind::Table)
-            .map(|b| {
-                let first = buffer.line_of(b.range.start);
-                let last = buffer.line_of(b.range.end.saturating_sub(1).max(b.range.start));
-                let span = buffer.line_start(first)..buffer.line_end(last);
-                let reused = kept
-                    .get(&span.start)
-                    .filter(|(end, m)| *end == span.end && m.lines.len() == last + 1 - first)
-                    .map(|(_, m)| m.clone());
-                let model = reused.or_else(|| {
-                    buffer
-                        .slice(span.clone())
-                        .and_then(|t| TableModel::build(&t))
-                        .filter(|m| m.lines.len() == last + 1 - first)
-                        .map(Rc::new)
-                });
-                TableSpan {
-                    span,
-                    lines: first..last + 1,
-                    model,
-                }
-            })
-            .collect();
+        self.live.tables = read_tables(self.live.blocks.blocks(), &self.buffer, |span, n| {
+            kept.get(&span.start)
+                .filter(|(end, m)| *end == span.end && m.lines.len() == n)
+                .map(|(_, m)| m.clone())
+        });
         self.live.geometry_key = None;
         self.live.generation += 1;
     }

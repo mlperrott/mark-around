@@ -33,6 +33,8 @@ mod cli_install;
 mod clipboard_html;
 mod code_font;
 mod edit;
+mod find;
+mod find_bar;
 mod geometry;
 mod highlight;
 mod images;
@@ -191,6 +193,9 @@ struct Editor {
     /// Where the latest Agent Edits landed, tinted in every view while
     /// they fade (`agent_edit.rs`).
     agent_tints: agent_edit::AgentTints,
+    /// This view's Find Bar matches, highlighted while it is open
+    /// (`find.rs`).
+    find: Option<find::FindMarks>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -344,6 +349,7 @@ impl Editor {
             reveal_top: false,
             outline: Default::default(),
             agent_tints: Default::default(),
+            find: None,
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();
@@ -1475,6 +1481,8 @@ mod key_tests {
             vec!["Workspace", "Overlay"],
             vec!["Workspace", "Overlay", "Command"],
             vec!["Workspace", "Ribbon"],
+            vec!["Workspace", "FindBar"],
+            vec!["Workspace", "FindBar", "Input"],
         ];
         cx.update(|cx| {
             let keymap = cx.key_bindings();
@@ -1518,6 +1526,73 @@ mod key_tests {
             }
             assert!(total > 70, "the bindings were seen: {total}");
         });
+    }
+}
+
+#[cfg(test)]
+mod find_key_tests {
+    use gpui_kit::KeyBindingContextPredicate as P;
+    use std::collections::BTreeMap;
+
+    /// The Find Bar's keys clash with none of the Workspace's, on macOS and
+    /// on Windows and Linux alike (the other platforms' keys are built here
+    /// too, so a Mac run checks them). On macOS the bar's toggles hold Cmd:
+    /// Option alone types a character there.
+    #[test]
+    fn find_keys_clash_with_no_workspace_key_on_either_platform() {
+        for mac in [true, false] {
+            let stacks = [
+                vec!["Workspace"],
+                vec!["Workspace", "FindBar"],
+                vec!["Workspace", "FindBar", "Input"],
+            ];
+            let bindings: Vec<_> = crate::workspace::key_bindings(mac)
+                .into_iter()
+                .chain(crate::find_bar::key_bindings(mac))
+                .collect();
+            for stack in &stacks {
+                let contexts: Vec<_> = stack
+                    .iter()
+                    .map(|c| gpui_kit::KeyContext::parse(c).unwrap())
+                    .collect();
+                let mut by_key: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+                for b in &bindings {
+                    let here = |p: &P| (1..=contexts.len()).any(|n| p.eval(&contexts[..n]));
+                    if b.predicate().is_some_and(|p| !here(&p)) {
+                        continue;
+                    }
+                    let keys = b
+                        .keystrokes()
+                        .iter()
+                        .map(|k| format!("{:?} {}", k.inner().modifiers, k.inner().key))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let names = by_key.entry(keys).or_default();
+                    if !names.contains(&b.action().name()) {
+                        names.push(b.action().name());
+                    }
+                }
+                for (keys, names) in &by_key {
+                    assert_eq!(
+                        names.len(),
+                        1,
+                        "mac {mac}: {keys} runs {names:?} in {stack:?}"
+                    );
+                }
+            }
+            if mac {
+                for b in crate::find_bar::key_bindings(true) {
+                    for k in b.keystrokes() {
+                        let m = k.inner().modifiers;
+                        assert!(
+                            !m.alt || m.platform,
+                            "{:?} types a character on macOS",
+                            k.inner()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

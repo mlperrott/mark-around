@@ -885,6 +885,20 @@ impl Element for EditorCanvas {
                 } else {
                     e.buffer.len_bytes()
                 };
+                // Find Bar matches (`find.rs`), under the tints: the current
+                // one strongly. They never fade, so they ask for no frames.
+                let finds: Vec<(std::ops::Range<usize>, Hsla)> = e
+                    .find_highlights(painted_bytes.clone())
+                    .into_iter()
+                    .map(|(r, current)| {
+                        let c = if current {
+                            pal().find_current
+                        } else {
+                            pal().find_match
+                        };
+                        (r, c.into())
+                    })
+                    .collect();
                 let tints: Vec<(std::ops::Range<usize>, Hsla)> = e
                     .agent_tints(std::time::Instant::now(), painted_bytes)
                     .into_iter()
@@ -997,12 +1011,18 @@ impl Element for EditorCanvas {
                             }
                             b.rows.extend(row.map(|r| (r, top, top + h)));
                         }
-                        // Agent Edit tints: the part of each cell's text
-                        // they cover.
+                        // Find matches and Agent Edit tints: the part of
+                        // each cell's text they cover.
                         let (start, end) = (e.buffer.line_start(line), e.buffer.line_end(line));
-                        for (r, tint) in tints
+                        for ((r, tint), fades) in finds_over(&finds, start, end, true)
                             .iter()
-                            .filter(|(r, _)| r.start <= end && start < r.end)
+                            .map(|t| (t, false))
+                            .chain(
+                                tints
+                                    .iter()
+                                    .filter(|(r, _)| r.start <= end && start < r.end)
+                                    .map(|t| (t, true)),
+                            )
                         {
                             let d = |o: usize| view.disp_of(o.clamp(start, end) - start);
                             let (ds, de) = (d(r.start), d(r.end));
@@ -1016,7 +1036,7 @@ impl Element for EditorCanvas {
                                         point(x(a), top),
                                         point(x(b), top + h),
                                     );
-                                    tint_shown |= tint_shows(&q, &bounds);
+                                    tint_shown |= fades && tint_shows(&q, &bounds);
                                     quads.push(fill(q, *tint));
                                 }
                             }
@@ -1194,15 +1214,25 @@ impl Element for EditorCanvas {
                         cut_right
                     });
                     let marks_from = quads.len();
-                    // Agent Edit tints, under the selection, as it is drawn.
-                    for (r, tint) in tints.iter().filter(|(r, _)| r.start < end && r.end > start) {
+                    // Find matches and Agent Edit tints, under the
+                    // selection, as it is drawn.
+                    for ((r, tint), fades) in finds_over(&finds, start, end, false)
+                        .iter()
+                        .map(|t| (t, false))
+                        .chain(
+                            tints
+                                .iter()
+                                .filter(|(r, _)| r.start < end && r.end > start)
+                                .map(|t| (t, true)),
+                        )
+                    {
                         for (row, x0, x1) in rows.spans(d(r.start), d(r.end)) {
                             let y = origin.y + row_h * row as f32;
                             let q = Bounds::from_corners(
                                 point(origin.x + x0.min(x1), y),
                                 point(origin.x + x0.max(x1), y + row_h),
                             );
-                            tint_shown |= tint_shows(&q, &bounds);
+                            tint_shown |= fades && tint_shows(&q, &bounds);
                             quads.push(fill(q, *tint));
                         }
                     }
@@ -2592,8 +2622,51 @@ impl Editor {
     }
 }
 
+/// The Find matches (sorted, disjoint) that reach into `start..end` (with
+/// `end` itself if `to_end`), found by binary search: a frame looks them up
+/// for every line it draws.
+fn finds_over<T>(
+    finds: &[(std::ops::Range<usize>, T)],
+    start: usize,
+    end: usize,
+    to_end: bool,
+) -> &[(std::ops::Range<usize>, T)] {
+    let from = finds.partition_point(|(r, _)| r.end <= start);
+    let rest = finds.get(from..).unwrap_or_default();
+    let n = rest.partition_point(|(r, _)| r.start < end || (to_end && r.start == end));
+    rest.get(..n).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
+    /// The binary search picks exactly the matches the plain filters did.
+    #[test]
+    fn finds_over_a_line_are_those_reaching_into_it() {
+        let finds: Vec<_> = [0..2, 3..5, 5..6, 8..9, 12..15]
+            .into_iter()
+            .map(|r| (r, ()))
+            .collect();
+        for start in 0..16 {
+            for end in start..16 {
+                let got = |to_end| {
+                    super::finds_over(&finds, start, end, to_end)
+                        .iter()
+                        .map(|(r, _)| r.clone())
+                        .collect::<Vec<_>>()
+                };
+                let want = |keep: &dyn Fn(&std::ops::Range<usize>) -> bool| {
+                    finds
+                        .iter()
+                        .map(|(r, _)| r.clone())
+                        .filter(|r| keep(r))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(got(true), want(&|r| r.start <= end && start < r.end));
+                assert_eq!(got(false), want(&|r| r.start < end && r.end > start));
+            }
+        }
+    }
+
     #[test]
     fn only_a_tint_with_area_in_view_shows() {
         use gpui_kit::{point, px, size, Bounds};
