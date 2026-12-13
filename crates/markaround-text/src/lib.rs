@@ -8,10 +8,10 @@ pub mod agent;
 pub mod journal;
 
 use ropey::Rope;
-use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 
 /// Source of `Buffer::revision` values, shared by every Buffer so a value
 /// never repeats within the process.

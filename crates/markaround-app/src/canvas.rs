@@ -640,9 +640,7 @@ fn shape_runs(
     let ts = window.text_system();
     let mut shaped = ts.shape_line(text.replace('\t', " ").into(), size, &runs, None);
     let code = ts.resolve_font(&font(code));
-    let column = ts
-        .advance(code, size, ' ')
-        .map_or(size * 0.6, |a| a.width);
+    let column = ts.advance(code, size, ' ').map_or(size * 0.6, |a| a.width);
     let tabs: Vec<usize> = text.match_indices('\t').map(|(i, _)| i).collect();
     let layout: &mut std::sync::Arc<LineLayout> = &mut shaped;
     *layout = std::sync::Arc::new(with_tab_stops(layout, &tabs, column * TAB_COLUMNS));
@@ -1876,7 +1874,11 @@ const CHIP_PAD: f32 = 10.0;
 /// A chip at `at` for text `text_w` wide, no wider than the column
 /// (`col_w`): its box, and where its text is cut off (its inner right
 /// edge) when the text is too long to fit.
-fn chip_bounds(at: Point<Pixels>, text_w: Pixels, col_w: Pixels) -> (Bounds<Pixels>, Option<Pixels>) {
+fn chip_bounds(
+    at: Point<Pixels>,
+    text_w: Pixels,
+    col_w: Pixels,
+) -> (Bounds<Pixels>, Option<Pixels>) {
     let want = text_w + px(2. * CHIP_PAD);
     let b = Bounds::new(at, size(want.min(col_w), px(crate::images::CHIP_H)));
     (b, (want > col_w).then(|| b.right() - px(CHIP_PAD)))
@@ -4241,7 +4243,10 @@ mod tests {
                 assert!(stop > c, "prose {prose}: {stop:?}");
                 for x in [col2, col3] {
                     let n = f32::from(x) / f32::from(stop);
-                    assert!((n - n.round()).abs() < 0.01, "prose {prose}: {x:?} {stop:?}");
+                    assert!(
+                        (n - n.round()).abs() < 0.01,
+                        "prose {prose}: {x:?} {stop:?}"
+                    );
                 }
                 for d in 0..=text.len() {
                     let x = shaped.x_for_index(d);
