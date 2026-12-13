@@ -50,7 +50,7 @@ actions!(
 #[cfg(all(test, unix))]
 pub(crate) use source::resolve;
 pub(crate) use source::ImageSource;
-pub(crate) use store::{ImageStore, Size, Status, MAX_FILE};
+pub(crate) use store::{decode_limits, ImageStore, Size, Status, MAX_ALLOC, MAX_FILE, MAX_SIDE};
 
 use crate::Editor;
 use gpui_kit::component::button::{Button, ButtonVariants as _};

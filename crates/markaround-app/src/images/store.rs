@@ -45,7 +45,9 @@ pub(crate) const MAX_H: u32 = 1600;
 pub(crate) const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// The most memory one decode may take: a raster image whose RGBA pixels
 /// would need more fails from its header, before any is allocated.
-const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+/// The widest and tallest raster image decoded, in pixels.
+pub(crate) const MAX_SIDE: u32 = 16384;
 /// The most header reads, and the most decodes (fetches included), in
 /// flight at once; the rest wait their turn. Each decode may hold up to
 /// `MAX_ALLOC`.
@@ -633,11 +635,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(image::RgbaImage, Size, bool), Str
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
-    limits.max_alloc = Some(MAX_ALLOC);
-    reader.limits(limits);
+    reader.limits(decode_limits());
     let img = reader.decode().map_err(describe)?;
     let size = Size {
         w: img.width(),
@@ -651,6 +649,15 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(image::RgbaImage, Size, bool), Str
         img
     };
     Ok((img.into_rgba8(), size, shrunk))
+}
+
+/// The limits every raster decode runs under: `MAX_SIDE` and `MAX_ALLOC`.
+pub(crate) fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    limits
 }
 
 /// GPUI's image: one BGRA frame.

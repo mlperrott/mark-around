@@ -58,10 +58,14 @@
 //! reusing a file, and linked with no alt text, as `![](assets/pasted-…)`.
 //! PNG, JPEG, GIF and WebP are written as they are (`.png`, `.jpg`, `.gif`,
 //! `.webp`); BMP and TIFF, as Windows and macOS screenshots come, are
-//! re-encoded as PNG. The file is written to a hidden name and then takes
-//! its own, off the UI thread, like a copy. An Untitled Document has no
-//! folder to write to: the paste is refused, with a status message, and
-//! no file is written.
+//! re-encoded as PNG (32-bit float pixels as 16-bit). An image Live Preview
+//! would not show (wider or taller than 16384 pixels, or 256 MiB of RGBA
+//! pixels) is refused from its header, before any pixel is decoded, and
+//! so is a file over 64 MiB, a PNG encode stopping once it passes that.
+//! The file is written to a hidden name and then takes its own, off the
+//! UI thread, like a copy. An Untitled Document has no folder to write
+//! to: the paste is refused, with a status message, and no file is
+//! written.
 
 use crate::Editor;
 use gpui_kit::*;
@@ -189,20 +193,95 @@ pub(crate) fn pasted_extension(format: ImageFormat) -> Option<&'static str> {
 }
 
 /// The bytes of the file written for pasted image `img`: its own, or
-/// re-encoded as PNG (see `pasted_extension`).
-fn pasted_bytes(img: &Image) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-    let from = match img.format {
+/// re-encoded as PNG (see `pasted_extension`), at most `cap` of them.
+/// An image Live Preview would not show (wider or taller than `MAX_SIDE`,
+/// or with more pixels than `MAX_ALLOC` holds) is refused from its header,
+/// before any pixel is decoded, and a decode runs under the same limits.
+fn pasted_bytes(img: &Image, cap: u64) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    use crate::images::{MAX_ALLOC, MAX_SIDE};
+    let format = match img.format {
+        ImageFormat::Png => ::image::ImageFormat::Png,
+        ImageFormat::Jpeg => ::image::ImageFormat::Jpeg,
+        ImageFormat::Gif => ::image::ImageFormat::Gif,
+        ImageFormat::Webp => ::image::ImageFormat::WebP,
         ImageFormat::Bmp => ::image::ImageFormat::Bmp,
         ImageFormat::Tiff => ::image::ImageFormat::Tiff,
-        _ => return Ok(std::borrow::Cow::Borrowed(&img.bytes)),
+        _ => return Err("not a format it can write".into()),
+    };
+    let too_large = || {
+        format!(
+            "larger than {} MiB, which is not written",
+            crate::images::MAX_FILE >> 20
+        )
     };
     let unreadable = |e: ::image::ImageError| format!("it can't be read ({e})");
-    let decoded = ::image::load_from_memory_with_format(&img.bytes, from).map_err(unreadable)?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    decoded
-        .write_to(&mut png, ::image::ImageFormat::Png)
-        .map_err(|e| format!("it can't be written as PNG ({e})"))?;
-    Ok(std::borrow::Cow::Owned(png.into_inner()))
+    let reader = || ::image::ImageReader::with_format(std::io::Cursor::new(&img.bytes), format);
+    let (w, h) = reader().into_dimensions().map_err(unreadable)?;
+    if w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) * 4 > MAX_ALLOC {
+        return Err(format!("too large to show ({w} x {h})"));
+    }
+    // Formats written as they are.
+    if !matches!(
+        format,
+        ::image::ImageFormat::Bmp | ::image::ImageFormat::Tiff
+    ) {
+        if img.bytes.len() as u64 > cap {
+            return Err(too_large());
+        }
+        return Ok(std::borrow::Cow::Borrowed(&img.bytes));
+    }
+    let mut reader = reader();
+    reader.limits(crate::images::decode_limits());
+    let decoded = reader.decode().map_err(unreadable)?;
+    encode_png(decoded, cap).map(std::borrow::Cow::Owned)
+}
+
+/// `img` as PNG, at most `cap` bytes of it: the encoder stops once it
+/// passes them. 32-bit float pixels, which PNG can't hold, become 16-bit.
+fn encode_png(img: ::image::DynamicImage, cap: u64) -> Result<Vec<u8>, String> {
+    use ::image::DynamicImage as D;
+    let img = match img {
+        D::ImageRgb32F(_) => D::ImageRgb16(img.to_rgb16()),
+        D::ImageRgba32F(_) => D::ImageRgba16(img.to_rgba16()),
+        other => other,
+    };
+    let mut out = Capped {
+        bytes: Vec::new(),
+        cap,
+        over: false,
+    };
+    let encoded = img.write_with_encoder(::image::codecs::png::PngEncoder::new(&mut out));
+    if out.over {
+        return Err(format!(
+            "larger than {} MiB as PNG, which is not written",
+            cap >> 20
+        ));
+    }
+    encoded.map_err(|e| format!("it can't be written as PNG ({e})"))?;
+    Ok(out.bytes)
+}
+
+/// A writer that refuses to hold more than `cap` bytes.
+struct Capped {
+    bytes: Vec<u8>,
+    cap: u64,
+    /// A write was refused for passing `cap`.
+    over: bool,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if (self.bytes.len() + buf.len()) as u64 > self.cap {
+            self.over = true;
+            return Err(std::io::Error::other("too large"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Write pasted image `img` (a screenshot) to the attachments folder of
@@ -220,7 +299,7 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
         .doc_dir
         .as_ref()
         .ok_or_else(|| why("the Document is Untitled".into()))?;
-    let bytes = pasted_bytes(img).map_err(why)?;
+    let bytes = pasted_bytes(img, crate::images::MAX_FILE).map_err(why)?;
     let dir = plan.attachments.as_ref().unwrap_or(doc_dir);
     std::fs::create_dir_all(dir).map_err(io)?;
     let dir = std::fs::canonicalize(dir).map_err(io)?;
@@ -1139,6 +1218,71 @@ mod tests {
             listing_of(&notes.path().join("assets")),
             ["pasted-Bmp.png", "pasted-Tiff.png"]
         );
+    }
+
+    #[test]
+    fn pasted_images_too_large_to_show_are_refused_from_their_header() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let plan = Plan::new(Some(&doc), None, None);
+        // A BMP's headers claiming 20000 x 20000 pixels (1.6 GB of them),
+        // and no pixels: refused before any is decoded.
+        let mut bmp = b"BM".to_vec();
+        for v in [54u32, 0, 54, 40, 20_000, 20_000] {
+            bmp.extend_from_slice(&v.to_le_bytes());
+        }
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        assert_eq!(bmp.len(), 54);
+        let p = place_bytes(&pasted(ImageFormat::Bmp, bmp), "big", &plan);
+        assert_eq!(
+            p.unwrap_err(),
+            "the pasted image: too large to show (20000 x 20000)"
+        );
+        // Wider than Live Preview draws, though small as a file.
+        let p = place_bytes(
+            &pasted(ImageFormat::Png, crate::images::tests_png(16385, 1)),
+            "wide",
+            &plan,
+        );
+        assert_eq!(
+            p.unwrap_err(),
+            "the pasted image: too large to show (16385 x 1)"
+        );
+        assert!(!notes.path().join("assets").exists());
+    }
+
+    #[test]
+    fn float_images_become_16_bit_png_and_the_encoder_stops_at_its_cap() {
+        use super::{encode_png, place_bytes};
+        let float = image::DynamicImage::ImageRgba32F(image::Rgba32FImage::from_pixel(
+            2,
+            2,
+            image::Rgba([1.0, 0.5, 0.0, 1.0]),
+        ));
+        let png = encode_png(float.clone(), 1 << 20).unwrap();
+        let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert!(matches!(back, image::DynamicImage::ImageRgba16(_)));
+        let px = back.to_rgba16().get_pixel(1, 1).0;
+        assert_eq!((px[0], px[2], px[3]), (65535, 0, 65535));
+        // A float TIFF, pasted: a PNG.
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        float.write_to(&mut tiff, image::ImageFormat::Tiff).unwrap();
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let plan = Plan::new(Some(&doc), None, None);
+        let tiff = pasted(gpui_kit::ImageFormat::Tiff, tiff.into_inner());
+        let p = place_bytes(&tiff, "f", &plan).unwrap();
+        assert_eq!(p.dest, "assets/pasted-f.png");
+        // Past the cap, the encoder is stopped.
+        let noise = image::RgbaImage::from_fn(64, 64, |x, y| {
+            image::Rgba([(x * 7 + y * 13) as u8, (x * y) as u8, (x ^ y) as u8, 255])
+        });
+        let e = encode_png(image::DynamicImage::ImageRgba8(noise), 100).unwrap_err();
+        assert!(e.contains("as PNG, which is not written"), "{e}");
     }
 
     #[test]
