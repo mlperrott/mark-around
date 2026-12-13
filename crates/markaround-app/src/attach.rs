@@ -1,4 +1,4 @@
-//! Image drag-and-drop and pasted image files (PRD 4.6).
+//! Image drag-and-drop, pasted image files and pasted images (PRD 4.6).
 //!
 //! Image files dropped from the OS file manager onto the canvas become
 //! Markdown images at the drop point; image files on the clipboard (as
@@ -29,8 +29,9 @@
 //! save is out of scope.
 //!
 //! On an empty line each image is its own paragraph, so it is drawn as a
-//! block image; elsewhere the images go inline at the drop point, a space
-//! between each. All of them are one undo step that only inserts text, in
+//! block image; elsewhere, and on an empty line of a code block, Front
+//! Matter, an HTML or math block (whose blank lines are its own text), the
+//! images go inline at the drop point, a space between each. All of them are one undo step that only inserts text, in
 //! the Document's line ending (ADR-0002). A read-only Document and Reading
 //! Mode refuse, with a status message.
 //!
@@ -50,8 +51,24 @@
 //! that view closed meanwhile, the images go at the caret of the view
 //! that is resident then.
 //!
-//! Raw image data on the clipboard (a screenshot) is not pasted: it would
-//! need a file written for it, named and in a format MarkAround chose.
+//! Image data on the clipboard (a screenshot, a browser's Copy Image) is
+//! pasted the same way, when `paste.rs` says the image is what the paste
+//! means: it is written to the attachments folder (beside the Document
+//! when that setting is empty) as `pasted-YYYYMMDD-HHMMSS.png`, in local
+//! time, or `-2`, `-3`, ... when that name is taken, never overwriting or
+//! reusing a file, and linked with no alt text, as `![](assets/pasted-…)`.
+//! PNG, JPEG, GIF and WebP are written as they are (`.png`, `.jpg`, `.gif`,
+//! `.webp`); BMP and TIFF, as Windows and macOS screenshots come, are
+//! re-encoded as PNG (32-bit float pixels as 16-bit). An image Live Preview
+//! would not show (wider or taller than 16384 pixels, or 256 MiB of RGBA
+//! pixels) is refused from its header, before any pixel is decoded, and
+//! so is a file over 64 MiB, a PNG encode stopping once it passes that.
+//! The file is written to a hidden name and then takes its own, off the
+//! UI thread, like a copy. An Untitled Document has no folder to write
+//! to: the paste is refused, with a status message, and no file is
+//! written. A paste that fails, or whose image is not inserted after all
+//! (the Document saved elsewhere, closed or locked meanwhile), leaves
+//! neither its file nor a folder it made.
 
 use crate::Editor;
 use gpui_kit::*;
@@ -118,6 +135,10 @@ impl Plan {
 pub(crate) struct Placed {
     pub alt: String,
     pub dest: String,
+    /// The file a paste of image data wrote for it, which is no one
+    /// else's: removed again if the image is not inserted. None for a
+    /// dropped or pasted file and its copy, which are kept.
+    pub written: Option<PathBuf>,
 }
 
 impl Placed {
@@ -151,6 +172,7 @@ fn place(src: &Path, plan: &Plan) -> Result<Placed, String> {
         return Ok(Placed {
             alt,
             dest: absolute_dest(&src).map_err(|e| format!("{name}: {e}"))?,
+            written: None,
         });
     };
     let doc_dir = std::fs::canonicalize(doc_dir).map_err(why)?;
@@ -161,7 +183,199 @@ fn place(src: &Path, plan: &Plan) -> Result<Placed, String> {
         _ => src,
     };
     let dest = link_dest(&target, &doc_dir).map_err(|e| format!("{name}: {e}"))?;
-    Ok(Placed { alt, dest })
+    Ok(Placed {
+        alt,
+        dest,
+        written: None,
+    })
+}
+
+/// The extension a pasted image of `format` is written with, if it is one
+/// a paste writes: PNG, JPEG, GIF and WebP as they are, BMP and TIFF (a
+/// Windows or macOS screenshot) as PNG. Other formats (SVG, ICO, ...) are
+/// not pasted as images.
+pub(crate) fn pasted_extension(format: ImageFormat) -> Option<&'static str> {
+    match format {
+        ImageFormat::Png | ImageFormat::Bmp | ImageFormat::Tiff => Some("png"),
+        ImageFormat::Jpeg => Some("jpg"),
+        ImageFormat::Gif => Some("gif"),
+        ImageFormat::Webp => Some("webp"),
+        _ => None,
+    }
+}
+
+/// The bytes of the file written for pasted image `img`: its own, or
+/// re-encoded as PNG (see `pasted_extension`), at most `cap` of them.
+/// An image Live Preview would not show (wider or taller than `MAX_SIDE`,
+/// or with more pixels than `MAX_ALLOC` holds) is refused from its header,
+/// before any pixel is decoded, and a decode runs under the same limits.
+fn pasted_bytes(img: &Image, cap: u64) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    use crate::images::{MAX_ALLOC, MAX_SIDE};
+    let format = match img.format {
+        ImageFormat::Png => ::image::ImageFormat::Png,
+        ImageFormat::Jpeg => ::image::ImageFormat::Jpeg,
+        ImageFormat::Gif => ::image::ImageFormat::Gif,
+        ImageFormat::Webp => ::image::ImageFormat::WebP,
+        ImageFormat::Bmp => ::image::ImageFormat::Bmp,
+        ImageFormat::Tiff => ::image::ImageFormat::Tiff,
+        _ => return Err("not a format it can write".into()),
+    };
+    let too_large = || {
+        format!(
+            "larger than {} MiB, which is not written",
+            crate::images::MAX_FILE >> 20
+        )
+    };
+    let unreadable = |e: ::image::ImageError| format!("it can't be read ({e})");
+    let reader = || ::image::ImageReader::with_format(std::io::Cursor::new(&img.bytes), format);
+    let (w, h) = reader().into_dimensions().map_err(unreadable)?;
+    if w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) * 4 > MAX_ALLOC {
+        return Err(format!("too large to show ({w} x {h})"));
+    }
+    // Formats written as they are.
+    if !matches!(
+        format,
+        ::image::ImageFormat::Bmp | ::image::ImageFormat::Tiff
+    ) {
+        if img.bytes.len() as u64 > cap {
+            return Err(too_large());
+        }
+        return Ok(std::borrow::Cow::Borrowed(&img.bytes));
+    }
+    let mut reader = reader();
+    reader.limits(crate::images::decode_limits());
+    let decoded = reader.decode().map_err(unreadable)?;
+    encode_png(decoded, cap).map(std::borrow::Cow::Owned)
+}
+
+/// `img` as PNG, at most `cap` bytes of it: the encoder stops once it
+/// passes them. 32-bit float pixels, which PNG can't hold, become 16-bit.
+fn encode_png(img: ::image::DynamicImage, cap: u64) -> Result<Vec<u8>, String> {
+    use ::image::DynamicImage as D;
+    let img = match img {
+        D::ImageRgb32F(_) => D::ImageRgb16(img.to_rgb16()),
+        D::ImageRgba32F(_) => D::ImageRgba16(img.to_rgba16()),
+        other => other,
+    };
+    let mut out = Capped {
+        bytes: Vec::new(),
+        cap,
+        over: false,
+    };
+    let encoded = img.write_with_encoder(::image::codecs::png::PngEncoder::new(&mut out));
+    if out.over {
+        return Err(format!(
+            "larger than {} MiB as PNG, which is not written",
+            cap >> 20
+        ));
+    }
+    encoded.map_err(|e| format!("it can't be written as PNG ({e})"))?;
+    Ok(out.bytes)
+}
+
+/// A writer that refuses to hold more than `cap` bytes.
+struct Capped {
+    bytes: Vec<u8>,
+    cap: u64,
+    /// A write was refused for passing `cap`.
+    over: bool,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if (self.bytes.len() + buf.len()) as u64 > self.cap {
+            self.over = true;
+            return Err(std::io::Error::other("too large"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Write pasted image `img` (a screenshot) to the attachments folder of
+/// `plan`, or beside the Document when that setting is empty, as
+/// `pasted-{stamp}.png` (`-2`, `-3`, ... when that name is taken: a file
+/// already there is never overwritten, nor reused), and link it with no
+/// alt text. Writes a file: run it off the UI thread. An Untitled
+/// Document, with no folder to write to, is refused.
+pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Placed, String> {
+    let why = |e: String| format!("the pasted image: {e}");
+    let io = |e: std::io::Error| why(e.to_string());
+    let ext =
+        pasted_extension(img.format).ok_or_else(|| why("not a format it can write".into()))?;
+    let doc_dir = plan
+        .doc_dir
+        .as_ref()
+        .ok_or_else(|| why("the Document is Untitled".into()))?;
+    // Everything that can fail without touching the disk, first: nothing
+    // is made for a paste that is refused.
+    let bytes = pasted_bytes(img, crate::images::MAX_FILE).map_err(why)?;
+    let doc_dir = std::fs::canonicalize(doc_dir).map_err(io)?;
+    let dir = plan.attachments.as_ref().unwrap_or(&doc_dir);
+    let name = |n: u32| {
+        if n == 1 {
+            format!("pasted-{stamp}.{ext}")
+        } else {
+            format!("pasted-{stamp}-{n}.{ext}")
+        }
+    };
+    // The folders this paste makes, deepest first, taken away again (if
+    // still empty) when it fails.
+    let made: Vec<PathBuf> = dir
+        .ancestors()
+        .take_while(|p| {
+            !p.as_os_str().is_empty()
+                && matches!(std::fs::symlink_metadata(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(Path::to_path_buf)
+        .collect();
+    let unmake = || {
+        for d in &made {
+            // Best effort, and only ever an empty folder this paste made.
+            let _ = std::fs::remove_dir(d);
+        }
+    };
+    let written = (|| -> Result<PathBuf, String> {
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let dir = std::fs::canonicalize(dir).map_err(io)?;
+        // The other names differ by ASCII alone: if the first can be
+        // linked, so can they.
+        link_dest(&dir.join(name(1)), &doc_dir).map_err(why)?;
+        let tmp = Temp::of_bytes(&bytes, &dir).map_err(io)?;
+        let mut links = true;
+        for n in 1..MAX_NAMES {
+            let to = dir.join(name(n));
+            match publish(&tmp.0, &to, &mut links) {
+                Ok(()) => return Ok(to),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io(e)),
+            }
+        }
+        Err(why("too many files of that name".into()))
+    })();
+    let dest = written.and_then(|target| match link_dest(&target, &doc_dir) {
+        Ok(dest) => Ok((dest, target)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&target);
+            Err(why(e))
+        }
+    });
+    match dest {
+        Ok((dest, target)) => Ok(Placed {
+            alt: String::new(),
+            dest,
+            written: Some(target),
+        }),
+        Err(e) => {
+            unmake();
+            Err(e)
+        }
+    }
 }
 
 /// Copy `src` (canonical) into folder `dir` (made if missing) under the
@@ -225,7 +439,32 @@ impl Temp {
             return Err(too_large());
         }
         let from = std::fs::File::open(src)?;
-        let (path, mut out) = (0..MAX_NAMES)
+        let (tmp, mut out) = Self::create(dir)?;
+        // It may have grown since its metadata was read.
+        let n = std::io::copy(&mut from.take(crate::images::MAX_FILE + 1), &mut out)?;
+        if n > crate::images::MAX_FILE {
+            return Err(too_large());
+        }
+        Self::finish(tmp, out)
+    }
+
+    /// `bytes`, at most `MAX_FILE` of them, in a new hidden file in `dir`,
+    /// synced and closed.
+    fn of_bytes(bytes: &[u8], dir: &Path) -> std::io::Result<Self> {
+        if bytes.len() as u64 > crate::images::MAX_FILE {
+            return Err(std::io::Error::other(format!(
+                "larger than {} MiB, which is not written",
+                crate::images::MAX_FILE >> 20
+            )));
+        }
+        let (tmp, mut out) = Self::create(dir)?;
+        out.write_all(bytes)?;
+        Self::finish(tmp, out)
+    }
+
+    /// A new, empty hidden file in `dir`, open for writing.
+    fn create(dir: &Path) -> std::io::Result<(Self, std::fs::File)> {
+        let (path, out) = (0..MAX_NAMES)
             .find_map(|k| {
                 let p = dir.join(format!(".markaround-{}-{k}.part", std::process::id()));
                 match std::fs::OpenOptions::new()
@@ -238,12 +477,11 @@ impl Temp {
                 }
             })
             .unwrap_or_else(|| Err(std::io::Error::other("no name free for a copy")))?;
-        let tmp = Self(path);
-        // It may have grown since its metadata was read.
-        let n = std::io::copy(&mut from.take(crate::images::MAX_FILE + 1), &mut out)?;
-        if n > crate::images::MAX_FILE {
-            return Err(too_large());
-        }
+        Ok((Self(path), out))
+    }
+
+    /// Sync and close `out`, the file of `tmp`: the copy is finished.
+    fn finish(tmp: Self, mut out: std::fs::File) -> std::io::Result<Self> {
         out.flush()?;
         out.sync_all()?;
         // Closed before it is linked, renamed or removed (Windows).
@@ -583,29 +821,87 @@ impl Editor {
             )));
             return false;
         }
-        let setting = crate::settings::get(cx, FOLDER_KEY);
-        let plan = Plan::new(
-            self.path.as_deref(),
-            self.images.folder.as_deref(),
-            setting.as_deref(),
-        );
-        let (revision, path, view) = (self.buffer.revision(), self.path.clone(), self.view);
+        let plan = self.attach_plan(cx);
         let work = cx
             .background_executor()
             .spawn(async move { place_all(&images, &plan) });
+        self.insert_when_placed(work, spot, cx);
+        true
+    }
+
+    /// Insert pasted image data `img` (a screenshot) in place of the
+    /// selection, writing it to the attachments folder first (see
+    /// `place_bytes`), as `insert_image_files` inserts files. Refused, with
+    /// a status message and no file written, where images can't go or
+    /// when the Document is Untitled.
+    pub(crate) fn insert_image_data(&mut self, img: Image, cx: &mut Context<Self>) -> bool {
+        if let Some(why) = self.image_lock() {
+            self.status.set(crate::notice::Notice::error(format!(
+                "Image not inserted: {why}."
+            )));
+            return false;
+        }
+        if self.path.is_none() {
+            self.status.set(crate::notice::Notice::error(
+                "Save the Document first to paste images.",
+            ));
+            return false;
+        }
+        let plan = self.attach_plan(cx);
+        // Local time, when the paste was made.
+        let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
+        let work = cx
+            .background_executor()
+            .spawn(async move { vec![place_bytes(&img, &stamp, &plan)] });
+        let spot = self.selection_spot();
+        self.insert_when_placed(work, spot, cx);
+        true
+    }
+
+    /// Where this Document's images go, by the attachments folder setting.
+    fn attach_plan(&self, cx: &App) -> Plan {
+        let setting = crate::settings::get(cx, FOLDER_KEY);
+        Plan::new(
+            self.path.as_deref(),
+            self.images.folder.as_deref(),
+            setting.as_deref(),
+        )
+    }
+
+    /// Insert the images `work` places, once it has, at `spot` in this
+    /// view, as `finish_in_view` says.
+    fn insert_when_placed(
+        &mut self,
+        work: Task<Vec<Result<Placed, String>>>,
+        spot: Spot,
+        cx: &mut Context<Self>,
+    ) {
+        let (revision, path, view) = (self.buffer.revision(), self.path.clone(), self.view);
         // A Markdown file dropped with them must not replace this tab
         // before they land in it.
         self.images_pending += 1;
         cx.spawn(async move |this, cx| {
             let placed = work.await;
-            let _ = this.update(cx, |e, cx| {
-                e.images_pending -= 1;
-                e.finish_in_view(view, placed, spot, revision, path);
-                cx.notify();
-            });
+            let written: Vec<PathBuf> = placed
+                .iter()
+                .filter_map(|p| p.as_ref().ok()?.written.clone())
+                .collect();
+            let closed = this
+                .update(cx, |e, cx| {
+                    e.images_pending -= 1;
+                    e.finish_in_view(view, placed, spot, revision, path);
+                    cx.notify();
+                })
+                .is_err();
+            // The Document closed meanwhile: what a paste wrote for it is
+            // no one's (best effort: the image is still on the clipboard).
+            if closed {
+                for f in &written {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
         })
         .detach();
-        true
     }
 
     /// `finish_image_files` in view `view`, the one dropped on or pasted
@@ -644,19 +940,32 @@ impl Editor {
         path: Option<PathBuf>,
     ) {
         let mut images = vec![];
+        let mut written = vec![];
         let mut failed = vec![];
         for p in placed {
             match p {
-                Ok(p) => images.push(p.markdown()),
+                Ok(p) => {
+                    images.push(p.markdown());
+                    written.extend(p.written);
+                }
                 Err(e) => failed.push(e),
             }
         }
+        // Files a paste wrote for images that are not inserted are no
+        // one's: taken away again (best effort: the image is still on the
+        // clipboard).
+        let unwrite = |written: &[PathBuf]| {
+            for f in written {
+                let _ = std::fs::remove_file(f);
+            }
+        };
         let refused = if self.path != path {
             Some("the Document was saved elsewhere meanwhile")
         } else {
             self.image_lock()
         };
         if let Some(why) = refused.filter(|_| !images.is_empty()) {
+            unwrite(&written);
             self.status.set(crate::notice::Notice::error(format!(
                 "Images not inserted: {why}."
             )));
@@ -675,6 +984,7 @@ impl Editor {
             _ => Spot::At(self.caret),
         };
         if !images.is_empty() && !self.insert_images(&images, spot) {
+            unwrite(&written);
             failed.push("images can't go there".into());
         }
         if !failed.is_empty() {
@@ -700,9 +1010,12 @@ impl Editor {
             self.move_to(o, false, false);
         }
         let line = self.buffer.line_of(self.caret);
+        // Not in code, Front Matter, HTML or math, whose blank lines are
+        // its own text: blank lines added there would change it.
         let empty_line = self.sel().is_empty()
             && self.cell_cursor().is_none()
-            && self.buffer.line_text(line).is_empty();
+            && self.buffer.line_text(line).is_empty()
+            && !self.literal_at(self.caret);
         if empty_line {
             let eol = self.buffer.line_ending().as_str();
             let block = images.join(&eol.repeat(2));
@@ -826,6 +1139,7 @@ mod tests {
             let md = Placed {
                 alt: "a".into(),
                 dest: dest.clone(),
+                written: None,
             }
             .markdown();
             // The destination pulldown-cmark reads back from the link.
@@ -864,6 +1178,251 @@ mod tests {
 
     fn canon(p: &Path) -> PathBuf {
         fs::canonicalize(p).unwrap()
+    }
+
+    fn pasted(format: gpui_kit::ImageFormat, bytes: Vec<u8>) -> gpui_kit::Image {
+        gpui_kit::Image::from_bytes(format, bytes)
+    }
+
+    /// A 2x2 image in `format`, as the image crate writes it.
+    fn encoded(format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .write_to(&mut out, format)
+        .unwrap();
+        out.into_inner()
+    }
+
+    fn listing_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn pasted_images_are_written_as_they_are_and_never_overwrite() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let plan = Plan::new(Some(&doc), None, None);
+        let png = crate::images::tests_png(2, 2);
+        let p = place_bytes(
+            &pasted(ImageFormat::Png, png.clone()),
+            "20261213-101500",
+            &plan,
+        );
+        let first = notes.path().join("assets/pasted-20261213-101500.png");
+        assert_eq!(
+            p.unwrap(),
+            Placed {
+                alt: String::new(),
+                dest: "assets/pasted-20261213-101500.png".into(),
+                written: Some(canon(&first)),
+            }
+        );
+        assert_eq!(fs::read(&first).unwrap(), png);
+        // The same name again, even with the same bytes: `-2`, then `-3`;
+        // what is there is kept.
+        let other = encoded(image::ImageFormat::Png);
+        for n in 2..=3 {
+            let p = place_bytes(
+                &pasted(ImageFormat::Png, other.clone()),
+                "20261213-101500",
+                &plan,
+            );
+            assert_eq!(
+                p.unwrap().dest,
+                format!("assets/pasted-20261213-101500-{n}.png")
+            );
+        }
+        assert_eq!(fs::read(&first).unwrap(), png);
+        let jpg = encoded(image::ImageFormat::Jpeg);
+        let p = place_bytes(
+            &pasted(ImageFormat::Jpeg, jpg.clone()),
+            "20261213-101501",
+            &plan,
+        );
+        assert_eq!(p.unwrap().dest, "assets/pasted-20261213-101501.jpg");
+        assert_eq!(
+            fs::read(notes.path().join("assets/pasted-20261213-101501.jpg")).unwrap(),
+            jpg
+        );
+        // Nothing hidden is left behind.
+        assert_eq!(
+            listing_of(&notes.path().join("assets")),
+            [
+                "pasted-20261213-101500-2.png",
+                "pasted-20261213-101500-3.png",
+                "pasted-20261213-101500.png",
+                "pasted-20261213-101501.jpg"
+            ]
+        );
+    }
+
+    #[test]
+    fn pasted_bmp_and_tiff_become_png() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let plan = Plan::new(Some(&doc), None, None);
+        for (format, from) in [
+            (ImageFormat::Bmp, image::ImageFormat::Bmp),
+            (ImageFormat::Tiff, image::ImageFormat::Tiff),
+        ] {
+            let stamp = format!("{format:?}");
+            let p = place_bytes(&pasted(format, encoded(from)), &stamp, &plan).unwrap();
+            assert_eq!(p.dest, format!("assets/pasted-{stamp}.png"));
+            let bytes = fs::read(notes.path().join(format!("assets/pasted-{stamp}.png"))).unwrap();
+            let back = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .unwrap()
+                .to_rgba8();
+            assert_eq!(back.dimensions(), (2, 2));
+            assert_eq!(back.get_pixel(1, 1).0, [10, 20, 30, 255]);
+        }
+        // Bytes that are no BMP: refused, nothing written.
+        let bad = place_bytes(&pasted(ImageFormat::Bmp, b"nope".to_vec()), "bad", &plan);
+        assert!(bad.unwrap_err().starts_with("the pasted image: "));
+        assert_eq!(
+            listing_of(&notes.path().join("assets")),
+            ["pasted-Bmp.png", "pasted-Tiff.png"]
+        );
+    }
+
+    #[test]
+    fn pasted_images_too_large_to_show_are_refused_from_their_header() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let plan = Plan::new(Some(&doc), None, None);
+        // A BMP's headers claiming 20000 x 20000 pixels (1.6 GB of them),
+        // and no pixels: refused before any is decoded.
+        let mut bmp = b"BM".to_vec();
+        for v in [54u32, 0, 54, 40, 20_000, 20_000] {
+            bmp.extend_from_slice(&v.to_le_bytes());
+        }
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        assert_eq!(bmp.len(), 54);
+        let p = place_bytes(&pasted(ImageFormat::Bmp, bmp), "big", &plan);
+        assert_eq!(
+            p.unwrap_err(),
+            "the pasted image: too large to show (20000 x 20000)"
+        );
+        // Wider than Live Preview draws, though small as a file.
+        let p = place_bytes(
+            &pasted(ImageFormat::Png, crate::images::tests_png(16385, 1)),
+            "wide",
+            &plan,
+        );
+        assert_eq!(
+            p.unwrap_err(),
+            "the pasted image: too large to show (16385 x 1)"
+        );
+        assert!(!notes.path().join("assets").exists());
+    }
+
+    /// A paste that fails leaves nothing behind: no file, and no folder
+    /// it made.
+    #[test]
+    fn a_failed_paste_leaves_no_file_or_folder() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        #[cfg(unix)]
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        // A folder setting a link can't name (`\` on Unix): refused once
+        // the folders exist, and they are taken away again.
+        #[cfg(unix)]
+        for setting in ["a\\b", "x/y\\z"] {
+            let plan = Plan::new(Some(&doc), None, Some(setting));
+            let e = place_bytes(&png(), "s", &plan).unwrap_err();
+            assert!(e.contains("can't name"), "{e}");
+            assert!(listing_of(notes.path()).is_empty(), "{setting}");
+        }
+        // Larger than MAX_FILE (a header, then padding): refused before
+        // `assets/` is made.
+        let mut big = crate::images::tests_png(1, 1);
+        big.resize(crate::images::MAX_FILE as usize + 1, 0);
+        let plan = Plan::new(Some(&doc), None, None);
+        let e = place_bytes(&pasted(ImageFormat::Png, big), "s", &plan).unwrap_err();
+        assert!(e.contains("larger than 64 MiB"), "{e}");
+        assert!(listing_of(notes.path()).is_empty());
+        // A folder that was there already is kept, even empty.
+        fs::create_dir(notes.path().join("kept")).unwrap();
+        #[cfg(unix)]
+        {
+            let plan = Plan::new(Some(&doc), None, Some("kept/a\\b"));
+            assert!(place_bytes(&png(), "s", &plan).is_err());
+            assert_eq!(listing_of(notes.path()), ["kept"]);
+            assert!(listing_of(&notes.path().join("kept")).is_empty());
+        }
+    }
+
+    #[test]
+    fn float_images_become_16_bit_png_and_the_encoder_stops_at_its_cap() {
+        use super::{encode_png, place_bytes};
+        let float = image::DynamicImage::ImageRgba32F(image::Rgba32FImage::from_pixel(
+            2,
+            2,
+            image::Rgba([1.0, 0.5, 0.0, 1.0]),
+        ));
+        let png = encode_png(float.clone(), 1 << 20).unwrap();
+        let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert!(matches!(back, image::DynamicImage::ImageRgba16(_)));
+        let px = back.to_rgba16().get_pixel(1, 1).0;
+        assert_eq!((px[0], px[2], px[3]), (65535, 0, 65535));
+        // A float TIFF, pasted: a PNG.
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        float.write_to(&mut tiff, image::ImageFormat::Tiff).unwrap();
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let plan = Plan::new(Some(&doc), None, None);
+        let tiff = pasted(gpui_kit::ImageFormat::Tiff, tiff.into_inner());
+        let p = place_bytes(&tiff, "f", &plan).unwrap();
+        assert_eq!(p.dest, "assets/pasted-f.png");
+        // Past the cap, the encoder is stopped.
+        let noise = image::RgbaImage::from_fn(64, 64, |x, y| {
+            image::Rgba([(x * 7 + y * 13) as u8, (x * y) as u8, (x ^ y) as u8, 255])
+        });
+        let e = encode_png(image::DynamicImage::ImageRgba8(noise), 100).unwrap_err();
+        assert!(e.contains("as PNG, which is not written"), "{e}");
+    }
+
+    #[test]
+    fn pasted_images_follow_the_setting_and_refuse_untitled() {
+        use super::{pasted_extension, place_bytes};
+        use gpui_kit::ImageFormat;
+        let notes = tempfile::tempdir().unwrap();
+        let doc = notes.path().join("doc.md");
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let p = place_bytes(&png(), "s", &Plan::new(Some(&doc), None, Some("img/x")));
+        assert_eq!(p.unwrap().dest, "img/x/pasted-s.png");
+        // An empty setting: beside the Document.
+        let p = place_bytes(&png(), "s", &Plan::new(Some(&doc), None, Some("")));
+        assert_eq!(p.unwrap().dest, "pasted-s.png");
+        assert!(place_bytes(&png(), "s", &Plan::new(None, None, None)).is_err());
+        for f in [ImageFormat::Svg, ImageFormat::Ico, ImageFormat::Pnm] {
+            assert_eq!(pasted_extension(f), None);
+            assert!(
+                place_bytes(&pasted(f, vec![1]), "t", &Plan::new(Some(&doc), None, None)).is_err()
+            );
+        }
+        assert_eq!(pasted_extension(ImageFormat::Webp), Some("webp"));
+        assert_eq!(pasted_extension(ImageFormat::Gif), Some("gif"));
     }
 
     #[test]
@@ -1108,6 +1667,27 @@ mod tests {
         .unwrap();
     }
 
+    /// An empty line of a code block or Front Matter is its text: images
+    /// go there as they are, with no blank lines added around them.
+    #[gpui_kit::test]
+    fn in_literal_blocks_an_empty_line_gets_no_blank_lines(cx: &mut TestAppContext) {
+        for (doc, at) in [
+            ("```\na\n\nb\n```\n", 6),
+            ("- item\n\n  ```\n  a\n\n  b\n  ```\n", 18),
+            ("---\nt: 1\n\nu: 2\n---\n\nx\n", 9),
+        ] {
+            let w = editor(cx, doc);
+            w.update(cx, |e, _, _| {
+                assert_eq!(e.buffer.line_text(e.buffer.line_of(at)), "", "{doc:?}");
+                assert!(e.insert_images(&[A.into()], Spot::At(at)));
+                let mut want = doc.to_string();
+                want.insert_str(at, A);
+                assert_eq!(e.buffer.text(), want);
+            })
+            .unwrap();
+        }
+    }
+
     #[gpui_kit::test]
     fn in_text_images_go_inline_at_the_drop_point(cx: &mut TestAppContext) {
         let doc = "hello world\n";
@@ -1144,6 +1724,7 @@ mod tests {
                 vec![Ok(Placed {
                     alt: "a".into(),
                     dest: "a.png".into(),
+                    written: None,
                 })],
                 Spot::At(0),
                 e.buffer.revision(),
@@ -1159,6 +1740,45 @@ mod tests {
         .unwrap();
     }
 
+    /// A pasted image's file, when the image is not inserted, is taken
+    /// away again; a dropped file never is.
+    #[gpui_kit::test]
+    fn a_refused_paste_removes_the_file_it_wrote(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let (pasted, dropped) = (d.path().join("pasted.png"), d.path().join("dropped.png"));
+        fs::write(&pasted, b"p").unwrap();
+        fs::write(&dropped, b"d").unwrap();
+        let placed = || {
+            vec![
+                Ok(Placed {
+                    alt: String::new(),
+                    dest: "pasted.png".into(),
+                    written: Some(pasted.clone()),
+                }),
+                Ok(Placed {
+                    alt: "d".into(),
+                    dest: "dropped.png".into(),
+                    written: None,
+                }),
+            ]
+        };
+        let w = editor(cx, "x\n");
+        w.update(cx, |e, _, _| {
+            // Saved elsewhere meanwhile: refused.
+            let other = Some(d.path().join("other.md"));
+            e.finish_image_files(placed(), Spot::At(0), e.buffer.revision(), other);
+            assert!(e.status.text().unwrap().contains("saved elsewhere"));
+            assert!(!pasted.exists());
+            assert!(dropped.exists());
+            // Inserted: kept.
+            fs::write(&pasted, b"p").unwrap();
+            e.finish_image_files(placed(), Spot::At(0), e.buffer.revision(), None);
+            assert_eq!(e.buffer.text(), "![](pasted.png) ![d](dropped.png)x\n");
+            assert!(pasted.exists());
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn an_edit_before_the_copy_ends_moves_the_images_to_the_caret(cx: &mut TestAppContext) {
         let w = editor(cx, "abc\n");
@@ -1170,6 +1790,7 @@ mod tests {
                 Ok(Placed {
                     alt: "a".into(),
                     dest: "a.png".into(),
+                    written: None,
                 }),
                 Err("gone.png: not found".into()),
             ];
@@ -1188,6 +1809,7 @@ mod tests {
             vec![Ok(Placed {
                 alt: "a".into(),
                 dest: "a.png".into(),
+                written: None,
             })]
         };
         let w = editor(cx, "say hi\n");
