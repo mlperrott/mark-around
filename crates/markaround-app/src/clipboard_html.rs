@@ -269,13 +269,13 @@ mod x11 {
                 }
             }
             let first = self.take(limit)?;
-            if first.type_ != self.incr {
-                return Ok(first.whole.then_some(first.value));
-            }
+            let hint = match first_answer(first, self.html, self.incr) {
+                First::Done(html) => return Ok(html),
+                First::Incr(hint) => hint,
+            };
             // INCR (ICCCM 2.7.2): the value is a lower bound on the size.
             // Taking the property asked for the first part; each part
             // comes as a new value, and an empty one ends it.
-            let hint = first.word.unwrap_or(0) as usize;
             if hint > limit {
                 return Err(Broken);
             }
@@ -292,7 +292,8 @@ mod x11 {
                     }
                 }
                 let part = self.take(limit - data.len())?;
-                if !part.whole {
+                // The rest of the parts are still coming: never reused.
+                if !part.whole || !incr_part_is_html(&part, self.html) {
                     return Err(Broken);
                 }
                 if part.value.is_empty() {
@@ -342,6 +343,36 @@ mod x11 {
         }
     }
 
+    /// What the owner's first answer says.
+    #[derive(Debug, PartialEq)]
+    enum First {
+        /// The whole answer: the HTML, or None.
+        Done(Option<Vec<u8>>),
+        /// Sent in parts (INCR), at least this many bytes.
+        Incr(usize),
+    }
+
+    /// The first answer to asking for `text/html`. Only a value typed
+    /// `text/html` is HTML: lax owners (xclip, some terminals) send their
+    /// plain text whatever was asked, typed as what they hold
+    /// (`UTF8_STRING`), and that text pasted as HTML loses its line breaks
+    /// and anything that looks like a tag.
+    fn first_answer(first: Part, html: Atom, incr: Atom) -> First {
+        if first.type_ == incr {
+            First::Incr(first.word.unwrap_or(0) as usize)
+        } else if first.type_ == html && first.whole {
+            First::Done(Some(first.value))
+        } else {
+            First::Done(None)
+        }
+    }
+
+    /// An INCR part is HTML too, or the empty part that ends the answer
+    /// (whose type some owners leave unset).
+    fn incr_part_is_html(part: &Part, html: Atom) -> bool {
+        part.value.is_empty() || part.type_ == html
+    }
+
     struct Part {
         type_: Atom,
         value: Vec<u8>,
@@ -355,8 +386,43 @@ mod x11 {
     /// --bins x11_ -- --ignored`): a real owner's HTML, small and INCR.
     #[cfg(test)]
     mod tests {
+        use super::{first_answer, incr_part_is_html, First, Part};
         use std::io::Write;
         use std::process::{Command, Stdio};
+
+        const HTML: u32 = 300;
+        const INCR: u32 = 301;
+        const UTF8_STRING: u32 = 302;
+
+        fn part(type_: u32, value: &[u8], whole: bool) -> Part {
+            Part {
+                type_,
+                value: value.to_vec(),
+                word: None,
+                whole,
+            }
+        }
+
+        /// E2E bug: xclip holding plain text answered the `text/html`
+        /// request with it, typed `UTF8_STRING`; the paste ran it through
+        /// the HTML converter (line breaks and `<script>` lost).
+        #[test]
+        fn only_a_value_typed_text_html_is_html() {
+            let text = b"# Keep Me\n<script>x</script>\n";
+            let html = first_answer(part(HTML, b"<b>hi</b>", true), HTML, INCR);
+            assert_eq!(html, First::Done(Some(b"<b>hi</b>".to_vec())));
+            let plain = first_answer(part(UTF8_STRING, text, true), HTML, INCR);
+            assert_eq!(plain, First::Done(None));
+            let cut = first_answer(part(HTML, b"<b>", false), HTML, INCR);
+            assert_eq!(cut, First::Done(None));
+            let mut incr = part(INCR, &[], true);
+            incr.word = Some(5000);
+            assert_eq!(first_answer(incr, HTML, INCR), First::Incr(5000));
+            // INCR parts: HTML, or the empty end of any type.
+            assert!(incr_part_is_html(&part(HTML, b"<p>", true), HTML));
+            assert!(incr_part_is_html(&part(UTF8_STRING, b"", true), HTML));
+            assert!(!incr_part_is_html(&part(UTF8_STRING, text, true), HTML));
+        }
 
         fn own(html: &[u8]) -> std::process::Child {
             let mut c = Command::new("xclip")
@@ -392,6 +458,17 @@ mod x11 {
             }
             let mut c = own(&small);
             assert_eq!(super::read(1 << 20), Some(small));
+            let _ = c.wait();
+            // Plain text, which xclip sends for any target: not HTML.
+            let mut c = Command::new("xclip")
+                .args(["-selection", "clipboard", "-loops", "1"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(b"# Plain\n").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(super::read(1 << 20), None);
+            let _ = c.kill();
             let _ = c.wait();
         }
     }
