@@ -167,10 +167,55 @@ impl Written {
 }
 
 /// Remove each of `dirs`, deepest first, while it is empty: `remove_dir`
-/// never removes a folder with anything in it.
+/// never removes a folder with anything in it. Only a real folder: on
+/// Windows `remove_dir` also takes away a symlink or junction to a folder,
+/// however full, so one put in a made folder's place is left alone.
 fn remove_empty(dirs: &[PathBuf]) {
     for d in dirs {
-        let _ = std::fs::remove_dir(d);
+        if std::fs::symlink_metadata(d).is_ok_and(|m| is_real_dir(&m)) {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+}
+
+/// `m` is a folder's own, not a link's: no symlink, nor (on Windows) any
+/// other reparse point, such as a junction.
+fn is_real_dir(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    m.is_dir() && !m.file_type().is_symlink()
+}
+
+/// Make folder `dir` and any missing above it, top down, adding each this
+/// call made itself to `made`, deepest first: one that `create_dir` finds
+/// already there (made meanwhile by someone else) is not this call's, and
+/// is never put in `made`. On an error, `made` holds what was made so far.
+fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|p| {
+            !p.as_os_str().is_empty()
+                && matches!(std::fs::symlink_metadata(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect();
+    for d in missing.into_iter().rev() {
+        match std::fs::create_dir(d) {
+            Ok(()) => made.insert(0, d.to_path_buf()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if std::fs::metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("not a folder"))
     }
 }
 
@@ -352,19 +397,9 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
     };
     // The folders this paste makes, deepest first, taken away again (if
     // still empty) when it fails.
-    let made: Vec<PathBuf> = dir
-        .ancestors()
-        .take_while(|p| {
-            !p.as_os_str().is_empty()
-                && matches!(std::fs::symlink_metadata(p),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        })
-        .map(Path::to_path_buf)
-        .collect();
-    // Best effort, and only ever an empty folder this paste made.
-    let unmake = || remove_empty(&made);
+    let mut made = vec![];
     let written = (|| -> Result<PathBuf, String> {
-        std::fs::create_dir_all(dir).map_err(io)?;
+        make_dirs(dir, &mut made).map_err(io)?;
         let dir = std::fs::canonicalize(dir).map_err(io)?;
         // The other names differ by ASCII alone: if the first can be
         // linked, so can they.
@@ -395,7 +430,8 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
             written: Some(Written { file: target, made }),
         }),
         Err(e) => {
-            unmake();
+            // Best effort, and only ever an empty folder this paste made.
+            remove_empty(&made);
             Err(e)
         }
     }
@@ -1846,6 +1882,44 @@ mod tests {
         refuse(cx, vec![Ok(third)]);
         assert!(d.path().join("kept").is_dir());
         assert!(listing_of(&d.path().join("kept")).is_empty());
+    }
+
+    /// Found by the Neon review: the folders a paste owns are the ones
+    /// `create_dir` itself made, deepest first, never one found there; and
+    /// what stands in a made folder's place later (a link to a folder, on
+    /// Windows taken away by `remove_dir` however full its target) is kept.
+    #[test]
+    fn only_folders_made_here_are_owned_and_links_are_never_removed() {
+        use super::{make_dirs, remove_empty};
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("a")).unwrap();
+        let mut made = vec![];
+        make_dirs(&d.path().join("a/b/c"), &mut made).unwrap();
+        assert_eq!(made, [d.path().join("a/b/c"), d.path().join("a/b")]);
+        let mut again = vec![];
+        make_dirs(&d.path().join("a/b/c"), &mut again).unwrap();
+        assert!(again.is_empty());
+        fs::write(d.path().join("f"), b"").unwrap();
+        assert!(make_dirs(&d.path().join("f"), &mut again).is_err());
+        assert!(make_dirs(&d.path().join("f/g"), &mut again).is_err());
+        assert!(again.is_empty());
+        // A folder made for a paste, replaced since by a link to a full one.
+        let full = d.path().join("full");
+        fs::create_dir(&full).unwrap();
+        fs::write(full.join("keep.png"), b"k").unwrap();
+        let link = d.path().join("link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&full, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&full, &link);
+        // Windows makes symlinks only with Developer Mode on.
+        if linked.is_ok() {
+            remove_empty(std::slice::from_ref(&link));
+            assert!(fs::symlink_metadata(&link).is_ok());
+            assert_eq!(listing_of(&full), ["keep.png"]);
+        }
+        remove_empty(&made);
+        assert_eq!(listing_of(&d.path().join("a")), Vec::<String>::new());
     }
 
     #[gpui_kit::test]
