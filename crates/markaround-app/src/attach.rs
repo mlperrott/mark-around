@@ -970,17 +970,21 @@ impl Editor {
                 .iter()
                 .filter_map(|p| p.as_ref().ok()?.written.clone())
                 .collect();
-            let closed = this
-                .update(cx, |e, cx| {
-                    e.images_pending -= 1;
-                    e.finish_in_view(view, placed, spot, revision, path);
-                    cx.notify();
-                })
-                .is_err();
             // The Document closed meanwhile: what a paste wrote for it is
             // no one's, and so are the folders it made for it.
-            if closed {
-                remove_written(&written);
+            let unwritten = this
+                .update(cx, |e, cx| {
+                    e.images_pending -= 1;
+                    let unwritten = e.finish_in_view(view, placed, spot, revision, path);
+                    cx.notify();
+                    unwritten
+                })
+                .unwrap_or(written);
+            // Off the UI thread: the folder may be a slow network one.
+            if !unwritten.is_empty() {
+                cx.background_executor()
+                    .spawn(async move { remove_written(&unwritten) })
+                    .await;
             }
         })
         .detach();
@@ -989,6 +993,7 @@ impl Editor {
     /// `finish_image_files` in view `view`, the one dropped on or pasted
     /// in, though another is resident now. If it closed meanwhile, at the
     /// resident view's caret: its selection is not the one pasted over.
+    /// Returns what `finish_image_files` does.
     fn finish_in_view(
         &mut self,
         view: crate::views::ViewId,
@@ -996,31 +1001,33 @@ impl Editor {
         spot: Spot,
         revision: u64,
         path: Option<PathBuf>,
-    ) {
+    ) -> Vec<Written> {
         let mut job = Some((placed, path));
-        self.with_view(view, |e| {
-            if let Some((placed, path)) = job.take() {
-                e.finish_image_files(placed, spot, revision, path);
-            }
+        let done = self.with_view(view, |e| {
+            job.take()
+                .map(|(placed, path)| e.finish_image_files(placed, spot, revision, path))
         });
         if let Some((placed, path)) = job {
             let spot = match spot {
                 Spot::At(_) => spot,
                 Spot::Selection { .. } => Spot::At(self.caret),
             };
-            self.finish_image_files(placed, spot, revision, path);
+            return self.finish_image_files(placed, spot, revision, path);
         }
+        done.flatten().unwrap_or_default()
     }
 
     /// Insert the images placed for a drop or paste made at `revision` of
-    /// the Document, at `path`.
+    /// the Document, at `path`. Returns what a paste wrote for images not
+    /// inserted, which is no one's, nor are the folders it made for them:
+    /// for the caller to take away (`remove_written`) off the UI thread.
     pub(crate) fn finish_image_files(
         &mut self,
         placed: Vec<Result<Placed, String>>,
         spot: Spot,
         revision: u64,
         path: Option<PathBuf>,
-    ) {
+    ) -> Vec<Written> {
         let mut images = vec![];
         let mut written = vec![];
         let mut failed = vec![];
@@ -1033,19 +1040,16 @@ impl Editor {
                 Err(e) => failed.push(e),
             }
         }
-        // Files a paste wrote for images that are not inserted are no
-        // one's, nor are the folders it made for them: taken away again.
         let refused = if self.path != path {
             Some("the Document was saved elsewhere meanwhile")
         } else {
             self.image_lock()
         };
         if let Some(why) = refused.filter(|_| !images.is_empty()) {
-            remove_written(&written);
             self.status.set(crate::notice::Notice::error(format!(
                 "Images not inserted: {why}."
             )));
-            return;
+            return written;
         }
         // An edit since may have moved what the drop point named, and a
         // selection made since is not the one pasted over: the caret then.
@@ -1059,8 +1063,8 @@ impl Editor {
             }
             _ => Spot::At(self.caret),
         };
-        if !images.is_empty() && !self.insert_images(&images, spot) {
-            remove_written(&written);
+        let inserted = images.is_empty() || self.insert_images(&images, spot);
+        if !inserted {
             failed.push("images can't go there".into());
         }
         if !failed.is_empty() {
@@ -1068,6 +1072,11 @@ impl Editor {
                 "Not inserted: {}.",
                 failed.join("; ")
             )));
+        }
+        if inserted {
+            vec![]
+        } else {
+            written
         }
     }
 
@@ -1121,7 +1130,7 @@ mod tests {
         absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot, Written,
     };
     use crate::Editor;
-    use gpui_kit::{TestAppContext, WindowHandle};
+    use gpui_kit::{Task, TestAppContext, WindowHandle};
     use markaround_text::Buffer;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1825,6 +1834,8 @@ mod tests {
     /// away again; a dropped file never is.
     #[gpui_kit::test]
     fn a_refused_paste_removes_the_file_it_wrote(cx: &mut TestAppContext) {
+        // The status bar's Notice has a gpui-kit button.
+        crate::ribbon::init_for_tests(cx);
         let d = tempfile::tempdir().unwrap();
         let (pasted, dropped) = (d.path().join("pasted.png"), d.path().join("dropped.png"));
         fs::write(&pasted, b"p").unwrap();
@@ -1847,16 +1858,26 @@ mod tests {
             ]
         };
         let w = editor(cx, "x\n");
-        w.update(cx, |e, _, _| {
-            // Saved elsewhere meanwhile: refused.
-            let other = Some(d.path().join("other.md"));
-            e.finish_image_files(placed(), Spot::At(0), e.buffer.revision(), other);
+        // Saved elsewhere meanwhile: refused, and taken away (off the UI
+        // thread) once the background has run.
+        w.update(cx, |e, _, cx| {
+            e.insert_when_placed(Task::ready(placed()), Spot::At(0), cx);
+            e.path = Some(d.path().join("other.md"));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |e, _, cx| {
             assert!(e.status.text().unwrap().contains("saved elsewhere"));
             assert!(!pasted.exists());
             assert!(dropped.exists());
             // Inserted: kept.
             fs::write(&pasted, b"p").unwrap();
-            e.finish_image_files(placed(), Spot::At(0), e.buffer.revision(), None);
+            e.path = None;
+            e.insert_when_placed(Task::ready(placed()), Spot::At(0), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |e, _, _| {
             assert_eq!(e.buffer.text(), "![](pasted.png) ![d](dropped.png)x\n");
             assert!(pasted.exists());
         })
@@ -1868,6 +1889,8 @@ mod tests {
     /// left the `assets/` folder the paste made for it.
     #[gpui_kit::test]
     fn a_refused_paste_removes_the_folders_it_made(cx: &mut TestAppContext) {
+        // The status bar's Notice has a gpui-kit button.
+        crate::ribbon::init_for_tests(cx);
         use super::place_bytes;
         use gpui_kit::ImageFormat;
         let d = tempfile::tempdir().unwrap();
@@ -1875,10 +1898,14 @@ mod tests {
         let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
         let w = editor(cx, "x\n");
         let refuse = |cx: &mut TestAppContext, placed: Vec<Result<Placed, String>>| {
-            w.update(cx, |e, _, _| {
+            w.update(cx, |e, _, cx| {
                 e.path = Some(doc.clone());
                 e.live.mode = crate::live::ViewMode::Reading;
-                e.finish_image_files(placed, Spot::At(0), e.buffer.revision(), Some(doc.clone()));
+                e.insert_when_placed(Task::ready(placed), Spot::At(0), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            w.update(cx, |e, _, _| {
                 assert!(e.status.text().unwrap().contains("Reading Mode"));
                 assert_eq!(e.buffer.text(), "x\n");
             })
