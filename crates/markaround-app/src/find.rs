@@ -368,6 +368,15 @@ fn table_edit<'w>(
             _ => rows.push((line, patch.text)),
         }
     }
+    // Every match skipped: nothing to put together, nor to compare.
+    if rows.is_empty() {
+        return TableDone {
+            edit: None,
+            replaced,
+            skipped,
+            landed_end,
+        };
+    }
     let mut out = String::with_capacity(table_text.len());
     let mut at = 0;
     for (line, text) in rows.iter().rev() {
@@ -1289,6 +1298,18 @@ mod tests {
             (a.edit, a.replaced, a.skipped, a.landed_end),
             (b.edit, b.replaced, b.skipped, b.landed_end),
         ]
+    }
+
+    /// Found by the Neon review: with every match skipped, the table was
+    /// still put together again and compared, for no edit.
+    #[test]
+    fn a_table_with_every_match_skipped_has_no_edit() {
+        let text = "| ab | cd |\n|----|----|\n| ab | cd | over |\n";
+        for (q, n) in [("-", 8), ("|", 10), ("over", 1)] {
+            let [a, b] = both_table_edits(text, &query(q, false), "x");
+            assert_eq!(a, (None, 0, n, None), "{q}");
+            assert_eq!(a, b, "{q}");
+        }
     }
 
     proptest::proptest! {
