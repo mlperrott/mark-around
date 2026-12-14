@@ -303,24 +303,34 @@ fn recover(
 ) {
     let Some(j) = journal else { return };
     let Ok(Some(rec)) = j.read() else { return };
+    // Keep the work aside, never apply it, and name where it went: the
+    // notice stays.
+    let keep_aside = |status: &mut notice::NoticeSlot, why: &str| {
+        let stale = j.path().with_extension("stale");
+        let _ = std::fs::rename(j.path(), &stale);
+        status.set(notice::Notice::error(format!(
+            "{why} kept in {}",
+            stale.display()
+        )));
+    };
     if rec.bytes == bytes {
         // Nothing unsaved; the journal is redundant.
     } else if rec.base_hash == content_hash(bytes) {
-        if let Ok(b) = Buffer::open(&rec.bytes) {
-            *buffer = b;
-            buffer.mark_unsaved();
-            status.set(notice::Notice::info("Recovered unsaved changes."));
+        match Buffer::open(&rec.bytes) {
+            Ok(b) => {
+                *buffer = b;
+                buffer.mark_unsaved();
+                status.set(notice::Notice::info("Recovered unsaved changes."));
+            }
+            // A NUL typed or pasted is kept as written, but opens only
+            // read-only: the work can't come back as editable text.
+            Err(_) => keep_aside(
+                status,
+                "Unsaved work holds a NUL character and can't come back as text;",
+            ),
         }
     } else {
-        // The file changed on disk since the journal was written: keep the
-        // old work aside, never apply it.
-        let stale = j.path().with_extension("stale");
-        let _ = std::fs::rename(j.path(), &stale);
-        // It names where the work went: it stays.
-        status.set(notice::Notice::error(format!(
-            "File changed on disk; older unsaved work kept in {}",
-            stale.display()
-        )));
+        keep_aside(status, "File changed on disk; older unsaved work");
     }
 }
 

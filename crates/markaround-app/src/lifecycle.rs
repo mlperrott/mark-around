@@ -1571,6 +1571,40 @@ mod tests {
         .unwrap();
     }
 
+    /// Neon review: unsaved work holding a NUL (typed, pasted, an Agent
+    /// Edit) was journaled, but after a crash it didn't open as text and
+    /// was dropped without a word. It is kept aside, and the notice says
+    /// where.
+    #[gpui_kit::test]
+    fn unsaved_work_with_a_nul_is_kept_aside_after_a_crash(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        let d = open(cx, b"a");
+        let journal = with(cx, &d, |e, _, _| {
+            type_at_end(e, "\0b");
+            e.sync_journal();
+            e.journal.as_ref().unwrap().path().to_path_buf()
+        });
+        let stale = journal.with_extension("stale");
+        // A crash: the window never closes. The next launch opens the file.
+        let p = d.path.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.buffer.text(), "a");
+            assert!(!e.buffer.is_dirty());
+            assert_eq!(
+                e.status.text().map(str::to_owned),
+                Some(format!(
+                    "Unsaved work holds a NUL character and can't come back as text; kept in {}",
+                    stale.display()
+                ))
+            );
+        })
+        .unwrap();
+        assert!(!journal.exists());
+        assert!(fs::read(&stale).unwrap().windows(3).any(|w| w == b"a\0b"));
+        let _ = fs::remove_file(&stale);
+    }
+
     /// E2E bug: saving through a symbolic link replaced the link with a
     /// regular file and left its target as it was. Also a link to a link,
     /// and one to a file not created yet.
