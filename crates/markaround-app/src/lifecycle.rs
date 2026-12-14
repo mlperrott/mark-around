@@ -513,6 +513,7 @@ impl Editor {
                 Err(_) => None,
             }
         };
+        let was_writable = replaced.is_some();
         match replaced {
             Some(Some(r)) => self.follow_replace(r),
             Some(None) => {}
@@ -530,6 +531,15 @@ impl Editor {
                 self.live.reset();
                 self.caret = self.clamp_caret(self.caret);
                 self.anchor = self.clamp_caret(self.anchor);
+            }
+        }
+        // Changed and made read-only at once: as `Editor::open` would show
+        // it. A Reload over unsaved changes lands here too: the text is the
+        // file's now, so nothing is lost by locking it.
+        if was_writable {
+            if let Some(why) = self.path.as_deref().and_then(crate::file_read_only) {
+                self.read_only = Some(why);
+                self.source_mode_in_every_view();
             }
         }
         // The caret kept its offset: in a table, that may be on a pipe.
@@ -1572,18 +1582,56 @@ mod tests {
         assert_eq!(names, ["later.md", "real.md"], "no temp file left");
     }
 
+    fn set_ro(p: &Path, ro: bool) {
+        let mut perm = fs::metadata(p).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)] // undoes our own
+        perm.set_readonly(ro);
+        fs::set_permissions(p, perm).unwrap();
+    }
+
+    /// Neon review: a change on disk that left valid text but made the
+    /// file read-only reloaded it writable. It goes read-only in Source
+    /// Mode in every view, also when the user Reloads over unsaved changes.
+    #[gpui_kit::test]
+    fn a_reload_that_makes_the_file_read_only_locks_it(cx: &mut TestAppContext) {
+        use crate::live::ViewMode;
+        let ro = Some("File is read-only: opened read-only.");
+        let d = open(cx, b"a\n");
+        with(cx, &d, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            fs::write(&d.path, b"b\n").unwrap();
+            set_ro(&d.path, true);
+            assert!(e.check_disk());
+            assert_eq!(e.buffer.text(), "b\n");
+            assert_eq!(e.read_only.as_deref(), ro);
+            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.with_view(other, |e| e.live.mode), Some(ViewMode::Source));
+        });
+        set_ro(&d.path, false);
+        // Unsaved changes: the banner, then Reload takes the file's text.
+        let d = open(cx, b"a\n");
+        with(cx, &d, |e, _, _| {
+            type_at_end(e, "mine");
+            fs::write(&d.path, b"theirs\n").unwrap();
+            set_ro(&d.path, true);
+            assert!(e.check_disk());
+            assert!(e.external.is_some());
+            assert_eq!(e.read_only, None);
+            e.reload();
+            assert_eq!(e.buffer.text(), "theirs\n");
+            assert!(!e.buffer.is_dirty());
+            assert_eq!(e.read_only.as_deref(), ro);
+            assert_eq!(e.live.mode, ViewMode::Source);
+        });
+        set_ro(&d.path, false);
+    }
+
     /// E2E bug: a read-only file opened writable, and Save replaced it
     /// (the rename ignores its permissions). It opens read-only now; and
     /// one made read-only after opening is not saved.
     #[gpui_kit::test]
     fn a_read_only_file_is_never_replaced(cx: &mut TestAppContext) {
         use crate::live::ViewMode;
-        let set_ro = |p: &Path, ro: bool| {
-            let mut perm = fs::metadata(p).unwrap().permissions();
-            #[allow(clippy::permissions_set_readonly_false)] // undoes our own
-            perm.set_readonly(ro);
-            fs::set_permissions(p, perm).unwrap();
-        };
         let d = open(cx, b"x");
         set_ro(&d.path, true);
         let p = d.path.clone();
