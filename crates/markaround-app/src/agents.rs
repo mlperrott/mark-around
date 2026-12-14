@@ -497,7 +497,7 @@ fn save(doc: DocRef, cx: &mut App) -> Result<Reply, String> {
                 "{name} was deleted on disk: only the user can save it again."
             ));
         }
-        let saved = e.try_save();
+        let saved = e.try_save(cx);
         cx.notify();
         saved.map_err(|why| format!("{name} was not saved: {why}"))
     })?;

@@ -252,26 +252,13 @@ pub(crate) fn file_read_only(path: &std::path::Path) -> Option<String> {
 
 /// Where saving to `path` writes: the file a symbolic link (or a chain of
 /// them) leads to, so the link stays a link. The target need not exist.
+/// Resolved as the Document's key is (`lifecycle::canonical_path`).
 fn save_target(path: &std::path::Path) -> PathBuf {
-    let mut p = path.to_path_buf();
-    // A loop of links never ends: give up and write `path` as named.
-    for _ in 0..40 {
-        let is_link = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
-        if !is_link {
-            return p;
-        }
-        match std::fs::read_link(&p) {
-            Ok(to) => {
-                // `..` in the target folds against the folder as it really
-                // is: the link's folder, links in it followed.
-                let dir = p.parent().unwrap_or(std::path::Path::new(""));
-                let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-                p = lifecycle::join_folded(&dir, &to);
-            }
-            Err(_) => return p,
-        }
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link {
+        return path.to_path_buf();
     }
-    path.to_path_buf()
+    lifecycle::resolve_links(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Apply the recovery journal to a Document just opened from `bytes` (the
@@ -771,15 +758,15 @@ impl Editor {
 
     /// Save to the Document's file, unless the file changed on disk since
     /// the version this Document is based on: then show the banner instead.
-    fn save(&mut self) {
+    fn save(&mut self, cx: &mut Context<Self>) {
         // Why it failed is in the status bar already (`try_save`).
-        let _shown = self.try_save();
+        let _shown = self.try_save(cx);
     }
 
     /// `save`, saying why nothing was written: no file, read-only, the
     /// file changed on disk, or the write failed. The status bar shows the
     /// same.
-    fn try_save(&mut self) -> Result<(), String> {
+    fn try_save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         if let Some(why) = &self.read_only {
             return Err(why.clone());
         }
@@ -790,6 +777,10 @@ impl Editor {
             e.status.set(notice::Notice::error(why.clone()));
             Err(why)
         };
+        // A link retargeted since opening may lead to a file open elsewhere.
+        if let Some(why) = self.open_elsewhere(&path, cx) {
+            return refuse(self, why);
+        }
         let stamp = DiskStamp::of(&path).ok();
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -814,6 +805,8 @@ impl Editor {
             }
         }
         if self.write_to(&path) {
+            // Its key moves with its journal's.
+            self.claim_path(cx);
             Ok(())
         } else {
             Err(self.status.text().unwrap_or("Save failed.").to_owned())

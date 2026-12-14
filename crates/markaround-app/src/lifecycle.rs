@@ -203,35 +203,68 @@ impl EventEmitter<CloseEvent> for Editor {}
 
 /// The canonical form of a Document's path, also for a file not created
 /// yet: its directory resolved, then its name. Two spellings of one file get
-/// the same key, so it is never open twice or journaled twice.
+/// the same key, so it is never open twice or journaled twice. A link to a
+/// file not created yet keys that file, as saving through it writes there.
 pub(crate) fn canonical_path(p: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(p) {
-        return c;
-    }
-    let abs = if p.is_absolute() {
+    resolve_links(p).unwrap_or_else(|_| join_folded(Path::new(""), &absolute(p)))
+}
+
+fn absolute(p: &Path) -> PathBuf {
+    if p.is_absolute() {
         p.to_path_buf()
     } else {
         std::env::current_dir().unwrap_or_default().join(p)
+    }
+}
+
+/// Links followed before giving up, as Linux does: a loop never ends.
+const MAX_LINKS: usize = 40;
+
+/// `p` with every link in it followed, also one that leads to a file not
+/// created yet. Component by component: what exists is resolved (links
+/// followed), what does not yet is added as named. `out` never holds a
+/// link, so a `..` is always its parent: `link/../new.md` is the link
+/// target's sibling, and `nope/../new.md` (nope missing) is `new.md` here.
+/// Fails on a loop of links, or a link that can't be read.
+pub(crate) fn resolve_links(p: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return Ok(c);
+    }
+    let pieces = |p: &Path| -> Vec<PathBuf> {
+        p.components()
+            .rev()
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .collect()
     };
-    // Component by component: what exists is resolved (links followed),
-    // what does not yet is added as named. `out` never holds a link, so a
-    // `..` is always its parent: `link/../new.md` is the link target's
-    // sibling, and `nope/../new.md` (nope missing) is `new.md` here.
+    // Still to walk, the next one last.
+    let mut rest = pieces(&absolute(p));
     let mut out = PathBuf::new();
-    for c in abs.components() {
-        match c {
-            std::path::Component::CurDir => continue,
-            std::path::Component::ParentDir => {
-                out.pop();
+    let mut hops = 0;
+    while let Some(piece) = rest.pop() {
+        let next = join_folded(&out, &piece);
+        let named = !matches!(
+            piece.components().next(),
+            Some(std::path::Component::CurDir | std::path::Component::ParentDir) | None
+        );
+        out = match std::fs::symlink_metadata(&next) {
+            Ok(m) if named && m.file_type().is_symlink() => {
+                hops += 1;
+                if hops > MAX_LINKS {
+                    return Err(std::io::Error::other(format!(
+                        "too many levels of symbolic links at {}",
+                        p.display()
+                    )));
+                }
+                // Walk the target in its place, from the link's folder (an
+                // absolute target replaces it).
+                rest.extend(pieces(&std::fs::read_link(&next)?));
                 continue;
             }
-            c => out.push(c),
-        }
-        if let Ok(real) = std::fs::canonicalize(&out) {
-            out = real;
-        }
+            Ok(_) => std::fs::canonicalize(&next).unwrap_or(next),
+            Err(_) => next,
+        };
     }
-    out
+    Ok(out)
 }
 
 /// `dir` joined with `rel`, its `.` and `..` folded away lexically, as the
@@ -303,32 +336,39 @@ impl Editor {
                 break;
             }
         }));
-        self.claim_path(None, cx);
+        self.claim_path(cx);
         let id = cx.entity_id();
-        let release = cx.on_release(move |e, cx| {
-            if let (Some(p), Some(open)) = (&e.path, cx.try_global::<OpenPaths>()) {
-                let key = canonical_path(p);
-                if open.0.get(&key) == Some(&id) {
-                    cx.global_mut::<OpenPaths>().0.remove(&key);
-                }
+        // By id, not path: the path may resolve elsewhere by now.
+        let release = cx.on_release(move |_, cx| {
+            if cx.try_global::<OpenPaths>().is_some() {
+                cx.global_mut::<OpenPaths>().0.retain(|_, v| *v != id);
             }
         });
         self.subscriptions.push(release);
     }
 
-    /// Record this Editor as the one with its file open, dropping `old`.
-    fn claim_path(&mut self, old: Option<PathBuf>, cx: &mut Context<Self>) {
+    /// Record this Editor as the one with its file open, under the key its
+    /// journal has, dropping any key it had before (a save may move it:
+    /// Save As, or a link retargeted since it was opened).
+    pub(crate) fn claim_path(&mut self, cx: &mut Context<Self>) {
         let id = cx.entity_id();
         let open = &mut cx.default_global::<OpenPaths>().0;
-        if let Some(old) = old {
-            let key = canonical_path(&old);
-            if open.get(&key) == Some(&id) {
-                open.remove(&key);
-            }
-        }
+        open.retain(|_, v| *v != id);
         if let Some(p) = &self.path {
             open.insert(canonical_path(p), id);
         }
+    }
+
+    /// Why saving to `path` must not happen: another Editor has that file
+    /// open, so the two would write one file and share its journal.
+    pub(crate) fn open_elsewhere(&self, path: &Path, cx: &Context<Self>) -> Option<String> {
+        let other = editor_for(path, cx).is_some_and(|id| id != cx.entity_id());
+        other.then(|| {
+            format!(
+                "Not saved: {} is open in another tab. Close it first.",
+                path.display()
+            )
+        })
     }
 
     /// Look at the file on a background thread, then react on this one. At
@@ -538,7 +578,7 @@ impl Editor {
     /// Cmd/Ctrl+S: save, asking for a path first if the Document has none.
     pub(crate) fn save_or_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.path.is_some() {
-            self.save();
+            self.save(cx);
         } else {
             self.save_as(false, window, cx);
         }
@@ -589,17 +629,13 @@ impl Editor {
     /// any overwrite, but a file open in another tab is refused: two Editors
     /// would then write one file and share its journal.
     pub(crate) fn save_as_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        if editor_for(&path, cx).is_some_and(|id| id != cx.entity_id()) {
-            self.status.set(crate::notice::Notice::error(format!(
-                "Not saved: {} is open in another tab. Close it first.",
-                path.display()
-            )));
+        if let Some(why) = self.open_elsewhere(&path, cx) {
+            self.status.set(crate::notice::Notice::error(why));
             return false;
         }
-        let old = self.path.clone();
         let saved = self.write_to(&path);
-        if saved && old.as_ref() != Some(&path) {
-            self.claim_path(old, cx);
+        if saved {
+            self.claim_path(cx);
         }
         saved
     }
@@ -691,7 +727,7 @@ impl Editor {
                         e.save_as(true, window, cx);
                     }
                     Some("Save") => {
-                        e.save();
+                        e.save(cx);
                         cx.emit(if e.buffer.is_dirty() {
                             CloseEvent::Kept // refused or failed; the status says why
                         } else {
@@ -1168,19 +1204,19 @@ mod tests {
     #[gpui_kit::test]
     fn dirty_document_gets_the_banner_and_save_is_refused(cx: &mut TestAppContext) {
         let d = open(cx, b"base\n");
-        with(cx, &d, |e, _, _| {
+        with(cx, &d, |e, _, cx| {
             type_at_end(e, "mine\n");
             fs::write(&d.path, b"theirs, longer\n").unwrap();
             assert!(e.check_disk());
             assert_eq!(e.buffer.text(), "base\nmine\n");
             assert!(matches!(e.external, Some(External::Changed(_))));
-            e.save();
+            e.save(cx);
             assert_eq!(fs::read(&d.path).unwrap(), b"theirs, longer\n");
             assert!(e.buffer.is_dirty());
             // Keep mine: the next save replaces the file.
             e.keep_mine();
             assert_eq!(e.external, None);
-            e.save();
+            e.save(cx);
             assert_eq!(fs::read(&d.path).unwrap(), b"base\nmine\n");
             assert!(!e.buffer.is_dirty());
         });
@@ -1189,10 +1225,10 @@ mod tests {
     #[gpui_kit::test]
     fn save_notices_a_change_the_poll_has_not_seen(cx: &mut TestAppContext) {
         let d = open(cx, b"base\n");
-        with(cx, &d, |e, _, _| {
+        with(cx, &d, |e, _, cx| {
             type_at_end(e, "mine\n");
             fs::write(&d.path, b"theirs\n").unwrap();
-            e.save();
+            e.save(cx);
             assert_eq!(fs::read(&d.path).unwrap(), b"theirs\n");
             assert!(e.external.is_some());
             assert!(e.status.get().is_some());
@@ -1202,7 +1238,7 @@ mod tests {
     #[gpui_kit::test]
     fn reload_takes_the_file_and_undo_gives_mine_back(cx: &mut TestAppContext) {
         let d = open(cx, b"base\n");
-        with(cx, &d, |e, _, _| {
+        with(cx, &d, |e, _, cx| {
             type_at_end(e, "mine\n");
             fs::write(&d.path, b"theirs, longer\n").unwrap();
             e.check_disk();
@@ -1215,7 +1251,7 @@ mod tests {
             // Mine no longer matches the file, so it is Dirty, and saving
             // replaces the file that was reloaded.
             assert!(e.buffer.is_dirty());
-            e.save();
+            e.save(cx);
             assert_eq!(fs::read(&d.path).unwrap(), b"base\nmine\n");
         });
     }
@@ -1250,13 +1286,13 @@ mod tests {
     #[gpui_kit::test]
     fn deleted_file_makes_the_document_dirty_and_save_recreates_it(cx: &mut TestAppContext) {
         let d = open(cx, b"keep me\n");
-        with(cx, &d, |e, _, _| {
+        with(cx, &d, |e, _, cx| {
             fs::remove_file(&d.path).unwrap();
             assert!(e.check_disk());
             assert_eq!(e.external, Some(External::Deleted));
             assert!(e.buffer.is_dirty());
             assert!(!e.check_disk(), "reported once");
-            e.save();
+            e.save(cx);
             assert_eq!(fs::read(&d.path).unwrap(), b"keep me\n");
             assert_eq!(e.external, None);
             assert!(!e.buffer.is_dirty());
@@ -1479,11 +1515,11 @@ mod tests {
         // A crash: the window never closes. The next launch opens the file.
         let p = path.clone();
         let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
-        w.update(cx, |e, _, _| {
+        w.update(cx, |e, _, cx| {
             assert_eq!(e.buffer.text(), "UNSAVED");
             assert!(e.buffer.is_dirty());
             assert_eq!(e.status.text(), Some("Recovered unsaved changes."));
-            e.save();
+            e.save(cx);
             assert_eq!(fs::read(&path).unwrap(), b"UNSAVED");
             assert!(!journal.exists());
         })
@@ -1511,13 +1547,17 @@ mod tests {
         ] {
             let p = d.join(name);
             let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
-            w.update(cx, |e, _, _| {
+            w.update(cx, |e, window, cx| {
+                e.watch(window, cx);
                 let tail = &want[want.len() - 2..];
                 type_at_end(e, std::str::from_utf8(tail).unwrap());
-                assert!(e.try_save().is_ok());
+                assert!(e.try_save(cx).is_ok());
                 assert_eq!(e.path.as_deref(), Some(d.join(name).as_path()));
             })
             .unwrap();
+            // Closed, so the next link to the same file may open it.
+            w.update(cx, |_, window, _| window.remove_window()).unwrap();
+            cx.run_until_parked();
             assert!(fs::symlink_metadata(d.join(name))
                 .unwrap()
                 .file_type()
@@ -1548,22 +1588,22 @@ mod tests {
         set_ro(&d.path, true);
         let p = d.path.clone();
         let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
-        w.update(cx, |e, _, _| {
+        w.update(cx, |e, _, cx| {
             assert_eq!(
                 e.read_only.as_deref(),
                 Some("File is read-only: opened read-only.")
             );
             assert_eq!(e.live.mode, ViewMode::Source);
-            assert!(e.try_save().is_err());
+            assert!(e.try_save(cx).is_err());
         })
         .unwrap();
         // Writable when opened, read-only by the time of saving.
         set_ro(&d.path, false);
-        with(cx, &d, |e, _, _| {
+        with(cx, &d, |e, _, cx| {
             assert_eq!(e.read_only, None);
             type_at_end(e, "y");
             set_ro(&d.path, true);
-            assert!(e.try_save().is_err());
+            assert!(e.try_save(cx).is_err());
             assert_eq!(e.status.text(), Some("Not saved: the file is read-only."));
             assert!(e.buffer.is_dirty());
         });
@@ -1579,7 +1619,7 @@ mod tests {
         use crate::live::ViewMode;
         let bytes = b"H\x00i\x00\n\x00";
         let d = open(cx, bytes);
-        with(cx, &d, |e, _, _| {
+        with(cx, &d, |e, _, cx| {
             assert_eq!(
                 e.read_only.as_deref(),
                 Some("Not UTF-8 text: opened read-only.")
@@ -1587,9 +1627,82 @@ mod tests {
             assert_eq!(e.live.mode, ViewMode::Source);
             assert_eq!(e.buffer.text(), "H\u{2400}i\u{2400}\n\u{2400}");
             e.insert("X", true);
-            assert!(e.try_save().is_err());
+            assert!(e.try_save(cx).is_err());
         });
         assert_eq!(fs::read(&d.path).unwrap(), bytes);
+    }
+
+    /// Neon review: a link to a file not created yet was keyed by the link
+    /// (`canonicalize` fails on it) and journaled by its target after the
+    /// first save, so the open-files list and the journal disagreed: the
+    /// file could open twice. Both key the target now, before and after
+    /// the save; a save moves the key when the link was retargeted; and a
+    /// closed Editor leaves no key behind, whatever its path resolves to.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_link_to_a_file_not_created_yet_is_keyed_by_its_target(cx: &mut TestAppContext) {
+        use super::{canonical_path, editor_for, open_key};
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().canonicalize().unwrap();
+        fs::create_dir(d.join("sub")).unwrap();
+        symlink("sub/later.md", d.join("dangling.md")).unwrap();
+        let (link, target) = (d.join("dangling.md"), d.join("sub/later.md"));
+        assert_eq!(canonical_path(&link), target);
+        let p = link.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        let id = w
+            .update(cx, |e, window, cx| {
+                e.watch(window, cx);
+                assert_eq!(e.journal.as_ref().unwrap().path(), journal_of(&target));
+                cx.entity_id()
+            })
+            .unwrap();
+        let held = |cx: &mut TestAppContext, p: &Path| cx.update(|cx| editor_for(p, cx));
+        assert_eq!(held(cx, &target), Some(id));
+        // Save As onto the link from another tab is refused.
+        let other = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        let l = link.clone();
+        other
+            .update(cx, |e, _, cx| {
+                e.insert("other", true);
+                assert!(!e.save_as_to(l, cx));
+            })
+            .unwrap();
+        w.update(cx, |e, _, cx| {
+            e.insert("A", true);
+            assert!(e.try_save(cx).is_ok());
+            assert_eq!(e.journal.as_ref().unwrap().path(), journal_of(&target));
+        })
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"A");
+        assert_eq!(held(cx, &link), Some(id));
+        assert_eq!(held(cx, &target), Some(id));
+        // Retargeted since: the save writes the new target, keyed so.
+        fs::remove_file(&link).unwrap();
+        symlink("sub/moved.md", &link).unwrap();
+        let moved = d.join("sub/moved.md");
+        w.update(cx, |e, _, cx| {
+            e.insert("B", true);
+            assert!(e.try_save(cx).is_ok());
+        })
+        .unwrap();
+        assert_eq!(fs::read(&moved).unwrap(), b"AB");
+        assert_eq!(cx.update(|cx| open_key(id, cx)), Some(moved.clone()));
+        assert_eq!(held(cx, &target), None);
+        // Retargeted again, then closed: its key still goes.
+        fs::remove_file(&link).unwrap();
+        symlink("sub/later.md", &link).unwrap();
+        w.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(held(cx, &moved), None);
+        assert_eq!(cx.update(|cx| open_key(id, cx)), None);
+    }
+
+    fn journal_of(p: &Path) -> PathBuf {
+        markaround_text::journal::Journal::new(&crate::journal_dir(), p)
+            .path()
+            .to_path_buf()
     }
 
     /// Neon review: a link's relative target joined onto a `\\?\` folder
@@ -1623,9 +1736,9 @@ mod tests {
         let path = link.join("new.md");
         let p = path.clone();
         let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
-        w.update(cx, |e, _, _| {
+        w.update(cx, |e, _, cx| {
             e.insert("a", true);
-            e.save();
+            e.save(cx);
             e.insert("b", true);
             let expected = markaround_text::journal::Journal::new(
                 &crate::journal_dir(),
@@ -1647,9 +1760,9 @@ mod tests {
         if fs::read(&d.path).is_ok() {
             return; // running as root: nothing is unreadable
         }
-        with(cx, &d, |e, _, _| {
+        with(cx, &d, |e, _, cx| {
             type_at_end(e, "y");
-            e.save();
+            e.save(cx);
             assert!(e.buffer.is_dirty());
             assert!(e.status.text().unwrap().starts_with("Not saved"));
         });
@@ -1760,15 +1873,15 @@ mod tests {
     #[gpui_kit::test]
     fn resolving_the_banner_clears_the_save_refusal(cx: &mut TestAppContext) {
         let d = open(cx, b"base\n");
-        with(cx, &d, |e, _, _| {
+        with(cx, &d, |e, _, cx| {
             type_at_end(e, "mine");
             fs::write(&d.path, b"theirs\n").unwrap();
-            e.save();
+            e.save(cx);
             assert!(e.status.get().is_some());
             e.keep_mine();
             assert!(e.status.get().is_none());
             fs::write(&d.path, b"other!\n").unwrap();
-            e.save();
+            e.save(cx);
             assert!(e.status.get().is_some());
             e.reload();
             assert!(e.status.get().is_none());
