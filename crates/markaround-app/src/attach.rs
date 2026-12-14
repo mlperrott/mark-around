@@ -162,14 +162,79 @@ pub(crate) struct Written {
 /// another in the same batch. Best effort: the image is still on the
 /// clipboard.
 pub(crate) fn remove_written(written: &[Written]) {
-    for w in written {
+    settle_written(written, written);
+}
+
+/// The folders made for pastes not settled yet (inserted or refused), with
+/// how many such pastes own each. A paste that writes into one of them
+/// owns it too, though another paste made it: the folder is taken away
+/// only once the last of its pastes settles, refused, so two refused
+/// pastes never leave it behind whichever is cleaned up first.
+static UNSETTLED: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+
+fn unsettled() -> std::sync::MutexGuard<'static, Vec<(PathBuf, usize)>> {
+    UNSETTLED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Count `w` as an owner of the folders it made, and of each unsettled
+/// folder above its file that another paste made, adding those to its
+/// `made` (deepest first).
+fn own_folders(w: &mut Written) {
+    let mut table = unsettled();
+    for d in &w.made {
+        match table.iter_mut().find(|(p, _)| p == d) {
+            Some((_, n)) => *n += 1,
+            None => table.push((d.clone(), 1)),
+        }
+    }
+    let Some(parent) = w.file.parent() else {
+        return;
+    };
+    for a in parent.ancestors() {
+        if w.made.iter().any(|d| d == a) {
+            continue;
+        }
+        if let Some((_, n)) = table.iter_mut().find(|(p, _)| p == a) {
+            *n += 1;
+            w.made.push(a.to_path_buf());
+        }
+    }
+    w.made
+        .sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+}
+
+/// Settle the pastes `all`, of which `removed` were not inserted: take
+/// away each file of `removed`, then each folder they own that no
+/// unsettled paste still owns, while it is empty. One that holds anything
+/// else (an inserted image, say) is kept, as is every folder that was
+/// there before. Every file goes first, so a folder one paste made is not
+/// kept for the image of another in the same batch. Best effort: the image
+/// is still on the clipboard.
+pub(crate) fn settle_written(all: &[Written], removed: &[Written]) {
+    for w in removed {
         let _ = std::fs::remove_file(&w.file);
     }
-    let mut dirs: Vec<&PathBuf> = written.iter().flat_map(|w| &w.made).collect();
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    for d in dirs {
-        remove_empty(std::slice::from_ref(d));
+    let mut free = vec![];
+    {
+        let mut table = unsettled();
+        for d in all.iter().flat_map(|w| &w.made) {
+            if let Some(i) = table.iter().position(|(p, _)| p == d) {
+                table[i].1 -= 1;
+                if table[i].1 == 0 {
+                    table.swap_remove(i);
+                }
+            }
+        }
+        // Only a folder no paste still waits on: one owned by a paste
+        // not settled yet stays for it.
+        for d in removed.iter().flat_map(|w| &w.made) {
+            if !table.iter().any(|(p, _)| p == d) && !free.contains(d) {
+                free.push(d.clone());
+            }
+        }
     }
+    free.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    remove_empty(&free);
 }
 
 /// Remove each of `dirs`, deepest first, while it is empty: `remove_dir`
@@ -214,7 +279,13 @@ fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
         .collect();
     for d in missing.into_iter().rev() {
         match std::fs::create_dir(d) {
-            Ok(()) => made.insert(0, std::fs::canonicalize(d)?),
+            Ok(()) => {
+                // Made again after a retry: owned once.
+                let d = std::fs::canonicalize(d)?;
+                if !made.contains(&d) {
+                    made.insert(0, d);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -226,19 +297,23 @@ fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
     }
 }
 
-/// `make(dir)`, which makes a new file in folder `dir`. If `dir` is gone
-/// (a refused paste took it away, empty, a moment ago), it is made again
-/// once, as `make_dirs` says, and `make` tried again.
+/// Make folder `dir` as `make_dirs` says, then `make(canonical dir)`,
+/// which makes a new file in it; returns both. If the folder goes missing
+/// on the way (a refused paste took it away, empty, a moment ago), all of
+/// it is done again, once.
 fn in_dir<T>(
     dir: &Path,
     made: &mut Vec<PathBuf>,
     make: impl Fn(&Path) -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    match make(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            make_dirs(dir, made)?;
-            make(dir)
-        }
+) -> std::io::Result<(PathBuf, T)> {
+    let attempt = |made: &mut Vec<PathBuf>| -> std::io::Result<(PathBuf, T)> {
+        make_dirs(dir, made)?;
+        let dir = std::fs::canonicalize(dir)?;
+        let t = make(&dir)?;
+        Ok((dir, t))
+    };
+    match attempt(made) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => attempt(made),
         r => r,
     }
 }
@@ -423,12 +498,10 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
     // still empty) when it fails.
     let mut made = vec![];
     let written = (|| -> Result<PathBuf, String> {
-        make_dirs(dir, &mut made).map_err(io)?;
-        let dir = std::fs::canonicalize(dir).map_err(io)?;
+        let (dir, tmp) = in_dir(dir, &mut made, |d| Temp::of_bytes(&bytes, d)).map_err(io)?;
         // The other names differ by ASCII alone: if the first can be
-        // linked, so can they.
+        // linked, so can they. (The hidden copy goes when `tmp` drops.)
         link_dest(&dir.join(name(1)), &doc_dir).map_err(why)?;
-        let tmp = in_dir(&dir, &mut made, |d| Temp::of_bytes(&bytes, d)).map_err(io)?;
         let mut links = true;
         for n in 1..MAX_NAMES {
             let to = dir.join(name(n));
@@ -440,19 +513,22 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
         }
         Err(why("too many files of that name".into()))
     })();
-    let dest = written.and_then(|target| match link_dest(&target, &doc_dir) {
-        Ok(dest) => Ok((dest, target)),
-        Err(e) => {
-            let _ = std::fs::remove_file(&target);
-            Err(why(e))
+    match written {
+        Ok(file) => {
+            let mut w = Written { file, made };
+            own_folders(&mut w);
+            match link_dest(&w.file, &doc_dir) {
+                Ok(dest) => Ok(Placed {
+                    alt: String::new(),
+                    dest,
+                    written: Some(w),
+                }),
+                Err(e) => {
+                    remove_written(std::slice::from_ref(&w));
+                    Err(why(e))
+                }
+            }
         }
-    });
-    match dest {
-        Ok((dest, target)) => Ok(Placed {
-            alt: String::new(),
-            dest,
-            written: Some(Written { file: target, made }),
-        }),
         Err(e) => {
             // Best effort, and only ever an empty folder this paste made.
             remove_empty(&made);
@@ -472,13 +548,17 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
 /// only then take the name: a crash or a failed read never leaves part of
 /// an image under it, and a drop racing this one never reads one.
 fn copy_into(src: &Path, dropped: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let dir = std::fs::canonicalize(dir)?;
-    if src.parent() == Some(dir.as_path()) {
-        return Ok(src.to_path_buf());
-    }
     // Dropped images' folders are kept: what was made is no one's to undo.
-    let tmp = in_dir(&dir, &mut vec![], |d| Temp::copy_of(src, d))?;
+    let (dir, tmp) = in_dir(dir, &mut vec![], |d| {
+        if src.parent() == Some(d) {
+            Ok(None)
+        } else {
+            Temp::copy_of(src, d).map(Some)
+        }
+    })?;
+    let Some(tmp) = tmp else {
+        return Ok(src.to_path_buf());
+    };
     let (stem, ext) = file_parts(dropped);
     let mut links = true;
     for n in 0..MAX_NAMES {
@@ -979,11 +1059,13 @@ impl Editor {
                     cx.notify();
                     unwritten
                 })
-                .unwrap_or(written);
-            // Off the UI thread: the folder may be a slow network one.
-            if !unwritten.is_empty() {
+                .unwrap_or_else(|_| written.clone());
+            // Every paste settles, inserted or not, so a folder it shares
+            // with others is freed. Off the UI thread: the folder may be a
+            // slow network one.
+            if !written.is_empty() {
                 cx.background_executor()
-                    .spawn(async move { remove_written(&unwritten) })
+                    .spawn(async move { settle_written(&written, &unwritten) })
                     .await;
             }
         })
@@ -1924,7 +2006,11 @@ mod tests {
         let plan = Plan::new(Some(&doc), None, Some("new/deep"));
         let first = place_bytes(&png(), "s", &plan).unwrap();
         let second = place_bytes(&png(), "t", &plan).unwrap();
-        assert_eq!(second.written.as_ref().unwrap().made, Vec::<PathBuf>::new());
+        // The second shares the folders the first made, unsettled still.
+        assert_eq!(
+            second.written.as_ref().unwrap().made,
+            first.written.as_ref().unwrap().made
+        );
         refuse(cx, vec![Ok(first)]);
         assert_eq!(listing_of(&d.path().join("new/deep")), ["pasted-t.png"]);
         fs::create_dir(d.path().join("kept")).unwrap();
@@ -1988,9 +2074,69 @@ mod tests {
         let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
         let first = place_bytes(&png(), "s", &plan).unwrap().written.unwrap();
         let second = place_bytes(&png(), "t", &plan).unwrap().written.unwrap();
-        assert!(second.made.is_empty());
+        // The second made no folder, but shares the first's.
+        assert_eq!(second.made, first.made);
         remove_written(&[first, second]);
         assert!(listing_of(d.path()).is_empty());
+    }
+
+    /// Found by Greptile: two refused pastes cleaned up one at a time left
+    /// the folder the first made. Its cleanup kept it for the second's
+    /// image, and the second, which made none, never took it away.
+    #[test]
+    fn refused_pastes_cleaned_up_one_at_a_time_leave_no_folder() {
+        use super::{place_bytes, remove_written, settle_written};
+        use gpui_kit::ImageFormat;
+        let d = tempfile::tempdir().unwrap();
+        let plan = Plan::new(Some(&d.path().join("doc.md")), None, Some("new/deep"));
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let first = place_bytes(&png(), "s", &plan).unwrap().written.unwrap();
+        let second = place_bytes(&png(), "t", &plan).unwrap().written.unwrap();
+        remove_written(std::slice::from_ref(&first));
+        assert_eq!(listing_of(&d.path().join("new/deep")).len(), 1);
+        remove_written(std::slice::from_ref(&second));
+        assert!(listing_of(d.path()).is_empty());
+        // Either order, and an inserted paste keeps the folder with its
+        // image, though the refused one settles last.
+        let first = place_bytes(&png(), "u", &plan).unwrap().written.unwrap();
+        let second = place_bytes(&png(), "v", &plan).unwrap().written.unwrap();
+        settle_written(std::slice::from_ref(&second), &[]);
+        remove_written(std::slice::from_ref(&first));
+        assert_eq!(
+            listing_of(&d.path().join("new/deep")),
+            [second.file.file_name().unwrap().to_string_lossy()]
+        );
+        // A paste into a folder that is no unsettled paste's owns nothing.
+        let third = place_bytes(&png(), "w", &plan).unwrap().written.unwrap();
+        assert!(third.made.is_empty());
+        remove_written(std::slice::from_ref(&third));
+        assert_eq!(listing_of(&d.path().join("new/deep")).len(), 1);
+    }
+
+    /// Found by Greptile: the folder could go between being made and the
+    /// file being written into it, before the retry covered that step.
+    /// The whole of it, folder and all, is done again.
+    #[test]
+    fn a_folder_gone_before_the_write_is_made_again_with_it() {
+        use super::in_dir;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("a/assets");
+        let mut made = vec![];
+        let calls = std::cell::Cell::new(0);
+        let (at, ()) = in_dir(&dir, &mut made, |at| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                fs::remove_dir(at).unwrap();
+                fs::remove_dir(at.parent().unwrap()).unwrap();
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            fs::write(at.join("x"), b"x")
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(at, canon(&dir));
+        assert_eq!(listing_of(&dir), ["x"]);
+        assert!(made.contains(&canon(&dir)));
     }
 
     /// Found by the Neon review: a refused paste's cleanup can take away
