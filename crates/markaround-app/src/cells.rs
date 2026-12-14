@@ -242,7 +242,9 @@ impl Editor {
                 return Some(false);
             }
             match reach {
-                Reach::Char => self.buffer.next_grapheme(caret),
+                // A cluster can reach past the cell (a Prepend char before
+                // its pipe): only the cell's part of it goes.
+                Reach::Char => self.buffer.next_grapheme(caret).min(text.end),
                 Reach::Word => self.buffer.next_word_end(caret).clamp(caret, text.end),
                 Reach::RowEdge => text.end,
             }
@@ -253,7 +255,8 @@ impl Editor {
             // A word or more stops at the cell's text: the padding before
             // it is the row's, not the cell's.
             match reach {
-                Reach::Char => self.buffer.prev_grapheme(caret),
+                // Nor back past it (a combining mark just after a pipe).
+                Reach::Char => self.buffer.prev_grapheme(caret).max(x.start),
                 Reach::Word => self
                     .buffer
                     .prev_word_start(caret)
@@ -949,6 +952,35 @@ mod tests {
             e.move_to(doc.find('\\').unwrap(), false, false);
             e.delete(true);
             assert_eq!(text(e), doc.replace("a\\\\\\|b", "a\\|b  "));
+        })
+        .unwrap();
+    }
+
+    /// Backspace and Delete take a grapheme cluster only as far as the
+    /// cell reaches (bug: a combining mark just after a pipe, or a Prepend
+    /// char just before one, is one cluster with the pipe, and the delete
+    /// fell through to a raw edit that took the pipe too).
+    #[gpui_kit::test]
+    fn a_cluster_across_a_pipe_is_deleted_only_within_the_cell(cx: &mut TestAppContext) {
+        let doc = "|\u{301}a | b\u{600}|\n|---|---|\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            e.move_to(doc.find('a').unwrap(), false, false);
+            assert_eq!(cell(e), Some((0, 0)));
+            e.delete(false);
+            let t = text(e);
+            assert!(!t.contains('\u{301}'), "{t:?}");
+            assert_eq!(t.matches('|').count(), 6, "{t:?}");
+            assert!(e.line_view(0).table.is_some(), "{t:?}");
+            e.undo();
+            assert_eq!(text(e), doc);
+            e.move_to(doc.find('\u{600}').unwrap(), false, false);
+            assert_eq!(cell(e), Some((0, 1)));
+            e.delete(true);
+            let t = text(e);
+            assert!(!t.contains('\u{600}'), "{t:?}");
+            assert_eq!(t.matches('|').count(), 6, "{t:?}");
+            assert!(e.line_view(0).table.is_some(), "{t:?}");
         })
         .unwrap();
     }
