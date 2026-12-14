@@ -2175,11 +2175,15 @@ mod tests {
         let plan = Plan::new(Some(&doc), None, Some("new/../assets"));
         let png = pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
         let w = place_bytes(&png, "s", &plan).unwrap().written.unwrap();
-        let (assets, new) = (
-            canon(&d.path().join("assets")),
-            canon(&d.path().join("new")),
-        );
-        assert_eq!(w.made, [assets, new]);
+        let assets = canon(&d.path().join("assets"));
+        // Unix makes `new` on the way to `new/..`; Windows folds `new/..`
+        // away before it reaches the disk, so makes `assets` alone.
+        let mut expected = vec![assets];
+        if cfg!(not(windows)) {
+            expected.push(canon(&d.path().join("new")));
+        }
+        assert_eq!(w.made, expected);
+        assert!(!w.made.contains(&canon(d.path())));
         super::remove_written(&[w]);
         assert_eq!(listing_of(d.path()), ["sub"]);
     }
