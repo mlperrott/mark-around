@@ -193,9 +193,10 @@ fn is_real_dir(m: &std::fs::Metadata) -> bool {
 }
 
 /// Make folder `dir` and any missing above it, top down, adding each this
-/// call made itself to `made`, deepest first: one that `create_dir` finds
-/// already there (made meanwhile by someone else) is not this call's, and
-/// is never put in `made`. On an error, `made` holds what was made so far.
+/// call made itself to `made`, deepest first, as canonical paths (`dir`
+/// may be relative, or name `..`): one that `create_dir` finds already
+/// there (made meanwhile by someone else) is not this call's, and is never
+/// put in `made`. On an error, `made` holds what was made so far.
 fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let missing: Vec<&Path> = dir
         .ancestors()
@@ -207,7 +208,7 @@ fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
         .collect();
     for d in missing.into_iter().rev() {
         match std::fs::create_dir(d) {
-            Ok(()) => made.insert(0, d.to_path_buf()),
+            Ok(()) => made.insert(0, std::fs::canonicalize(d)?),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -1283,7 +1284,7 @@ mod tests {
                 dest: "assets/pasted-20261213-101500.png".into(),
                 written: Some(Written {
                     file: canon(&first),
-                    made: vec![notes.path().join("assets")],
+                    made: vec![canon(&notes.path().join("assets"))],
                 }),
             }
         );
@@ -1895,7 +1896,10 @@ mod tests {
         fs::create_dir(d.path().join("a")).unwrap();
         let mut made = vec![];
         make_dirs(&d.path().join("a/b/c"), &mut made).unwrap();
-        assert_eq!(made, [d.path().join("a/b/c"), d.path().join("a/b")]);
+        assert_eq!(
+            made,
+            [canon(&d.path().join("a/b/c")), canon(&d.path().join("a/b"))]
+        );
         let mut again = vec![];
         make_dirs(&d.path().join("a/b/c"), &mut again).unwrap();
         assert!(again.is_empty());
@@ -1920,6 +1924,29 @@ mod tests {
         }
         remove_empty(&made);
         assert_eq!(listing_of(&d.path().join("a")), Vec::<String>::new());
+    }
+
+    /// Found by the Neon review: the folders a paste made were kept as
+    /// the attachments folder was named, so a Document path or setting
+    /// with `..` in it gave `new/..` (the Document's own folder) as one,
+    /// and a relative one gave paths that change with the working folder.
+    #[test]
+    fn the_folders_a_paste_made_are_canonical() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("sub")).unwrap();
+        let doc = d.path().join("sub/../doc.md");
+        let plan = Plan::new(Some(&doc), None, Some("new/../assets"));
+        let png = pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let w = place_bytes(&png, "s", &plan).unwrap().written.unwrap();
+        let (assets, new) = (
+            canon(&d.path().join("assets")),
+            canon(&d.path().join("new")),
+        );
+        assert_eq!(w.made, [assets, new]);
+        w.remove();
+        assert_eq!(listing_of(d.path()), ["sub"]);
     }
 
     #[gpui_kit::test]
