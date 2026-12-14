@@ -135,15 +135,42 @@ impl Plan {
 pub(crate) struct Placed {
     pub alt: String,
     pub dest: String,
-    /// The file a paste of image data wrote for it, which is no one
-    /// else's: removed again if the image is not inserted. None for a
-    /// dropped or pasted file and its copy, which are kept.
-    pub written: Option<PathBuf>,
+    /// What a paste of image data wrote for it, which is no one else's:
+    /// removed again if the image is not inserted. None for a dropped or
+    /// pasted file and its copy, which are kept.
+    pub written: Option<Written>,
 }
 
 impl Placed {
     pub(crate) fn markdown(&self) -> String {
         format!("![{}]({})", self.alt, self.dest)
+    }
+}
+
+/// The file a paste of image data wrote, and the folders it made for it
+/// (the attachments folder, and any missing above it), deepest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Written {
+    pub file: PathBuf,
+    pub made: Vec<PathBuf>,
+}
+
+impl Written {
+    /// Take the file away again, then each folder made for it while it is
+    /// empty: one that holds anything else (another paste's image, say)
+    /// is kept, as is every folder that was there before. Best effort:
+    /// the image is still on the clipboard.
+    pub(crate) fn remove(&self) {
+        let _ = std::fs::remove_file(&self.file);
+        remove_empty(&self.made);
+    }
+}
+
+/// Remove each of `dirs`, deepest first, while it is empty: `remove_dir`
+/// never removes a folder with anything in it.
+fn remove_empty(dirs: &[PathBuf]) {
+    for d in dirs {
+        let _ = std::fs::remove_dir(d);
     }
 }
 
@@ -334,12 +361,8 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
         })
         .map(Path::to_path_buf)
         .collect();
-    let unmake = || {
-        for d in &made {
-            // Best effort, and only ever an empty folder this paste made.
-            let _ = std::fs::remove_dir(d);
-        }
-    };
+    // Best effort, and only ever an empty folder this paste made.
+    let unmake = || remove_empty(&made);
     let written = (|| -> Result<PathBuf, String> {
         std::fs::create_dir_all(dir).map_err(io)?;
         let dir = std::fs::canonicalize(dir).map_err(io)?;
@@ -369,7 +392,7 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
         Ok((dest, target)) => Ok(Placed {
             alt: String::new(),
             dest,
-            written: Some(target),
+            written: Some(Written { file: target, made }),
         }),
         Err(e) => {
             unmake();
@@ -882,7 +905,7 @@ impl Editor {
         self.images_pending += 1;
         cx.spawn(async move |this, cx| {
             let placed = work.await;
-            let written: Vec<PathBuf> = placed
+            let written: Vec<Written> = placed
                 .iter()
                 .filter_map(|p| p.as_ref().ok()?.written.clone())
                 .collect();
@@ -894,11 +917,9 @@ impl Editor {
                 })
                 .is_err();
             // The Document closed meanwhile: what a paste wrote for it is
-            // no one's (best effort: the image is still on the clipboard).
+            // no one's, and so are the folders it made for it.
             if closed {
-                for f in &written {
-                    let _ = std::fs::remove_file(f);
-                }
+                written.iter().for_each(Written::remove);
             }
         })
         .detach();
@@ -952,13 +973,8 @@ impl Editor {
             }
         }
         // Files a paste wrote for images that are not inserted are no
-        // one's: taken away again (best effort: the image is still on the
-        // clipboard).
-        let unwrite = |written: &[PathBuf]| {
-            for f in written {
-                let _ = std::fs::remove_file(f);
-            }
-        };
+        // one's, nor are the folders it made for them: taken away again.
+        let unwrite = |written: &[Written]| written.iter().for_each(Written::remove);
         let refused = if self.path != path {
             Some("the Document was saved elsewhere meanwhile")
         } else {
@@ -1041,7 +1057,9 @@ impl Editor {
 #[cfg(test)]
 #[allow(clippy::string_slice)]
 mod tests {
-    use super::{absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot};
+    use super::{
+        absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot, Written,
+    };
     use crate::Editor;
     use gpui_kit::{TestAppContext, WindowHandle};
     use markaround_text::Buffer;
@@ -1227,7 +1245,10 @@ mod tests {
             Placed {
                 alt: String::new(),
                 dest: "assets/pasted-20261213-101500.png".into(),
-                written: Some(canon(&first)),
+                written: Some(Written {
+                    file: canon(&first),
+                    made: vec![notes.path().join("assets")],
+                }),
             }
         );
         assert_eq!(fs::read(&first).unwrap(), png);
@@ -1753,7 +1774,10 @@ mod tests {
                 Ok(Placed {
                     alt: String::new(),
                     dest: "pasted.png".into(),
-                    written: Some(pasted.clone()),
+                    written: Some(Written {
+                        file: pasted.clone(),
+                        made: vec![],
+                    }),
                 }),
                 Ok(Placed {
                     alt: "d".into(),
@@ -1777,6 +1801,51 @@ mod tests {
             assert!(pasted.exists());
         })
         .unwrap();
+    }
+
+    /// Found by the Greptile review: a pasted image refused once written
+    /// (Reading Mode came on before it landed) took its file away but
+    /// left the `assets/` folder the paste made for it.
+    #[gpui_kit::test]
+    fn a_refused_paste_removes_the_folders_it_made(cx: &mut TestAppContext) {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let w = editor(cx, "x\n");
+        let refuse = |cx: &mut TestAppContext, placed: Vec<Result<Placed, String>>| {
+            w.update(cx, |e, _, _| {
+                e.path = Some(doc.clone());
+                e.live.mode = crate::live::ViewMode::Reading;
+                e.finish_image_files(placed, Spot::At(0), e.buffer.revision(), Some(doc.clone()));
+                assert!(e.status.text().unwrap().contains("Reading Mode"));
+                assert_eq!(e.buffer.text(), "x\n");
+            })
+            .unwrap();
+        };
+        // The default folder, and a nested one: every folder made goes.
+        for setting in [None, Some("pics/2026/dec")] {
+            let plan = Plan::new(Some(&doc), None, setting);
+            let placed = place_bytes(&png(), "s", &plan).unwrap();
+            assert!(!listing_of(d.path()).is_empty());
+            refuse(cx, vec![Ok(placed)]);
+            assert!(listing_of(d.path()).is_empty(), "{setting:?}");
+        }
+        // A folder made for this paste that now holds something else (a
+        // second paste's image), and one that was there before: kept.
+        let plan = Plan::new(Some(&doc), None, Some("new/deep"));
+        let first = place_bytes(&png(), "s", &plan).unwrap();
+        let second = place_bytes(&png(), "t", &plan).unwrap();
+        assert_eq!(second.written.as_ref().unwrap().made, Vec::<PathBuf>::new());
+        refuse(cx, vec![Ok(first)]);
+        assert_eq!(listing_of(&d.path().join("new/deep")), ["pasted-t.png"]);
+        fs::create_dir(d.path().join("kept")).unwrap();
+        let plan = Plan::new(Some(&doc), None, Some("kept"));
+        let third = place_bytes(&png(), "u", &plan).unwrap();
+        refuse(cx, vec![Ok(third)]);
+        assert!(d.path().join("kept").is_dir());
+        assert!(listing_of(&d.path().join("kept")).is_empty());
     }
 
     #[gpui_kit::test]
