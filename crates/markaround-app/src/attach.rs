@@ -220,6 +220,23 @@ fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
     }
 }
 
+/// `make(dir)`, which makes a new file in folder `dir`. If `dir` is gone
+/// (a refused paste took it away, empty, a moment ago), it is made again
+/// once, as `make_dirs` says, and `make` tried again.
+fn in_dir<T>(
+    dir: &Path,
+    made: &mut Vec<PathBuf>,
+    make: impl Fn(&Path) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    match make(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            make_dirs(dir, made)?;
+            make(dir)
+        }
+        r => r,
+    }
+}
+
 /// Place each image of `paths` by `plan`: copy it if it must be, and work
 /// out its link. Reads and writes files: run it off the UI thread. An
 /// error says which file and why.
@@ -405,7 +422,7 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
         // The other names differ by ASCII alone: if the first can be
         // linked, so can they.
         link_dest(&dir.join(name(1)), &doc_dir).map_err(why)?;
-        let tmp = Temp::of_bytes(&bytes, &dir).map_err(io)?;
+        let tmp = in_dir(&dir, &mut made, |d| Temp::of_bytes(&bytes, d)).map_err(io)?;
         let mut links = true;
         for n in 1..MAX_NAMES {
             let to = dir.join(name(n));
@@ -454,7 +471,8 @@ fn copy_into(src: &Path, dropped: &Path, dir: &Path) -> std::io::Result<PathBuf>
     if src.parent() == Some(dir.as_path()) {
         return Ok(src.to_path_buf());
     }
-    let tmp = Temp::copy_of(src, &dir)?;
+    // Dropped images' folders are kept: what was made is no one's to undo.
+    let tmp = in_dir(&dir, &mut vec![], |d| Temp::copy_of(src, d))?;
     let (stem, ext) = file_parts(dropped);
     let mut links = true;
     for n in 0..MAX_NAMES {
@@ -1924,6 +1942,28 @@ mod tests {
         }
         remove_empty(&made);
         assert_eq!(listing_of(&d.path().join("a")), Vec::<String>::new());
+    }
+
+    /// Found by the Neon review: a refused paste's cleanup can take away
+    /// a shared folder, empty for a moment, just as another paste or drop
+    /// writes into it. The folder is made again, once, and owned anew.
+    #[test]
+    fn a_folder_taken_away_meanwhile_is_made_again() {
+        use super::in_dir;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("assets");
+        let mut made = vec![];
+        in_dir(&dir, &mut made, |d| fs::write(d.join("x"), b"x")).unwrap();
+        assert_eq!(made, [canon(&dir)]);
+        assert_eq!(listing_of(&dir), ["x"]);
+        // Another error is not retried.
+        let calls = std::cell::Cell::new(0);
+        let e = in_dir(&dir, &mut made, |_| -> std::io::Result<()> {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::other("no"))
+        });
+        assert!(e.is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     /// Found by the Neon review: the folders a paste made were kept as
