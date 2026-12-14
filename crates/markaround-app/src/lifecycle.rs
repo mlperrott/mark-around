@@ -1699,6 +1699,40 @@ mod tests {
         assert_eq!(cx.update(|cx| open_key(id, cx)), None);
     }
 
+    /// Neon review: a loop of links made saving write the path as named,
+    /// replacing the link with a regular file. The save fails instead.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn saving_through_a_loop_of_links_fails_and_keeps_them(cx: &mut TestAppContext) {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.md"), dir.path().join("b.md"));
+        symlink("b.md", &a).unwrap();
+        symlink("a.md", &b).unwrap();
+        let p = a.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        let other = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
+        w.update(cx, |e, _, cx| {
+            e.read_only = None; // as if it opened: a loop can't be read
+            e.insert("x", true);
+            // Refused before writing: the file can't be read to check it.
+            assert!(e.try_save(cx).is_err());
+            assert!(e.buffer.is_dirty());
+        })
+        .unwrap();
+        let p = b.clone();
+        other
+            .update(cx, |e, _, cx| {
+                e.insert("y", true);
+                assert!(!e.save_as_to(p, cx));
+                assert!(e.status.text().unwrap().starts_with("Save failed: "));
+            })
+            .unwrap();
+        for p in [&a, &b] {
+            assert!(fs::symlink_metadata(p).unwrap().file_type().is_symlink());
+        }
+    }
+
     fn journal_of(p: &Path) -> PathBuf {
         markaround_text::journal::Journal::new(&crate::journal_dir(), p)
             .path()

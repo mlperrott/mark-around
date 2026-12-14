@@ -252,13 +252,15 @@ pub(crate) fn file_read_only(path: &std::path::Path) -> Option<String> {
 
 /// Where saving to `path` writes: the file a symbolic link (or a chain of
 /// them) leads to, so the link stays a link. The target need not exist.
-/// Resolved as the Document's key is (`lifecycle::canonical_path`).
-fn save_target(path: &std::path::Path) -> PathBuf {
+/// Resolved as the Document's key is (`lifecycle::canonical_path`). Fails
+/// on a loop of links or one that can't be read: writing the path as named
+/// would replace the link.
+fn save_target(path: &std::path::Path) -> std::io::Result<PathBuf> {
     let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     if !is_link {
-        return path.to_path_buf();
+        return Ok(path.to_path_buf());
     }
-    lifecycle::resolve_links(path).unwrap_or_else(|_| path.to_path_buf())
+    lifecycle::resolve_links(path)
 }
 
 /// Apply the recovery journal to a Document just opened from `bytes` (the
@@ -822,7 +824,14 @@ impl Editor {
         self.end_composition();
         self.buffer.commit_group();
         // Through a link, the file it leads to is replaced, never the link.
-        let target = save_target(path);
+        let target = match save_target(path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status
+                    .set(notice::Notice::error(format!("Save failed: {e}")));
+                return false;
+            }
+        };
         // The rename below would replace a read-only file regardless.
         if std::fs::metadata(&target).is_ok_and(|m| m.permissions().readonly()) {
             self.status
