@@ -227,6 +227,113 @@ pub(crate) fn state_dir() -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join("markaround")
 }
 
+/// A file's bytes as a Buffer, or, for bytes that are not editable text
+/// (not UTF-8, or UTF-16 without a BOM, which is UTF-8 full of NULs), a
+/// stand-in to show read-only and the reason. NULs show as `␀` there.
+pub(crate) fn open_text(bytes: &[u8]) -> (Buffer, Option<String>) {
+    match Buffer::open(bytes) {
+        Ok(b) => (b, None),
+        Err(_) => {
+            let shown = String::from_utf8_lossy(bytes).replace('\0', "\u{2400}");
+            (
+                Buffer::open(shown.as_bytes()).unwrap_or_default(),
+                Some("Not UTF-8 text: opened read-only.".to_string()),
+            )
+        }
+    }
+}
+
+/// Why a Document must open read-only although its text is fine: its file
+/// can't be written. Saving would replace it.
+pub(crate) fn file_read_only(path: &std::path::Path) -> Option<String> {
+    cannot_write(path).then(|| FILE_READ_ONLY.to_string())
+}
+
+/// The read-only reason `file_read_only` gives: the one that goes when the
+/// file can be written again.
+pub(crate) const FILE_READ_ONLY: &str = "File is read-only: opened read-only.";
+
+/// Whether the file at `path` exists and can't be written: read-only
+/// permissions, or ones that don't let this user write (another user's
+/// 0644 file), a locked file or a read-only file system. The rename that
+/// saves would replace it regardless. Opening it to write, without
+/// truncating, changes neither the file nor its modified time.
+pub(crate) fn cannot_write(path: &std::path::Path) -> bool {
+    let Ok(m) = std::fs::metadata(path) else {
+        return false;
+    };
+    if m.permissions().readonly() {
+        return true;
+    }
+    // Never a pipe: opening one to write waits for a reader.
+    if !m.is_file() {
+        return false;
+    }
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => false,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ),
+    }
+}
+
+/// Where saving to `path` writes: the file a symbolic link (or a chain of
+/// them) leads to, so the link stays a link. The target need not exist.
+/// Resolved as the Document's key is (`lifecycle::canonical_path`). Fails
+/// on a loop of links or one that can't be read: writing the path as named
+/// would replace the link.
+fn save_target(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link {
+        return Ok(path.to_path_buf());
+    }
+    lifecycle::resolve_links(path)
+}
+
+/// Apply the recovery journal to a Document just opened from `bytes` (the
+/// file's, or none for a file not created yet): its unsaved work comes back
+/// if it was based on these bytes, and is kept aside if the file changed
+/// since.
+fn recover(
+    journal: Option<&Journal>,
+    bytes: &[u8],
+    buffer: &mut Buffer,
+    status: &mut notice::NoticeSlot,
+) {
+    let Some(j) = journal else { return };
+    let Ok(Some(rec)) = j.read() else { return };
+    // Keep the work aside, never apply it, and name where it went: the
+    // notice stays.
+    let keep_aside = |status: &mut notice::NoticeSlot, why: &str| {
+        let stale = j.path().with_extension("stale");
+        let _ = std::fs::rename(j.path(), &stale);
+        status.set(notice::Notice::error(format!(
+            "{why} kept in {}",
+            stale.display()
+        )));
+    };
+    if rec.bytes == bytes {
+        // Nothing unsaved; the journal is redundant.
+    } else if rec.base_hash == content_hash(bytes) {
+        match Buffer::open(&rec.bytes) {
+            Ok(b) => {
+                *buffer = b;
+                buffer.mark_unsaved();
+                status.set(notice::Notice::info("Recovered unsaved changes."));
+            }
+            // A NUL typed or pasted is kept as written, but opens only
+            // read-only: the work can't come back as editable text.
+            Err(_) => keep_aside(
+                status,
+                "Unsaved work holds a NUL character and can't come back as text;",
+            ),
+        }
+    } else {
+        keep_aside(status, "File changed on disk; older unsaved work");
+    }
+}
+
 impl Editor {
     fn open(path: Option<PathBuf>, focus: FocusHandle) -> Self {
         let mut read_only = None;
@@ -234,58 +341,34 @@ impl Editor {
         let mut buffer = Buffer::new();
         let mut base_hash = content_hash(b"");
         let disk = path.as_deref().and_then(|p| DiskStamp::of(p).ok());
-        let journal = path.as_ref().map(|p| {
-            Journal::new(
-                &journal_dir(),
-                &std::fs::canonicalize(p).unwrap_or(p.clone()),
-            )
-        });
+        // Keyed as everywhere else (`adopt_path`), so a file not created yet
+        // finds its journal again, before and after its first save.
+        let journal = path
+            .as_ref()
+            .map(|p| Journal::new(&journal_dir(), &lifecycle::canonical_path(p)));
         if let Some(p) = &path {
             match std::fs::read(p) {
                 Ok(bytes) => {
                     base_hash = content_hash(&bytes);
-                    match Buffer::open(&bytes) {
-                        Ok(b) => {
-                            buffer = b;
-                            if let Some(Ok(Some(rec))) = journal.as_ref().map(|j| j.read()) {
-                                if rec.bytes == bytes {
-                                    // Nothing unsaved; the journal is redundant.
-                                } else if rec.base_hash == base_hash {
-                                    if let Ok(b) = Buffer::open(&rec.bytes) {
-                                        buffer = b;
-                                        buffer.mark_unsaved();
-                                        status.set(notice::Notice::info(
-                                            "Recovered unsaved changes.",
-                                        ));
-                                    }
-                                } else if let Some(j) = &journal {
-                                    // The file changed on disk since the journal was
-                                    // written: keep the old work aside, never apply it.
-                                    let stale = j.path().with_extension("stale");
-                                    let _ = std::fs::rename(j.path(), &stale);
-                                    // It names where the work went: it stays.
-                                    status.set(notice::Notice::error(format!(
-                                        "File changed on disk; older unsaved work kept in {}",
-                                        stale.display()
-                                    )));
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            buffer = Buffer::open(String::from_utf8_lossy(&bytes).as_bytes())
-                                .unwrap_or_default();
-                            read_only = Some("Not UTF-8 text: opened read-only.".to_string());
-                        }
+                    let (b, not_text) = open_text(&bytes);
+                    buffer = b;
+                    read_only = not_text.or_else(|| file_read_only(p));
+                    if read_only.is_none() {
+                        recover(journal.as_ref(), &bytes, &mut buffer, &mut status);
                     }
                 }
-                // A missing file is a new document to be created on save.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // A missing file is a new document to be created on save; its
+                // unsaved text may still be in the journal, based on no bytes.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    recover(journal.as_ref(), b"", &mut buffer, &mut status);
+                }
                 Err(e) => {
                     read_only = Some(format!("Cannot read file ({e}); read-only."));
                 }
             }
         }
-        // Text that is not valid UTF-8 opens read-only in Source Mode.
+        // Text that is not valid UTF-8, or a file that can't be written,
+        // opens read-only in Source Mode.
         let mode = if read_only.is_some() {
             live::ViewMode::Source
         } else {
@@ -717,15 +800,15 @@ impl Editor {
 
     /// Save to the Document's file, unless the file changed on disk since
     /// the version this Document is based on: then show the banner instead.
-    fn save(&mut self) {
+    fn save(&mut self, cx: &mut Context<Self>) {
         // Why it failed is in the status bar already (`try_save`).
-        let _shown = self.try_save();
+        let _shown = self.try_save(cx);
     }
 
     /// `save`, saying why nothing was written: no file, read-only, the
     /// file changed on disk, or the write failed. The status bar shows the
     /// same.
-    fn try_save(&mut self) -> Result<(), String> {
+    fn try_save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         if let Some(why) = &self.read_only {
             return Err(why.clone());
         }
@@ -736,6 +819,10 @@ impl Editor {
             e.status.set(notice::Notice::error(why.clone()));
             Err(why)
         };
+        // A link retargeted since opening may lead to a file open elsewhere.
+        if let Some(why) = self.open_elsewhere(&path, cx) {
+            return refuse(self, why);
+        }
         let stamp = DiskStamp::of(&path).ok();
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -760,6 +847,8 @@ impl Editor {
             }
         }
         if self.write_to(&path) {
+            // Its key moves with its journal's.
+            self.claim_path(cx);
             Ok(())
         } else {
             Err(self.status.text().unwrap_or("Save failed.").to_owned())
@@ -774,22 +863,37 @@ impl Editor {
         }
         self.end_composition();
         self.buffer.commit_group();
+        // Through a link, the file it leads to is replaced, never the link.
+        let target = match save_target(path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status
+                    .set(notice::Notice::error(format!("Save failed: {e}")));
+                return false;
+            }
+        };
+        // The rename below would replace a read-only file regardless.
+        if cannot_write(&target) {
+            self.status
+                .set(notice::Notice::error("Not saved: the file is read-only."));
+            return false;
+        }
         let bytes = self.buffer.save_bytes();
         // Write a sibling temp file, fsync, then rename over the original so a
         // crash mid-save cannot truncate the user's file.
-        let tmp = path.with_extension(format!("mdsave.{}.tmp", std::process::id()));
+        let tmp = target.with_extension(format!("mdsave.{}.tmp", std::process::id()));
         let result = (|| -> std::io::Result<DiskStamp> {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
-            if let Ok(meta) = std::fs::metadata(path) {
+            if let Ok(meta) = std::fs::metadata(&target) {
                 let _ = std::fs::set_permissions(&tmp, meta.permissions());
             }
             // Stamp our own write before the rename: a later write by
             // someone else then always looks different.
             let stamp = DiskStamp::from_meta(&f.metadata()?);
-            std::fs::rename(&tmp, path)?;
+            std::fs::rename(&tmp, &target)?;
             Ok(stamp)
         })();
         match result {

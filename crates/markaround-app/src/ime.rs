@@ -518,7 +518,7 @@ mod tests {
             e.base_hash = markaround_text::journal::content_hash(b"ab");
             at_end(e);
             e.replace_and_mark_text_in_range(None, "k", None, win, cx);
-            e.save();
+            e.save(cx);
             assert!(e.marked.is_none());
             assert!(!e.buffer.is_dirty());
             assert_eq!(std::fs::read(&path).unwrap(), b"abk");

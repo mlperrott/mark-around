@@ -60,7 +60,9 @@ impl LineEnding {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// UTF-16 or invalid UTF-8: caller opens read-only in Source Mode.
+    /// UTF-16 (with a BOM or without: then valid UTF-8 full of NULs), a
+    /// NUL anywhere, or invalid UTF-8: caller opens read-only in Source
+    /// Mode.
     NotUtf8,
 }
 
@@ -1088,9 +1090,11 @@ impl Buffer {
 }
 
 /// Split a file's bytes into its BOM flag and text, refusing anything that
-/// is not UTF-8.
+/// is not UTF-8 text. A NUL is never in text, but fills UTF-16 without a
+/// BOM, which is otherwise valid UTF-8 when it is ASCII: editing and saving
+/// that as UTF-8 would corrupt it.
 fn split_bom(bytes: &[u8]) -> Result<(bool, &str), OpenError> {
-    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") || bytes.contains(&0) {
         return Err(OpenError::NotUtf8);
     }
     let (bom, body) = match bytes.strip_prefix(BOM) {
@@ -1608,6 +1612,20 @@ mod tests {
             assert!(b.is_caret_boundary(c), "{old:?} -> {new:?}: undo at {c}");
             let c = b.redo().unwrap();
             assert!(b.is_caret_boundary(c), "{old:?} -> {new:?}: redo at {c}");
+        }
+    }
+
+    /// E2E bug: UTF-16 without a BOM opened as editable UTF-8 (ASCII text
+    /// interleaved with NULs) and saving corrupted it.
+    #[test]
+    fn utf16_without_a_bom_and_nuls_are_not_text() {
+        let le = b"H\x00i\x00\n\x00";
+        let be = b"\x00H\x00i\x00\n";
+        for bytes in [&le[..], &be[..], b"a\x00b"] {
+            assert_eq!(Buffer::open(bytes).err(), Some(OpenError::NotUtf8));
+            let mut b = Buffer::open(b"abc").unwrap();
+            assert_eq!(b.reload(bytes), Err(OpenError::NotUtf8));
+            assert_eq!(b.text(), "abc");
         }
     }
 
