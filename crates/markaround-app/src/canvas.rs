@@ -1900,7 +1900,7 @@ const CHIP_PAD: f32 = 10.0;
 
 /// A chip at `at` for text `text_w` wide, no wider than the column
 /// (`col_w`): its box, and where its text is cut off (its inner right
-/// edge) when the text is too long to fit.
+/// edge, never left of its border) when the text is too long to fit.
 fn chip_bounds(
     at: Point<Pixels>,
     text_w: Pixels,
@@ -1908,7 +1908,23 @@ fn chip_bounds(
 ) -> (Bounds<Pixels>, Option<Pixels>) {
     let want = text_w + px(2. * CHIP_PAD);
     let b = Bounds::new(at, size(want.min(col_w), px(crate::images::CHIP_H)));
-    (b, (want > col_w).then(|| b.right() - px(CHIP_PAD)))
+    let inner = b.left() + px(1.);
+    (
+        b,
+        (want > col_w).then(|| (b.right() - px(CHIP_PAD)).max(inner)),
+    )
+}
+
+/// The fade over chip `b`'s text where it is cut off at `cut`, inside the
+/// chip's border, which stays drawn: narrower than usual in a narrow
+/// chip, and none when there is no room.
+fn chip_fade(b: Bounds<Pixels>, cut: Pixels, bg: Rgba) -> Option<PaintQuad> {
+    let mut q = cut_fade(cut, b.top() + px(1.), b.size.height - px(2.), bg);
+    let inner = b.left() + px(1.);
+    if q.bounds.left() < inner {
+        q.bounds = Bounds::from_corners(point(inner, q.bounds.top()), q.bounds.bottom_right());
+    }
+    (q.bounds.right() > q.bounds.left()).then_some(q)
 }
 
 /// Draw block image `b` with its top left at `at`: its pixels, a
@@ -1935,10 +1951,7 @@ fn block_image(
     let mut chip = |text: &str, color: Rgba, bg: Rgba| {
         let sl = shape_colored(text, color, window);
         let (r, cut) = chip_bounds(at, sl.width, px(col_w));
-        if let Some(cut) = cut {
-            // Inside the border, which stays drawn.
-            over.push(cut_fade(cut, at.y + px(1.), px(CHIP_H - 2.), bg));
-        }
+        over.extend(cut.and_then(|cut| chip_fade(r, cut, bg)));
         lines.push((point(at.x + px(CHIP_PAD), at.y), px(CHIP_H), sl, cut));
         r
     };
@@ -4430,6 +4443,31 @@ mod tests {
         let (b, cut) = super::chip_bounds(at, px(100.), px(400.));
         assert_eq!(b.size.width, px(120.));
         assert_eq!(cut, None, "a text that fits is drawn whole");
+    }
+
+    /// In a column narrower than the padding and the fade, a chip's cut
+    /// and its fade stay inside its left border (bug: the 28px fade was
+    /// drawn left of the chip in a narrow pane).
+    #[test]
+    fn a_narrow_chip_keeps_its_fade_inside_it() {
+        let at = point(px(100.), px(50.));
+        for col in [39., 30., 12., 1.] {
+            let (b, cut) = super::chip_bounds(at, px(900.), px(col));
+            let cut = cut.unwrap();
+            assert!(cut > b.left() && cut <= b.right(), "{col}: {cut:?}");
+            if let Some(q) = super::chip_fade(b, cut, super::pal().error_chip_bg) {
+                assert!(
+                    q.bounds.left() >= b.left() + px(1.),
+                    "{col}: {:?}",
+                    q.bounds
+                );
+                assert!(q.bounds.right() <= b.right(), "{col}: {:?}", q.bounds);
+                assert!(q.bounds.size.width > px(0.), "{col}");
+            }
+        }
+        let (b, cut) = super::chip_bounds(at, px(900.), px(400.));
+        let q = super::chip_fade(b, cut.unwrap(), super::pal().error_chip_bg).unwrap();
+        assert_eq!(q.bounds.size.width, px(28.), "a wide chip's fade is whole");
     }
 
     #[gpui_kit::test]
