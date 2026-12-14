@@ -1936,6 +1936,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn journal_of(p: &Path) -> PathBuf {
         markaround_text::journal::Journal::new(&crate::journal_dir(), p)
             .path()
