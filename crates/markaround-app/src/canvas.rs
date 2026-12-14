@@ -662,7 +662,7 @@ const TAB_COLUMNS: f32 = 4.0;
 ///
 /// One pass over the glyphs, however many tabs (a tab's start is
 /// `x_for_index(t)`, its end `x_for_index(t + 1)`: the first glyph at or
-/// past each).
+/// past each). Unchanged when the glyphs are not in byte order.
 fn with_tab_stops(layout: &LineLayout, tabs: &[usize], stop: Pixels) -> LineLayout {
     let min = f32::from(stop) / TAB_COLUMNS * 0.95;
     let mut shift = px(0.);
@@ -673,7 +673,19 @@ fn with_tab_stops(layout: &LineLayout, tabs: &[usize], stop: Pixels) -> LineLayo
         let stops = ((f32::from(start + *shift) + min) / f32::from(stop)).floor() + 1.0;
         *shift += stop * stops - (end + *shift);
     };
-    let active = stop > px(0.);
+    // Glyphs out of byte order (right-to-left text) put a tab's end
+    // before its start: the tab stays the space it was shaped as, as
+    // `wrap::break_points` leaves such a line unwrapped.
+    let mut indices = layout
+        .runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter().map(|g| g.index));
+    let ordered = indices.next().is_none_or(|first| {
+        indices
+            .try_fold(first, |prev, i| (prev <= i).then_some(i))
+            .is_some()
+    });
+    let active = stop > px(0.) && ordered;
     let runs = layout
         .runs
         .iter()
@@ -4344,6 +4356,25 @@ mod tests {
         for &(i, x) in xs.iter().skip(2).step_by(2).take(50) {
             assert_eq!(x % 28., 0., "glyph {i} at {x}");
         }
+    }
+
+    /// A right-to-left line keeps its tabs as shaped (a space): its glyphs
+    /// are not in byte order, so a tab's end can come before its start
+    /// (bug: `שלום\tעולם` moved the wrong glyphs over the text before).
+    #[test]
+    fn a_right_to_left_line_keeps_its_tabs_as_shaped() {
+        // "אב\tגד" drawn right to left: 2-byte letters, the tab at 4.
+        let glyphs = [(7, 0.), (5, 9.), (4, 18.), (2, 23.), (0, 32.)];
+        let l = glyph_layout(&glyphs, 2, 41.);
+        let out = super::with_tab_stops(&l, &[4], px(28.));
+        assert_eq!(glyph_xs(&out), glyph_xs(&l));
+        assert_eq!(out.width, l.width);
+        // In byte order, the same tab is widened.
+        let ltr = glyph_layout(&[(0, 0.), (2, 9.), (4, 18.), (5, 23.), (7, 32.)], 2, 41.);
+        assert_eq!(
+            super::with_tab_stops(&ltr, &[4], px(28.)).x_for_index(5),
+            px(28.)
+        );
     }
 
     /// A tab in Live Preview prose is drawn as a gap to a tab stop (a
