@@ -683,7 +683,9 @@ impl Editor {
                 return;
             }
         }
+        // A row's x can fall inside a cluster its font draws as one.
         let to = self.offset_in_row(line, row, goal, window);
+        let to = self.buffer.grapheme_floor(to);
         self.move_to(to, extend, true);
     }
 
@@ -854,7 +856,7 @@ impl Editor {
                 let to = if !self.sel().is_empty() && !shift {
                     self.sel().start
                 } else {
-                    self.buffer.prev_char(self.caret)
+                    self.buffer.prev_grapheme(self.caret)
                 };
                 self.move_to(to, shift, false);
             }
@@ -862,7 +864,7 @@ impl Editor {
                 let to = if !self.sel().is_empty() && !shift {
                     self.sel().end
                 } else {
-                    self.buffer.next_char(self.caret)
+                    self.buffer.next_grapheme(self.caret)
                 };
                 self.move_to(to, shift, false);
             }

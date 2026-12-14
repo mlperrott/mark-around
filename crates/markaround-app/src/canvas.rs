@@ -629,9 +629,107 @@ fn shape_runs(
             }
         })
         .collect();
-    window
-        .text_system()
-        .shape_line(text.to_string().into(), size, &runs, None)
+    if !text.contains('\t') {
+        return window
+            .text_system()
+            .shape_line(text.to_string().into(), size, &runs, None);
+    }
+    // A tab is shaped as a space (one byte, as the tab is, so every offset
+    // maps as before), then widened to the next tab stop: a proportional
+    // font draws a raw tab with no width. The file's bytes are untouched.
+    let ts = window.text_system();
+    let mut shaped = ts.shape_line(text.replace('\t', " ").into(), size, &runs, None);
+    let code = ts.resolve_font(&font(code));
+    let column = ts.advance(code, size, ' ').map_or(size * 0.6, |a| a.width);
+    let tabs: Vec<usize> = text.match_indices('\t').map(|(i, _)| i).collect();
+    let layout: &mut std::sync::Arc<LineLayout> = &mut shaped;
+    *layout = std::sync::Arc::new(with_tab_stops(layout, &tabs, column * TAB_COLUMNS));
+    shaped.text = text.to_string().into();
+    shaped
+}
+
+/// Columns between tab stops: CommonMark's tab stop (spec 2.2), in the
+/// code font's columns so Source Mode lines up as a plain-text editor's.
+const TAB_COLUMNS: f32 = 4.0;
+
+/// `layout` with the glyph at each byte of `tabs` (ascending, each shaped
+/// as one glyph) widened to reach the next multiple of `stop` about a
+/// column on at least (a monospace editor's tab is never narrower than a
+/// column; a little under one, so a monospace tab one column short of a
+/// stop still goes only to it), and every glyph after it moved along.
+/// Only x changes: each glyph keeps its byte index, so offset-to-x and
+/// x-to-offset still agree.
+///
+/// One pass over the glyphs, however many tabs (a tab's start is
+/// `x_for_index(t)`, its end `x_for_index(t + 1)`: the first glyph at or
+/// past each). Unchanged when the glyphs are not in byte order.
+fn with_tab_stops(layout: &LineLayout, tabs: &[usize], stop: Pixels) -> LineLayout {
+    let min = f32::from(stop) / TAB_COLUMNS * 0.95;
+    let mut shift = px(0.);
+    // The next tab not yet widened, and its unshifted start once known.
+    let (mut k, mut start): (usize, Option<Pixels>) = (0, None);
+    // Widen tab `k`, which ends at unshifted `end`.
+    let widen = |shift: &mut Pixels, start: Pixels, end: Pixels| {
+        let stops = ((f32::from(start + *shift) + min) / f32::from(stop)).floor() + 1.0;
+        *shift += stop * stops - (end + *shift);
+    };
+    // Glyphs out of byte order (right-to-left text) put a tab's end
+    // before its start: the tab stays the space it was shaped as, as
+    // `wrap::break_points` leaves such a line unwrapped.
+    let mut indices = layout
+        .runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter().map(|g| g.index));
+    let ordered = indices.next().is_none_or(|first| {
+        indices
+            .try_fold(first, |prev, i| (prev <= i).then_some(i))
+            .is_some()
+    });
+    let active = stop > px(0.) && ordered;
+    let runs = layout
+        .runs
+        .iter()
+        .map(|run| ShapedRun {
+            font_id: run.font_id,
+            glyphs: ShapedGlyphs::from_vec(
+                run.glyphs
+                    .iter()
+                    .map(|g| {
+                        let mut g = g.clone();
+                        while active && k < tabs.len() {
+                            let t = tabs[k];
+                            if g.index < t {
+                                break;
+                            }
+                            let s = *start.get_or_insert(g.position.x);
+                            if g.index == t {
+                                break;
+                            }
+                            widen(&mut shift, s, g.position.x);
+                            (k, start) = (k + 1, None);
+                        }
+                        g.position.x += shift;
+                        g
+                    })
+                    .collect(),
+            ),
+        })
+        .collect();
+    // Tabs with nothing after them end at the line's end.
+    if active {
+        for _ in k..tabs.len() {
+            let s = start.take().unwrap_or(layout.width);
+            widen(&mut shift, s, layout.width);
+        }
+    }
+    LineLayout {
+        font_size: layout.font_size,
+        width: layout.width + shift,
+        ascent: layout.ascent,
+        descent: layout.descent,
+        runs,
+        len: layout.len,
+    }
 }
 
 /// One row of text to paint: where, how tall, and where it is cut off (a
@@ -1305,7 +1403,16 @@ impl Element for EditorCanvas {
                     }
                     if let Some(b) = &image {
                         let at = point(origin.x, origin.y + row_h + px(crate::images::GAP));
-                        let r = block_image(e, b, at, window, &mut quads, &mut lines, &mut images);
+                        let r = block_image(
+                            e,
+                            b,
+                            at,
+                            window,
+                            &mut quads,
+                            &mut lines,
+                            &mut over,
+                            &mut images,
+                        );
                         remote_buttons.extend(r);
                     }
                     painted.push(PaintedLine {
@@ -1788,9 +1895,42 @@ impl Element for EditorCanvas {
     }
 }
 
+/// Padding on each side of a chip's text.
+const CHIP_PAD: f32 = 10.0;
+
+/// A chip at `at` for text `text_w` wide, no wider than the column
+/// (`col_w`): its box, and where its text is cut off (its inner right
+/// edge, never left of its border) when the text is too long to fit.
+fn chip_bounds(
+    at: Point<Pixels>,
+    text_w: Pixels,
+    col_w: Pixels,
+) -> (Bounds<Pixels>, Option<Pixels>) {
+    let want = text_w + px(2. * CHIP_PAD);
+    let b = Bounds::new(at, size(want.min(col_w), px(crate::images::CHIP_H)));
+    let inner = b.left() + px(1.);
+    (
+        b,
+        (want > col_w).then(|| (b.right() - px(CHIP_PAD)).max(inner)),
+    )
+}
+
+/// The fade over chip `b`'s text where it is cut off at `cut`, inside the
+/// chip's border, which stays drawn: narrower than usual in a narrow
+/// chip, and none when there is no room.
+fn chip_fade(b: Bounds<Pixels>, cut: Pixels, bg: Rgba) -> Option<PaintQuad> {
+    let mut q = cut_fade(cut, b.top() + px(1.), b.size.height - px(2.), bg);
+    let inner = b.left() + px(1.);
+    if q.bounds.left() < inner {
+        q.bounds = Bounds::from_corners(point(inner, q.bounds.top()), q.bounds.bottom_right());
+    }
+    (q.bounds.right() > q.bounds.left()).then_some(q)
+}
+
 /// Draw block image `b` with its top left at `at`: its pixels, a
 /// placeholder its size, or a chip. Returns the bounds of a blocked remote
 /// image's placeholder, which loads it when clicked.
+#[allow(clippy::too_many_arguments)]
 fn block_image(
     e: &mut Editor,
     b: &crate::images::BlockImage,
@@ -1798,6 +1938,7 @@ fn block_image(
     window: &Window,
     quads: &mut Vec<PaintQuad>,
     lines: &mut Vec<TextRow>,
+    over: &mut Vec<PaintQuad>,
     images: &mut Vec<(Bounds<Pixels>, std::sync::Arc<RenderImage>)>,
 ) -> Option<Bounds<Pixels>> {
     use crate::images::{label, Look, CHIP_H};
@@ -1805,18 +1946,24 @@ fn block_image(
     let (col_w, scale) = e.images.metrics;
     let (w, h) = look.fit(col_w, scale);
     let r = Bounds::new(at, size(px(w), px(h)));
-    // A chip's text, `w` wide, in its own colour.
-    let mut chip = |text: &str, color: Rgba| {
+    // A chip's text in its own colour on `bg`, no wider than the column:
+    // a longer text is cut off inside the chip and fades out there.
+    let mut chip = |text: &str, color: Rgba, bg: Rgba| {
         let sl = shape_colored(text, color, window);
-        let w = (sl.width + px(20.)).min(px(col_w));
-        lines.push((point(at.x + px(10.), at.y), px(CHIP_H), sl, None));
-        Bounds::new(at, size(w, px(CHIP_H)))
+        let (r, cut) = chip_bounds(at, sl.width, px(col_w));
+        over.extend(cut.and_then(|cut| chip_fade(r, cut, bg)));
+        lines.push((point(at.x + px(CHIP_PAD), at.y), px(CHIP_H), sl, cut));
+        r
     };
     match look {
         Look::Pixels(image, _) => images.push((r, image)),
         Look::Sized(_) | Look::Loading => quads.push(fill(r, pal().code_block_bg)),
         Look::Failed(why) => {
-            let r = chip(&format!("{} \u{2014} image {why}", label(b)), pal().error);
+            let r = chip(
+                &format!("{} \u{2014} image {why}", label(b)),
+                pal().error,
+                pal().error_chip_bg,
+            );
             quads.push(quad(
                 r,
                 px(4.),
@@ -1830,6 +1977,7 @@ fn block_image(
             let r = chip(
                 &format!("Remote image: {} \u{2014} Load remote images", label(b)),
                 pal().link,
+                pal().surface,
             );
             quads.push(quad(
                 r,
@@ -2389,7 +2537,8 @@ impl Editor {
             disp -= 1;
         }
         let buf = pl.view.buf_of(disp);
-        Some(self.line_offset(line, buf))
+        // Never inside a cluster drawn as one (a flag, an accented letter).
+        Some(self.buffer.grapheme_floor(self.line_offset(line, buf)))
     }
 
     /// The grip or `+` button at window position `p`: (its table's first
@@ -4058,6 +4207,267 @@ mod tests {
             assert!(e.layout.as_ref().unwrap().scrollbar.is_none())
         })
         .unwrap();
+    }
+
+    /// Glyphs after a tab move to the next tab stop; the tab's own glyph
+    /// stays where it starts, and every glyph keeps its byte index.
+    #[test]
+    fn tab_stops_move_the_glyphs_after_each_tab() {
+        use gpui_kit::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedGlyphs, ShapedRun};
+        // "ab\tc\td", each glyph 10 wide, the tabs shaped as spaces.
+        let glyphs = (0..6)
+            .map(|i| ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(10. * i as f32), px(0.)),
+                index: i,
+                is_emoji: false,
+            })
+            .collect();
+        let layout = LineLayout {
+            font_size: px(14.),
+            width: px(60.),
+            ascent: px(10.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: ShapedGlyphs::from_vec(glyphs),
+            }],
+            len: 6,
+        };
+        let out = super::with_tab_stops(&layout, &[2, 4], px(32.));
+        let xs: Vec<(usize, f32)> = out.runs[0]
+            .glyphs
+            .iter()
+            .map(|g| (g.index, f32::from(g.position.x)))
+            .collect();
+        // a, b, the tab at 20; c at the stop 32; the tab at 42; d at 64.
+        assert_eq!(
+            xs,
+            [(0, 0.), (1, 10.), (2, 20.), (3, 32.), (4, 42.), (5, 64.)]
+        );
+        assert_eq!(out.width, px(74.));
+        assert_eq!(out.x_for_index(3), px(32.));
+        assert_eq!(out.closest_index_for_x(px(30.)), 3);
+        // A tab starting just short of a stop goes on to the next one.
+        let near = super::with_tab_stops(&layout, &[2], px(22.));
+        assert_eq!(near.x_for_index(3), px(44.));
+        // No tabs: unchanged.
+        let same = super::with_tab_stops(&layout, &[], px(32.));
+        assert_eq!(same.width, layout.width);
+    }
+
+    /// A layout of glyphs at (byte index, x), split into runs of `per_run`
+    /// glyphs, `width` wide.
+    fn glyph_layout(glyphs: &[(usize, f32)], per_run: usize, width: f32) -> gpui_kit::LineLayout {
+        use gpui_kit::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedGlyphs, ShapedRun};
+        LineLayout {
+            font_size: px(14.),
+            width: px(width),
+            ascent: px(10.),
+            descent: px(4.),
+            runs: glyphs
+                .chunks(per_run.max(1))
+                .map(|c| ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: ShapedGlyphs::from_vec(
+                        c.iter()
+                            .map(|&(index, x)| ShapedGlyph {
+                                id: GlyphId(0),
+                                position: point(px(x), px(0.)),
+                                index,
+                                is_emoji: false,
+                            })
+                            .collect(),
+                    ),
+                })
+                .collect(),
+            len: glyphs.last().map_or(0, |g| g.0 + 1),
+        }
+    }
+
+    /// The glyphs' (index, x), run after run.
+    fn glyph_xs(l: &gpui_kit::LineLayout) -> Vec<(usize, f32)> {
+        l.runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter())
+            .map(|g| (g.index, f32::from(g.position.x)))
+            .collect()
+    }
+
+    /// `with_tab_stops` by its definition: each tab from `x_for_index`,
+    /// rescanned per tab.
+    fn tab_stops_by_definition(
+        layout: &gpui_kit::LineLayout,
+        tabs: &[usize],
+        stop: f32,
+    ) -> Vec<(usize, f32)> {
+        let min = stop / super::TAB_COLUMNS * 0.95;
+        let mut shifts = vec![];
+        let mut shift = 0f32;
+        for &t in tabs {
+            let start = f32::from(layout.x_for_index(t)) + shift;
+            let end = f32::from(layout.x_for_index(t + 1)) + shift;
+            let stops = ((start + min) / stop).floor() + 1.0;
+            shift += stop * stops - end;
+            shifts.push((t, shift));
+        }
+        glyph_xs(layout)
+            .into_iter()
+            .map(|(i, x)| {
+                let s = shifts
+                    .iter()
+                    .rev()
+                    .find(|&&(t, _)| t < i)
+                    .map_or(0., |s| s.1);
+                (i, x + s)
+            })
+            .collect()
+    }
+
+    /// Tab stops are found in one pass over the glyphs, however many tabs
+    /// a line holds, and agree with their definition: consecutive tabs, a
+    /// tab at the end, runs split anywhere (bug: each tab rescanned the
+    /// line, so a line of thousands of tabs took seconds to shape).
+    #[test]
+    fn tab_stops_take_one_pass_over_a_line_of_many_tabs() {
+        // "a\t\tbc\td\t": a 10 wide, the rest 7.
+        let glyphs = [
+            (0, 0.),
+            (1, 10.),
+            (2, 17.),
+            (3, 24.),
+            (4, 31.),
+            (5, 38.),
+            (6, 45.),
+            (7, 52.),
+        ];
+        for per_run in 1..=8 {
+            let l = glyph_layout(&glyphs, per_run, 59.);
+            for tabs in [&[1usize, 2, 5, 7][..], &[7], &[1], &[]] {
+                let out = super::with_tab_stops(&l, tabs, px(28.));
+                assert_eq!(
+                    glyph_xs(&out),
+                    tab_stops_by_definition(&l, tabs, 28.),
+                    "{per_run} {tabs:?}"
+                );
+            }
+        }
+        // 40,000 tabs between letters: linear, not quadratic.
+        let n = 80_000;
+        let glyphs: Vec<(usize, f32)> = (0..n).map(|i| (i, 7. * i as f32)).collect();
+        let tabs: Vec<usize> = (1..n).step_by(2).collect();
+        let l = glyph_layout(&glyphs, 1000, 7. * n as f32);
+        let t = std::time::Instant::now();
+        let out = super::with_tab_stops(&l, &tabs, px(28.));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+        // Each letter after a tab starts on a stop.
+        let xs = glyph_xs(&out);
+        for &(i, x) in xs.iter().skip(2).step_by(2).take(50) {
+            assert_eq!(x % 28., 0., "glyph {i} at {x}");
+        }
+    }
+
+    /// A right-to-left line keeps its tabs as shaped (a space): its glyphs
+    /// are not in byte order, so a tab's end can come before its start
+    /// (bug: `שלום\tעולם` moved the wrong glyphs over the text before).
+    #[test]
+    fn a_right_to_left_line_keeps_its_tabs_as_shaped() {
+        // "אב\tגד" drawn right to left: 2-byte letters, the tab at 4.
+        let glyphs = [(7, 0.), (5, 9.), (4, 18.), (2, 23.), (0, 32.)];
+        let l = glyph_layout(&glyphs, 2, 41.);
+        let out = super::with_tab_stops(&l, &[4], px(28.));
+        assert_eq!(glyph_xs(&out), glyph_xs(&l));
+        assert_eq!(out.width, l.width);
+        // In byte order, the same tab is widened.
+        let ltr = glyph_layout(&[(0, 0.), (2, 9.), (4, 18.), (5, 23.), (7, 32.)], 2, 41.);
+        assert_eq!(
+            super::with_tab_stops(&ltr, &[4], px(28.)).x_for_index(5),
+            px(28.)
+        );
+    }
+
+    /// A tab in Live Preview prose is drawn as a gap to a tab stop (a
+    /// proportional font draws a raw tab with no width), and offsets and
+    /// x still map both ways across it (bug: `Col1\tCol2` drew
+    /// `Col1Col2`).
+    #[gpui_kit::test]
+    fn a_tab_in_prose_reaches_a_tab_stop(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, "x\n");
+        w.update(&mut vcx, |_, window, _| {
+            let text = "Col1\tCol2\tCol3";
+            for prose in [true, false] {
+                let mut view = crate::preview::LineView::source(text);
+                view.prose = prose;
+                let shaped = super::shape(&view, window);
+                assert_eq!(shaped.text.as_ref(), text, "the text as it is");
+                let c = shaped.x_for_index(1) - shaped.x_for_index(0);
+                let (tab, col2) = (shaped.x_for_index(4), shaped.x_for_index(5));
+                assert!(col2 - tab >= c * 0.9, "prose {prose}: {tab:?} {col2:?}");
+                let (tab2, col3) = (shaped.x_for_index(9), shaped.x_for_index(10));
+                assert!(col3 > tab2);
+                // Col2 and Col3 start on tab stops: a leading tab reaches
+                // the first.
+                let mut lead = crate::preview::LineView::source("\tx");
+                lead.prose = prose;
+                let stop = super::shape(&lead, window).x_for_index(1);
+                assert!(stop > c, "prose {prose}: {stop:?}");
+                for x in [col2, col3] {
+                    let n = f32::from(x) / f32::from(stop);
+                    assert!(
+                        (n - n.round()).abs() < 0.01,
+                        "prose {prose}: {x:?} {stop:?}"
+                    );
+                }
+                for d in 0..=text.len() {
+                    let x = shaped.x_for_index(d);
+                    assert_eq!(shaped.closest_index_for_x(x), d, "prose {prose}: {d}");
+                }
+            }
+        })
+        .unwrap();
+    }
+
+    /// An image chip is no wider than the column, and a text too long for
+    /// it is cut off at its inner edge (bug: a long decode error ran past
+    /// the chip's border and off the window).
+    #[test]
+    fn a_long_chip_text_is_cut_off_inside_the_chip() {
+        let at = point(px(100.), px(50.));
+        let (b, cut) = super::chip_bounds(at, px(900.), px(400.));
+        assert_eq!(b.size.width, px(400.));
+        assert_eq!(cut, Some(px(490.)));
+        let (b, cut) = super::chip_bounds(at, px(100.), px(400.));
+        assert_eq!(b.size.width, px(120.));
+        assert_eq!(cut, None, "a text that fits is drawn whole");
+    }
+
+    /// In a column narrower than the padding and the fade, a chip's cut
+    /// and its fade stay inside its left border (bug: the 28px fade was
+    /// drawn left of the chip in a narrow pane).
+    #[test]
+    fn a_narrow_chip_keeps_its_fade_inside_it() {
+        let at = point(px(100.), px(50.));
+        for col in [39., 30., 12., 1.] {
+            let (b, cut) = super::chip_bounds(at, px(900.), px(col));
+            let cut = cut.unwrap();
+            assert!(cut > b.left() && cut <= b.right(), "{col}: {cut:?}");
+            if let Some(q) = super::chip_fade(b, cut, super::pal().error_chip_bg) {
+                assert!(
+                    q.bounds.left() >= b.left() + px(1.),
+                    "{col}: {:?}",
+                    q.bounds
+                );
+                assert!(q.bounds.right() <= b.right(), "{col}: {:?}", q.bounds);
+                assert!(q.bounds.size.width > px(0.), "{col}");
+            }
+        }
+        let (b, cut) = super::chip_bounds(at, px(900.), px(400.));
+        let q = super::chip_fade(b, cut.unwrap(), super::pal().error_chip_bg).unwrap();
+        assert_eq!(q.bounds.size.width, px(28.), "a wide chip's fade is whole");
     }
 
     #[gpui_kit::test]

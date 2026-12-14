@@ -4490,6 +4490,7 @@ dependencies = [
  "proptest",
  "ropey 1.6.1",
  "tempfile",
+ "unicode-segmentation",
 ]
 
 [[package]]

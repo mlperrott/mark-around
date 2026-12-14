@@ -16,6 +16,7 @@ use crate::text_keys::Reach;
 use crate::Editor;
 use std::ops::Range;
 use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The caret's place in a grid table.
 pub(crate) struct CellCursor {
@@ -242,7 +243,9 @@ impl Editor {
                 return Some(false);
             }
             match reach {
-                Reach::Char => self.buffer.next_char(caret),
+                // A cluster can reach past the cell (a Prepend char before
+                // its pipe): only the cell's part of it goes.
+                Reach::Char => self.buffer.next_grapheme(caret).min(text.end),
                 Reach::Word => self.buffer.next_word_end(caret).clamp(caret, text.end),
                 Reach::RowEdge => text.end,
             }
@@ -253,7 +256,8 @@ impl Editor {
             // A word or more stops at the cell's text: the padding before
             // it is the row's, not the cell's.
             match reach {
-                Reach::Char => self.buffer.prev_char(caret),
+                // Nor back past it (a combining mark just after a pipe).
+                Reach::Char => self.buffer.prev_grapheme(caret).max(x.start),
                 Reach::Word => self
                     .buffer
                     .prev_word_start(caret)
@@ -428,7 +432,7 @@ impl Editor {
             }
             "left" => match &text {
                 Some(t) if caret > t.start => {
-                    let to = self.buffer.prev_char(caret).max(t.start);
+                    let to = self.buffer.prev_grapheme(caret).max(t.start);
                     self.move_to(to, false, false);
                 }
                 _ => match cur.prev(row, col) {
@@ -442,7 +446,7 @@ impl Editor {
             },
             "right" => match &text {
                 Some(t) if caret < t.end => {
-                    let to = self.buffer.next_char(caret).min(t.end);
+                    let to = self.buffer.next_grapheme(caret).min(t.end);
                     self.move_to(to, false, false);
                 }
                 _ => match cur.next(row, col) {
@@ -460,15 +464,18 @@ impl Editor {
                 match target {
                     Some(r) if key == "enter" => self.go_cell(&cur, r, col, true),
                     Some(r) => {
-                        // The same character column within the cell.
+                        // The same column within the cell, in grapheme
+                        // clusters: never inside an accented letter or an
+                        // emoji.
                         let k = text
                             .as_ref()
                             .and_then(|t| self.buffer.slice(t.start..caret.clamp(t.start, t.end)))
-                            .map_or(0, |s| s.chars().count());
+                            .map_or(0, |s| s.graphemes(true).count());
                         match cur.text(r, col) {
                             Some(t) => {
                                 let s = self.buffer.slice(t.clone()).unwrap_or_default();
-                                let at = s.char_indices().nth(k).map_or(s.len(), |(i, _)| i);
+                                let at =
+                                    s.grapheme_indices(true).nth(k).map_or(s.len(), |(i, _)| i);
                                 self.move_to(t.start + at, false, true);
                             }
                             None => self.go_cell(&cur, r, col, true),
@@ -949,6 +956,51 @@ mod tests {
             e.move_to(doc.find('\\').unwrap(), false, false);
             e.delete(true);
             assert_eq!(text(e), doc.replace("a\\\\\\|b", "a\\|b  "));
+        })
+        .unwrap();
+    }
+
+    /// Backspace and Delete take a grapheme cluster only as far as the
+    /// cell reaches (bug: a combining mark just after a pipe, or a Prepend
+    /// char just before one, is one cluster with the pipe, and the delete
+    /// fell through to a raw edit that took the pipe too).
+    #[gpui_kit::test]
+    fn a_cluster_across_a_pipe_is_deleted_only_within_the_cell(cx: &mut TestAppContext) {
+        let doc = "|\u{301}a | b\u{600}|\n|---|---|\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            e.move_to(doc.find('a').unwrap(), false, false);
+            assert_eq!(cell(e), Some((0, 0)));
+            e.delete(false);
+            let t = text(e);
+            assert!(!t.contains('\u{301}'), "{t:?}");
+            assert_eq!(t.matches('|').count(), 6, "{t:?}");
+            assert!(e.line_view(0).table.is_some(), "{t:?}");
+            e.undo();
+            assert_eq!(text(e), doc);
+            e.move_to(doc.find('\u{600}').unwrap(), false, false);
+            assert_eq!(cell(e), Some((0, 1)));
+            e.delete(true);
+            let t = text(e);
+            assert!(!t.contains('\u{600}'), "{t:?}");
+            assert_eq!(t.matches('|').count(), 6, "{t:?}");
+            assert!(e.line_view(0).table.is_some(), "{t:?}");
+        })
+        .unwrap();
+    }
+
+    /// Up and Down between cells keep the column in grapheme clusters
+    /// (bug: they counted chars, landing between a letter and its accent).
+    #[gpui_kit::test]
+    fn up_and_down_keep_the_column_in_clusters(cx: &mut TestAppContext) {
+        let doc = "| e\u{301}e\u{301}x | b |\n|---|---|\n| abcd | c |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            e.move_to(doc.find("abcd").unwrap() + 2, false, false);
+            assert!(e.cell_key("up", false));
+            assert_eq!(e.caret, doc.find('x').unwrap(), "after two clusters");
+            assert!(e.cell_key("down", false));
+            assert_eq!(e.caret, doc.find("cd").unwrap());
         })
         .unwrap();
     }
