@@ -656,28 +656,24 @@ const TAB_COLUMNS: f32 = 4.0;
 /// as one glyph) widened to reach the next multiple of `stop` about a
 /// column on at least (a monospace editor's tab is never narrower than a
 /// column; a little under one, so a monospace tab one column short of a
-/// stop still goes only to it), and every glyph after it moved along. Only x changes: each glyph keeps its byte
-/// index, so offset-to-x and x-to-offset still agree.
+/// stop still goes only to it), and every glyph after it moved along.
+/// Only x changes: each glyph keeps its byte index, so offset-to-x and
+/// x-to-offset still agree.
+///
+/// One pass over the glyphs, however many tabs (a tab's start is
+/// `x_for_index(t)`, its end `x_for_index(t + 1)`: the first glyph at or
+/// past each).
 fn with_tab_stops(layout: &LineLayout, tabs: &[usize], stop: Pixels) -> LineLayout {
-    let mut shifts: Vec<(usize, Pixels)> = Vec::with_capacity(tabs.len());
+    let min = f32::from(stop) / TAB_COLUMNS * 0.95;
     let mut shift = px(0.);
-    if stop > px(0.) {
-        for &t in tabs {
-            let start = layout.x_for_index(t) + shift;
-            let end = layout.x_for_index(t + 1) + shift;
-            let min = f32::from(stop) / TAB_COLUMNS * 0.95;
-            let stops = ((f32::from(start) + min) / f32::from(stop)).floor() + 1.0;
-            shift += stop * stops - end;
-            shifts.push((t, shift));
-        }
-    }
-    // The shift of a glyph at byte `i`: that of the last tab before it.
-    let shift_at = |i: usize| {
-        let n = shifts.partition_point(|&(t, _)| t < i);
-        n.checked_sub(1)
-            .and_then(|k| shifts.get(k))
-            .map_or(px(0.), |s| s.1)
+    // The next tab not yet widened, and its unshifted start once known.
+    let (mut k, mut start): (usize, Option<Pixels>) = (0, None);
+    // Widen tab `k`, which ends at unshifted `end`.
+    let widen = |shift: &mut Pixels, start: Pixels, end: Pixels| {
+        let stops = ((f32::from(start + *shift) + min) / f32::from(stop)).floor() + 1.0;
+        *shift += stop * stops - (end + *shift);
     };
+    let active = stop > px(0.);
     let runs = layout
         .runs
         .iter()
@@ -688,13 +684,32 @@ fn with_tab_stops(layout: &LineLayout, tabs: &[usize], stop: Pixels) -> LineLayo
                     .iter()
                     .map(|g| {
                         let mut g = g.clone();
-                        g.position.x += shift_at(g.index);
+                        while active && k < tabs.len() {
+                            let t = tabs[k];
+                            if g.index < t {
+                                break;
+                            }
+                            let s = *start.get_or_insert(g.position.x);
+                            if g.index == t {
+                                break;
+                            }
+                            widen(&mut shift, s, g.position.x);
+                            (k, start) = (k + 1, None);
+                        }
+                        g.position.x += shift;
                         g
                     })
                     .collect(),
             ),
         })
         .collect();
+    // Tabs with nothing after them end at the line's end.
+    if active {
+        for _ in k..tabs.len() {
+            let s = start.take().unwrap_or(layout.width);
+            widen(&mut shift, s, layout.width);
+        }
+    }
     LineLayout {
         font_size: layout.font_size,
         width: layout.width + shift,
@@ -4214,6 +4229,121 @@ mod tests {
         // No tabs: unchanged.
         let same = super::with_tab_stops(&layout, &[], px(32.));
         assert_eq!(same.width, layout.width);
+    }
+
+    /// A layout of glyphs at (byte index, x), split into runs of `per_run`
+    /// glyphs, `width` wide.
+    fn glyph_layout(glyphs: &[(usize, f32)], per_run: usize, width: f32) -> gpui_kit::LineLayout {
+        use gpui_kit::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedGlyphs, ShapedRun};
+        LineLayout {
+            font_size: px(14.),
+            width: px(width),
+            ascent: px(10.),
+            descent: px(4.),
+            runs: glyphs
+                .chunks(per_run.max(1))
+                .map(|c| ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: ShapedGlyphs::from_vec(
+                        c.iter()
+                            .map(|&(index, x)| ShapedGlyph {
+                                id: GlyphId(0),
+                                position: point(px(x), px(0.)),
+                                index,
+                                is_emoji: false,
+                            })
+                            .collect(),
+                    ),
+                })
+                .collect(),
+            len: glyphs.last().map_or(0, |g| g.0 + 1),
+        }
+    }
+
+    /// The glyphs' (index, x), run after run.
+    fn glyph_xs(l: &gpui_kit::LineLayout) -> Vec<(usize, f32)> {
+        l.runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter())
+            .map(|g| (g.index, f32::from(g.position.x)))
+            .collect()
+    }
+
+    /// `with_tab_stops` by its definition: each tab from `x_for_index`,
+    /// rescanned per tab.
+    fn tab_stops_by_definition(
+        layout: &gpui_kit::LineLayout,
+        tabs: &[usize],
+        stop: f32,
+    ) -> Vec<(usize, f32)> {
+        let min = stop / super::TAB_COLUMNS * 0.95;
+        let mut shifts = vec![];
+        let mut shift = 0f32;
+        for &t in tabs {
+            let start = f32::from(layout.x_for_index(t)) + shift;
+            let end = f32::from(layout.x_for_index(t + 1)) + shift;
+            let stops = ((start + min) / stop).floor() + 1.0;
+            shift += stop * stops - end;
+            shifts.push((t, shift));
+        }
+        glyph_xs(layout)
+            .into_iter()
+            .map(|(i, x)| {
+                let s = shifts
+                    .iter()
+                    .rev()
+                    .find(|&&(t, _)| t < i)
+                    .map_or(0., |s| s.1);
+                (i, x + s)
+            })
+            .collect()
+    }
+
+    /// Tab stops are found in one pass over the glyphs, however many tabs
+    /// a line holds, and agree with their definition: consecutive tabs, a
+    /// tab at the end, runs split anywhere (bug: each tab rescanned the
+    /// line, so a line of thousands of tabs took seconds to shape).
+    #[test]
+    fn tab_stops_take_one_pass_over_a_line_of_many_tabs() {
+        // "a\t\tbc\td\t": a 10 wide, the rest 7.
+        let glyphs = [
+            (0, 0.),
+            (1, 10.),
+            (2, 17.),
+            (3, 24.),
+            (4, 31.),
+            (5, 38.),
+            (6, 45.),
+            (7, 52.),
+        ];
+        for per_run in 1..=8 {
+            let l = glyph_layout(&glyphs, per_run, 59.);
+            for tabs in [&[1usize, 2, 5, 7][..], &[7], &[1], &[]] {
+                let out = super::with_tab_stops(&l, tabs, px(28.));
+                assert_eq!(
+                    glyph_xs(&out),
+                    tab_stops_by_definition(&l, tabs, 28.),
+                    "{per_run} {tabs:?}"
+                );
+            }
+        }
+        // 40,000 tabs between letters: linear, not quadratic.
+        let n = 80_000;
+        let glyphs: Vec<(usize, f32)> = (0..n).map(|i| (i, 7. * i as f32)).collect();
+        let tabs: Vec<usize> = (1..n).step_by(2).collect();
+        let l = glyph_layout(&glyphs, 1000, 7. * n as f32);
+        let t = std::time::Instant::now();
+        let out = super::with_tab_stops(&l, &tabs, px(28.));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+        // Each letter after a tab starts on a stop.
+        let xs = glyph_xs(&out);
+        for &(i, x) in xs.iter().skip(2).step_by(2).take(50) {
+            assert_eq!(x % 28., 0., "glyph {i} at {x}");
+        }
     }
 
     /// A tab in Live Preview prose is drawn as a gap to a tab stop (a
