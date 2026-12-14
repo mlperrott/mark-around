@@ -234,6 +234,23 @@ pub(crate) fn canonical_path(p: &Path) -> PathBuf {
     out
 }
 
+/// `dir` joined with `rel`, its `.` and `..` folded away lexically, as the
+/// OS folds them where `dir` holds no link. Windows never folds them in a
+/// `\\?\` path, which `fs::canonicalize` gives: a save there would fail.
+pub(crate) fn join_folded(dir: &Path, rel: &Path) -> PathBuf {
+    let mut out = dir.to_path_buf();
+    for c in rel.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Which Editor has each file open, app-wide: a file is open at most once,
 /// so two Editors never write the same file or share its journal.
 #[derive(Default)]
@@ -1573,6 +1590,26 @@ mod tests {
             assert!(e.try_save().is_err());
         });
         assert_eq!(fs::read(&d.path).unwrap(), bytes);
+    }
+
+    /// Neon review: a link's relative target joined onto a `\\?\` folder
+    /// kept its `..`, which Windows doesn't fold there, so the save failed.
+    #[test]
+    fn a_link_target_is_joined_with_dots_folded() {
+        use super::join_folded;
+        let root = if cfg!(windows) { r"C:\repo" } else { "/repo" };
+        let dir = Path::new(root).join("sub");
+        let want = Path::new(root).join("real.md");
+        assert_eq!(join_folded(&dir, Path::new("../real.md")), want);
+        assert_eq!(join_folded(&dir, Path::new("./../x/../real.md")), want);
+        assert_eq!(join_folded(&dir, Path::new("real.md")), dir.join("real.md"));
+        // An absolute target replaces the folder.
+        assert_eq!(join_folded(&dir, &want), want);
+        #[cfg(windows)]
+        assert_eq!(
+            join_folded(Path::new(r"\\?\C:\repo\sub"), Path::new(r"..\real.md")),
+            Path::new(r"\\?\C:\repo\real.md")
+        );
     }
 
     #[cfg(unix)]

@@ -261,7 +261,13 @@ fn save_target(path: &std::path::Path) -> PathBuf {
             return p;
         }
         match std::fs::read_link(&p) {
-            Ok(to) => p = p.parent().map_or(to.clone(), |dir| dir.join(&to)),
+            Ok(to) => {
+                // `..` in the target folds against the folder as it really
+                // is: the link's folder, links in it followed.
+                let dir = p.parent().unwrap_or(std::path::Path::new(""));
+                let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                p = lifecycle::join_folded(&dir, &to);
+            }
             Err(_) => return p,
         }
     }
