@@ -161,6 +161,21 @@ impl Editor {
         self.drop_layouts();
     }
 
+    /// Every view in Source Mode to Live Preview, the resident one as
+    /// `set_view_mode` does: the Document is writable again, and Source
+    /// Mode was forced on it while it was read-only.
+    pub(crate) fn live_mode_in_every_source_view(&mut self) {
+        if self.live.mode == ViewMode::Source {
+            self.set_view_mode(ViewMode::Live);
+        }
+        for s in &mut self.parked {
+            if s.mode == ViewMode::Source {
+                s.mode = ViewMode::Live;
+                s.layout = None;
+            }
+        }
+    }
+
     /// Exchange the resident view's fields with `s`'s.
     fn exchange(&mut self, s: &mut ViewSlot) {
         swap_view_fields!(

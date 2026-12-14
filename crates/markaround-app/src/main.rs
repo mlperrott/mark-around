@@ -246,8 +246,12 @@ pub(crate) fn open_text(bytes: &[u8]) -> (Buffer, Option<String>) {
 /// Why a Document must open read-only although its text is fine: its file
 /// can't be written. Saving would replace it.
 pub(crate) fn file_read_only(path: &std::path::Path) -> Option<String> {
-    cannot_write(path).then(|| "File is read-only: opened read-only.".to_string())
+    cannot_write(path).then(|| FILE_READ_ONLY.to_string())
 }
+
+/// The read-only reason `file_read_only` gives: the one that goes when the
+/// file can be written again.
+pub(crate) const FILE_READ_ONLY: &str = "File is read-only: opened read-only.";
 
 /// Whether the file at `path` exists and can't be written: read-only
 /// permissions, or ones that don't let this user write (another user's

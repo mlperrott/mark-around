@@ -121,6 +121,8 @@ pub(crate) fn status_path(
 pub(crate) struct DiskStamp {
     modified: Option<SystemTime>,
     len: u64,
+    /// A chmod or attrib changes neither of the others.
+    read_only: bool,
 }
 
 impl DiskStamp {
@@ -132,6 +134,7 @@ impl DiskStamp {
         Self {
             modified: m.modified().ok(),
             len: m.len(),
+            read_only: m.permissions().readonly(),
         }
     }
 }
@@ -448,7 +451,8 @@ impl Editor {
                     if was.is_some() {
                         self.status.clear();
                     }
-                    return was.is_some();
+                    let access = self.follow_access();
+                    return was.is_some() || access;
                 }
                 if self.buffer.is_dirty() || self.marked.is_some() {
                     self.external = Some(External::Changed(hash));
@@ -457,6 +461,34 @@ impl Editor {
                 }
                 true
             }
+        }
+    }
+
+    /// The file's text is unchanged but whether it can be written may not
+    /// be: lock a clean Document of valid text when it can't, and unlock
+    /// one that was locked for that reason alone when it can again.
+    /// Unsaved changes stay editable (a save is refused while the file is
+    /// read-only, `write_to`). Returns true if anything changed.
+    fn follow_access(&mut self) -> bool {
+        let Some(path) = self.path.as_deref() else {
+            return false;
+        };
+        let now = crate::file_read_only(path);
+        match (self.read_only.as_deref(), now) {
+            (None, Some(why))
+                if !self.buffer.is_dirty() && self.marked.is_none() && self.external.is_none() =>
+            {
+                self.read_only = Some(why);
+                self.source_mode_in_every_view();
+                self.live.reset();
+                true
+            }
+            (Some(crate::FILE_READ_ONLY), None) => {
+                self.read_only = None;
+                self.live_mode_in_every_source_view();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -525,6 +557,9 @@ impl Editor {
                     not_text.or_else(|| self.path.as_deref().and_then(crate::file_read_only));
                 if read_only.is_some() {
                     self.source_mode_in_every_view();
+                } else if self.read_only.is_some() {
+                    // Writable again: Source Mode was forced.
+                    self.live_mode_in_every_source_view();
                 }
                 self.buffer = buffer;
                 self.read_only = read_only;
@@ -1624,6 +1659,52 @@ mod tests {
             assert_eq!(e.live.mode, ViewMode::Source);
         });
         set_ro(&d.path, false);
+    }
+
+    /// Neon review: a chmod or attrib alone changes neither the modified
+    /// time nor the length, so it went unnoticed. A clean Document locks
+    /// when its file goes read-only and unlocks, back in Live Preview,
+    /// when it can be written again; one with unsaved changes stays
+    /// editable, and its save is refused.
+    #[gpui_kit::test]
+    fn a_permission_change_alone_is_followed(cx: &mut TestAppContext) {
+        use crate::live::ViewMode;
+        let d = open(cx, b"a\n");
+        with(cx, &d, |e, window, cx| {
+            let other = e.add_view(window, cx);
+            set_ro(&d.path, true);
+            assert!(e.check_disk());
+            assert_eq!(e.read_only.as_deref(), Some(crate::FILE_READ_ONLY));
+            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.with_view(other, |e| e.live.mode), Some(ViewMode::Source));
+            assert!(!e.check_disk(), "seen once");
+            set_ro(&d.path, false);
+            assert!(e.check_disk());
+            assert_eq!(e.read_only, None);
+            assert_eq!(e.live.mode, ViewMode::Live);
+            assert_eq!(e.with_view(other, |e| e.live.mode), Some(ViewMode::Live));
+            // Unsaved changes: editable, but not saved over a read-only file.
+            type_at_end(e, "b");
+            set_ro(&d.path, true);
+            e.check_disk();
+            assert_eq!(e.read_only, None);
+            assert!(e.try_save(cx).is_err());
+        });
+        set_ro(&d.path, false);
+        assert_eq!(fs::read(&d.path).unwrap(), b"a\n");
+        // Locked when opened, and changed while it is writable again.
+        set_ro(&d.path, true);
+        let p = d.path.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        set_ro(&d.path, false);
+        fs::write(&d.path, b"new\n").unwrap();
+        w.update(cx, |e, _, _| {
+            assert!(e.check_disk());
+            assert_eq!(e.buffer.text(), "new\n");
+            assert_eq!(e.read_only, None);
+            assert_eq!(e.live.mode, ViewMode::Live);
+        })
+        .unwrap();
     }
 
     /// E2E bug: a read-only file opened writable, and Save replaced it
