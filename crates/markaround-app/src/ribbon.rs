@@ -706,12 +706,18 @@ impl Editor {
     /// assistive technology): it takes the run of non-blank lines around
     /// `p`, a bounded approximation (a fenced code block with blank lines
     /// inside can fool it). Enter and Tab in lists read the index instead
-    /// (`Editor::list_index`).
+    /// (`Editor::list_index`). Front Matter is the exception: a blank
+    /// line inside it would fool the scan, so the whole of it is taken
+    /// from the index, which Source Mode keeps while the first line opens
+    /// Front Matter.
     pub(crate) fn block_around(
         &mut self,
         p: usize,
     ) -> Option<(std::ops::Range<usize>, Option<BlockKind>)> {
         if self.live.mode == ViewMode::Source {
+            if let Some(fm) = self.source_front_matter(p) {
+                return Some(fm);
+            }
             let line = self.buffer.line_of(p);
             let last_line = self.buffer.len_lines().saturating_sub(1);
             let blank = |l: usize| self.buffer.line_text(l).trim().is_empty();
@@ -767,6 +773,28 @@ impl Editor {
                     .filter(|b| b.range.start <= line_end.max(indent_end))
             })?;
         Some((b.range.clone(), Some(b.kind)))
+    }
+
+    /// The Document's Front Matter, in Source Mode, if `p` is in it: up
+    /// to the end of its closing fence's line, as in Live Preview.
+    fn source_front_matter(
+        &mut self,
+        p: usize,
+    ) -> Option<(std::ops::Range<usize>, Option<BlockKind>)> {
+        self.refresh_live_index();
+        let b = self.live.blocks().blocks().first()?;
+        let BlockKind::FrontMatter(_) = b.kind else {
+            return None;
+        };
+        let r = b.range.clone();
+        // Its range takes the closing fence's line break: an offset just
+        // past that is on the next line.
+        let on_last_line = p == r.end
+            && !p
+                .checked_sub(1)
+                .and_then(|q| self.buffer.slice(q..p))
+                .is_some_and(|c| c == "\n" || c == "\r");
+        (p < r.end || on_last_line).then_some((r, Some(b.kind)))
     }
 
     /// The formatting at `sel` (Document offsets), as `format_flags` gives
@@ -2461,6 +2489,49 @@ mod tests {
             assert_eq!(e.buffer.text(), doc);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn front_matter_with_a_blank_line_takes_no_formatting(cx: &mut TestAppContext) {
+        // Found by the Greptile review: Source Mode took the lines around
+        // the caret, which stop at a blank line inside Front Matter, so
+        // Bold wrapped a value in its metadata.
+        for doc in [
+            "---\ntitle: x\n\nname: value\n---\n\nbody\n",
+            "+++\ntitle = 'x'\n\nname = 'value'\n+++\n\nbody\n",
+            "---\r\ntitle: x\r\n\r\nname: value\r\n---",
+        ] {
+            let p = doc.find("value").unwrap();
+            let fence = doc.rfind(['-', '+']).unwrap() + 1;
+            let w = editor(cx, doc);
+            for mode in [ViewMode::Source, ViewMode::Live] {
+                for (a, c) in [(p, p + 5), (p, p), (fence, fence)] {
+                    w.update(cx, |e, _, _| {
+                        e.set_view_mode(mode);
+                        e.anchor = a;
+                        e.caret = c;
+                        assert_eq!(e.format_flags(), F::CODE_BLOCK, "{doc:?} {mode:?} {c}");
+                        for cmd in [Command::Bold, Command::Italic, Command::InlineCode] {
+                            e.run_command(cmd);
+                        }
+                        assert_eq!(e.buffer.text(), doc, "{mode:?}");
+                    })
+                    .unwrap();
+                }
+            }
+            // The body after it still takes formatting.
+            let body = doc.find("body");
+            if let Some(b) = body {
+                w.update(cx, |e, _, _| {
+                    e.set_view_mode(ViewMode::Source);
+                    e.anchor = b;
+                    e.caret = b + 4;
+                    e.run_command(Command::Bold);
+                    assert!(e.buffer.text().ends_with("**body**\n"), "{doc:?}");
+                })
+                .unwrap();
+            }
+        }
     }
 
     #[gpui_kit::test]

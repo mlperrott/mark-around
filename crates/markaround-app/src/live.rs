@@ -710,6 +710,13 @@ impl Editor {
         }
     }
 
+    /// Bring the block index up to date, in any View Mode. Source Mode
+    /// keeps one only while something needs it (`LiveState::wants_index`),
+    /// so there it may be empty.
+    pub(crate) fn refresh_live_index(&mut self) {
+        self.refresh_live();
+    }
+
     #[cfg(test)]
     pub(crate) fn refresh_live_for_tests(&mut self) {
         self.refresh_live();
