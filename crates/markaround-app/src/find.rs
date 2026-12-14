@@ -236,8 +236,9 @@ type Piece = (Range<usize>, String);
 /// each cell's text (without its padding, which is structure) with its
 /// matches replaced is spliced in as typing would (escaped, re-padded),
 /// bottom row first, so the rows above keep their offsets; a row with
-/// several cells is read again after each, and if it no longer reads as a
-/// table row its remaining matches are skipped.
+/// several cells is read again (alone, `reread_row`) after each, and if
+/// it no longer reads as a table row its remaining matches are skipped.
+/// The table's new text is put together once: linear in its length.
 fn table_edit<'w>(
     table_text: &str,
     start: usize,
@@ -285,41 +286,53 @@ fn table_edit<'w>(
             _ => cells.push((row, col, vec![(r, new)])),
         }
     }
-    let mut out = table_text.to_string();
-    let mut last_row = None;
+    // Each changed row's line (table offsets, without its line break) and
+    // its new text, bottom row first; the table is put together once, at
+    // the end, so the work is linear in the table and its matches.
+    let mut rows: Vec<(Range<usize>, String)> = vec![];
     let mut replaced = 0;
     // Where the last cell's (in document order) replaced text ends, from
     // the table's start, before the rows below it changed: rows below never
     // move it.
     let mut landed_end = None;
     for (row, col, list) in cells.iter().rev() {
-        // Rows above the ones changed keep their offsets, so the model
-        // still reads them; a row already changed is read again.
+        let Some(line) = t.row_line(*row) else {
+            skipped += list.len();
+            continue;
+        };
+        // A row not changed yet reads as in the model; one already changed
+        // (a cell to the right of this one) is read again, alone. `base` is
+        // where the row's line starts in `table`'s text.
         let reread;
-        let table = if last_row == Some(*row) {
-            reread = markaround_table::Table::parse(&out);
-            match &reread {
-                Some(table) => table,
-                None => {
+        let (table, at_row, base, cur) = match rows.last() {
+            Some((l, text)) if *l == line => {
+                reread = reread_row(table_text, t, *row, text);
+                let Some((table, at_row, base)) = &reread else {
                     skipped += list.len();
                     continue;
-                }
+                };
+                (table, *at_row, *base, text.as_str())
             }
-        } else {
-            t
+            _ => (
+                t,
+                *row,
+                line.start,
+                table_text.get(line.clone()).unwrap_or_default(),
+            ),
         };
-        last_row = Some(*row);
-        let (Some(x), Some(old_x)) = (table.cell_range(*row, *col), t.cell_range(*row, *col))
+        let (Some(x), Some(old_x)) = (table.cell_range(at_row, *col), t.cell_range(*row, *col))
         else {
             skipped += list.len();
             continue;
         };
-        // The cell's text, as it was, with its matches replaced.
-        let (Some(was), Some(now)) = (table_text.get(old_x.clone()), out.get(x.clone())) else {
+        // The cell's text, as it was and as it is now: a cell to its right
+        // may have moved it, but not changed it.
+        let now = cur.get(x.start.saturating_sub(base)..x.end.saturating_sub(base));
+        let (Some(was), Some(now)) = (table_text.get(old_x.clone()), now) else {
             skipped += list.len();
             continue;
         };
-        if was != now {
+        if was != now || x.start < base {
             skipped += list.len();
             continue;
         }
@@ -332,23 +345,46 @@ fn table_edit<'w>(
         }
         let tail = table_text.get(at..old_x.end).unwrap_or_default();
         // The new text ends where the cell's tail begins, once escaped.
-        let Ok(patch) = table.cell_splice(*row, *col, 0..was.len(), &format!("{raw}{tail}")) else {
+        let Ok(patch) = table.cell_splice(at_row, *col, 0..was.len(), &format!("{raw}{tail}"))
+        else {
             skipped += list.len();
             continue;
         };
-        let Some(_) = out.get(patch.line.clone()) else {
+        // The patch rewrites this row's line, as `table` has it.
+        if patch.line != (base..base + cur.len()) {
             skipped += list.len();
             continue;
-        };
-        out.replace_range(patch.line.clone(), &patch.text);
+        }
         replaced += list.len();
         if landed_end.is_none() {
             // The patch puts its whole insert (the cell's text) at
-            // `inserted`; the tail is the unchanged end of it.
+            // `inserted`, from the line's start; the tail is the unchanged
+            // end of it.
             let tail_escaped = escaped_len(tail);
-            landed_end = Some(patch.line.start + patch.inserted.end.saturating_sub(tail_escaped));
+            landed_end = Some(line.start + patch.inserted.end.saturating_sub(tail_escaped));
+        }
+        match rows.last_mut() {
+            Some((l, text)) if *l == line => *text = patch.text,
+            _ => rows.push((line, patch.text)),
         }
     }
+    // Every match skipped: nothing to put together, nor to compare.
+    if rows.is_empty() {
+        return TableDone {
+            edit: None,
+            replaced,
+            skipped,
+            landed_end,
+        };
+    }
+    let mut out = String::with_capacity(table_text.len());
+    let mut at = 0;
+    for (line, text) in rows.iter().rev() {
+        out.push_str(table_text.get(at..line.start).unwrap_or_default());
+        out.push_str(text);
+        at = line.end;
+    }
+    out.push_str(table_text.get(at..).unwrap_or_default());
     let edit =
         smallest_edit(table_text, &out).map(|(r, new)| (start + r.start..start + r.end, new));
     TableDone {
@@ -357,6 +393,31 @@ fn table_edit<'w>(
         skipped,
         landed_end,
     }
+}
+
+/// Table `t`'s row `row` (the header is row 0), read again with `text` as
+/// its line: parsed alone after the header and delimiter rows, as a table
+/// of its own, so the cost is the row's, not the table's. Returns that
+/// table, the row's index in it and where its line starts in it; `None`
+/// if `text` no longer reads as a row of the table.
+fn reread_row(
+    table_text: &str,
+    t: &markaround_table::Table,
+    row: usize,
+    text: &str,
+) -> Option<(markaround_table::Table, usize, usize)> {
+    let delim = table_text.get(t.delimiter_line())?;
+    let (mini, at_row, base) = if row == 0 {
+        (format!("{text}\n{delim}"), 0, 0)
+    } else {
+        let header = table_text.get(t.row_line(0)?)?;
+        let base = header.len() + 1 + delim.len() + 1;
+        (format!("{header}\n{delim}\n{text}"), 1, base)
+    };
+    let table = markaround_table::Table::parse(&mini)?;
+    // It must read the row as all of its line, and nothing after it.
+    (table.rows() == at_row + 1 && table.row_line(at_row)? == (base..base + text.len()))
+        .then_some((table, at_row, base))
 }
 
 /// How long `s` is with its pipes escaped as a cell writes them.
@@ -1087,6 +1148,241 @@ mod tests {
         }
         assert_eq!(out, "| x\\|y cd |\n|---|\n");
         assert_eq!(&out[..p.landed_end.unwrap()], "| x\\|y");
+    }
+
+    /// `table_edit` as it was: each changed row read again by parsing the
+    /// whole table (quadratic), kept to check the linear one against.
+    fn table_edit_by_reparse<'w>(
+        table_text: &str,
+        start: usize,
+        model: &TableModel,
+        matches: &[Range<usize>],
+        with: &mut impl FnMut(&Range<usize>) -> Option<Cow<'w, str>>,
+    ) -> TableDone {
+        let t = &model.table;
+        let bytes = table_text.as_bytes();
+        // A boundary just before a `|` that an odd run of backslashes escapes
+        // splits the escape (as `markaround_table` reads escapes).
+        let splits_escape = |o: usize| {
+            bytes.get(o) == Some(&b'|')
+                && bytes
+                    .get(..o)
+                    .unwrap_or_default()
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b'\\')
+                    .count()
+                    % 2
+                    == 1
+        };
+        // The matches each cell holds, in order: (row, col, its matches as
+        // table offsets, with their new text).
+        let mut cells: Vec<(usize, usize, Vec<Piece>)> = vec![];
+        let mut skipped = 0;
+        for m in matches {
+            let r = m.start - start..m.end - start;
+            // Inside the cell's text: its padding is the table's structure.
+            let place = t.cell_at(r.start).and_then(|(row, col)| {
+                let x = t.cell_range(row, col)?;
+                (x.start <= r.start && r.end <= x.end).then_some((row, col))
+            });
+            let Some((row, col)) =
+                place.filter(|_| !splits_escape(r.start) && !splits_escape(r.end))
+            else {
+                skipped += 1;
+                continue;
+            };
+            let Some(new) = with(m).map(Cow::into_owned) else {
+                continue;
+            };
+            match cells.last_mut() {
+                Some((pr, pc, list)) if (*pr, *pc) == (row, col) => list.push((r, new)),
+                _ => cells.push((row, col, vec![(r, new)])),
+            }
+        }
+        let mut out = table_text.to_string();
+        let mut last_row = None;
+        let mut replaced = 0;
+        // Where the last cell's (in document order) replaced text ends, from
+        // the table's start, before the rows below it changed: rows below never
+        // move it.
+        let mut landed_end = None;
+        for (row, col, list) in cells.iter().rev() {
+            // Rows above the ones changed keep their offsets, so the model
+            // still reads them; a row already changed is read again.
+            let reread;
+            let table = if last_row == Some(*row) {
+                reread = markaround_table::Table::parse(&out);
+                match &reread {
+                    Some(table) => table,
+                    None => {
+                        skipped += list.len();
+                        continue;
+                    }
+                }
+            } else {
+                t
+            };
+            last_row = Some(*row);
+            let (Some(x), Some(old_x)) = (table.cell_range(*row, *col), t.cell_range(*row, *col))
+            else {
+                skipped += list.len();
+                continue;
+            };
+            // The cell's text, as it was, with its matches replaced.
+            let (Some(was), Some(now)) = (table_text.get(old_x.clone()), out.get(x.clone())) else {
+                skipped += list.len();
+                continue;
+            };
+            if was != now {
+                skipped += list.len();
+                continue;
+            }
+            let mut raw = String::with_capacity(was.len());
+            let mut at = old_x.start;
+            for (r, new) in list {
+                raw.push_str(table_text.get(at..r.start).unwrap_or_default());
+                raw.push_str(new);
+                at = r.end;
+            }
+            let tail = table_text.get(at..old_x.end).unwrap_or_default();
+            // The new text ends where the cell's tail begins, once escaped.
+            let Ok(patch) = table.cell_splice(*row, *col, 0..was.len(), &format!("{raw}{tail}"))
+            else {
+                skipped += list.len();
+                continue;
+            };
+            let Some(_) = out.get(patch.line.clone()) else {
+                skipped += list.len();
+                continue;
+            };
+            out.replace_range(patch.line.clone(), &patch.text);
+            replaced += list.len();
+            if landed_end.is_none() {
+                // The patch puts its whole insert (the cell's text) at
+                // `inserted`; the tail is the unchanged end of it.
+                let tail_escaped = escaped_len(tail);
+                landed_end =
+                    Some(patch.line.start + patch.inserted.end.saturating_sub(tail_escaped));
+            }
+        }
+        let edit =
+            smallest_edit(table_text, &out).map(|(r, new)| (start + r.start..start + r.end, new));
+        TableDone {
+            edit,
+            replaced,
+            skipped,
+            landed_end,
+        }
+    }
+
+    /// A `TableDone`'s edit, counts and landing, to compare.
+    type Outcome = (Option<(Range<usize>, String)>, usize, usize, Option<usize>);
+
+    /// `plan`'s table edits, by `table_edit` and by the reference.
+    fn both_table_edits(text: &str, q: &Query, with: &str) -> [Outcome; 2] {
+        let buffer = Buffer::open(text.as_bytes()).unwrap();
+        let text = buffer.text();
+        let tables = tables_of(&buffer);
+        let (span, model) = tables[0].clone();
+        let model = model.unwrap();
+        let matches: Vec<_> = find::find_all(q, &text, usize::MAX)
+            .into_iter()
+            .filter(|m| span.start <= m.start && m.end <= span.end)
+            .collect();
+        let table_text = &text[span.clone()];
+        let mut w = |m: &Range<usize>| find::expand(q, &text, m, with).map(Cow::Owned);
+        let a = table_edit(table_text, span.start, &model, &matches, &mut w);
+        let b = table_edit_by_reparse(table_text, span.start, &model, &matches, &mut w);
+        [
+            (a.edit, a.replaced, a.skipped, a.landed_end),
+            (b.edit, b.replaced, b.skipped, b.landed_end),
+        ]
+    }
+
+    /// Found by the Neon review: with every match skipped, the table was
+    /// still put together again and compared, for no edit.
+    #[test]
+    fn a_table_with_every_match_skipped_has_no_edit() {
+        let text = "| ab | cd |\n|----|----|\n| ab | cd | over |\n";
+        for (q, n) in [("-", 8), ("|", 10), ("over", 1)] {
+            let [a, b] = both_table_edits(text, &query(q, false), "x");
+            assert_eq!(a, (None, 0, n, None), "{q}");
+            assert_eq!(a, b, "{q}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Reading a changed row again alone gives what reading the whole
+        /// table again gave: the same text, counts and landing.
+        #[test]
+        fn table_replace_reads_rows_as_the_whole_table_did(
+            rows in proptest::collection::vec(
+                proptest::collection::vec(
+                    proptest::collection::vec(
+                        proptest::sample::select(vec!['a', 'b', ' ', '|', '\\', '#', '-']),
+                        0..6,
+                    ),
+                    1..5,
+                ),
+                1..5,
+            ),
+            lead in proptest::bool::ANY,
+            trail in proptest::bool::ANY,
+            which in 0usize..5,
+            with in proptest::sample::select(vec!["", "a", "x|y", "\\", "  ", "# ", "-", "ab ab"]),
+        ) {
+            let line = |cells: &[String]| {
+                format!(
+                    "{}{}{}",
+                    if lead { "|" } else { "" },
+                    cells.join("|"),
+                    if trail { "|" } else { "" }
+                )
+            };
+            let header: Vec<String> = (0..rows[0].len()).map(|i| format!(" h{i} ")).collect();
+            let delim: Vec<String> = header.iter().map(|_| "---".to_string()).collect();
+            let mut text = format!("{}\n{}\n", line(&header), line(&delim));
+            for r in &rows {
+                let cells: Vec<String> = r.iter().map(|c| c.iter().collect()).collect();
+                text.push_str(&line(&cells));
+                text.push('\n');
+            }
+            let q = match which {
+                0 => query("a", false),
+                1 => query("b", false),
+                2 => query(r"a\s*b?", true),
+                3 => query(" ", false),
+                _ => query(r"h\d", true),
+            };
+            if tables_of(&Buffer::open(text.as_bytes()).unwrap())
+                .first()
+                .is_none_or(|t| t.1.is_none())
+            {
+                return Ok(());
+            }
+            let [a, b] = both_table_edits(&text, &q, with);
+            proptest::prop_assert_eq!(a, b, "{:?}", text);
+        }
+    }
+
+    #[test]
+    fn replace_all_in_a_large_table_is_linear() {
+        // Found by the Greptile review: each row with two matched cells
+        // parsed the whole table again, so 5,000 rows took seconds.
+        let mut text = "| a | b | c |\n|---|---|---|\n".to_string();
+        for i in 0..5_000 {
+            text.push_str(&format!("| cat {i} | dog | cat |\n"));
+        }
+        let q = query("cat", false);
+        let started = std::time::Instant::now();
+        let (out, n, s) = replace_all(&text, &q, "a|b");
+        let took = started.elapsed();
+        assert_eq!((n, s), (10_000, 0));
+        assert!(out.contains("| a\\|b 4999 | dog | a\\|b |\n"));
+        // Linear work is milliseconds even in a debug build; the parse per
+        // row took many seconds.
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 
     #[test]

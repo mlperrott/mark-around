@@ -135,15 +135,186 @@ impl Plan {
 pub(crate) struct Placed {
     pub alt: String,
     pub dest: String,
-    /// The file a paste of image data wrote for it, which is no one
-    /// else's: removed again if the image is not inserted. None for a
-    /// dropped or pasted file and its copy, which are kept.
-    pub written: Option<PathBuf>,
+    /// What a paste of image data wrote for it, which is no one else's:
+    /// removed again if the image is not inserted. None for a dropped or
+    /// pasted file and its copy, which are kept.
+    pub written: Option<Written>,
 }
 
 impl Placed {
     pub(crate) fn markdown(&self) -> String {
         format!("![{}]({})", self.alt, self.dest)
+    }
+}
+
+/// The file a paste of image data wrote, and the folders it made for it
+/// (the attachments folder, and any missing above it), deepest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Written {
+    pub file: PathBuf,
+    pub made: Vec<PathBuf>,
+}
+
+/// Take away each file of `written` again, then each folder made for them
+/// while it is empty: one that holds anything else (another paste's image,
+/// say) is kept, as is every folder that was there before. Every file
+/// goes first, so a folder one paste made is not kept for the image of
+/// another in the same batch. Best effort: the image is still on the
+/// clipboard.
+pub(crate) fn remove_written(written: &[Written]) {
+    settle_written(written, written);
+}
+
+/// The folders made for pastes not settled yet (inserted or refused), with
+/// how many such pastes own each. A paste that writes into one of them
+/// owns it too, though another paste made it: the folder is taken away
+/// only once the last of its pastes settles, refused, so two refused
+/// pastes never leave it behind whichever is cleaned up first.
+static UNSETTLED: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+
+fn unsettled() -> std::sync::MutexGuard<'static, Vec<(PathBuf, usize)>> {
+    UNSETTLED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Count `w` as an owner of the folders it made, and of each unsettled
+/// folder above its file that another paste made, adding those to its
+/// `made` (deepest first).
+fn own_folders(w: &mut Written) {
+    let mut table = unsettled();
+    for d in &w.made {
+        match table.iter_mut().find(|(p, _)| p == d) {
+            Some((_, n)) => *n += 1,
+            None => table.push((d.clone(), 1)),
+        }
+    }
+    let Some(parent) = w.file.parent() else {
+        return;
+    };
+    for a in parent.ancestors() {
+        if w.made.iter().any(|d| d == a) {
+            continue;
+        }
+        if let Some((_, n)) = table.iter_mut().find(|(p, _)| p == a) {
+            *n += 1;
+            w.made.push(a.to_path_buf());
+        }
+    }
+    w.made
+        .sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+}
+
+/// Settle the pastes `all`, of which `removed` were not inserted: take
+/// away each file of `removed`, then each folder they own that no
+/// unsettled paste still owns, while it is empty. One that holds anything
+/// else (an inserted image, say) is kept, as is every folder that was
+/// there before. Every file goes first, so a folder one paste made is not
+/// kept for the image of another in the same batch. Best effort: the image
+/// is still on the clipboard.
+pub(crate) fn settle_written(all: &[Written], removed: &[Written]) {
+    for w in removed {
+        let _ = std::fs::remove_file(&w.file);
+    }
+    let mut free = vec![];
+    {
+        let mut table = unsettled();
+        for d in all.iter().flat_map(|w| &w.made) {
+            if let Some(i) = table.iter().position(|(p, _)| p == d) {
+                table[i].1 -= 1;
+                if table[i].1 == 0 {
+                    table.swap_remove(i);
+                }
+            }
+        }
+        // Only a folder no paste still waits on: one owned by a paste
+        // not settled yet stays for it.
+        for d in removed.iter().flat_map(|w| &w.made) {
+            if !table.iter().any(|(p, _)| p == d) && !free.contains(d) {
+                free.push(d.clone());
+            }
+        }
+    }
+    free.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    remove_empty(&free);
+}
+
+/// Remove each of `dirs`, deepest first, while it is empty: `remove_dir`
+/// never removes a folder with anything in it. Only a real folder: on
+/// Windows `remove_dir` also takes away a symlink or junction to a folder,
+/// however full, so one put in a made folder's place is left alone.
+fn remove_empty(dirs: &[PathBuf]) {
+    for d in dirs {
+        if std::fs::symlink_metadata(d).is_ok_and(|m| is_real_dir(&m)) {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+}
+
+/// `m` is a folder's own, not a link's: no symlink, nor (on Windows) any
+/// other reparse point, such as a junction.
+fn is_real_dir(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    m.is_dir() && !m.file_type().is_symlink()
+}
+
+/// Make folder `dir` and any missing above it, top down, adding each this
+/// call made itself to `made`, deepest first, as canonical paths (`dir`
+/// may be relative, or name `..`): one that `create_dir` finds already
+/// there (made meanwhile by someone else) is not this call's, and is never
+/// put in `made`. On an error, `made` holds what was made so far.
+fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|p| {
+            !p.as_os_str().is_empty()
+                && matches!(std::fs::symlink_metadata(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect();
+    for d in missing.into_iter().rev() {
+        match std::fs::create_dir(d) {
+            Ok(()) => {
+                // Made again after a retry: owned once.
+                let d = std::fs::canonicalize(d)?;
+                if !made.contains(&d) {
+                    made.insert(0, d);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if std::fs::metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("not a folder"))
+    }
+}
+
+/// Make folder `dir` as `make_dirs` says, then `make(canonical dir)`,
+/// which makes a new file in it; returns both. If the folder goes missing
+/// on the way (a refused paste took it away, empty, a moment ago), all of
+/// it is done again, once.
+fn in_dir<T>(
+    dir: &Path,
+    made: &mut Vec<PathBuf>,
+    make: impl Fn(&Path) -> std::io::Result<T>,
+) -> std::io::Result<(PathBuf, T)> {
+    let attempt = |made: &mut Vec<PathBuf>| -> std::io::Result<(PathBuf, T)> {
+        make_dirs(dir, made)?;
+        let dir = std::fs::canonicalize(dir)?;
+        let t = make(&dir)?;
+        Ok((dir, t))
+    };
+    match attempt(made) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => attempt(made),
+        r => r,
     }
 }
 
@@ -325,28 +496,12 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
     };
     // The folders this paste makes, deepest first, taken away again (if
     // still empty) when it fails.
-    let made: Vec<PathBuf> = dir
-        .ancestors()
-        .take_while(|p| {
-            !p.as_os_str().is_empty()
-                && matches!(std::fs::symlink_metadata(p),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        })
-        .map(Path::to_path_buf)
-        .collect();
-    let unmake = || {
-        for d in &made {
-            // Best effort, and only ever an empty folder this paste made.
-            let _ = std::fs::remove_dir(d);
-        }
-    };
+    let mut made = vec![];
     let written = (|| -> Result<PathBuf, String> {
-        std::fs::create_dir_all(dir).map_err(io)?;
-        let dir = std::fs::canonicalize(dir).map_err(io)?;
+        let (dir, tmp) = in_dir(dir, &mut made, |d| Temp::of_bytes(&bytes, d)).map_err(io)?;
         // The other names differ by ASCII alone: if the first can be
-        // linked, so can they.
+        // linked, so can they. (The hidden copy goes when `tmp` drops.)
         link_dest(&dir.join(name(1)), &doc_dir).map_err(why)?;
-        let tmp = Temp::of_bytes(&bytes, &dir).map_err(io)?;
         let mut links = true;
         for n in 1..MAX_NAMES {
             let to = dir.join(name(n));
@@ -358,21 +513,25 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
         }
         Err(why("too many files of that name".into()))
     })();
-    let dest = written.and_then(|target| match link_dest(&target, &doc_dir) {
-        Ok(dest) => Ok((dest, target)),
-        Err(e) => {
-            let _ = std::fs::remove_file(&target);
-            Err(why(e))
+    match written {
+        Ok(file) => {
+            let mut w = Written { file, made };
+            own_folders(&mut w);
+            match link_dest(&w.file, &doc_dir) {
+                Ok(dest) => Ok(Placed {
+                    alt: String::new(),
+                    dest,
+                    written: Some(w),
+                }),
+                Err(e) => {
+                    remove_written(std::slice::from_ref(&w));
+                    Err(why(e))
+                }
+            }
         }
-    });
-    match dest {
-        Ok((dest, target)) => Ok(Placed {
-            alt: String::new(),
-            dest,
-            written: Some(target),
-        }),
         Err(e) => {
-            unmake();
+            // Best effort, and only ever an empty folder this paste made.
+            remove_empty(&made);
             Err(e)
         }
     }
@@ -389,12 +548,17 @@ pub(crate) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
 /// only then take the name: a crash or a failed read never leaves part of
 /// an image under it, and a drop racing this one never reads one.
 fn copy_into(src: &Path, dropped: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let dir = std::fs::canonicalize(dir)?;
-    if src.parent() == Some(dir.as_path()) {
+    // Dropped images' folders are kept: what was made is no one's to undo.
+    let (dir, tmp) = in_dir(dir, &mut vec![], |d| {
+        if src.parent() == Some(d) {
+            Ok(None)
+        } else {
+            Temp::copy_of(src, d).map(Some)
+        }
+    })?;
+    let Some(tmp) = tmp else {
         return Ok(src.to_path_buf());
-    }
-    let tmp = Temp::copy_of(src, &dir)?;
+    };
     let (stem, ext) = file_parts(dropped);
     let mut links = true;
     for n in 0..MAX_NAMES {
@@ -882,23 +1046,27 @@ impl Editor {
         self.images_pending += 1;
         cx.spawn(async move |this, cx| {
             let placed = work.await;
-            let written: Vec<PathBuf> = placed
+            let written: Vec<Written> = placed
                 .iter()
                 .filter_map(|p| p.as_ref().ok()?.written.clone())
                 .collect();
-            let closed = this
+            // The Document closed meanwhile: what a paste wrote for it is
+            // no one's, and so are the folders it made for it.
+            let unwritten = this
                 .update(cx, |e, cx| {
                     e.images_pending -= 1;
-                    e.finish_in_view(view, placed, spot, revision, path);
+                    let unwritten = e.finish_in_view(view, placed, spot, revision, path);
                     cx.notify();
+                    unwritten
                 })
-                .is_err();
-            // The Document closed meanwhile: what a paste wrote for it is
-            // no one's (best effort: the image is still on the clipboard).
-            if closed {
-                for f in &written {
-                    let _ = std::fs::remove_file(f);
-                }
+                .unwrap_or_else(|_| written.clone());
+            // Every paste settles, inserted or not, so a folder it shares
+            // with others is freed. Off the UI thread: the folder may be a
+            // slow network one.
+            if !written.is_empty() {
+                cx.background_executor()
+                    .spawn(async move { settle_written(&written, &unwritten) })
+                    .await;
             }
         })
         .detach();
@@ -907,6 +1075,7 @@ impl Editor {
     /// `finish_image_files` in view `view`, the one dropped on or pasted
     /// in, though another is resident now. If it closed meanwhile, at the
     /// resident view's caret: its selection is not the one pasted over.
+    /// Returns what `finish_image_files` does.
     fn finish_in_view(
         &mut self,
         view: crate::views::ViewId,
@@ -914,31 +1083,33 @@ impl Editor {
         spot: Spot,
         revision: u64,
         path: Option<PathBuf>,
-    ) {
+    ) -> Vec<Written> {
         let mut job = Some((placed, path));
-        self.with_view(view, |e| {
-            if let Some((placed, path)) = job.take() {
-                e.finish_image_files(placed, spot, revision, path);
-            }
+        let done = self.with_view(view, |e| {
+            job.take()
+                .map(|(placed, path)| e.finish_image_files(placed, spot, revision, path))
         });
         if let Some((placed, path)) = job {
             let spot = match spot {
                 Spot::At(_) => spot,
                 Spot::Selection { .. } => Spot::At(self.caret),
             };
-            self.finish_image_files(placed, spot, revision, path);
+            return self.finish_image_files(placed, spot, revision, path);
         }
+        done.flatten().unwrap_or_default()
     }
 
     /// Insert the images placed for a drop or paste made at `revision` of
-    /// the Document, at `path`.
+    /// the Document, at `path`. Returns what a paste wrote for images not
+    /// inserted, which is no one's, nor are the folders it made for them:
+    /// for the caller to take away (`remove_written`) off the UI thread.
     pub(crate) fn finish_image_files(
         &mut self,
         placed: Vec<Result<Placed, String>>,
         spot: Spot,
         revision: u64,
         path: Option<PathBuf>,
-    ) {
+    ) -> Vec<Written> {
         let mut images = vec![];
         let mut written = vec![];
         let mut failed = vec![];
@@ -951,25 +1122,16 @@ impl Editor {
                 Err(e) => failed.push(e),
             }
         }
-        // Files a paste wrote for images that are not inserted are no
-        // one's: taken away again (best effort: the image is still on the
-        // clipboard).
-        let unwrite = |written: &[PathBuf]| {
-            for f in written {
-                let _ = std::fs::remove_file(f);
-            }
-        };
         let refused = if self.path != path {
             Some("the Document was saved elsewhere meanwhile")
         } else {
             self.image_lock()
         };
         if let Some(why) = refused.filter(|_| !images.is_empty()) {
-            unwrite(&written);
             self.status.set(crate::notice::Notice::error(format!(
                 "Images not inserted: {why}."
             )));
-            return;
+            return written;
         }
         // An edit since may have moved what the drop point named, and a
         // selection made since is not the one pasted over: the caret then.
@@ -983,8 +1145,8 @@ impl Editor {
             }
             _ => Spot::At(self.caret),
         };
-        if !images.is_empty() && !self.insert_images(&images, spot) {
-            unwrite(&written);
+        let inserted = images.is_empty() || self.insert_images(&images, spot);
+        if !inserted {
             failed.push("images can't go there".into());
         }
         if !failed.is_empty() {
@@ -992,6 +1154,11 @@ impl Editor {
                 "Not inserted: {}.",
                 failed.join("; ")
             )));
+        }
+        if inserted {
+            vec![]
+        } else {
+            written
         }
     }
 
@@ -1041,9 +1208,11 @@ impl Editor {
 #[cfg(test)]
 #[allow(clippy::string_slice)]
 mod tests {
-    use super::{absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot};
+    use super::{
+        absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot, Written,
+    };
     use crate::Editor;
-    use gpui_kit::{TestAppContext, WindowHandle};
+    use gpui_kit::{Task, TestAppContext, WindowHandle};
     use markaround_text::Buffer;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1227,7 +1396,10 @@ mod tests {
             Placed {
                 alt: String::new(),
                 dest: "assets/pasted-20261213-101500.png".into(),
-                written: Some(canon(&first)),
+                written: Some(Written {
+                    file: canon(&first),
+                    made: vec![canon(&notes.path().join("assets"))],
+                }),
             }
         );
         assert_eq!(fs::read(&first).unwrap(), png);
@@ -1744,6 +1916,8 @@ mod tests {
     /// away again; a dropped file never is.
     #[gpui_kit::test]
     fn a_refused_paste_removes_the_file_it_wrote(cx: &mut TestAppContext) {
+        // The status bar's Notice has a gpui-kit button.
+        crate::ribbon::init_for_tests(cx);
         let d = tempfile::tempdir().unwrap();
         let (pasted, dropped) = (d.path().join("pasted.png"), d.path().join("dropped.png"));
         fs::write(&pasted, b"p").unwrap();
@@ -1753,7 +1927,10 @@ mod tests {
                 Ok(Placed {
                     alt: String::new(),
                     dest: "pasted.png".into(),
-                    written: Some(pasted.clone()),
+                    written: Some(Written {
+                        file: pasted.clone(),
+                        made: vec![],
+                    }),
                 }),
                 Ok(Placed {
                     alt: "d".into(),
@@ -1763,20 +1940,252 @@ mod tests {
             ]
         };
         let w = editor(cx, "x\n");
-        w.update(cx, |e, _, _| {
-            // Saved elsewhere meanwhile: refused.
-            let other = Some(d.path().join("other.md"));
-            e.finish_image_files(placed(), Spot::At(0), e.buffer.revision(), other);
+        // Saved elsewhere meanwhile: refused, and taken away (off the UI
+        // thread) once the background has run.
+        w.update(cx, |e, _, cx| {
+            e.insert_when_placed(Task::ready(placed()), Spot::At(0), cx);
+            e.path = Some(d.path().join("other.md"));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |e, _, cx| {
             assert!(e.status.text().unwrap().contains("saved elsewhere"));
             assert!(!pasted.exists());
             assert!(dropped.exists());
             // Inserted: kept.
             fs::write(&pasted, b"p").unwrap();
-            e.finish_image_files(placed(), Spot::At(0), e.buffer.revision(), None);
+            e.path = None;
+            e.insert_when_placed(Task::ready(placed()), Spot::At(0), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |e, _, _| {
             assert_eq!(e.buffer.text(), "![](pasted.png) ![d](dropped.png)x\n");
             assert!(pasted.exists());
         })
         .unwrap();
+    }
+
+    /// Found by the Greptile review: a pasted image refused once written
+    /// (Reading Mode came on before it landed) took its file away but
+    /// left the `assets/` folder the paste made for it.
+    #[gpui_kit::test]
+    fn a_refused_paste_removes_the_folders_it_made(cx: &mut TestAppContext) {
+        // The status bar's Notice has a gpui-kit button.
+        crate::ribbon::init_for_tests(cx);
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc.md");
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let w = editor(cx, "x\n");
+        let refuse = |cx: &mut TestAppContext, placed: Vec<Result<Placed, String>>| {
+            w.update(cx, |e, _, cx| {
+                e.path = Some(doc.clone());
+                e.live.mode = crate::live::ViewMode::Reading;
+                e.insert_when_placed(Task::ready(placed), Spot::At(0), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            w.update(cx, |e, _, _| {
+                assert!(e.status.text().unwrap().contains("Reading Mode"));
+                assert_eq!(e.buffer.text(), "x\n");
+            })
+            .unwrap();
+        };
+        // The default folder, and a nested one: every folder made goes.
+        for setting in [None, Some("pics/2026/dec")] {
+            let plan = Plan::new(Some(&doc), None, setting);
+            let placed = place_bytes(&png(), "s", &plan).unwrap();
+            assert!(!listing_of(d.path()).is_empty());
+            refuse(cx, vec![Ok(placed)]);
+            assert!(listing_of(d.path()).is_empty(), "{setting:?}");
+        }
+        // A folder made for this paste that now holds something else (a
+        // second paste's image), and one that was there before: kept.
+        let plan = Plan::new(Some(&doc), None, Some("new/deep"));
+        let first = place_bytes(&png(), "s", &plan).unwrap();
+        let second = place_bytes(&png(), "t", &plan).unwrap();
+        // The second shares the folders the first made, unsettled still.
+        assert_eq!(
+            second.written.as_ref().unwrap().made,
+            first.written.as_ref().unwrap().made
+        );
+        refuse(cx, vec![Ok(first)]);
+        assert_eq!(listing_of(&d.path().join("new/deep")), ["pasted-t.png"]);
+        fs::create_dir(d.path().join("kept")).unwrap();
+        let plan = Plan::new(Some(&doc), None, Some("kept"));
+        let third = place_bytes(&png(), "u", &plan).unwrap();
+        refuse(cx, vec![Ok(third)]);
+        assert!(d.path().join("kept").is_dir());
+        assert!(listing_of(&d.path().join("kept")).is_empty());
+    }
+
+    /// Found by the Neon review: the folders a paste owns are the ones
+    /// `create_dir` itself made, deepest first, never one found there; and
+    /// what stands in a made folder's place later (a link to a folder, on
+    /// Windows taken away by `remove_dir` however full its target) is kept.
+    #[test]
+    fn only_folders_made_here_are_owned_and_links_are_never_removed() {
+        use super::{make_dirs, remove_empty};
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("a")).unwrap();
+        let mut made = vec![];
+        make_dirs(&d.path().join("a/b/c"), &mut made).unwrap();
+        assert_eq!(
+            made,
+            [canon(&d.path().join("a/b/c")), canon(&d.path().join("a/b"))]
+        );
+        let mut again = vec![];
+        make_dirs(&d.path().join("a/b/c"), &mut again).unwrap();
+        assert!(again.is_empty());
+        fs::write(d.path().join("f"), b"").unwrap();
+        assert!(make_dirs(&d.path().join("f"), &mut again).is_err());
+        assert!(make_dirs(&d.path().join("f/g"), &mut again).is_err());
+        assert!(again.is_empty());
+        // A folder made for a paste, replaced since by a link to a full one.
+        let full = d.path().join("full");
+        fs::create_dir(&full).unwrap();
+        fs::write(full.join("keep.png"), b"k").unwrap();
+        let link = d.path().join("link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&full, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&full, &link);
+        // Windows makes symlinks only with Developer Mode on.
+        if linked.is_ok() {
+            remove_empty(std::slice::from_ref(&link));
+            assert!(fs::symlink_metadata(&link).is_ok());
+            assert_eq!(listing_of(&full), ["keep.png"]);
+        }
+        remove_empty(&made);
+        assert_eq!(listing_of(&d.path().join("a")), Vec::<String>::new());
+    }
+
+    /// Found by the Neon review: a batch removed item by item kept the
+    /// folder the first paste made while the second's image was still in
+    /// it, and the second, which made none, left it behind.
+    #[test]
+    fn a_refused_batch_removes_its_files_then_its_folders() {
+        use super::{place_bytes, remove_written};
+        use gpui_kit::ImageFormat;
+        let d = tempfile::tempdir().unwrap();
+        let plan = Plan::new(Some(&d.path().join("doc.md")), None, Some("new/deep"));
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let first = place_bytes(&png(), "s", &plan).unwrap().written.unwrap();
+        let second = place_bytes(&png(), "t", &plan).unwrap().written.unwrap();
+        // The second made no folder, but shares the first's.
+        assert_eq!(second.made, first.made);
+        remove_written(&[first, second]);
+        assert!(listing_of(d.path()).is_empty());
+    }
+
+    /// Found by Greptile: two refused pastes cleaned up one at a time left
+    /// the folder the first made. Its cleanup kept it for the second's
+    /// image, and the second, which made none, never took it away.
+    #[test]
+    fn refused_pastes_cleaned_up_one_at_a_time_leave_no_folder() {
+        use super::{place_bytes, remove_written, settle_written};
+        use gpui_kit::ImageFormat;
+        let d = tempfile::tempdir().unwrap();
+        let plan = Plan::new(Some(&d.path().join("doc.md")), None, Some("new/deep"));
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let first = place_bytes(&png(), "s", &plan).unwrap().written.unwrap();
+        let second = place_bytes(&png(), "t", &plan).unwrap().written.unwrap();
+        remove_written(std::slice::from_ref(&first));
+        assert_eq!(listing_of(&d.path().join("new/deep")).len(), 1);
+        remove_written(std::slice::from_ref(&second));
+        assert!(listing_of(d.path()).is_empty());
+        // Either order, and an inserted paste keeps the folder with its
+        // image, though the refused one settles last.
+        let first = place_bytes(&png(), "u", &plan).unwrap().written.unwrap();
+        let second = place_bytes(&png(), "v", &plan).unwrap().written.unwrap();
+        settle_written(std::slice::from_ref(&second), &[]);
+        remove_written(std::slice::from_ref(&first));
+        assert_eq!(
+            listing_of(&d.path().join("new/deep")),
+            [second.file.file_name().unwrap().to_string_lossy()]
+        );
+        // A paste into a folder that is no unsettled paste's owns nothing.
+        let third = place_bytes(&png(), "w", &plan).unwrap().written.unwrap();
+        assert!(third.made.is_empty());
+        remove_written(std::slice::from_ref(&third));
+        assert_eq!(listing_of(&d.path().join("new/deep")).len(), 1);
+    }
+
+    /// Found by Greptile: the folder could go between being made and the
+    /// file being written into it, before the retry covered that step.
+    /// The whole of it, folder and all, is done again.
+    #[test]
+    fn a_folder_gone_before_the_write_is_made_again_with_it() {
+        use super::in_dir;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("a/assets");
+        let mut made = vec![];
+        let calls = std::cell::Cell::new(0);
+        let (at, ()) = in_dir(&dir, &mut made, |at| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                fs::remove_dir(at).unwrap();
+                fs::remove_dir(at.parent().unwrap()).unwrap();
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            fs::write(at.join("x"), b"x")
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(at, canon(&dir));
+        assert_eq!(listing_of(&dir), ["x"]);
+        assert!(made.contains(&canon(&dir)));
+    }
+
+    /// Found by the Neon review: a refused paste's cleanup can take away
+    /// a shared folder, empty for a moment, just as another paste or drop
+    /// writes into it. The folder is made again, once, and owned anew.
+    #[test]
+    fn a_folder_taken_away_meanwhile_is_made_again() {
+        use super::in_dir;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("assets");
+        let mut made = vec![];
+        in_dir(&dir, &mut made, |d| fs::write(d.join("x"), b"x")).unwrap();
+        assert_eq!(made, [canon(&dir)]);
+        assert_eq!(listing_of(&dir), ["x"]);
+        // Another error is not retried.
+        let calls = std::cell::Cell::new(0);
+        let e = in_dir(&dir, &mut made, |_| -> std::io::Result<()> {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::other("no"))
+        });
+        assert!(e.is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// Found by the Neon review: the folders a paste made were kept as
+    /// the attachments folder was named, so a Document path or setting
+    /// with `..` in it gave `new/..` (the Document's own folder) as one,
+    /// and a relative one gave paths that change with the working folder.
+    #[test]
+    fn the_folders_a_paste_made_are_canonical() {
+        use super::place_bytes;
+        use gpui_kit::ImageFormat;
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("sub")).unwrap();
+        let doc = d.path().join("sub/../doc.md");
+        let plan = Plan::new(Some(&doc), None, Some("new/../assets"));
+        let png = pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let w = place_bytes(&png, "s", &plan).unwrap().written.unwrap();
+        let assets = canon(&d.path().join("assets"));
+        // Unix makes `new` on the way to `new/..`; Windows folds `new/..`
+        // away before it reaches the disk, so makes `assets` alone.
+        let mut expected = vec![assets];
+        if cfg!(not(windows)) {
+            expected.push(canon(&d.path().join("new")));
+        }
+        assert_eq!(w.made, expected);
+        assert!(!w.made.contains(&canon(d.path())));
+        super::remove_written(&[w]);
+        assert_eq!(listing_of(d.path()), ["sub"]);
     }
 
     #[gpui_kit::test]
