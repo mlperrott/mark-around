@@ -16,6 +16,7 @@ use crate::text_keys::Reach;
 use crate::Editor;
 use std::ops::Range;
 use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The caret's place in a grid table.
 pub(crate) struct CellCursor {
@@ -463,15 +464,18 @@ impl Editor {
                 match target {
                     Some(r) if key == "enter" => self.go_cell(&cur, r, col, true),
                     Some(r) => {
-                        // The same character column within the cell.
+                        // The same column within the cell, in grapheme
+                        // clusters: never inside an accented letter or an
+                        // emoji.
                         let k = text
                             .as_ref()
                             .and_then(|t| self.buffer.slice(t.start..caret.clamp(t.start, t.end)))
-                            .map_or(0, |s| s.chars().count());
+                            .map_or(0, |s| s.graphemes(true).count());
                         match cur.text(r, col) {
                             Some(t) => {
                                 let s = self.buffer.slice(t.clone()).unwrap_or_default();
-                                let at = s.char_indices().nth(k).map_or(s.len(), |(i, _)| i);
+                                let at =
+                                    s.grapheme_indices(true).nth(k).map_or(s.len(), |(i, _)| i);
                                 self.move_to(t.start + at, false, true);
                             }
                             None => self.go_cell(&cur, r, col, true),
@@ -981,6 +985,22 @@ mod tests {
             assert!(!t.contains('\u{600}'), "{t:?}");
             assert_eq!(t.matches('|').count(), 6, "{t:?}");
             assert!(e.line_view(0).table.is_some(), "{t:?}");
+        })
+        .unwrap();
+    }
+
+    /// Up and Down between cells keep the column in grapheme clusters
+    /// (bug: they counted chars, landing between a letter and its accent).
+    #[gpui_kit::test]
+    fn up_and_down_keep_the_column_in_clusters(cx: &mut TestAppContext) {
+        let doc = "| e\u{301}e\u{301}x | b |\n|---|---|\n| abcd | c |\n";
+        let w = editor(cx, doc);
+        w.update(cx, |e, _, _| {
+            e.move_to(doc.find("abcd").unwrap() + 2, false, false);
+            assert!(e.cell_key("up", false));
+            assert_eq!(e.caret, doc.find('x').unwrap(), "after two clusters");
+            assert!(e.cell_key("down", false));
+            assert_eq!(e.caret, doc.find("cd").unwrap());
         })
         .unwrap();
     }
