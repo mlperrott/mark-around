@@ -1116,11 +1116,23 @@ impl Default for Buffer {
 /// a word from byte `at` goes: past any whitespace, then to the end of the
 /// run that follows, as `Buffer::next_word_end` does. Live Preview runs it
 /// on the text as drawn. `at` past the end gives the end; off a char
-/// boundary, `at` unchanged.
+/// boundary, `at` unchanged. From inside a cluster (between a letter and
+/// its accent), the move starts from the cluster's start, so the accent
+/// is not a run of its own.
 pub fn next_word_end_in(line: &str, at: usize) -> usize {
-    let Some(rest) = line.get(at..) else {
+    if line.get(at..).is_none() {
         return at.min(line.len());
+    }
+    let mut cursor = GraphemeCursor::new(at, line.len(), true);
+    let from = if cursor.is_boundary(line, 0) == Ok(false) {
+        cursor.prev_boundary(line, 0).ok().flatten().unwrap_or(0)
+    } else {
+        at
     };
+    let Some(rest) = line.get(from..) else {
+        return at;
+    };
+    let at = from;
     let mut graphemes = rest.graphemes(true).peekable();
     let mut moved = 0;
     while let Some(g) = graphemes.next_if(|&g| grapheme_class(g) == 1) {
@@ -1949,6 +1961,19 @@ mod tests {
         let emoji = "\u{1F468}\u{200D}\u{1F469} a";
         assert_eq!(next_word_end_in(emoji, 0), 11);
         assert_eq!(prev_word_start_in(emoji, 11), 0);
+    }
+
+    /// Word-right from between a letter and its accent goes to the end of
+    /// the word (bug: the orphaned accent was a punctuation run of its own,
+    /// so the move stopped just past it, splitting the word).
+    #[test]
+    fn word_right_from_inside_a_cluster_takes_the_whole_word() {
+        let line = "cafe\u{301}s x";
+        assert_eq!(next_word_end_in(line, 4), 7);
+        let b = Buffer::open(line.as_bytes()).unwrap();
+        assert_eq!(b.next_word_end(4), 7);
+        // A space with a mark on it is still whitespace to skip.
+        assert_eq!(next_word_end_in(" \u{301}x", 1), 4);
     }
 
     #[test]
