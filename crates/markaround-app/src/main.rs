@@ -244,10 +244,34 @@ pub(crate) fn open_text(bytes: &[u8]) -> (Buffer, Option<String>) {
 }
 
 /// Why a Document must open read-only although its text is fine: its file
-/// can't be written (read-only permissions). Saving would replace it.
+/// can't be written. Saving would replace it.
 pub(crate) fn file_read_only(path: &std::path::Path) -> Option<String> {
-    let ro = std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
-    ro.then(|| "File is read-only: opened read-only.".to_string())
+    cannot_write(path).then(|| "File is read-only: opened read-only.".to_string())
+}
+
+/// Whether the file at `path` exists and can't be written: read-only
+/// permissions, or ones that don't let this user write (another user's
+/// 0644 file), a locked file or a read-only file system. The rename that
+/// saves would replace it regardless. Opening it to write, without
+/// truncating, changes neither the file nor its modified time.
+pub(crate) fn cannot_write(path: &std::path::Path) -> bool {
+    let Ok(m) = std::fs::metadata(path) else {
+        return false;
+    };
+    if m.permissions().readonly() {
+        return true;
+    }
+    // Never a pipe: opening one to write waits for a reader.
+    if !m.is_file() {
+        return false;
+    }
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => false,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ),
+    }
 }
 
 /// Where saving to `path` writes: the file a symbolic link (or a chain of
@@ -833,7 +857,7 @@ impl Editor {
             }
         };
         // The rename below would replace a read-only file regardless.
-        if std::fs::metadata(&target).is_ok_and(|m| m.permissions().readonly()) {
+        if cannot_write(&target) {
             self.status
                 .set(notice::Notice::error("Not saved: the file is read-only."));
             return false;

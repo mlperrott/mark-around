@@ -1611,6 +1611,46 @@ mod tests {
         set_ro(&d.path, false);
     }
 
+    /// Neon review: a file whose permissions don't let this user write it
+    /// (another user's 0644 file; here the owner's write bit is off but
+    /// others' are on) passed `readonly()`, so it opened writable and Save
+    /// replaced it. It opens read-only now, and a save is refused.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_file_this_user_cant_write_is_never_replaced(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let d = open(cx, b"x");
+        mode(&d.path, 0o422);
+        assert!(!fs::metadata(&d.path).unwrap().permissions().readonly());
+        if fs::OpenOptions::new().write(true).open(&d.path).is_ok() {
+            return; // root writes anything
+        }
+        let before = fs::metadata(&d.path).unwrap().modified().unwrap();
+        let p = d.path.clone();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()));
+        w.update(cx, |e, _, cx| {
+            assert_eq!(
+                e.read_only.as_deref(),
+                Some("File is read-only: opened read-only.")
+            );
+            assert!(e.try_save(cx).is_err());
+        })
+        .unwrap();
+        mode(&d.path, 0o644);
+        with(cx, &d, |e, _, cx| {
+            type_at_end(e, "y");
+            mode(&d.path, 0o422);
+            assert!(e.try_save(cx).is_err());
+            assert_eq!(e.status.text(), Some("Not saved: the file is read-only."));
+        });
+        mode(&d.path, 0o644);
+        assert_eq!(fs::read(&d.path).unwrap(), b"x");
+        // Looking changed nothing.
+        assert_eq!(fs::metadata(&d.path).unwrap().modified().unwrap(), before);
+    }
+
     /// E2E bug: UTF-16 without a BOM opened writable (it is valid UTF-8
     /// full of NULs) and Save corrupted it. It opens read-only in Source
     /// Mode, as UTF-16 with a BOM does (PRD 4.1).
