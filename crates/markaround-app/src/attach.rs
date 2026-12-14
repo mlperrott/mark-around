@@ -155,14 +155,20 @@ pub(crate) struct Written {
     pub made: Vec<PathBuf>,
 }
 
-impl Written {
-    /// Take the file away again, then each folder made for it while it is
-    /// empty: one that holds anything else (another paste's image, say)
-    /// is kept, as is every folder that was there before. Best effort:
-    /// the image is still on the clipboard.
-    pub(crate) fn remove(&self) {
-        let _ = std::fs::remove_file(&self.file);
-        remove_empty(&self.made);
+/// Take away each file of `written` again, then each folder made for them
+/// while it is empty: one that holds anything else (another paste's image,
+/// say) is kept, as is every folder that was there before. Every file
+/// goes first, so a folder one paste made is not kept for the image of
+/// another in the same batch. Best effort: the image is still on the
+/// clipboard.
+pub(crate) fn remove_written(written: &[Written]) {
+    for w in written {
+        let _ = std::fs::remove_file(&w.file);
+    }
+    let mut dirs: Vec<&PathBuf> = written.iter().flat_map(|w| &w.made).collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for d in dirs {
+        remove_empty(std::slice::from_ref(d));
     }
 }
 
@@ -974,7 +980,7 @@ impl Editor {
             // The Document closed meanwhile: what a paste wrote for it is
             // no one's, and so are the folders it made for it.
             if closed {
-                written.iter().for_each(Written::remove);
+                remove_written(&written);
             }
         })
         .detach();
@@ -1029,14 +1035,13 @@ impl Editor {
         }
         // Files a paste wrote for images that are not inserted are no
         // one's, nor are the folders it made for them: taken away again.
-        let unwrite = |written: &[Written]| written.iter().for_each(Written::remove);
         let refused = if self.path != path {
             Some("the Document was saved elsewhere meanwhile")
         } else {
             self.image_lock()
         };
         if let Some(why) = refused.filter(|_| !images.is_empty()) {
-            unwrite(&written);
+            remove_written(&written);
             self.status.set(crate::notice::Notice::error(format!(
                 "Images not inserted: {why}."
             )));
@@ -1055,7 +1060,7 @@ impl Editor {
             _ => Spot::At(self.caret),
         };
         if !images.is_empty() && !self.insert_images(&images, spot) {
-            unwrite(&written);
+            remove_written(&written);
             failed.push("images can't go there".into());
         }
         if !failed.is_empty() {
@@ -1944,6 +1949,23 @@ mod tests {
         assert_eq!(listing_of(&d.path().join("a")), Vec::<String>::new());
     }
 
+    /// Found by the Neon review: a batch removed item by item kept the
+    /// folder the first paste made while the second's image was still in
+    /// it, and the second, which made none, left it behind.
+    #[test]
+    fn a_refused_batch_removes_its_files_then_its_folders() {
+        use super::{place_bytes, remove_written};
+        use gpui_kit::ImageFormat;
+        let d = tempfile::tempdir().unwrap();
+        let plan = Plan::new(Some(&d.path().join("doc.md")), None, Some("new/deep"));
+        let png = || pasted(ImageFormat::Png, crate::images::tests_png(1, 1));
+        let first = place_bytes(&png(), "s", &plan).unwrap().written.unwrap();
+        let second = place_bytes(&png(), "t", &plan).unwrap().written.unwrap();
+        assert!(second.made.is_empty());
+        remove_written(&[first, second]);
+        assert!(listing_of(d.path()).is_empty());
+    }
+
     /// Found by the Neon review: a refused paste's cleanup can take away
     /// a shared folder, empty for a moment, just as another paste or drop
     /// writes into it. The folder is made again, once, and owned anew.
@@ -1985,7 +2007,7 @@ mod tests {
             canon(&d.path().join("new")),
         );
         assert_eq!(w.made, [assets, new]);
-        w.remove();
+        super::remove_written(&[w]);
         assert_eq!(listing_of(d.path()), ["sub"]);
     }
 
