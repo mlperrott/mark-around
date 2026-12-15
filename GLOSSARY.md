@@ -9,12 +9,16 @@ A single Markdown file opened for editing. Its text is exactly the file's bytes;
 _Avoid_: Note, page, file (when meaning the open thing being edited)
 
 **Dialect**:
-The Markdown syntax MarkAround understands and renders, defined as "what GitHub renders": CommonMark, GitHub Flavored Markdown, alerts (`> [!NOTE]`), footnotes, and math, plus Front Matter at the Document's start. Anything outside the Dialect is kept as literal text, never rewritten.
+The Markdown syntax MarkAround understands and renders, defined as "what GitHub renders": CommonMark, GitHub Flavored Markdown, alerts (`> [!NOTE]`), footnotes, math, and Diagrams, plus Front Matter at the Document's start. Anything outside the Dialect is kept as literal text, never rewritten.
 _Avoid_: Flavor, syntax mode
 
 **Front Matter**:
 A YAML (`---` … `---`) or TOML (`+++` … `+++`) block at the very start of a Document, or right after its BOM, holding metadata for other tools. It is part of the Dialect only there, is drawn as a dimmed code block, and is not in the Outline.
 _Avoid_: Metadata block, header, preamble, properties
+
+**Diagram**:
+A fenced code block whose info string's first word is `mermaid`, in any case. In Live Preview and Reading Mode it is drawn as the picture its Mermaid source describes. Its source is the only thing saved; the picture is drawn fresh and never stored. A source that cannot be drawn shows as code with the reason beside it.
+_Avoid_: Chart, graph, figure, Mermaid block
 
 **Dirty**:
 A Document with edits that have not been saved to its file. Content only reaches disk when the user saves.
