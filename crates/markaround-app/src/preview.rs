@@ -37,6 +37,11 @@ pub(crate) const BULLET_TEXT: &str = "\u{2022}";
 /// The picture sign an inline image's chip starts with, for its `![`.
 pub(crate) const IMAGE_TEXT: &str = "\u{25A3}";
 
+/// What a line break in a table cell (`<br>`) stands as in a line's
+/// display. A cell's rows are cut there (`LineView::breaks`), so it is only
+/// seen when the table is shown as text.
+pub(crate) const BREAK_TEXT: &str = "\u{21B5}";
+
 /// A task checkbox drawn on the line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Task {
@@ -95,6 +100,9 @@ pub(crate) struct LineView {
     /// The line is a thematic break, drawn as a rule.
     pub rule: bool,
     pub tasks: Vec<Task>,
+    /// Where each line break in a table cell is, a [`BREAK_TEXT`] in
+    /// display offsets.
+    pub breaks: Vec<usize>,
     /// A line of a table drawn as a grid (Live Preview, away from the
     /// caret): its cells, in display offsets.
     pub table: Option<TableRow>,
@@ -165,6 +173,7 @@ impl LineView {
             quotes: vec![],
             rule: false,
             tasks: vec![],
+            breaks: vec![],
             table: None,
             fence: None,
             syntax: vec![],
@@ -302,6 +311,7 @@ impl LineView {
             quotes: quotes.into_iter().map(|q| q.1).collect(),
             rule,
             tasks: vec![],
+            breaks: vec![],
             table: None,
             fence,
             syntax,
@@ -351,6 +361,16 @@ impl LineView {
                             checked,
                         });
                         (CHECKBOX_TEXT, RunStyle::default())
+                    }
+                    Glyph::Break => {
+                        v.breaks.push(v.display.len());
+                        (
+                            BREAK_TEXT,
+                            RunStyle {
+                                dim: true,
+                                ..RunStyle::default()
+                            },
+                        )
                     }
                     Glyph::Image => (
                         IMAGE_TEXT,

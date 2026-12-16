@@ -52,9 +52,9 @@ pub(crate) const CODE_INSET: f32 = 6.0;
 const QUOTE_BAR_W: f32 = 3.0;
 const CHECKBOX: f32 = 13.0;
 /// Space between a table cell's border and its text.
-const CELL_PAD: f32 = 8.0;
+pub(crate) const CELL_PAD: f32 = 8.0;
 /// The narrowest a table column's text area is drawn.
-const MIN_CELL_W: f32 = 16.0;
+pub(crate) const MIN_CELL_W: f32 = 16.0;
 
 /// An alert's colour.
 fn alert_color(kind: Alert) -> Rgba {
@@ -76,7 +76,7 @@ pub(crate) fn indent(view: &LineView) -> Pixels {
 /// One painted line, kept for hit-testing.
 struct PaintedLine {
     line: usize,
-    /// Its text's rows (`wrap.rs`); one empty row for a table row.
+    /// Its text's rows (`wrap.rs`); none for a table row (its cells').
     rows: Rows,
     /// The height of one row.
     row_h: Pixels,
@@ -87,43 +87,146 @@ struct PaintedLine {
     indent: Pixels,
     /// A table row's cells; `rows` is then empty.
     cells: Vec<PaintedCell>,
+    /// How much of a table row's width shows: the rest is scrolled out.
+    shows: Pixels,
 }
 
-/// One table cell as painted. Positions are from the left of the text area.
+/// One table cell as drawn. Positions are from the left of the text area.
 struct PaintedCell {
     /// The column's left edge and width.
     x: Pixels,
     w: Pixels,
-    /// Where the cell's text starts (after padding and alignment).
-    text_x: Pixels,
-    shaped: ShapedLine,
+    /// The cell's text, in rows; its offsets are from `disp.start`.
+    rows: Rows,
+    /// Where each row starts, from `x` (after padding and alignment).
+    lefts: Vec<Pixels>,
     /// The cell's text in the line view's display.
     disp: Range<usize>,
 }
 
-impl PaintedLine {
-    /// For a table row: the display offset nearest `x` (from the left of the
-    /// text area), in the column under it. None for the delimiter row.
-    fn table_index_for_x(&self, x: Pixels) -> Option<usize> {
-        let c = self
-            .cells
+impl PaintedCell {
+    /// `cell`'s text wrapped to fit a column `w` wide at `x`.
+    fn new(
+        view: &LineView,
+        cell: &CellView,
+        header: bool,
+        x: Pixels,
+        w: Pixels,
+        window: &Window,
+    ) -> Self {
+        let inner = (w - px(2. * CELL_PAD)).max(px(1.));
+        let start = cell.disp.start;
+        let pieces = cell_pieces(view, cell)
+            .into_iter()
+            .map(|p| {
+                let at = p.start - start;
+                (
+                    at,
+                    Rows::wrap(shape_piece(view, p, header, window), inner, 0),
+                )
+            })
+            .collect();
+        let rows = Rows::join(pieces, cell.disp.len());
+        let lefts = rows
             .iter()
-            .find(|c| x < c.x + c.w)
-            .or(self.cells.last())?;
-        let i = c.shaped.closest_index_for_x(x - c.text_x);
-        Some(c.disp.start + i.min(c.disp.len()))
+            .map(|(_, _, r)| {
+                // The space a row broke at hangs past its end.
+                let free = (inner - r.x_for_index(r.text.trim_end().len())).max(px(0.));
+                px(CELL_PAD)
+                    + match cell.align {
+                        Align::Right => free,
+                        Align::Center => free / 2.,
+                        Align::Left | Align::None => px(0.),
+                    }
+            })
+            .collect();
+        Self {
+            x,
+            w,
+            rows,
+            lefts,
+            disp: cell.disp.clone(),
+        }
     }
 
-    /// For a table row: the display offset of the character drawn at `x`.
-    fn table_char_at(&self, x: Pixels) -> Option<usize> {
-        let c = self.cells.iter().find(|c| c.x <= x && x < c.x + c.w)?;
-        // Padding and alignment space before the text is no character.
-        if x < c.text_x {
+    /// Where row `row`'s text starts.
+    fn row_x(&self, row: usize) -> Pixels {
+        self.x + self.lefts.get(row).copied().unwrap_or(px(CELL_PAD))
+    }
+
+    /// The row and x of display offset `d`, or of the cell's nearest.
+    fn position(&self, d: usize) -> (usize, Pixels) {
+        let d = d.clamp(self.disp.start, self.disp.end) - self.disp.start;
+        let (row, x) = self.rows.position(d);
+        (row, self.row_x(row) + x)
+    }
+
+    /// The display offset nearest `x` on `row` (or the last row).
+    fn closest(&self, row: usize, x: Pixels) -> usize {
+        let row = row.min(self.rows.count().saturating_sub(1));
+        let i = self.rows.closest_index(row, x - self.row_x(row));
+        self.disp.start + i.min(self.disp.len())
+    }
+
+    /// What display range `a..b` of the cell's text covers, the cell's top
+    /// left being `at`: a box on each of its rows.
+    fn boxes(&self, a: usize, b: usize, at: Point<Pixels>) -> Vec<Bounds<Pixels>> {
+        let d = |d: usize| d.clamp(self.disp.start, self.disp.end) - self.disp.start;
+        self.rows
+            .spans(d(a), d(b))
+            .into_iter()
+            .map(|(row, x0, x1)| {
+                let (x, y) = (at.x + self.row_x(row), at.y + px(LINE_H) * row as f32);
+                Bounds::from_corners(point(x + x0, y), point(x + x1, y + px(LINE_H)))
+            })
+            .collect()
+    }
+}
+
+impl PaintedLine {
+    /// How many rows it is drawn in.
+    fn row_count(&self) -> usize {
+        cells_rows(&self.cells).max(self.rows.count()).max(1)
+    }
+
+    /// `x` brought into what shows of a table row: a point beside a table
+    /// scrolled sideways is not on a column that is scrolled out.
+    fn table_x(&self, x: Pixels) -> Pixels {
+        x.min(self.shows - px(1.)).max(px(0.))
+    }
+
+    /// For a table row: the display offset nearest `x` (from the left of the
+    /// text area) on row `row`, in the column under it. None for the
+    /// delimiter row.
+    fn table_index_for_x(&self, row: usize, x: Pixels) -> Option<usize> {
+        let x = self.table_x(x);
+        Some(cell_under(&self.cells, x)?.closest(row, x))
+    }
+
+    /// For a table row: the display offset of the character drawn at `x` on
+    /// row `row`.
+    fn table_char_at(&self, row: usize, x: Pixels) -> Option<usize> {
+        if x >= self.shows {
             return None;
         }
-        let i = c.shaped.index_for_x(x - c.text_x)?;
+        let c = self.cells.iter().find(|c| c.x <= x && x < c.x + c.w)?;
+        // Padding and alignment space before the text is no character.
+        if row >= c.rows.count() || x < c.row_x(row) {
+            return None;
+        }
+        let i = c.rows.index_for_x(row, x - c.row_x(row))?;
         Some(c.disp.start + i).filter(|&d| d < c.disp.end)
     }
+}
+
+/// The cell of a table row in the column under `x`, or the last.
+fn cell_under(cells: &[PaintedCell], x: Pixels) -> Option<&PaintedCell> {
+    cells.iter().find(|c| x < c.x + c.w).or(cells.last())
+}
+
+/// How many rows a table row with `cells` is drawn in: its tallest cell's.
+fn cells_rows(cells: &[PaintedCell]) -> usize {
+    cells.iter().map(|c| c.rows.count()).max().unwrap_or(0)
 }
 
 /// A table's grips and `+` buttons, drawn around it while the pointer is
@@ -164,7 +267,43 @@ pub(crate) struct TableBox {
     pub chrome: Vec<(Chrome, Bounds<Pixels>)>,
     pub shown: bool,
     caret_in: bool,
+    /// How far the table is scrolled sideways, and can be: 0 when it fits.
+    /// `left`, `right` and `cols` are what shows of it.
+    scroll_x: Pixels,
+    max_x: Pixels,
+    /// Its scrollbar, under it, when it can be scrolled.
+    bar: Option<Scrollbar>,
 }
+
+/// How far each wide table of a view is scrolled sideways. A table is known
+/// by its first byte, carried through edits.
+#[derive(Debug, Default)]
+pub(crate) struct TableScrolls {
+    /// The text `at` is in.
+    revision: u64,
+    at: Vec<(usize, Pixels)>,
+}
+
+/// A wide table's scrollbar thumb being dragged: in which view, which table
+/// (its first byte), from where, how far it was scrolled then, and how far
+/// it scrolls for each pixel the thumb moves.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TableBarDrag {
+    pub view: crate::views::ViewId,
+    span_start: usize,
+    from_x: Pixels,
+    scroll_x: Pixels,
+    per_px: f32,
+}
+
+/// The height of a wide table's scrollbar, and the room it takes under the
+/// table, all of which can be pressed.
+const TABLE_BAR_H: f32 = 5.0;
+const TABLE_BAR_HIT: f32 = 9.0;
+/// How near a wide table's edge the caret may get before it scrolls.
+const TABLE_MARGIN: f32 = 40.0;
+/// The least of a column that must show for it to have a grip.
+const GRIP_MIN_W: f32 = 14.0;
 
 impl TableBox {
     /// The table's row count (its lines, less the delimiter row).
@@ -192,10 +331,34 @@ impl TableBox {
                 Some(hit.0)
             }
             crate::structure::Axis::Col => {
-                let last = self.cols.len().checked_sub(1)?;
-                Some(self.cols.iter().position(|c| p.x < c.1).unwrap_or(last))
+                // Only where the drop line can be seen: not on a column
+                // scrolled out.
+                let mut shown = self.cols.iter().enumerate().filter(|(_, c)| c.0 < c.1);
+                let last = shown.clone().next_back()?.0;
+                Some(shown.find(|(_, c)| p.x < c.1).map_or(last, |c| c.0))
             }
         }
+    }
+
+    /// Lay out the scrollbar of a table that can be scrolled sideways:
+    /// under it, or at the bottom of the view while its end is below.
+    fn place_bar(&mut self, view_bottom: Pixels) {
+        if self.max_x <= px(0.) {
+            return;
+        }
+        let w = self.right - self.left;
+        let y = self
+            .bottom
+            .min(view_bottom - px(TABLE_BAR_HIT))
+            .max(self.top);
+        let track = Bounds::new(point(self.left, y), size(w, px(TABLE_BAR_HIT)));
+        let thumb_w = (w * (w / (w + self.max_x))).max(px(THUMB_MIN)).min(w);
+        let x = self.left + (w - thumb_w) * (self.scroll_x / self.max_x);
+        let thumb = Bounds::new(
+            point(x, y + px((TABLE_BAR_HIT - TABLE_BAR_H) / 2.)),
+            size(thumb_w, px(TABLE_BAR_H)),
+        );
+        self.bar = Some(Scrollbar { track, thumb });
     }
 
     /// Lay out the grips and `+` buttons.
@@ -210,7 +373,8 @@ impl TableBox {
             chrome.push((Chrome::RowGrip(r), b));
         }
         if let Some(&(_, top, _)) = self.rows.iter().find(|r| r.0 == 0) {
-            for (c, &(x0, x1)) in self.cols.iter().enumerate() {
+            let showing = |c: &(usize, &(Pixels, Pixels))| c.1 .1 - c.1 .0 >= px(GRIP_MIN_W);
+            for (c, &(x0, x1)) in self.cols.iter().enumerate().filter(showing) {
                 let w = (x1 - x0 - px(8.)).clamp(px(6.), px(24.));
                 let mid = (x0 + x1) / 2.;
                 let b = Bounds::from_corners(
@@ -225,9 +389,14 @@ impl TableBox {
             // belongs to another block, which keeps the rest of it.
             let mid = (self.left + self.right) / 2.;
             let w = (self.right - self.left).min(px(ADD_ROW_W));
+            let gap = px(if self.bar.is_some() {
+                TABLE_BAR_HIT
+            } else {
+                3.
+            });
             let b = Bounds::from_corners(
-                point(mid - w / 2., self.bottom + px(3.)),
-                point(mid + w / 2., self.bottom + px(15.)),
+                point(mid - w / 2., self.bottom + gap),
+                point(mid + w / 2., self.bottom + gap + px(12.)),
             );
             chrome.push((Chrome::AddRow, b));
         }
@@ -458,14 +627,45 @@ pub(crate) fn shape(view: &LineView, window: &Window) -> ShapedLine {
     shape_runs(&view.display, &view.runs, view.prose, size, window)
 }
 
-/// Shape one table cell's text from its line's view. Header cells are bold.
-fn shape_cell(view: &LineView, cell: &CellView, header: bool, window: &Window) -> ShapedLine {
-    let text = view.display.get(cell.disp.clone()).unwrap_or("");
-    let mut runs = view.runs_in(cell.disp.clone());
+/// The lines a table cell's text is broken into by `<br>`, in display
+/// offsets: at least one.
+fn cell_pieces(view: &LineView, cell: &CellView) -> Vec<Range<usize>> {
+    let mut out = vec![];
+    let mut from = cell.disp.start;
+    for &b in view.breaks.iter().filter(|b| cell.disp.contains(b)) {
+        out.push(from..b);
+        from = b + crate::preview::BREAK_TEXT.len();
+    }
+    out.push(from.min(cell.disp.end)..cell.disp.end);
+    out
+}
+
+/// Shape one line of a table cell's text (`cell_pieces`), unwrapped, from
+/// its line's view. Header cells are bold.
+fn shape_piece(view: &LineView, piece: Range<usize>, header: bool, window: &Window) -> ShapedLine {
+    let text = view.display.get(piece.clone()).unwrap_or("");
+    let mut runs = view.runs_in(piece);
     if header {
         runs.iter_mut().for_each(|r| r.1.bold = true);
     }
     shape_runs(text, &runs, true, px(FONT_SIZE), window)
+}
+
+/// How wide a table cell's text is unwrapped, and the least it wraps to.
+fn cell_widths(view: &LineView, cell: &CellView, header: bool, window: &Window) -> (f32, f32) {
+    let (mut widest, mut word) = (0f32, 0f32);
+    for p in cell_pieces(view, cell) {
+        let shaped = shape_piece(view, p, header, window);
+        widest = widest.max(f32::from(shaped.width).ceil());
+        let glyphs = shaped
+            .runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter().map(|g| (g.index, f32::from(g.position.x))))
+            .collect();
+        let least = crate::wrap::least_width(&shaped.text, glyphs, f32::from(shaped.width));
+        word = word.max(least.ceil());
+    }
+    (widest, word)
 }
 
 /// What shaping a table row's cells reads, as a key for their widths.
@@ -473,9 +673,9 @@ fn shape_cell(view: &LineView, cell: &CellView, header: bool, window: &Window) -
 /// whether it is the header (bold), so those are hashed without building
 /// the view. (Like `TableModel::key`, this assumes the rest of the Document
 /// doesn't change how a row is drawn; a link reference definition added
-/// elsewhere can, until the row is next edited.) The caret's line may reveal syntax and draw its cell up to the
-/// caret (`Editor::table_row`), so its view itself is hashed: its cells'
-/// text and runs.
+/// elsewhere can, until the row is next edited.) The caret's line may reveal
+/// syntax and draw its cell up to the caret (`Editor::table_row`), so its
+/// view itself is hashed: its cells' text and runs.
 fn row_key(e: &mut Editor, line: usize, t: &TableRow) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -483,6 +683,7 @@ fn row_key(e: &mut Editor, line: usize, t: &TableRow) -> u64 {
     if t.caret_line == Some(line) {
         let v = e.line_view(line);
         (true, header).hash(&mut h);
+        v.breaks.hash(&mut h);
         for c in v.table.iter().flat_map(|t| &t.cells) {
             (v.display.get(c.disp.clone()), v.runs_in(c.disp.clone())).hash(&mut h);
         }
@@ -493,7 +694,7 @@ fn row_key(e: &mut Editor, line: usize, t: &TableRow) -> u64 {
 }
 
 /// One table row's cell widths, measured once per `row_key`.
-fn row_widths(e: &mut Editor, line: usize, t: &TableRow, window: &Window) -> Rc<Vec<f32>> {
+fn row_widths(e: &mut Editor, line: usize, t: &TableRow, window: &Window) -> Rc<Vec<(f32, f32)>> {
     let key = row_key(e, line, t);
     if let Some(w) = e.live.row_widths.get(&key) {
         return w.clone();
@@ -503,11 +704,11 @@ fn row_widths(e: &mut Editor, line: usize, t: &TableRow, window: &Window) -> Rc<
         e.live.rows_measured += 1;
     }
     let v = e.line_view(line);
-    let w: Vec<f32> = match &v.table {
+    let w: Vec<(f32, f32)> = match &v.table {
         Some(r) => r
             .cells
             .iter()
-            .map(|c| f32::from(shape_cell(&v, c, r.kind == RowKind::Header, window).width).ceil())
+            .map(|c| cell_widths(&v, c, r.kind == RowKind::Header, window))
             .collect(),
         None => vec![],
     };
@@ -517,114 +718,112 @@ fn row_widths(e: &mut Editor, line: usize, t: &TableRow, window: &Window) -> Rc<
 }
 
 /// The widths of a table's columns, padding included: the widest of its
-/// rows' cells. Kept by the table's content and the caret line's
-/// `row_key`; on a miss (an edit), only rows not measured before are
-/// shaped (`row_widths`), so typing in a cell re-measures its row alone.
-fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Rc<Vec<f32>> {
-    let key = match row.caret_line {
-        Some(l) => {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (row.key, l, row_key(e, l, row)).hash(&mut h);
-            h.finish()
-        }
-        None => row.key,
+/// rows' cells, made to fit the text column (`fit_columns`). Kept by the
+/// table's content and the caret line's `row_key`, before fitting, so a
+/// resize only fits them again; on a miss (an edit), only rows not measured before are shaped
+/// (`row_widths`), so typing in a cell re-measures its row alone.
+fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Vec<f32> {
+    let fit = |w: &[(f32, f32)], avail| crate::wrap::fit_columns(w, 2.0 * CELL_PAD, avail);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let caret = row.caret_line.map(|l| (l, row_key(e, l, row)));
+        (row.key, caret).hash(&mut h);
+        h.finish()
     };
     if let Some(w) = e.live.col_widths.get(&key) {
-        return w.clone();
+        return fit(w, e.column.width);
     }
     // Not `row.cells`: the row asking may be the delimiter row.
-    let mut w = vec![MIN_CELL_W; row.cols];
+    let mut w = vec![(MIN_CELL_W, MIN_CELL_W); row.cols];
     for line in row.lines.clone() {
         // The delimiter row has no cells to measure.
         if line == row.lines.start + 1 {
             continue;
         }
         for (slot, &x) in w.iter_mut().zip(row_widths(e, line, row, window).iter()) {
-            *slot = slot.max(x);
+            *slot = (slot.0.max(x.0), slot.1.max(x.1));
         }
     }
-    let w = Rc::new(w.into_iter().map(|x| x + 2.0 * CELL_PAD).collect());
-    e.live.keep_widths(key, Rc::clone(&w));
-    w
+    let fitted = fit(&w, e.column.width);
+    e.live.keep_widths(key, w);
+    fitted
 }
 
-/// Where a cell's text starts, from its column's left edge.
-fn cell_text_x(cell: &CellView, w: Pixels, shaped: &ShapedLine) -> Pixels {
-    let free = (w - px(2. * CELL_PAD) - shaped.width).max(px(0.));
-    px(CELL_PAD)
-        + match cell.align {
-            Align::Right => free,
-            Align::Center => free / 2.,
-            Align::Left | Align::None => px(0.),
-        }
+/// The cells of grid row `t` (`view` is its line's view), laid out in its
+/// table's columns as if the table were not scrolled sideways. None of the
+/// delimiter row.
+fn lay_out_cells(
+    e: &mut Editor,
+    view: &LineView,
+    t: &TableRow,
+    window: &Window,
+) -> Vec<PaintedCell> {
+    let cols = table_columns(e, t, window);
+    let mut x = px(0.);
+    let mut out = Vec::with_capacity(t.cells.len());
+    for (cell, &w) in t.cells.iter().zip(cols.iter()) {
+        let w = px(w);
+        let header = t.kind == RowKind::Header;
+        out.push(PaintedCell::new(view, cell, header, x, w, window));
+        x += w;
+    }
+    out
 }
 
-/// The x of byte `offset` on a table row drawn as a grid, from the left of
-/// the text area: in the cell whose text holds it, else in the caret's
-/// cell when the caret is on the row. None off a grid row. For IME placement,
-/// which can't wait for the next paint.
-pub(crate) fn cell_x(
+/// Where byte `offset` on a table row drawn as a grid is: the row of its
+/// cell's text, and its x from the left of the text area. In the cell whose
+/// text holds it, else in the caret's cell when the caret is on the row.
+/// None off a grid row. For IME placement, which can't wait for the next
+/// paint.
+pub(crate) fn cell_point(
     e: &mut Editor,
     line: usize,
     offset: usize,
     window: &Window,
-) -> Option<Pixels> {
+) -> Option<(usize, Pixels)> {
     let view = e.line_view(line);
     let t = view.table.clone()?;
-    let cols = table_columns(e, &t, window);
     let start = e.buffer.line_start(line);
     let d = view.disp_of(offset.checked_sub(start)?);
     let caret_col = e
         .cell_cursor()
         .filter(|c| c.line_of_row(c.row) == line)
         .map(|c| c.col);
-    // The cell whose text holds the offset (the caret's, if it does), else
-    // the caret's cell (the offset may be in whitespace the cell doesn't
-    // show).
-    let holds = |c: &CellView| c.disp.start <= d && d <= c.disp.end;
-    let pick = caret_col
-        .filter(|&i| t.cells.get(i).is_some_and(holds))
-        .or_else(|| t.cells.iter().position(holds))
-        .or(caret_col)?;
-    let mut x = px(0.);
-    for (i, (c, &w)) in t.cells.iter().zip(cols.iter()).enumerate() {
-        if i == pick {
-            let shaped = shape_cell(&view, c, t.kind == RowKind::Header, window);
-            let local = d.clamp(c.disp.start, c.disp.end) - c.disp.start;
-            return Some(x + cell_text_x(c, px(w), &shaped) + shaped.x_for_index(local));
-        }
-        x += px(w);
-    }
-    None
+    let pick = cell_holding(&t, d, caret_col)?;
+    let cells = lay_out_cells(e, &view, &t, window);
+    let (row, x) = cells.get(pick)?.position(d);
+    Some((row, x - e.table_scroll(&t, window)))
 }
 
-/// The display offset nearest `x` (from the left of the text area) on a
-/// table row drawn as a grid, in the column under it: as
+/// The cell of `t` whose text holds display offset `d` (the caret's,
+/// `caret_col`, if it does), else the caret's cell: the offset may be in
+/// whitespace the cell doesn't show.
+fn cell_holding(t: &TableRow, d: usize, caret_col: Option<usize>) -> Option<usize> {
+    let holds = |c: &CellView| c.disp.start <= d && d <= c.disp.end;
+    caret_col
+        .filter(|&i| t.cells.get(i).is_some_and(holds))
+        .or_else(|| t.cells.iter().position(holds))
+        .or(caret_col)
+}
+
+/// The display offset nearest `x` (from the left of the text area) on row
+/// `row` of a table row drawn as a grid, in the column under it: as
 /// `PaintedLine::table_index_for_x`, but shaped and measured now, for a
 /// row that is not painted (Page Down to a row off screen). None off a
 /// grid row and on the delimiter row.
 pub(crate) fn cell_index_for_x(
     e: &mut Editor,
     line: usize,
+    row: usize,
     x: Pixels,
     window: &Window,
 ) -> Option<usize> {
     let view = e.line_view(line);
     let t = view.table.clone()?;
-    let cols = table_columns(e, &t, window);
-    let mut left = px(0.);
-    let last = t.cells.len().checked_sub(1)?;
-    for (i, (c, &w)) in t.cells.iter().zip(cols.iter()).enumerate() {
-        let w = px(w);
-        if x < left + w || i == last {
-            let shaped = shape_cell(&view, c, t.kind == RowKind::Header, window);
-            let i = shaped.closest_index_for_x(x - left - cell_text_x(c, w, &shaped));
-            return Some(c.disp.start + i.min(c.disp.len()));
-        }
-        left += w;
-    }
-    None
+    let x = x + e.table_scroll(&t, window);
+    let cells = lay_out_cells(e, &view, &t, window);
+    Some(cell_under(&cells, x)?.closest(row, x))
 }
 
 /// The colour of text drawn in style `st`, in the Appearance drawn now.
@@ -801,9 +1000,9 @@ fn with_tab_stops(layout: &LineLayout, tabs: &[usize], stop: Pixels) -> LineLayo
     }
 }
 
-/// One row of text to paint: where, how tall, and where it is cut off (a
-/// line that doesn't wrap).
-type TextRow = (Point<Pixels>, Pixels, ShapedLine, Option<Pixels>);
+/// One row of text to paint: where, how tall, and the left and right it is
+/// cut off at (a line that doesn't wrap, a table scrolled sideways).
+type TextRow = (Point<Pixels>, Pixels, ShapedLine, Option<(Pixels, Pixels)>);
 
 pub(crate) struct Prepaint {
     lines: Vec<TextRow>,
@@ -828,12 +1027,11 @@ pub(crate) struct Prepaint {
     hitbox: Hitbox,
 }
 
-/// The lines measured for this frame: each one's view and rows (a table
-/// row drawn as a grid has no rows).
-type Frame = HashMap<usize, (LineView, Rows)>;
+/// The lines measured for this frame: each one's view and rows. A table
+/// row drawn as a grid has no rows but its cells', laid out as if its table
+/// were not scrolled sideways.
+type Frame = HashMap<usize, (LineView, Rows, Vec<PaintedCell>)>;
 
-/// A fade over the last stretch of a line cut off at `right`, so it
-/// shows there is more.
 /// Cut `quads` off at `right`: nothing of them is drawn past it.
 fn clip_right(quads: &mut [PaintQuad], right: Pixels) {
     for q in quads {
@@ -844,6 +1042,34 @@ fn clip_right(quads: &mut [PaintQuad], right: Pixels) {
     }
 }
 
+/// Cut `quads` off at `left`: nothing of them is drawn before it.
+fn clip_left(quads: &mut [PaintQuad], left: Pixels) {
+    for q in quads {
+        let b = &mut q.bounds;
+        if b.left() < left {
+            b.size.width = (b.right() - left).max(px(0.));
+            b.origin.x = left;
+        }
+    }
+}
+
+/// The same as [`cut_fade`] over the first stretch, from `left`, of a table
+/// scrolled sideways.
+fn cut_fade_left(left: Pixels, top: Pixels, h: Pixels, bg: Rgba) -> PaintQuad {
+    let solid: Hsla = bg.into();
+    let clear = Hsla { a: 0., ..solid };
+    fill(
+        Bounds::from_corners(point(left, top), point(left + px(28.), top + h)),
+        linear_gradient(
+            90.,
+            linear_color_stop(solid, 0.),
+            linear_color_stop(clear, 1.),
+        ),
+    )
+}
+
+/// A fade over the last stretch of a line cut off at `right`, so it
+/// shows there is more.
 fn cut_fade(right: Pixels, top: Pixels, h: Pixels, bg: Rgba) -> PaintQuad {
     let solid: Hsla = bg.into();
     let clear = Hsla { a: 0., ..solid };
@@ -895,9 +1121,9 @@ impl Element for EditorCanvas {
         let pad = px(PAD);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let active = window.is_window_active();
-        let view = self.view;
+        let view_id = self.view;
         self.editor.update(cx, |e, cx| {
-            e.in_view(view, |e| {
+            e.in_view(view_id, |e| {
                 e.attach_images(cx);
                 e.attach_diagrams(cx);
                 // A file drag that left the window, or was dropped elsewhere,
@@ -947,6 +1173,7 @@ impl Element for EditorCanvas {
                 if !e.follow_caret {
                     e.reveal_top = false;
                 }
+                let mut scrolled_x = false;
                 // Wait for a real viewport before consuming the request.
                 if e.follow_caret && view_h > px(0.) {
                     // Where the caret is on screen depends on the lines
@@ -986,10 +1213,12 @@ impl Element for EditorCanvas {
                     e.follow_caret = false;
                     // Measuring what is around it must not move it.
                     keep = Some(caret_line);
+                    // Nor sideways, in a wide table.
+                    scrolled_x = e.follow_caret_in_table(caret_line, &frame, window);
                 }
                 e.measure_in_view(keep, view_h, window, &mut frame);
                 // Keep the IME candidate window next to the text when it moves.
-                if e.marked.is_some() && e.scroll_y != scroll_before {
+                if e.marked.is_some() && (scrolled_x || e.scroll_y != scroll_before) {
                     window.invalidate_character_coordinates();
                 }
                 let geometry = e.live.geometry.clone();
@@ -1102,47 +1331,53 @@ impl Element for EditorCanvas {
                     }
                     // Every line in view was measured; should one not have
                     // been, it is shaped now as it is.
-                    let (view, rows) = match frame.remove(&line) {
+                    let (view, rows, mut cells) = match frame.remove(&line) {
                         Some(m) => m,
-                        None => {
-                            let v = e.line_view(line);
-                            let r = if v.table.is_some() {
-                                Rows::default()
-                            } else {
-                                e.rows_for(line, &v, window)
-                            };
-                            (v, r)
-                        }
+                        None => e.shape_line(line, window),
                     };
                     if let Some(t) = &view.table {
                         let top = bounds.top() + pad + px(top) - scroll_y;
-                        let cols = table_columns(e, t, window);
-                        let (under_from, quads_from) = (under.len(), quads.len());
-                        let cells = table_quads(
-                            t, &view, &cols, text_left, top, h, window, &mut under, &mut quads,
-                        );
-                        for c in &cells {
-                            let at = point(text_left + c.text_x, top);
-                            lines.push((at, h, c.shaped.clone(), Some(cut_right)));
+                        // What shows of the table: its text column's width
+                        // of it, from as far as it is scrolled.
+                        let (total, max_x, scroll_x) = e.table_extent(t, window);
+                        let left = text_left;
+                        let right = (left + total - scroll_x).min(left + px(e.column.width));
+                        for c in &mut cells {
+                            c.x -= scroll_x;
                         }
-                        let right = text_left + px(cols.iter().sum::<f32>());
-                        if right > cut_right && t.kind != RowKind::Delimiter {
-                            // Faded into the row's own fill.
+                        let (under_from, quads_from) = (under.len(), quads.len());
+                        table_quads(t, &cells, left, right, top, h, &mut under, &mut quads);
+                        for c in &cells {
+                            for (i, _, text) in c.rows.iter() {
+                                let at = point(left + c.row_x(i), top + px(LINE_H) * i as f32);
+                                lines.push((at, px(LINE_H), text.clone(), Some((left, right))));
+                            }
+                        }
+                        if t.kind != RowKind::Delimiter {
+                            // Faded into the row's own fill where there is
+                            // more to scroll to.
                             let bg = match t.kind {
                                 RowKind::Body(i) if i % 2 == 0 => pal().background,
                                 _ => pal().table_stripe,
                             };
-                            over.push(cut_fade(cut_right, top, h, bg));
+                            if scroll_x < max_x {
+                                over.push(cut_fade(right, top, h, bg));
+                            }
+                            if scroll_x > px(0.) {
+                                over.push(cut_fade_left(left, top, h, bg));
+                            }
                         }
                         let row = match t.kind {
                             RowKind::Header => Some(0),
                             RowKind::Body(i) => Some(i + 1),
                             RowKind::Delimiter => None,
                         };
-                        let left = text_left;
                         let col_x: Vec<_> = cells
                             .iter()
-                            .map(|c| (left + c.x, left + c.x + c.w))
+                            .map(|c| {
+                                let (x0, x1) = (left + c.x, left + c.x + c.w);
+                                (x0.clamp(left, right), x1.clamp(left, right))
+                            })
                             .collect();
                         if boxes.last().is_none_or(|b| b.lines != t.lines) {
                             boxes.push(TableBox {
@@ -1157,6 +1392,9 @@ impl Element for EditorCanvas {
                                 chrome: vec![],
                                 shown: false,
                                 caret_in: t.caret_line.is_some(),
+                                scroll_x,
+                                max_x,
+                                bar: None,
                             });
                         }
                         if let Some(b) = boxes.last_mut() {
@@ -1184,15 +1422,11 @@ impl Element for EditorCanvas {
                             for c in &cells {
                                 let (a, b) = (ds.max(c.disp.start), de.min(c.disp.end));
                                 if a < b {
-                                    let x = |i: usize| {
-                                        left + c.text_x + c.shaped.x_for_index(i - c.disp.start)
-                                    };
-                                    let q = Bounds::from_corners(
-                                        point(x(a), top),
-                                        point(x(b), top + h),
-                                    );
-                                    tint_shown |= fades && tint_shows(&q, &bounds);
-                                    quads.push(fill(q, *tint));
+                                    for q in c.boxes(a, b, point(left, top)) {
+                                        let shows = q.left() < right && q.right() > left;
+                                        tint_shown |= fades && shows && tint_shows(&q, &bounds);
+                                        quads.push(fill(q, *tint));
+                                    }
                                 }
                             }
                         }
@@ -1223,17 +1457,13 @@ impl Element for EditorCanvas {
                                         && c.disp.end <= de
                                         && (ds < c.disp.start || c.disp.end < de);
                                     let (a, b) = (ds.max(c.disp.start), de.min(c.disp.end));
-                                    let r = if through {
-                                        Bounds::new(point(left + c.x, top), size(c.w, h))
+                                    if through {
+                                        let all = point(left + c.x, top);
+                                        quads.push(fill(Bounds::new(all, size(c.w, h)), sel_color));
                                     } else if a < b {
-                                        let x = |i: usize| {
-                                            left + c.text_x + c.shaped.x_for_index(i - c.disp.start)
-                                        };
-                                        Bounds::from_corners(point(x(a), top), point(x(b), top + h))
-                                    } else {
-                                        continue;
-                                    };
-                                    quads.push(fill(r, sel_color));
+                                        let boxes = c.boxes(a, b, point(left, top));
+                                        quads.extend(boxes.into_iter().map(|b| fill(b, sel_color)));
+                                    }
                                 }
                             }
                         }
@@ -1242,35 +1472,33 @@ impl Element for EditorCanvas {
                         let here = cell_cursor.filter(|(l, _)| *l == line);
                         if let Some(c) = here.and_then(|(_, col)| cells.get(col)) {
                             let start = e.buffer.line_start(line);
-                            let x_of = |o: usize| {
-                                let d = view.disp_of(o.saturating_sub(start));
-                                let left = text_left + c.text_x;
-                                left + c
-                                    .shaped
-                                    .x_for_index(d.clamp(c.disp.start, c.disp.end) - c.disp.start)
-                            };
+                            let d = |o: usize| view.disp_of(o.saturating_sub(start));
+                            let corner = point(left, top);
                             if !sel.is_empty() && !reading {
-                                quads.push(fill(
-                                    Bounds::from_corners(
-                                        point(x_of(sel.start), top),
-                                        point(x_of(sel.end), top + h),
-                                    ),
-                                    sel_color,
-                                ));
+                                let boxes = c.boxes(d(sel.start), d(sel.end), corner);
+                                quads.extend(boxes.into_iter().map(|b| fill(b, sel_color)));
                             }
                             if let Some(m) = &marked {
-                                let (a, b) = (x_of(m.start), x_of(m.end));
-                                quads.push(fill(
-                                    Bounds::from_corners(
-                                        point(a, top + h - px(3.0)),
-                                        point(b.max(a + px(1.0)), top + h - px(2.0)),
-                                    ),
-                                    color,
-                                ));
+                                for b in c.boxes(d(m.start), d(m.end), corner) {
+                                    quads.push(fill(
+                                        Bounds::from_corners(
+                                            point(b.left(), b.bottom() - px(3.0)),
+                                            point(
+                                                b.right().max(b.left() + px(1.0)),
+                                                b.bottom() - px(2.0),
+                                            ),
+                                        ),
+                                        color,
+                                    ));
+                                }
                             }
-                            if show_caret {
+                            // Out of what shows of the table, no caret.
+                            let (row, x) = c.position(d(e.caret));
+                            let x = left + x;
+                            if show_caret && left <= x && x <= right {
+                                let y = top + px(LINE_H) * row as f32;
                                 caret = Some(fill(
-                                    Bounds::new(point(x_of(e.caret), top), size(px(2.0), h)),
+                                    Bounds::new(point(x, y), size(px(2.0), px(LINE_H))),
                                     pal().caret,
                                 ));
                             }
@@ -1283,26 +1511,35 @@ impl Element for EditorCanvas {
                             if let Some(c) =
                                 cells.iter().find(|c| c.disp.start <= d && d <= c.disp.end)
                             {
-                                let x =
-                                    text_left + c.text_x + c.shaped.x_for_index(d - c.disp.start);
-                                drop_caret = Some(fill(
-                                    Bounds::new(point(x - px(1.0), top), size(px(3.0), h)),
-                                    pal().drop_caret,
-                                ));
+                                let (row, x) = c.position(d);
+                                let x = left + x;
+                                let y = top + px(LINE_H) * row as f32;
+                                if left <= x && x <= right {
+                                    drop_caret = Some(fill(
+                                        Bounds::new(
+                                            point(x - px(1.0), y),
+                                            size(px(3.0), px(LINE_H)),
+                                        ),
+                                        pal().drop_caret,
+                                    ));
+                                }
                             }
                         }
                         // Fills, rules and selections stop where the
-                        // cells' text is cut off, short of the scrollbar.
-                        clip_right(&mut under[under_from..], cut_right);
-                        clip_right(&mut quads[quads_from..], cut_right);
+                        // cells' text is cut off.
+                        for qs in [&mut under[under_from..], &mut quads[quads_from..]] {
+                            clip_left(qs, left);
+                            clip_right(qs, right);
+                        }
                         painted.push(PaintedLine {
                             line,
                             rows: Rows::default(),
-                            row_h: h,
+                            row_h: px(g.row_h(line)),
                             view,
                             wrap: None,
                             indent: px(0.),
                             cells,
+                            shows: right - left,
                         });
                         continue;
                     }
@@ -1355,7 +1592,7 @@ impl Element for EditorCanvas {
                             if !view.display.is_empty() {
                                 p.x += px(BADGE_GAP);
                             }
-                            lines.push((p, row_h, shaped, Some(col_right)));
+                            lines.push((p, row_h, shaped, Some((bounds.left(), col_right))));
                         }
                     }
                     block_quads(
@@ -1465,7 +1702,7 @@ impl Element for EditorCanvas {
                     }
                     for (i, x, row) in rows.iter() {
                         let p = point(origin.x + x, origin.y + row_h * i as f32);
-                        lines.push((p, row_h, row.clone(), cut));
+                        lines.push((p, row_h, row.clone(), cut.map(|c| (bounds.left(), c))));
                     }
                     if let Some(b) = &image {
                         let at = point(origin.x, origin.y + row_h + px(crate::images::GAP));
@@ -1533,6 +1770,7 @@ impl Element for EditorCanvas {
                         wrap,
                         indent,
                         cells: vec![],
+                        shows: px(0.),
                     });
                 }
                 // Each fenced block's box, and its copy button while the
@@ -1613,6 +1851,20 @@ impl Element for EditorCanvas {
                         .grip_drag
                         .as_ref()
                         .filter(|g| g.lines_start == b.lines.start);
+                    b.place_bar(bounds.bottom());
+                    if let Some(bar) = &b.bar {
+                        let hot = e
+                            .table_bar_drag
+                            .is_some_and(|d| d.view == view_id && d.span_start == b.span_start);
+                        over.push(quad(
+                            bar.thumb,
+                            px(TABLE_BAR_H / 2.),
+                            if hot { pal().thumb_hot } else { pal().thumb },
+                            px(0.),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+                    }
                     b.place_chrome();
                     if e.locked() {
                         b.chrome.clear();
@@ -1791,9 +2043,9 @@ impl Element for EditorCanvas {
                 window.paint_quad(q);
             }
             // A row of a line that doesn't wrap is cut off at its edge.
-            let cut = |right: Option<Pixels>| {
-                right.map(|r| ContentMask {
-                    bounds: Bounds::from_corners(bounds.origin, point(r, bounds.bottom())),
+            let cut = |at: Option<(Pixels, Pixels)>| {
+                at.map(|(l, r)| ContentMask {
+                    bounds: Bounds::from_corners(point(l, bounds.top()), point(r, bounds.bottom())),
                 })
             };
             // Inline code backgrounds go under the selection.
@@ -1871,7 +2123,7 @@ impl Element for EditorCanvas {
                         return;
                     }
                     window.focus(&e.focus, cx);
-                    if e.scrollbar_down(view, ev.position) {
+                    if e.scrollbar_down(view, ev.position) || e.table_bar_down(view, ev.position) {
                         cx.notify();
                         return;
                     }
@@ -1967,6 +2219,7 @@ impl Element for EditorCanvas {
                     // The button may have been released outside the window.
                     if ev.pressed_button != Some(MouseButton::Left) {
                         e.scrollbar_drag = None;
+                        e.table_bar_drag = None;
                         e.dragging = false;
                         e.drag_unit = None;
                         e.drag_cell = None;
@@ -1982,6 +2235,10 @@ impl Element for EditorCanvas {
                         }
                     } else if e.scrollbar_drag.is_some_and(|d| d.view == view) {
                         if e.drag_scrollbar(ev.position) {
+                            cx.notify();
+                        }
+                    } else if e.table_bar_drag.is_some_and(|d| d.view == view) {
+                        if e.drag_table_bar(ev.position) {
                             cx.notify();
                         }
                     } else if e.grip_drag.is_some() {
@@ -2000,7 +2257,7 @@ impl Element for EditorCanvas {
             if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
                 editor.update(cx, |e, cx| {
                     e.with_view(view, |e| {
-                        if e.scrollbar_drag.take().is_some() {
+                        if e.scrollbar_drag.take().is_some() || e.table_bar_drag.take().is_some() {
                             cx.notify();
                         }
                         e.dragging = false;
@@ -2019,9 +2276,25 @@ impl Element for EditorCanvas {
             if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                 editor.update(cx, |e, cx| {
                     e.with_view(view, |e| {
+                        let d = ev.delta.pixel_delta(px(LINE_H));
+                        // Sideways, over a wide table, scrolls it. Shift
+                        // turns a wheel sideways, on the systems that have
+                        // not done so already.
+                        let dx = if ev.modifiers.shift && d.x == px(0.) {
+                            d.y
+                        } else {
+                            d.x
+                        };
+                        if (ev.modifiers.shift || dx.abs() > d.y.abs())
+                            && e.wheel_table(ev.position, dx)
+                        {
+                            e.table_hover = None;
+                            e.chrome_hover = None;
+                            cx.notify();
+                            return;
+                        }
                         let max = e.layout.as_ref().map_or(px(0.), |l| l.max_scroll);
-                        let next =
-                            (e.scroll_y - ev.delta.pixel_delta(px(LINE_H)).y).clamp(px(0.), max);
+                        let next = (e.scroll_y - d.y).clamp(px(0.), max);
                         if next != e.scroll_y {
                             e.scroll_y = next;
                             // The table under the pointer moved with the text;
@@ -2110,7 +2383,12 @@ fn paint_diagram(
         if left + shaped.width > cut {
             over.push(cut_fade(cut, top, px(ERROR_H), pal().error_chip_bg));
         }
-        lines.push((point(left, top), px(ERROR_H), shaped, Some(cut)));
+        lines.push((
+            point(left, top),
+            px(ERROR_H),
+            shaped,
+            Some((at.left(), cut)),
+        ));
     }
 }
 
@@ -2139,7 +2417,12 @@ fn block_image(
         let sl = shape_colored(text, color, window);
         let (r, cut) = chip_bounds(at, sl.width, px(col_w));
         over.extend(cut.and_then(|cut| chip_fade(r, cut, bg)));
-        lines.push((point(at.x + px(CHIP_PAD), at.y), px(CHIP_H), sl, cut));
+        lines.push((
+            point(at.x + px(CHIP_PAD), at.y),
+            px(CHIP_H),
+            sl,
+            cut.map(|c| (at.x, c)),
+        ));
         r
     };
     match look {
@@ -2211,21 +2494,19 @@ fn shape_colored(text: &str, color: Rgba, window: &Window) -> ShapedLine {
         .shape_line(text.to_string().into(), px(FONT_SIZE - 1.0), &[run], None)
 }
 
-/// The grid of one table row whose top is at `top`: stripes, borders and
-/// the header rule. Returns its cells, shaped and placed.
+/// The grid of one table row whose top is at `top`, from `left` to `right`:
+/// stripes, borders and the header rule. Its `cells` are placed from `left`.
 #[allow(clippy::too_many_arguments)]
 fn table_quads(
     t: &TableRow,
-    view: &LineView,
-    cols: &[f32],
+    cells: &[PaintedCell],
     left: Pixels,
+    right: Pixels,
     top: Pixels,
     h: Pixels,
-    window: &Window,
     under: &mut Vec<PaintQuad>,
     quads: &mut Vec<PaintQuad>,
-) -> Vec<PaintedCell> {
-    let right = left + px(cols.iter().sum::<f32>());
+) {
     let row = |y0: Pixels, y1: Pixels, color: Rgba| {
         fill(
             Bounds::from_corners(point(left, y0), point(right, y1)),
@@ -2234,7 +2515,7 @@ fn table_quads(
     };
     if t.kind == RowKind::Delimiter {
         quads.push(row(top, top + h, pal().table_grid));
-        return vec![];
+        return;
     }
     let striped = match t.kind {
         RowKind::Body(i) => i % 2 == 1,
@@ -2248,29 +2529,18 @@ fn table_quads(
     } else {
         quads.push(row(top + h - px(1.), top + h, pal().table_grid));
     }
-    let mut x = px(0.);
-    let mut cells = vec![];
-    for (cell, &w) in t.cells.iter().zip(cols) {
-        let w = px(w);
+    let mut rule = |x: Pixels| {
         quads.push(fill(
             Bounds::new(point(left + x, top), size(px(1.), h)),
             pal().table_grid,
-        ));
-        let shaped = shape_cell(view, cell, t.kind == RowKind::Header, window);
-        cells.push(PaintedCell {
-            x,
-            w,
-            text_x: x + cell_text_x(cell, w, &shaped),
-            shaped,
-            disp: cell.disp.clone(),
-        });
-        x += w;
+        ))
+    };
+    for c in cells {
+        rule(c.x);
     }
-    quads.push(fill(
-        Bounds::new(point(left + x - px(1.), top), size(px(1.), h)),
-        pal().table_grid,
-    ));
-    cells
+    if let Some(c) = cells.last() {
+        rule(c.x + c.w - px(1.));
+    }
 }
 
 /// Quote bars, a rule, and task checkboxes for one line whose text is drawn
@@ -2363,8 +2633,9 @@ fn painted_range(g: &Geometry, scroll_y: Pixels, view_h: Pixels, n_lines: usize)
 
 impl Editor {
     /// The width `line`'s text wraps at (`view` is its view), or None if it
-    /// doesn't wrap: in rendered views, table rows (grid or raw), code
-    /// blocks and block images' lines are kept whole.
+    /// doesn't wrap: in rendered views, table rows (a grid's cells
+    /// wrap by themselves), code blocks and block images' lines are kept
+    /// whole.
     pub(crate) fn wrap_width(&mut self, line: usize, view: &LineView) -> Option<Pixels> {
         if view.table.is_some() {
             return None;
@@ -2386,22 +2657,228 @@ impl Editor {
         }
     }
 
+    /// `line`'s view and its text shaped as drawn: in rows, or in cells
+    /// for a table row drawn as a grid.
+    fn shape_line(&mut self, line: usize, window: &Window) -> (LineView, Rows, Vec<PaintedCell>) {
+        let view = self.line_view(line);
+        match view.table.clone() {
+            Some(t) => {
+                let cells = lay_out_cells(self, &view, &t, window);
+                (view, Rows::default(), cells)
+            }
+            None => {
+                let rows = self.rows_for(line, &view, window);
+                (view, rows, vec![])
+            }
+        }
+    }
+
     /// Shape `line` for this frame (once) and set its row count in the
-    /// geometry. A table row drawn as a grid is one row, not shaped here.
+    /// geometry: for a table row drawn as a grid, its tallest cell's.
     fn measure(&mut self, line: usize, window: &Window, frame: &mut Frame) {
         if frame.contains_key(&line) || self.live.geometry.hidden(line) {
             return;
         }
-        let view = self.line_view(line);
-        if view.table.is_some() {
-            frame.insert(line, (view, Rows::default()));
+        let shaped = self.shape_line(line, window);
+        let n = cells_rows(&shaped.2).max(shaped.1.count()).max(1);
+        if self.live.geometry.rows(line) != n {
+            Rc::make_mut(&mut self.live.geometry).set_rows(line, n);
+        }
+        frame.insert(line, shaped);
+    }
+
+    /// How wide the table of grid row `t` is, how far it can be scrolled
+    /// sideways (0 when it fits the text column), and how far it is.
+    fn table_extent(&mut self, t: &TableRow, window: &Window) -> (Pixels, Pixels, Pixels) {
+        let total: f32 = table_columns(self, t, window).iter().sum();
+        let max = px((total - self.column.width).max(0.));
+        let at = if max > px(0.) {
+            self.scrolled_to(self.buffer.line_start(t.lines.start))
+                .min(max)
+        } else {
+            px(0.)
+        };
+        (px(total), max, at)
+    }
+
+    /// How far it is scrolled.
+    fn table_scroll(&mut self, t: &TableRow, window: &Window) -> Pixels {
+        self.table_extent(t, window).2
+    }
+
+    /// How far the table starting at byte `start` was last scrolled, which
+    /// may be further than it now goes. A painted `TableBox` says how far it
+    /// was when drawn: several events can come between two paints.
+    fn scrolled_to(&mut self, start: usize) -> Pixels {
+        self.carry_table_scrolls();
+        let at = self.table_scrolls.at.iter().find(|s| s.0 == start);
+        at.map_or(px(0.), |s| s.1)
+    }
+
+    /// Bring `table_scrolls` up to date with the text.
+    fn carry_table_scrolls(&mut self) {
+        let now = self.buffer.revision();
+        let s = &mut self.table_scrolls;
+        if s.revision == now {
             return;
         }
-        let rows = self.rows_for(line, &view, window);
-        if self.live.geometry.rows(line) != rows.count() {
-            Rc::make_mut(&mut self.live.geometry).set_rows(line, rows.count());
+        if !s.at.is_empty() {
+            match self.buffer.edits_since(s.revision) {
+                Some(edits) => {
+                    for (start, removed, inserted) in edits {
+                        s.at.retain_mut(|(at, _)| {
+                            if *at >= start + removed && *at > start {
+                                *at = *at - removed + inserted;
+                                return true;
+                            }
+                            // Its first byte was replaced: by the table
+                            // written anew (an edit of its header, a
+                            // Structural Table Edit), which is about as
+                            // long, or the table is gone and what comes
+                            // after it must not take its place.
+                            *at < start || (*at == start && inserted * 2 >= removed)
+                        });
+                    }
+                }
+                None => s.at.clear(),
+            }
         }
-        frame.insert(line, (view, rows));
+        s.revision = now;
+    }
+
+    /// Scroll the table starting at byte `start` sideways to `x`.
+    fn scroll_table_to(&mut self, start: usize, x: Pixels) {
+        self.carry_table_scrolls();
+        let at = &mut self.table_scrolls.at;
+        at.retain(|s| s.0 != start);
+        if x > px(0.) {
+            at.push((start, x));
+        }
+    }
+
+    /// Scroll the caret's table sideways, if it is wide, to bring the caret
+    /// on `line`, as measured in `frame`, into view. True if it scrolled.
+    fn follow_caret_in_table(&mut self, line: usize, frame: &Frame, window: &Window) -> bool {
+        let Some((_, x)) = self.caret_in_cells(line, frame) else {
+            return false;
+        };
+        let Some(t) = frame.get(&line).and_then(|f| f.0.table.as_ref()) else {
+            return false;
+        };
+        let (_, max, was) = self.table_extent(t, window);
+        if max <= px(0.) {
+            return false;
+        }
+        let w = px(self.column.width);
+        let margin = px(TABLE_MARGIN).min(w / 4.);
+        let to = was.max(x + margin - w).min(x - margin).clamp(px(0.), max);
+        if to == was {
+            return false;
+        }
+        self.scroll_table_to(self.buffer.line_start(t.lines.start), to);
+        true
+    }
+
+    /// The row and x of the caret on `line`, a grid row measured in
+    /// `frame`, before its table is scrolled sideways.
+    fn caret_in_cells(&mut self, line: usize, frame: &Frame) -> Option<(usize, Pixels)> {
+        let (view, _, cells) = frame.get(&line)?;
+        let t = view.table.as_ref()?;
+        let d = view.disp_of(self.caret.checked_sub(self.buffer.line_start(line))?);
+        let col = self
+            .cell_cursor()
+            .filter(|c| c.line_of_row(c.row) == line)
+            .map(|c| c.col);
+        Some(cells.get(cell_holding(t, d, col)?)?.position(d))
+    }
+
+    /// How many rows the cell in column `col` of grid row `line` is drawn
+    /// in; 1 for none.
+    pub(crate) fn cell_rows(&mut self, line: usize, col: usize, window: &Window) -> usize {
+        let (_, _, cells) = self.shape_line(line, window);
+        cells.get(col).map_or(1, |c| c.rows.count())
+    }
+
+    /// The document offset nearest `x` on row `row` of the cell in column
+    /// `col` of grid row `line`.
+    pub(crate) fn cell_offset(
+        &mut self,
+        line: usize,
+        col: usize,
+        row: usize,
+        x: Pixels,
+        window: &Window,
+    ) -> Option<usize> {
+        let (view, _, cells) = self.shape_line(line, window);
+        let x = x + self.table_scroll(view.table.as_ref()?, window);
+        let d = cells.get(col)?.closest(row, x);
+        Some(self.line_offset(line, view.buf_of(d)))
+    }
+
+    /// A wide table's scrollbar, or the table itself, is at `p`.
+    fn wide_table_at(&self, p: Point<Pixels>, bar_only: bool) -> Option<&TableBox> {
+        let l = self.layout.as_ref()?;
+        l.tables.iter().find(|b| {
+            b.bar.is_some_and(|bar| {
+                let over = b.left <= p.x && p.x < b.right && b.top <= p.y && p.y < b.bottom;
+                bar.track.contains(&p) || (over && !bar_only)
+            })
+        })
+    }
+
+    /// The wheel turned by `dx` sideways at `p`: scroll the wide table
+    /// there. False if there is none.
+    fn wheel_table(&mut self, p: Point<Pixels>, dx: Pixels) -> bool {
+        let at = self.wide_table_at(p, false);
+        let Some((start, max)) = at.map(|b| (b.span_start, b.max_x)) else {
+            return false;
+        };
+        let was = self.scrolled_to(start).min(max);
+        self.scroll_table_to(start, (was - dx).clamp(px(0.), max));
+        true
+    }
+
+    /// A press at `p` on a wide table's scrollbar in view `view`: as
+    /// `scrollbar_down` for the Document's.
+    fn table_bar_down(&mut self, view: crate::views::ViewId, p: Point<Pixels>) -> bool {
+        let Some((b, bar)) = self.wide_table_at(p, true).and_then(|b| Some((b, b.bar?))) else {
+            return false;
+        };
+        let (start, max, w) = (b.span_start, b.max_x, b.right - b.left);
+        let scroll_x = self.scrolled_to(start).min(max);
+        if bar.thumb.left() <= p.x && p.x < bar.thumb.right() {
+            let room = (w - bar.thumb.size.width).max(px(1.));
+            self.table_bar_drag = Some(TableBarDrag {
+                view,
+                span_start: start,
+                from_x: p.x,
+                scroll_x,
+                per_px: max / room,
+            });
+        } else {
+            let page = if p.x < bar.thumb.left() { -w } else { w };
+            self.scroll_table_to(start, (scroll_x + page * 0.8).clamp(px(0.), max));
+        }
+        true
+    }
+
+    /// Follow a dragged table scrollbar thumb to `p`. True if it scrolled.
+    fn drag_table_bar(&mut self, p: Point<Pixels>) -> bool {
+        let Some(d) = self.table_bar_drag else {
+            return false;
+        };
+        let found = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.tables.iter().find(|b| b.span_start == d.span_start))
+            .map(|b| b.max_x);
+        let Some(max) = found else {
+            return false;
+        };
+        let to = (d.scroll_x + (p.x - d.from_x) * d.per_px).clamp(px(0.), max);
+        let was = self.scrolled_to(d.span_start);
+        self.scroll_table_to(d.span_start, to);
+        to != was
     }
 
     /// The furthest a view `view_h` tall scrolls.
@@ -2459,8 +2936,11 @@ impl Editor {
     }
 
     /// The row the caret is drawn on, on `line`, as measured in `frame`.
-    fn caret_row(&self, line: usize, frame: &Frame) -> usize {
-        let Some((view, rows)) = frame.get(&line).filter(|(_, r)| r.count() > 0) else {
+    fn caret_row(&mut self, line: usize, frame: &Frame) -> usize {
+        if let Some((row, _)) = self.caret_in_cells(line, frame) {
+            return row;
+        }
+        let Some((view, rows, _)) = frame.get(&line).filter(|f| f.1.count() > 0) else {
             return 0;
         };
         let col = self.caret.saturating_sub(self.buffer.line_start(line));
@@ -2523,8 +3003,8 @@ impl Editor {
         window: &Window,
     ) -> (usize, Pixels) {
         // A table row drawn as a grid: in its cell.
-        if let Some(x) = cell_x(self, line, offset, window) {
-            return (0, x);
+        if let Some(p) = cell_point(self, line, offset, window) {
+            return p;
         }
         let start = self.buffer.line_start(line);
         let col = offset
@@ -2535,11 +3015,14 @@ impl Editor {
         (row, indent(&view) + x)
     }
 
-    /// How many rows `line` is drawn in.
-    pub(crate) fn row_count(&mut self, line: usize, window: &Window) -> usize {
+    /// How many rows `line` is drawn in: for a table row drawn as a grid,
+    /// the cell under `x` (from the text column's left).
+    pub(crate) fn row_count(&mut self, line: usize, x: Pixels, window: &Window) -> usize {
         let view = self.line_view(line);
-        if view.table.is_some() {
-            return 1;
+        if let Some(t) = &view.table {
+            let x = x + self.table_scroll(t, window);
+            let cells = lay_out_cells(self, &view, t, window);
+            return cell_under(&cells, x).map_or(1, |c| c.rows.count());
         }
         let wrap = self.wrap_width(line, &view);
         if let Some(r) = self.kept_rows(line, &view, wrap) {
@@ -2558,20 +3041,11 @@ impl Editor {
         window: &Window,
     ) -> usize {
         if self.line_view(line).table.is_some() {
-            // A grid row: in the cell under x, as painted, or shaped now
-            // when it is not; else (the delimiter row) its start, which
-            // settles into its first cell.
-            let painted = self
-                .layout
-                .as_ref()
-                .and_then(|l| l.lines.iter().find(|pl| pl.line == line))
-                .map(|pl| pl.table_index_for_x(x).map(|d| pl.view.buf_of(d)));
-            let buf = match painted {
-                Some(b) => b,
-                None => {
-                    cell_index_for_x(self, line, x, window).map(|d| self.line_view(line).buf_of(d))
-                }
-            };
+            // A grid row: in the cell under x, as it is now, not as last
+            // painted; else (the delimiter row) its start, which settles
+            // into its first cell.
+            let buf = cell_index_for_x(self, line, row, x, window)
+                .map(|d| self.line_view(line).buf_of(d));
             return self.line_offset(line, buf.unwrap_or(0));
         }
         let (view, rows) = self.visual_line(line, window);
@@ -2685,7 +3159,7 @@ impl Editor {
         let line = g.line_at(y, n_lines);
         let l = self.layout.as_ref()?;
         let pl = l.lines.iter().find(|pl| pl.line == line)?;
-        let rows = pl.rows.count().max(1);
+        let rows = pl.row_count();
         let into = y - g.y_of(line);
         if into >= f32::from(pl.row_h) * rows as f32 {
             return None;
@@ -2721,7 +3195,7 @@ impl Editor {
             return None;
         }
         let disp = if pl.view.table.is_some() {
-            pl.table_char_at(x)?
+            pl.table_char_at(row, x)?
         } else {
             pl.rows.index_for_x(row, x)?
         };
@@ -2734,7 +3208,7 @@ impl Editor {
     fn table_col_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
         let left = self.layout.as_ref()?.text_left;
         let (pl, _) = self.painted_line_at(p)?;
-        let x = p.x - left;
+        let x = pl.table_x(p.x - left);
         pl.view.table.as_ref()?;
         let last = pl.cells.len().checked_sub(1)?;
         Some(pl.cells.iter().position(|c| x < c.x + c.w).unwrap_or(last))
@@ -2773,12 +3247,12 @@ impl Editor {
             });
         };
         let x = (p.x - left - pl.indent).max(px(0.));
+        let row = ((y - g.y_of(line)) / f32::from(pl.row_h)) as usize;
         let disp = if pl.view.table.is_some() {
             // A click on a cell puts the caret in that cell's text.
-            pl.table_index_for_x(x).unwrap_or(0)
+            pl.table_index_for_x(row, x).unwrap_or(0)
         } else {
             // Below the text (a block image): its last row.
-            let row = ((y - g.y_of(line)) / f32::from(pl.row_h)) as usize;
             pl.rows
                 .closest_index(row.min(pl.rows.count().saturating_sub(1)), x)
         };
@@ -3122,7 +3596,7 @@ mod tests {
     fn at(e: &Editor, line: usize, col: Option<usize>, dx: f32) -> Point<Pixels> {
         let l = e.layout.as_ref().expect("painted");
         let pl = l.lines.iter().find(|pl| pl.line == line).expect("line");
-        let x = col.map_or(px(0.), |c| pl.cells[c].text_x);
+        let x = col.map_or(px(0.), |c| pl.cells[c].row_x(0));
         let g = &l.geometry;
         point(
             l.text_left + x + px(dx),
@@ -3241,7 +3715,7 @@ mod tests {
                 .all(|pl| pl.line != 4));
             for s in ["1 |", "2 |"] {
                 let o = doc.find(s).unwrap();
-                let x = super::cell_x(e, 4, o, window).unwrap();
+                let (_, x) = super::cell_point(e, 4, o, window).unwrap();
                 assert_eq!(e.offset_in_row(4, 0, x, window), o, "{s:?}");
             }
         })
@@ -3302,12 +3776,12 @@ mod tests {
                 .find(|l| l.line == 4);
             let (one, two) = {
                 let pl = pl.unwrap();
-                (pl.cells[0].text_x, pl.cells[1].text_x)
+                (pl.cells[0].row_x(0), pl.cells[1].row_x(0))
             };
             // The caret is in the header's first cell; the body row isn't
             // the caret's row.
             let b = DOC.find("2 |").unwrap();
-            assert_eq!(super::cell_x(e, 4, b, window), Some(two));
+            assert_eq!(super::cell_point(e, 4, b, window), Some((0, two)));
             let l = e
                 .layout
                 .as_ref()
@@ -3315,16 +3789,16 @@ mod tests {
                 .lines
                 .iter()
                 .find(|l| l.line == 2);
-            let link = l.unwrap().cells[1].text_x;
+            let link = l.unwrap().cells[1].row_x(0);
             let at_b = DOC.find("[bb]").unwrap();
             assert_eq!(
-                super::cell_x(e, 2, at_b, window),
-                Some(link),
+                super::cell_point(e, 2, at_b, window),
+                Some((0, link)),
                 "not the caret's cell"
             );
             assert_eq!(
-                super::cell_x(e, 4, DOC.find("1 |").unwrap(), window),
-                Some(one)
+                super::cell_point(e, 4, DOC.find("1 |").unwrap(), window),
+                Some((0, one))
             );
         })
         .unwrap();
@@ -3824,6 +4298,381 @@ mod tests {
         w.update(&mut vcx, |e, _, _| {
             let t = &e.layout.as_ref().unwrap().tables[0];
             assert!(t.chrome.is_empty());
+        })
+        .unwrap();
+    }
+
+    // Lines: 2 header, 3 delimiter, 4-5 body.
+    const WRAPS: &str = "para\n\n| a | text | r |\n|---|:-:|---:|\n\
+        | 1 | one two three four five six seven eight nine ten eleven twelve thirteen \
+        fourteen fifteen sixteen seventeen eighteen nineteen twenty | end |\n\
+        | x | up<br>mid<BR/>**low** | z |\n\nend\n";
+
+    /// A table too wide for the text column however it is wrapped.
+    fn wide_doc() -> String {
+        let row = |s: &str| format!("|{}\n", format!(" {s} |").repeat(12));
+        format!(
+            "para\n\n{}{}{}\nend\n",
+            row("heading"),
+            row("---"),
+            row("unbreakables")
+        )
+    }
+
+    fn line_of(e: &Editor, line: usize) -> &super::PaintedLine {
+        let l = e.layout.as_ref().expect("painted");
+        l.lines.iter().find(|pl| pl.line == line).expect("line")
+    }
+
+    /// The window point just right of x `x` on row `row` of `line`.
+    fn on_row(e: &Editor, line: usize, row: usize, x: Pixels) -> Point<Pixels> {
+        let l = e.layout.as_ref().expect("painted");
+        let y = l.geometry.y_of(line) + crate::LINE_H * (row as f32 + 0.5);
+        point(
+            l.text_left + x + px(1.),
+            l.bounds.top() + px(PAD + y) - l.scroll_y,
+        )
+    }
+
+    #[gpui_kit::test]
+    fn a_long_cell_wraps_and_its_row_grows(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, WRAPS);
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, window, _| {
+            let width = e.column.width;
+            let t = &e.layout.as_ref().unwrap().tables[0];
+            assert!(f32::from(t.right - t.left) <= width + 0.5);
+            assert!(t.bar.is_none(), "it fits");
+            let pl = line_of(e, 4);
+            let n = pl.cells[1].rows.count();
+            assert!(n > 1, "the long cell wraps");
+            assert_eq!(pl.row_count(), n);
+            let g = &e.layout.as_ref().unwrap().geometry;
+            assert_eq!(g.height(4), crate::LINE_H * n as f32);
+            assert_eq!(g.height(2), crate::LINE_H);
+            // Each row of the middle column is centred by itself.
+            for (i, _, r) in pl.cells[1].rows.iter() {
+                let text = r.x_for_index(r.text.trim_end().len());
+                let left = pl.cells[1].row_x(i) - pl.cells[1].x;
+                let right = pl.cells[1].w - left - text;
+                assert!((left - right).abs() < px(1.), "row {i}: {left} {right}");
+            }
+            // Every character of it: where it is drawn is where a click
+            // finds it, and where the IME is told it is.
+            let from = WRAPS.find("one two").unwrap();
+            // (GPUI takes a click anywhere on a line's last character for
+            // its end.)
+            let to = WRAPS.find("y | end").unwrap();
+            for o in from..to {
+                let (row, x) = super::cell_point(e, 4, o, window).unwrap();
+                let p = on_row(e, 4, row, x);
+                assert_eq!(e.offset_at_point(p), Some(o), "at {o}");
+                assert_eq!(e.char_at_point(p), Some(o), "at {o}");
+            }
+            // Below the shorter cells' text is no character; a click there
+            // is still in the cell.
+            let x = line_of(e, 4).cells[0].row_x(0);
+            let p = on_row(e, 4, 1, x);
+            assert_eq!(e.char_at_point(p), None);
+            assert_eq!(e.offset_at_point(p), WRAPS.find("1 |"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn up_and_down_go_by_row_inside_a_cell(cx: &mut TestAppContext) {
+        cx.update(crate::bind_editor_keys);
+        let (w, mut vcx) = painted(cx, WRAPS);
+        let place = |e: &mut Editor, window: &gpui_kit::Window| {
+            let line = e.buffer.line_of(e.caret);
+            let col = e.cell_cursor().map(|c| c.col);
+            (line, e.point_at(line, e.caret, window).0, col)
+        };
+        let n = w
+            .update(&mut vcx, |e, window, cx| {
+                window.focus(&e.focus, cx);
+                let header = WRAPS.find("text").unwrap();
+                e.move_to(header, false, false);
+                e.cell_rows(4, 1, window)
+            })
+            .unwrap();
+        redraw(w, &mut vcx);
+        for row in 0..n {
+            vcx.simulate_keystrokes("down");
+            let at = w.update(&mut vcx, |e, window, _| place(e, window)).unwrap();
+            assert_eq!(at, (4, row, Some(1)));
+        }
+        vcx.simulate_keystrokes("down");
+        let at = w.update(&mut vcx, |e, window, _| place(e, window)).unwrap();
+        assert_eq!((at.0, at.2), (5, Some(1)));
+        for row in (0..n).rev() {
+            vcx.simulate_keystrokes("up");
+            let at = w.update(&mut vcx, |e, window, _| place(e, window)).unwrap();
+            assert_eq!(at, (4, row, Some(1)));
+        }
+        vcx.simulate_keystrokes("up");
+        w.update(&mut vcx, |e, window, _| {
+            assert_eq!(place(e, window), (2, 0, Some(1)));
+            assert_eq!(e.buffer.text(), WRAPS);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn br_breaks_a_cells_line_except_where_the_caret_is(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, WRAPS);
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, window, _| {
+            let pl = line_of(e, 5);
+            let c = &pl.cells[1];
+            let rows: Vec<&str> = c.rows.iter().map(|(_, _, r)| r.text.as_ref()).collect();
+            assert_eq!(rows, ["up", "mid", "low"]);
+            assert_eq!(e.geometry_rc().height(5), 3. * crate::LINE_H);
+            for (row, s) in ["up", "mid", "low"].into_iter().enumerate() {
+                let o = WRAPS.find(s).unwrap();
+                let (r, x) = super::cell_point(e, 5, o, window).unwrap();
+                assert_eq!(r, row, "{s}");
+                assert_eq!(e.char_at_point(on_row(e, 5, r, x)), Some(o), "{s}");
+            }
+            // In the cell beside it, it still breaks.
+            e.move_to(WRAPS.find("x | up").unwrap(), false, false);
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(line_of(e, 5).cells[1].rows.count(), 3);
+            e.move_to(WRAPS.find("mid").unwrap(), false, false);
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            let pl = line_of(e, 5);
+            let shown = pl.view.display.get(pl.cells[1].disp.clone()).unwrap();
+            assert!(shown.starts_with("up<br>mid<BR/>"), "{shown:?}");
+            assert_eq!(pl.cells[1].rows.count(), 1);
+            assert_eq!(e.buffer.text(), WRAPS);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_wide_table_scrolls_sideways_to_the_caret(cx: &mut TestAppContext) {
+        let doc = wide_doc();
+        let (w, mut vcx) = painted(cx, &doc);
+        redraw(w, &mut vcx);
+        let table = |e: &Editor| {
+            let t = &e.layout.as_ref().unwrap().tables[0];
+            (t.scroll_x, t.max_x, t.bar.is_some())
+        };
+        w.update(&mut vcx, |e, _, cx| {
+            let (x, max, bar) = table(e);
+            assert_eq!(x, px(0.));
+            assert!(max > px(100.) && bar);
+            // To the end of the last cell.
+            let o = doc.rfind("unbreakables").unwrap() + "unbreakables".len();
+            e.move_to(o, false, false);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, window, cx| {
+            let (x, max, _) = table(e);
+            assert!(x > max - px(60.) && x <= max, "{x} of {max}");
+            let (_, at) = super::cell_point(e, 4, e.caret, window).unwrap();
+            assert!(at > px(0.) && at < px(e.column.width), "{at}");
+            // A click goes by what shows.
+            let p = on_row(e, 4, 0, at - px(3.));
+            assert!(e.offset_at_point(p).unwrap() > doc.rfind("unbreak").unwrap());
+            // Typing above the table keeps it where it is.
+            e.replace_raw(0..0, "new\n\n", true);
+            cx.notify();
+        })
+        .unwrap();
+        let was = w.update(&mut vcx, |e, _, _| table(e).0).unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, cx| {
+            assert_eq!(table(e).0, was, "held across the edit");
+            let o = e.buffer.text().find("heading").unwrap();
+            e.move_to(o, false, false);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| assert_eq!(table(e).0, px(0.)))
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_wheel_and_the_bar_scroll_a_wide_table(cx: &mut TestAppContext) {
+        use gpui_kit::{ScrollDelta, ScrollEvent};
+        let doc = wide_doc();
+        let (w, mut vcx) = painted(cx, &doc);
+        redraw(w, &mut vcx);
+        let state = |e: &Editor| {
+            let l = e.layout.as_ref().unwrap();
+            (l.tables[0].scroll_x, l.scroll_y)
+        };
+        let over = w
+            .update(&mut vcx, |e, _, _| on_row(e, 4, 0, px(60.)))
+            .unwrap();
+        let wheel = |vcx: &mut VisualTestContext, x: f32, y: f32, shift: bool| {
+            vcx.simulate_event(ScrollEvent {
+                position: over,
+                delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                modifiers: if shift {
+                    Modifiers::shift()
+                } else {
+                    Modifiers::none()
+                },
+                ..Default::default()
+            });
+            redraw(w, vcx);
+            w.update(vcx, |e, _, _| state(e)).unwrap()
+        };
+        assert_eq!(wheel(&mut vcx, -30., -2., false), (px(30.), px(0.)));
+        assert_eq!(wheel(&mut vcx, 0., -20., true), (px(50.), px(0.)));
+        assert_eq!(wheel(&mut vcx, 500., 0., false), (px(0.), px(0.)));
+        // Drag the thumb to the end, the pointer leaving the bar.
+        let (thumb, room, max) = w
+            .update(&mut vcx, |e, _, _| {
+                let t = &e.layout.as_ref().unwrap().tables[0];
+                let bar = t.bar.unwrap();
+                let room = t.right - t.left - bar.thumb.size.width;
+                (bar.thumb.center(), room, t.max_x)
+            })
+            .unwrap();
+        vcx.simulate_mouse_down(thumb, MouseButton::Left, Modifiers::none());
+        let half = point(thumb.x + room / 2., thumb.y + px(40.));
+        vcx.simulate_mouse_move(half, MouseButton::Left, Modifiers::none());
+        redraw(w, &mut vcx);
+        let x = w.update(&mut vcx, |e, _, _| state(e).0).unwrap();
+        assert!((x - max / 2.).abs() < px(1.), "{x} of {max}");
+        let end = point(thumb.x + room * 2., thumb.y);
+        vcx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(state(e).0, max);
+            assert!(e.table_bar_drag.is_none());
+            assert_eq!(e.caret, doc.len(), "the press was the bar's");
+            assert!(e.sel().is_empty());
+        })
+        .unwrap();
+        // A press left of the thumb goes back a page.
+        let track = w
+            .update(&mut vcx, |e, _, _| {
+                let t = &e.layout.as_ref().unwrap().tables[0];
+                point(t.left + px(3.), t.bar.unwrap().thumb.center().y)
+            })
+            .unwrap();
+        vcx.simulate_click(track, Modifiers::none());
+        redraw(w, &mut vcx);
+        let x = w.update(&mut vcx, |e, _, _| state(e).0).unwrap();
+        assert!(x < max);
+    }
+
+    #[gpui_kit::test]
+    fn what_is_scrolled_out_of_a_wide_table_is_not_hit(cx: &mut TestAppContext) {
+        use super::Chrome;
+        let doc = wide_doc();
+        let (w, mut vcx) = painted(cx, &doc);
+        redraw(w, &mut vcx);
+        let start = doc.find('|').unwrap();
+        w.update(&mut vcx, |e, _, _| {
+            // Two turns of the wheel before a paint add up.
+            let p = on_row(e, 4, 0, px(60.));
+            assert!(e.wheel_table(p, px(-300.)));
+            assert!(e.wheel_table(p, px(-2.)));
+            assert_eq!(e.scrolled_to(start), px(302.));
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            let width = px(e.column.width);
+            let shown: Vec<usize> = {
+                let cells = &line_of(e, 4).cells;
+                let shows = |c: &super::PaintedCell| c.x + c.w > px(0.) && c.x < width;
+                (0..cells.len()).filter(|&i| shows(&cells[i])).collect()
+            };
+            let (first, last) = (shown[0], shown[shown.len() - 1]);
+            assert!(first > 0 && last < 11, "{shown:?}");
+            // Beside the table: no character, and the caret goes to the
+            // nearest column that shows.
+            for (x, col) in [(width + px(30.), last), (px(-30.), first)] {
+                let p = on_row(e, 4, 0, x);
+                assert_eq!(e.char_at_point(p), None);
+                assert_eq!(e.table_col_at_point(p), Some(col));
+                let o = e.offset_at_point(p).unwrap();
+                e.move_to(o, false, false);
+                assert_eq!(e.cell_cursor().unwrap().col, col);
+                // A dragged column drops there too.
+                let t = &e.layout.as_ref().unwrap().tables[0];
+                assert_eq!(t.drop_at(crate::structure::Axis::Col, p), Some(col));
+            }
+            let t = &e.layout.as_ref().unwrap().tables[0];
+            let grips = t
+                .chrome
+                .iter()
+                .filter(|c| matches!(c.0, Chrome::ColGrip(_)));
+            assert!(grips.count() <= shown.len());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_deleted_tables_sideways_scroll_goes_with_it(cx: &mut TestAppContext) {
+        let one = wide_doc();
+        let (w, mut vcx) = painted(cx, &format!("{one}\n{one}"));
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            let a = one.find('|').unwrap();
+            let b = one.len() + 1 + a;
+            // The later table first: the order they were scrolled in is not
+            // the order they are in.
+            e.scroll_table_to(b, px(20.));
+            e.scroll_table_to(a, px(50.));
+            e.replace_raw(a..b, "", true);
+            assert_eq!(e.scrolled_to(a), px(20.));
+            assert_eq!(e.table_scrolls.at.len(), 1);
+            // Nor does it pass to a table that was not scrolled.
+            e.undo();
+            e.scroll_table_to(b, px(0.));
+            e.scroll_table_to(a, px(50.));
+            for over in ["", "x"] {
+                e.replace_raw(a..b, over, true);
+                assert!(
+                    e.scrolled_to(a) == px(0.) && e.table_scrolls.at.is_empty(),
+                    "{over:?}"
+                );
+                e.undo();
+                e.scroll_table_to(a, px(50.));
+            }
+            // Its header edited, or the table written anew, it keeps it.
+            let header = e.buffer.slice(a..a + 9).unwrap();
+            e.replace_raw(a..a + 9, &format!("{header}s"), true);
+            assert_eq!(e.scrolled_to(a), px(50.));
+            e.replace_raw(0..0, "above\n\n", true);
+            assert_eq!(e.scrolled_to(a + 7), px(50.));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn moving_into_a_table_last_painted_as_text_keeps_the_column(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, DOC);
+        let pos = |s: &str| DOC.find(s).unwrap();
+        w.update(&mut vcx, |e, _, cx| {
+            e.move_to(pos("1 |"), false, false);
+            e.move_to(pos("2 |"), true, false);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, window, _| {
+            assert!(line_of(e, 4).cells.is_empty(), "painted as text");
+            e.move_to(DOC.len(), false, false);
+            let (_, x) = super::cell_point(e, 4, pos("2 |"), window).unwrap();
+            assert_eq!(e.offset_in_row(4, 0, x, window), pos("2 |"));
         })
         .unwrap();
     }
@@ -4840,7 +5689,7 @@ mod tests {
             let ranges =
                 |r: &crate::wrap::Rows| (0..r.count()).map(|i| r.range(i)).collect::<Vec<_>>();
             assert_eq!(ranges(&rows), ranges(&fresh));
-            assert_eq!(e.row_count(0, window), fresh.count());
+            assert_eq!(e.row_count(0, px(0.), window), fresh.count());
         })
         .unwrap();
     }
