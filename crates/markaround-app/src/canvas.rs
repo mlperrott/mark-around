@@ -651,31 +651,19 @@ fn shape_piece(view: &LineView, piece: Range<usize>, header: bool, window: &Wind
     shape_runs(text, &runs, true, px(FONT_SIZE), window)
 }
 
-/// How wide a table cell's text is unwrapped, and its longest word.
+/// How wide a table cell's text is unwrapped, and the least it wraps to.
 fn cell_widths(view: &LineView, cell: &CellView, header: bool, window: &Window) -> (f32, f32) {
     let (mut widest, mut word) = (0f32, 0f32);
     for p in cell_pieces(view, cell) {
         let shaped = shape_piece(view, p, header, window);
         widest = widest.max(f32::from(shaped.width).ceil());
-        // Where each glyph starts, in text order: x_for_index would go
-        // through the whole line for every word.
-        let mut glyphs: Vec<(usize, Pixels)> = shaped
+        let glyphs = shaped
             .runs
             .iter()
-            .flat_map(|r| r.glyphs.iter().map(|g| (g.index, g.position.x)))
+            .flat_map(|r| r.glyphs.iter().map(|g| (g.index, f32::from(g.position.x))))
             .collect();
-        glyphs.sort_by_key(|g| g.0);
-        let x_at = |i: usize| {
-            let g = glyphs.get(glyphs.partition_point(|g| g.0 < i));
-            g.map_or(shaped.width, |g| g.1)
-        };
-        let mut at = 0;
-        for w in shaped.text.split_inclusive(char::is_whitespace) {
-            let end = at + w.trim_end().len();
-            let wide = x_at(end) - x_at(at);
-            word = word.max(f32::from(wide).abs().ceil());
-            at += w.len();
-        }
+        let least = crate::wrap::least_width(&shaped.text, glyphs, f32::from(shaped.width));
+        word = word.max(least.ceil());
     }
     (widest, word)
 }
@@ -2735,18 +2723,24 @@ impl Editor {
             return;
         }
         if !s.at.is_empty() {
-            let mut starts: Vec<usize> = s.at.iter().map(|a| a.0).collect();
-            if self.buffer.map_offsets_before(s.revision, &mut starts) {
-                // In order, so that of tables now at one byte the last is
-                // kept: those before it were deleted.
-                let mut at: Vec<_> = s.at.drain(..).zip(starts).collect();
-                at.sort_by_key(|((was, _), _)| *was);
-                for ((_, x), start) in at {
-                    s.at.retain(|a| a.0 != start);
-                    s.at.push((start, x));
+            match self.buffer.edits_since(s.revision) {
+                Some(edits) => {
+                    for (start, removed, inserted) in edits {
+                        s.at.retain_mut(|(at, _)| {
+                            if *at >= start + removed && *at > start {
+                                *at = *at - removed + inserted;
+                                return true;
+                            }
+                            // Its first byte was replaced: by the table
+                            // written anew (an edit of its header, a
+                            // Structural Table Edit), which is about as
+                            // long, or the table is gone and what comes
+                            // after it must not take its place.
+                            *at < start || (*at == start && inserted * 2 >= removed)
+                        });
+                    }
                 }
-            } else {
-                s.at.clear();
+                None => s.at.clear(),
             }
         }
         s.revision = now;
@@ -4640,6 +4634,25 @@ mod tests {
             e.replace_raw(a..b, "", true);
             assert_eq!(e.scrolled_to(a), px(20.));
             assert_eq!(e.table_scrolls.at.len(), 1);
+            // Nor does it pass to a table that was not scrolled.
+            e.undo();
+            e.scroll_table_to(b, px(0.));
+            e.scroll_table_to(a, px(50.));
+            for over in ["", "x"] {
+                e.replace_raw(a..b, over, true);
+                assert!(
+                    e.scrolled_to(a) == px(0.) && e.table_scrolls.at.is_empty(),
+                    "{over:?}"
+                );
+                e.undo();
+                e.scroll_table_to(a, px(50.));
+            }
+            // Its header edited, or the table written anew, it keeps it.
+            let header = e.buffer.slice(a..a + 9).unwrap();
+            e.replace_raw(a..a + 9, &format!("{header}s"), true);
+            assert_eq!(e.scrolled_to(a), px(50.));
+            e.replace_raw(0..0, "above\n\n", true);
+            assert_eq!(e.scrolled_to(a + 7), px(50.));
         })
         .unwrap();
     }

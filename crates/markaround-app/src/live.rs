@@ -255,12 +255,12 @@ pub(crate) struct LiveState {
     mermaid: Option<bool>,
     /// The Document path their sources were resolved against.
     images_doc: Option<PathBuf>,
-    /// Measured column widths (each one's widest line and longest word) by
-    /// table content key (`TableModel::key`).
+    /// Measured column widths (each one's widest line and the least it
+    /// wraps to) by table content key (`TableModel::key`).
     /// Keyed by content, so an edit can't make them stale.
     pub(crate) col_widths: HashMap<u64, Vec<(f32, f32)>>,
     /// Measured cell widths of one table row (each cell's widest line and
-    /// longest word), by what its shaping reads (`canvas::row_key`), so an
+    /// the least it wraps to), by what its shaping reads (`canvas::row_key`), so an
     /// edit re-measures only the row it changed.
     pub(crate) row_widths: HashMap<u64, Rc<Vec<(f32, f32)>>>,
     /// Table rows measured so far (for tests of the cache).

@@ -317,22 +317,38 @@ impl Rows {
 /// words (a URL) break.
 const WORD_MAX: f32 = 160.0;
 
+/// The narrowest a cell's line of `text` can be drawn: its longest word,
+/// `WORD_MAX` at most, as longer ones break. All of it (`total`) when its
+/// `glyphs` (byte index, x) are out of text order (right-to-left text),
+/// which `break_points` never wraps.
+pub(crate) fn least_width(text: &str, glyphs: Vec<(usize, f32)>, total: f32) -> f32 {
+    if !glyphs.is_sorted_by_key(|g| g.0) {
+        return total;
+    }
+    let x_at = |i: usize| {
+        let g = glyphs.get(glyphs.partition_point(|g| g.0 < i));
+        g.map_or(total, |g| g.1)
+    };
+    let (mut at, mut word) = (0, 0f32);
+    for w in text.split_inclusive(char::is_whitespace) {
+        word = word.max(x_at(at + w.trim_end().len()) - x_at(at));
+        at += w.len();
+    }
+    word.min(WORD_MAX)
+}
+
 /// How wide each column of a table is drawn, `pad` included, to fit in
-/// `avail`. `cols` gives each column's widest line and longest word, less
-/// `pad`. A table that fits keeps its natural widths. Otherwise columns no
+/// `avail`. `cols` gives each column's widest line and the least it wraps to
+/// (`least_width`), less `pad`. A table that fits keeps its natural widths. Otherwise columns no
 /// wider than an even share keep theirs, and the others give way in
-/// proportion to what they hold, down to their longest word (`WORD_MAX` at
-/// most). A table too wide even so is as wide as those minimums: it
+/// proportion to what they hold, down to that least. A table too wide even so is as wide as those minimums: it
 /// scrolls.
 pub(crate) fn fit_columns(cols: &[(f32, f32)], pad: f32, avail: f32) -> Vec<f32> {
     let natural: Vec<f32> = cols.iter().map(|c| c.0 + pad).collect();
     if natural.iter().sum::<f32>() <= avail {
         return natural;
     }
-    let least: Vec<f32> = cols
-        .iter()
-        .map(|c| c.1.min(WORD_MAX).min(c.0) + pad)
-        .collect();
+    let least: Vec<f32> = cols.iter().map(|c| c.1.min(c.0) + pad).collect();
     let share = avail / cols.len() as f32;
     // First with the narrow columns kept whole; if that leaves the others
     // too little, with every column giving way.
@@ -542,12 +558,33 @@ mod tests {
         assert!(sum(&w) <= 640. && sum(&w) > 637., "{w:?}");
         assert!(w[1] > 1.8 * w[0] && w[0] >= 76., "{w:?}");
         // A URL does not hold its column wide.
-        let w = fit_columns(&[(2000., 2000.), (300., 50.), (300., 50.)], 16., 640.);
+        let w = fit_columns(&[(2000., WORD_MAX), (300., 50.), (300., 50.)], 16., 640.);
         assert!(sum(&w) <= 640., "{w:?}");
         // Too many columns: each as wide as its longest word, and no less.
         let w = fit_columns(&[(300., 90.); 12], 16., 640.);
         assert_eq!(w, [106.; 12]);
         assert!(fit_columns(&[], 16., 640.).is_empty());
+    }
+
+    #[test]
+    fn text_that_cannot_wrap_keeps_its_width() {
+        let (g, total) = mono("aa bbbb c", 10.);
+        assert_eq!(least_width("aa bbbb c", g, total), 40.);
+        let url = "x".repeat(50);
+        let (g, total) = mono(&url, 10.);
+        assert_eq!(least_width(&url, g, total), WORD_MAX);
+        // Right to left: the last character is drawn first.
+        let text = "ab ".repeat(300);
+        let (mut g, total) = mono(&text, 1.);
+        let n = g.len();
+        for (i, g) in g.iter_mut().enumerate() {
+            g.0 = n - 1 - i;
+        }
+        let least = least_width(&text, g, total);
+        assert_eq!(least, total);
+        // Its column is not shrunk under it: the table scrolls.
+        let w = fit_columns(&[(total, least), (300., 50.)], 16., 640.);
+        assert_eq!(w[0], total + 16.);
     }
 
     /// Monospace glyphs, `w` wide.
