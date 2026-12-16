@@ -30,7 +30,7 @@ async-channel = "2"
 # and more, at this version, so they add no crates.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 # Local time, for a pasted screenshot's file name (attach.rs); already in
-# GPUI's tree, at this version, with its default features.
+# gpui-kit's tree, at this version, with its default features.
 jiff = "1"
 # SVG images' text uses the system's fonts; GPUI enables these features
 # too, so they add no crates.
