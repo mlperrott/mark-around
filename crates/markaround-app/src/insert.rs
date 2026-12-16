@@ -984,6 +984,29 @@ mod tests {
         .unwrap();
     }
 
+    /// However long one of them takes: a stall is not a pause in typing.
+    #[gpui_kit::test]
+    fn a_stall_does_not_part_edits_made_together(cx: &mut TestAppContext) {
+        let w = editor(cx, "abc\n");
+        w.update(cx, |e, _, _| {
+            for done in [true, false] {
+                let made = e.edit_together(|e| {
+                    assert!(e.replace_raw(0..0, "x", true).is_some());
+                    std::thread::sleep(crate::GROUP_PAUSE + std::time::Duration::from_millis(50));
+                    assert!(e.replace_raw(4..4, "y", false).is_some());
+                    done
+                });
+                assert_eq!(made, done);
+                if done {
+                    assert_eq!(e.buffer.text(), "xabcy\n");
+                    e.undo();
+                }
+                assert_eq!(e.buffer.text(), "abc\n", "done: {done}");
+            }
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn code_blocks_wrap_the_selected_lines(cx: &mut TestAppContext) {
         let src = "para\r\n\r\none ``` two\r\nthree\r\n\r\nend\r\n";

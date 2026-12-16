@@ -613,7 +613,9 @@ impl Editor {
     fn sync_journal(&mut self) {
         if let Some(j) = &self.journal {
             #[cfg(test)]
-            std::thread::sleep(JOURNAL_DELAY.get());
+            if !JOURNAL_DELAY.get().is_zero() {
+                std::thread::sleep(JOURNAL_DELAY.get());
+            }
             let _ = if self.buffer.is_dirty() {
                 j.write(self.base_hash, &self.buffer.save_bytes())
             } else {
@@ -663,9 +665,13 @@ impl Editor {
     }
 
     /// Before an edit: start a new undo group at a word boundary, or after
-    /// a pause in typing (never inside an IME composition).
+    /// a pause in typing (never inside an IME composition, nor between
+    /// edits made together).
     fn group_boundary(&mut self, boundary: bool) {
-        if self.marked.is_none() && (boundary || self.last_edit.elapsed() > GROUP_PAUSE) {
+        if self.marked.is_none()
+            && !self.journal_held
+            && (boundary || self.last_edit.elapsed() > GROUP_PAUSE)
+        {
             self.buffer.commit_group();
         }
     }
