@@ -203,8 +203,8 @@ impl EntityInputHandler for Editor {
             }
         }
         let start = landed.start;
-        self.marked = (!new_text.is_empty()).then_some(landed);
-        if self.marked.is_none() {
+        self.marked = Some(landed);
+        if new_text.is_empty() {
             self.end_composition();
         }
         // The IME's selection is in UTF-16 units relative to the new text,
@@ -373,6 +373,27 @@ mod tests {
             assert_eq!(e.buffer.text(), "xか");
             e.undo();
             assert_eq!(e.buffer.text(), "x");
+        });
+    }
+
+    /// An input method ending a composition by deleting other text: what is
+    /// left is journaled, and its undo step is closed.
+    #[gpui_kit::test]
+    fn a_composition_ended_by_a_deletion_elsewhere_is_journaled(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let w = editor(cx, "ab");
+        with(cx, w, |e, win, cx| {
+            e.journal = Some(Journal::new(dir.path(), &dir.path().join("doc.md")));
+            at_end(e);
+            e.replace_and_mark_text_in_range(None, "n", None, win, cx);
+            e.replace_and_mark_text_in_range(Some(0..1), "", None, win, cx);
+            assert!(e.marked.is_none());
+            assert_eq!(e.buffer.text(), "bn");
+            assert!(e.journal.as_ref().unwrap().read().unwrap().is_some());
+            at_end(e);
+            e.replace_text_in_range(None, "z", win, cx);
+            e.undo();
+            assert_eq!(e.buffer.text(), "bn");
         });
     }
 
