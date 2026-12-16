@@ -6349,9 +6349,7 @@ MIT License
 Used by:
   - font-types 0.12.7
   - read-fonts 0.41.0
-  - read-fonts 0.47.0
   - skrifa 0.44.0
-  - skrifa 0.50.0
 
 Copyright (c) 2019 Fontations Developers
 
