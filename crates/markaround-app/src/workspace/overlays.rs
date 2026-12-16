@@ -483,6 +483,7 @@ impl Workspace {
             ("Open File…", Box::new(OpenFile), true),
             ("Open Folder…", Box::new(OpenFolder), true),
             ("New File", Box::new(NewFile), true),
+            ("New Window", Box::new(super::NewWindow), true),
             (
                 "Focus File Tree",
                 Box::new(super::FocusFileTree),
@@ -1035,7 +1036,8 @@ mod tests {
         // Nor do the Display Modes by name: a shortcut cycles them; nor
         // the Appearances, a setting chosen once; nor Copy Code Block,
         // whose button is on the block, or the Diagram copies, in its
-        // menu; nor Insert Diagram, which opens a picker.
+        // menu; nor Insert Diagram, which opens a picker; nor New Window,
+        // whose usual Cmd/Ctrl+Shift+N is Numbered List.
         assert_eq!(
             missing,
             [
@@ -1048,6 +1050,7 @@ mod tests {
                 "Classic Ribbon",
                 "Collapsed Ribbon",
                 "Hide Ribbon",
+                "New Window",
                 "About MarkAround",
                 "Copy Code Block",
                 "Copy Diagram as PNG",

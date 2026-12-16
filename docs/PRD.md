@@ -97,8 +97,9 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - **Quick Switcher** (`Cmd/Ctrl+P`): fuzzy search over filenames in the Folder.
 - **Command Palette** (`Cmd/Ctrl+Shift+P`): fuzzy search over commands.
 - **Full-text search** (`Cmd/Ctrl+Shift+F`): across the Folder's Markdown files, with match previews.
-- **OS file open:** if the file is inside a Folder already open in a window, it opens as a tab there. Otherwise it opens as a **Loose Document** in its own window.
-- Documents open in tabs. A **+** after each Pane's tabs opens an Untitled Document in that Pane, as *New File* (`Cmd/Ctrl+N`) does in the focused one.
+- **OS file open:** if the file is inside a Folder already open in a window, it opens as a tab there. Otherwise it opens as a tab in the window used most recently, whether or not that window has a Folder, as a **Loose Document**. A new window opens only when there is none. The command line and Agents follow the same rule, and several files opened at once share a window.
+- Documents open in tabs. A **+** after each Pane's tabs opens an Untitled Document in that Pane, as *New File* (`Cmd/Ctrl+N`) does in the focused one. A middle click on a tab closes it, as its **×** does.
+- **New Window** (the File menu or the Command Palette) opens a window on an Untitled Document. It is then the window used most recently, so the next file opened goes there.
 - **Status bar:** each Pane has a slim bar under its Document, in the shell's font, on one line: the Document's name and Dirty state, the caret's line and column, the Pane's View Mode, the line count and the line endings. A narrow Pane cuts the name short first, then the items at the end. A problem (a read-only Document, a failed save) takes a line of its own above, never cut short, and is a status for assistive technology.
 - **Notices:** a message in a Pane's status bar or under the window's tabs is a Notice. Each has a **×** that dismisses it, which Shift+Tab from the Document reaches (from anywhere but a nested list item, where Shift+Tab outdents) and which a narrow Pane never cuts off. An informational Notice (recovered changes, a link target not found, a file no longer in the Folder) clears itself about 5 s after it is shown; an error (a failed or refused save, a failed attach or drop) stays until dismissed or resolved, and is an alert for assistive technology. A newer Notice replaces the shown one and restarts its time.
 - **Split panes:** the editor area splits into two Panes, side by side (*Split Right*, `Cmd/Ctrl+Alt+Shift+S`) or one above the other (*Split Down*, `Cmd/Ctrl+Alt+Shift+U`), from the View tab, the Command Palette or the shortcut; *Close Split* (`Cmd/Ctrl+Alt+Shift+Q`) returns to one Pane, keeping every tab. A divider between them resizes them.
@@ -194,7 +195,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 ### 4.5 Ribbon
 
 - The Ribbon spans the window, above the file tree, the Outline and every Pane's tabs.
-- **File menu (Windows, Linux):** with no menu bar, the tab strip starts with a *File* button opening a menu of New File, Open File, Open Folder, Save, Save As, Close Tab, About and Quit, each running the same Action as its shortcut. It works from the keyboard (Up, Down, Enter, Escape) and KeyTips open it with `F`.
+- **File menu (Windows, Linux):** with no menu bar, the tab strip starts with a *File* button opening a menu of New File, New Window, Open File, Open Folder, Save, Save As, Close Tab, About and Quit, each running the same Action as its shortcut. It works from the keyboard (Up, Down, Enter, Escape) and KeyTips open it with `F`.
 - **Tabs:**
   - **Home:** Bold, Italic, Strikethrough, Inline Code and Clear Formatting; a heading dropdown; Blockquote; Alert; bulleted, numbered and task lists; Indent and Outdent.
   - **Insert:** a table grid picker; CSV/TSV to table (it acts on text that is not yet a table, so it cannot live on Table Tools); Link; Image; Horizontal Rule; Footnote; Code Block (with a language picker); Diagram (a type picker, each inserting a short working example); inline and block Math.
@@ -288,7 +289,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
   - It reparses from the edited top-level block to the next stable boundary, and a full reparse runs in the background as a safety net.
   - tree-sitter highlights code blocks only. The grammars are compiled into the binary; each language's parser and highlight configuration is built only the first time a block in that language is seen.
 - **Layout:**
-  - Block layout is virtualized over a sum tree of line heights (a Fenwick tree). A line's height is its visual lines (soft wrapping) times its text's height. Off-screen lines use rows estimated from their length; only the lines in view are shaped and measured, so a resize costs the same in a long Document as in a short one. The line at the top of the view holds its place while lines above it change height.
+  - Block layout is virtualized over a sum tree of line heights (a Fenwick tree). A line's height is its visual lines (soft wrapping) times its text's height. Off-screen lines use rows estimated from their length; only the lines in view are shaped and measured, so a resize costs the same in a long Document as in a short one. The line at the top of the view holds its place while lines above it change height; while typing, the caret's line does.
   - A two-way `byte offset ↔ visual point` mapping accounts for hidden syntax, for caret movement and hit-testing.
 - **Tables:**
   - The text stays the single source of truth.

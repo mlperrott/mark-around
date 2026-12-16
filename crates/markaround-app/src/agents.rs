@@ -196,18 +196,22 @@ pub(crate) fn track_window(window: &mut Window, cx: &mut Context<workspace::Work
     .detach();
 }
 
-/// The live MarkAround window the user activated most recently, if any.
-fn most_recent_window(cx: &App) -> Option<(AnyWindowHandle, Entity<workspace::Workspace>)> {
+/// The live MarkAround windows, the one the user activated most recently
+/// first.
+pub(crate) fn windows_by_use(cx: &App) -> Vec<(AnyWindowHandle, Entity<workspace::Workspace>)> {
     let live = cx.windows();
     let mut all = workspace::all(cx);
     all.retain(|(w, _)| live.contains(w));
     let order = cx.try_global::<WindowOrder>().map_or(&[][..], |o| &o.0[..]);
-    order
-        .iter()
-        .rev()
-        .find_map(|h| all.iter().find(|(w, _)| w == h))
-        .cloned()
-        .or_else(|| all.into_iter().last())
+    // Any not in the order come last, newest first.
+    all.reverse();
+    all.sort_by_key(|(w, _)| std::cmp::Reverse(order.iter().position(|h| h == w)));
+    all
+}
+
+/// The live MarkAround window the user activated most recently, if any.
+fn most_recent_window(cx: &App) -> Option<(AnyWindowHandle, Entity<workspace::Workspace>)> {
+    windows_by_use(cx).into_iter().next()
 }
 
 /// The Active Document: the focused pane's tab in the window the user
@@ -573,6 +577,20 @@ mod tests {
         }
     }
 
+    /// Open each of `paths` in a window of its own: the first in the window
+    /// used last, if there is one, and each other in a New Window.
+    fn open_in_windows(cx: &mut TestAppContext, paths: &[&Path]) -> Vec<Opened> {
+        let mut opened = vec![];
+        for (i, p) in paths.iter().enumerate() {
+            if i > 0 {
+                cx.update(workspace::new_window);
+                cx.run_until_parked();
+            }
+            opened.extend(open_paths(cx, &[p]));
+        }
+        opened
+    }
+
     fn listed(cx: &mut TestAppContext) -> Vec<DocInfo> {
         match ask(cx, Command::List) {
             Ok(Reply::List(docs)) => docs,
@@ -614,9 +632,9 @@ mod tests {
         let (a, b) = (d.path().join("a.md"), d.path().join("b.md"));
         fs::write(&a, "a").unwrap();
         fs::write(&b, "b").unwrap();
-        let opened = open_paths(cx, &[&a, &b]);
+        let opened = open_in_windows(cx, &[&a, &b]);
         assert!(opened.iter().all(|o| o.error.is_none() && o.doc.is_some()));
-        // Each is a Loose Document in its own window; b's opened last.
+        // Each in its own window; b's opened last.
         let docs = listed(cx);
         let ids: Vec<_> = docs.iter().map(|d| (d.id.clone(), d.active)).collect();
         let canon = |p: &Path| p.canonicalize().unwrap().display().to_string();
@@ -1024,7 +1042,7 @@ mod tests {
         let (a, b) = (d.path().join("a.md"), d.path().join("b.md"));
         fs::write(&a, "a").unwrap();
         fs::write(&b, "b").unwrap();
-        open_paths(cx, &[&a, &b]);
+        open_in_windows(cx, &[&a, &b]);
         assert_eq!(cx.update(|cx| workspace::all(cx).len()), 2);
         let (wa, wb) = (window_of(cx, &a), window_of(cx, &b));
         // The test platform leaves a new window inactive, where a desktop

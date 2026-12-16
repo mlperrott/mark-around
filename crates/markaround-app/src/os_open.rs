@@ -2,10 +2,11 @@
 //! on macOS the open-document events Finder sends to a running app.
 //!
 //! A file inside a Folder already open in a window opens as a tab there (the
-//! deepest such Folder wins). Any other file is a Loose Document in its own
-//! window, unless a window holds nothing but an untitled tab nobody typed
-//! in, which it replaces. A file already open anywhere is shown where it is:
-//! one Editor per file, app-wide.
+//! deepest such Folder wins). Any other file is a Loose Document: it opens
+//! as a tab in the window used most recently, whether or not that has a
+//! Folder, replacing a lone untitled tab nobody typed in. Only with no
+//! window to take it does it get a new one. A file already open anywhere is
+//! shown where it is: one Editor per file, app-wide.
 //!
 //! A second launch of the app hands its paths to the running one over the
 //! Agent socket and exits (`agents::claim_at_launch`), so one process
@@ -96,8 +97,7 @@ fn open_one(path: PathBuf, cx: &mut App) -> Task<Result<()>> {
             return Task::ready(Ok(()));
         }
     }
-    let home =
-        folder_window_for(&path, &windows, cx).or_else(|| pristine_loose_window(&windows, cx));
+    let home = folder_window_for(&path, &windows, cx).or_else(|| last_used_window(cx));
     match home {
         Some((h, ws)) => Task::ready(h.update(cx, |_, window, cx| {
             ws.update(cx, |ws, cx| ws.open_path(path, window, cx));
@@ -110,6 +110,14 @@ fn open_one(path: PathBuf, cx: &mut App) -> Task<Result<()>> {
 /// Done once the window `opening` has opened.
 fn opened(opening: Task<Result<AnyWindowHandle>>, cx: &mut App) -> Task<Result<()>> {
     cx.spawn(async move |_| opening.await.map(|_| ()))
+}
+
+/// The window used most recently. Not one that is closing: the file's tab
+/// would go with it.
+fn last_used_window(cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+    crate::agents::windows_by_use(cx)
+        .into_iter()
+        .find(|(_, ws)| !ws.read(cx).is_closing())
 }
 
 /// A window with no Folder and nothing but an untitled tab nobody typed in.
@@ -262,17 +270,70 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn loose_documents_get_a_window_each_and_open_once(cx: &mut TestAppContext) {
+    fn loose_documents_share_a_window_and_open_once(cx: &mut TestAppContext) {
         let d = setup(cx);
         let (one, two) = (d.path().join("loose1.md"), d.path().join("loose2.md"));
         os_open(
             cx,
             &[one.clone(), two, d.path().join(".").join("loose1.md")],
         );
-        assert_eq!(windows(cx), [["loose1.md"], ["loose2.md"]]);
+        assert_eq!(windows(cx), [["loose1.md", "loose2.md"]]);
         // Opened again later: shown where it is, not opened twice.
         os_open(cx, &[one]);
-        assert_eq!(windows(cx).len(), 2);
+        assert_eq!(windows(cx), [["loose1.md", "loose2.md"]]);
+    }
+
+    /// Open another window, on nothing but an untitled tab.
+    fn new_window(cx: &mut TestAppContext) {
+        cx.update(|cx| workspace::open_window(None, vec![], cx))
+            .detach();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_loose_document_opens_in_the_window_used_last(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let file = |n: &str| d.path().join(n);
+        fs::write(file("loose3.md"), "3").unwrap();
+        // A Folder window, and a newer one without a Folder.
+        os_open(cx, &[file("docs"), file("docs/a.md")]);
+        new_window(cx);
+        os_open(cx, &[file("loose1.md")]);
+        assert_eq!(windows(cx), [["a.md"], ["loose1.md"]]);
+        // The user goes back to the Folder window: it takes the next,
+        // though the file is outside its Folder.
+        let (folder, _) = cx.update(|cx| workspace::all(cx)[0].clone());
+        cx.update(|cx| folder.update(cx, |_, window, _| window.activate_window()))
+            .unwrap();
+        cx.run_until_parked();
+        os_open(cx, &[file("loose2.md")]);
+        assert_eq!(windows(cx), [vec!["a.md", "loose2.md"], vec!["loose1.md"]]);
+        // A new window is the one used last.
+        new_window(cx);
+        os_open(cx, &[file("loose3.md")]);
+        assert_eq!(windows(cx)[2], ["loose3.md"]);
+    }
+
+    /// A tab added to a window asking "Save changes?" before it closes
+    /// would close with it.
+    #[gpui_kit::test]
+    fn a_closing_window_takes_no_file(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        os_open(cx, &[d.path().join("loose1.md")]);
+        let (h, ws) = cx.update(|cx| workspace::all(cx)[0].clone());
+        cx.update(|cx| {
+            h.update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| {
+                    ws.active_editor().unwrap().clone().update(cx, |e, _| {
+                        e.insert("x", true);
+                    });
+                    assert!(!ws.should_close(window, cx));
+                })
+            })
+        })
+        .unwrap();
+        os_open(cx, &[d.path().join("loose2.md")]);
+        assert_eq!(windows(cx), [["loose1.md"], ["loose2.md"]]);
     }
 
     #[gpui_kit::test]
@@ -342,9 +403,9 @@ mod tests {
         assert_eq!(windows(cx), [["Untitled.md"]]);
         os_open(cx, &[d.path().join("loose1.md")]);
         assert_eq!(windows(cx), [["loose1.md"]]);
-        // A Loose Document window with a file is not reused.
+        // Once it has a file, the next one is a tab beside it.
         os_open(cx, &[d.path().join("loose2.md")]);
-        assert_eq!(windows(cx), [["loose1.md"], ["loose2.md"]]);
+        assert_eq!(windows(cx), [["loose1.md", "loose2.md"]]);
     }
 
     fn folders(cx: &mut TestAppContext) -> Vec<Option<PathBuf>> {

@@ -33,6 +33,7 @@ actions!(
         OpenFile,
         OpenFolder,
         NewFile,
+        NewWindow,
         CloseTab,
         NextTab,
         PrevTab,
@@ -311,7 +312,8 @@ pub(crate) fn alert_anywhere(title: &str, detail: String, cx: &mut App) {
     });
 }
 
-/// New File with no window open: a new window on an untitled Document.
+/// New Window, or New File with no window open: a new window on an
+/// untitled Document.
 pub(crate) fn new_window(cx: &mut App) {
     crate::window_queue::queued(cx, |cx| open_window_or_report(None, vec![], cx)).detach();
 }
@@ -1097,6 +1099,11 @@ impl Workspace {
         false
     }
 
+    /// The window is closing, asking about its Dirty tabs.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing_window
+    }
+
     /// Whether any tab is Dirty.
     fn is_dirty(&self, cx: &App) -> bool {
         self.all_tabs().any(|t| t.editor.read(cx).buffer.is_dirty())
@@ -1186,6 +1193,10 @@ impl Workspace {
             let (me, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
             div()
                 .id(("tab", key))
+                .debug_selector({
+                    let name = name.clone();
+                    move || format!("tab-{name}")
+                })
                 .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                     let _ = me.update(cx, |ws, cx| {
                         ws.focus_pane(second, window, cx);
@@ -1223,6 +1234,12 @@ impl Workspace {
                     ws.focus_pane(second, window, cx);
                     if let Some(i) = ws.index_of(id) {
                         ws.activate(i, window, cx)
+                    }
+                }))
+                // A middle click closes the tab, as its × does.
+                .on_aux_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
+                    if ev.is_middle_click() {
+                        ws.close_from_strip(second, id, window, cx)
                     }
                 }))
                 .child(name.clone())
@@ -2703,6 +2720,10 @@ mod tests {
         cx.update(|cx| cx.dispatch_action(&super::NewFile));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        // New Window opens another, whatever is open.
+        cx.update(|cx| cx.dispatch_action(&super::NewWindow));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
     }
 
     /// Open File and Open Folder from the menu bar over a dialog (About)
@@ -2962,6 +2983,45 @@ mod tests {
         assert_eq!(load.center().y, close.center().y, "one row");
         assert!(close.right() <= width, "{close:?}");
         assert!(load.right() <= close.left(), "{load:?} {close:?}");
+    }
+
+    /// A middle click on a tab closes it, as its × does: a clean one at
+    /// once, a Dirty one after asking, in either pane. Other buttons don't.
+    #[gpui_kit::test]
+    fn a_middle_click_on_a_tab_closes_it(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton};
+        let (_d, p) = files(&[("a.md", "a"), ("b.md", "b"), ("c.md", "c")]);
+        let (ws, mut vcx) = root_window(cx, None, p);
+        let click = |vcx: &mut gpui_kit::VisualTestContext, name: &'static str, button| {
+            let at = vcx.debug_bounds(name).expect(name);
+            // On its name, not its ×.
+            let at = gpui_kit::point(at.left() + gpui_kit::px(16.), at.center().y);
+            vcx.simulate_mouse_down(at, button, Modifiers::none());
+            vcx.simulate_mouse_up(at, button, Modifiers::none());
+            vcx.run_until_parked();
+        };
+        let names = |vcx: &mut gpui_kit::VisualTestContext| {
+            ws.read_with(vcx, |ws, _| {
+                ws.all_tabs()
+                    .map(|t| t.header.0.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        click(&mut vcx, "tab-a.md", MouseButton::Right);
+        assert_eq!(names(&mut vcx), ["a.md", "b.md", "c.md"]);
+        click(&mut vcx, "tab-a.md", MouseButton::Middle);
+        assert_eq!(names(&mut vcx), ["b.md", "c.md"]);
+        // In the pane without focus, and Dirty: it asks.
+        ws.update_in(&mut vcx, |ws, window, cx| {
+            let b = ws.tabs[0].editor.clone();
+            b.update(cx, |e, _| e.insert("x", true));
+            ws.activate(1, window, cx);
+            ws.move_tab_to_other_pane(window, cx);
+        });
+        vcx.run_until_parked();
+        click(&mut vcx, "tab-b.md", MouseButton::Middle);
+        ws.read_with(&vcx, |ws, _| assert!(ws.prompting.is_some()));
+        assert_eq!(names(&mut vcx).len(), 2);
     }
 
     /// The + after a pane's tabs opens an Untitled Document there, as

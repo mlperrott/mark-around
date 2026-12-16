@@ -1,5 +1,5 @@
-//! The app's menus, and the app-wide commands: About, Quit, New File,
-//! Open File and Open Folder, which work with no window open (each opens
+//! The app's menus, and the app-wide commands: About, Quit, New Window, New
+//! File, Open File and Open Folder, which work with no window open (each opens
 //! one), Hide, and Minimize and Zoom, which need a window.
 //!
 //! On macOS the menu bar holds every command (`menus`): the app menu, File,
@@ -38,6 +38,8 @@ pub(crate) fn init(cx: &mut App) {
     // A Workspace runs these in its own window; with none open (macOS keeps
     // running), each opens one.
     cx.on_action(|_: &ws::NewFile, cx| ws::new_window(cx));
+    // New Window is never a Workspace's: it opens one whatever has focus.
+    cx.on_action(|_: &ws::NewWindow, cx| ws::new_window(cx));
     cx.on_action(|_: &ws::OpenFile, cx| ws::open_anywhere(false, cx));
     cx.on_action(|_: &ws::OpenFolder, cx| ws::open_anywhere(true, cx));
     // A Workspace chooses the Appearance (closing its Ribbon's overlay);
@@ -126,6 +128,7 @@ fn os(name: &str, action: impl Action, os_action: OsAction) -> MenuItem {
 fn file_items() -> Vec<MenuItem> {
     vec![
         item("New File", Box::new(ws::NewFile)),
+        item("New Window", Box::new(ws::NewWindow)),
         item("Open File…", Box::new(ws::OpenFile)),
         item("Open Folder…", Box::new(ws::OpenFolder)),
         MenuItem::separator(),
@@ -393,6 +396,7 @@ mod tests {
             "Save",
             "SaveAs",
             "NewFile",
+            "NewWindow",
             "OpenFile",
             "OpenFolder",
             "CloseTab",
