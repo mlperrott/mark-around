@@ -258,9 +258,10 @@ pub(crate) struct LiveState {
     /// Measured column widths by table content key (`TableModel::key`).
     /// Keyed by content, so an edit can't make them stale.
     pub(crate) col_widths: HashMap<u64, Rc<Vec<f32>>>,
-    /// Measured cell widths of one table row, by what its shaping reads
-    /// (`canvas::row_key`), so an edit re-measures only the row it changed.
-    pub(crate) row_widths: HashMap<u64, Rc<Vec<f32>>>,
+    /// Measured cell widths of one table row (each cell's widest line and
+    /// longest word), by what its shaping reads (`canvas::row_key`), so an
+    /// edit re-measures only the row it changed.
+    pub(crate) row_widths: HashMap<u64, Rc<Vec<(f32, f32)>>>,
     /// Table rows measured so far (for tests of the cache).
     #[cfg(test)]
     pub(crate) rows_measured: usize,
@@ -511,7 +512,7 @@ impl LiveState {
     }
 
     /// Remember a row's measured cell widths, keeping the cache bounded.
-    pub(crate) fn keep_row_widths(&mut self, key: u64, w: Rc<Vec<f32>>) {
+    pub(crate) fn keep_row_widths(&mut self, key: u64, w: Rc<Vec<(f32, f32)>>) {
         if self.row_widths.len() >= ROW_WIDTH_CACHE {
             self.row_widths.clear();
         }
@@ -616,8 +617,24 @@ impl Editor {
         for (i, t) in self.live.tables.iter().enumerate() {
             let grid = t.model.is_some() && !key.raw.contains(&i);
             for l in t.lines.clone() {
-                let rule = grid && l == t.lines.start + 1;
-                fixed.push((l, LineBox::plain(if rule { TABLE_RULE_H } else { LINE_H })));
+                let i = l - t.lines.start;
+                let b = match t.model.as_ref().filter(|_| grid) {
+                    Some(_) if i == 1 => LineBox::plain(TABLE_RULE_H),
+                    // Columns share the width by what they hold, so a
+                    // row's cells wrap about as its whole text would.
+                    Some(m) => {
+                        let cells = m.lines.get(i).map_or(&[][..], |l| &l.cells);
+                        let len: usize = cells.iter().flatten().map(|c| c.len()).sum();
+                        let room = wrap - 2.0 * crate::canvas::CELL_PAD * m.aligns.len() as f32;
+                        LineBox {
+                            row_h: LINE_H,
+                            rows: estimate_rows(len as u32 + 1, PROSE_EM, crate::FONT_SIZE, room),
+                            extra: 0.0,
+                        }
+                    }
+                    None => LineBox::plain(LINE_H),
+                };
+                fixed.push((l, b));
             }
         }
         for r in &self.live.code_lines {

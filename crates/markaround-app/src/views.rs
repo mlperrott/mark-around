@@ -43,6 +43,7 @@ pub(crate) struct ViewSlot {
     geometry_key: Option<crate::live::GeometryKey>,
     column: crate::wrap::Column,
     scroll_anchor: Option<crate::canvas::ScrollAnchor>,
+    table_scrolls: crate::canvas::TableScrolls,
     /// This view's text column width and display scale.
     metrics: (f32, f32),
     caret: usize,
@@ -187,6 +188,7 @@ impl Editor {
                 goal_x,
                 column,
                 scroll_anchor,
+                table_scrolls,
                 focus,
                 scroll_y,
                 follow_caret,
@@ -336,6 +338,7 @@ impl Editor {
             geometry_key: None,
             column: self.column,
             scroll_anchor: None,
+            table_scrolls: Default::default(),
             metrics: self.images.metrics,
             caret: self.caret,
             anchor: self.anchor,

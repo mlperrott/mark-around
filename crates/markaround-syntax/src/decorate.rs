@@ -61,6 +61,8 @@ pub enum Glyph {
     Checkbox { checked: bool },
     /// The `![` of an inline image: a picture sign before its alt text.
     Image,
+    /// A `<br>` in a table cell: a line break.
+    Break,
 }
 
 /// A styled byte range. Ranges nest (bold inside a link inside a heading).
@@ -79,7 +81,8 @@ pub enum Reveal {
     /// When the caret is on the mark's line (block prefixes).
     Line,
     /// When the caret is anywhere in this block (or at either end of it),
-    /// or a selection overlaps it: a fenced code block's fences.
+    /// or a selection overlaps it: a fenced code block's fences, a table
+    /// cell's line breaks.
     Block(Range<usize>),
 }
 
@@ -371,6 +374,8 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
     let mut images: Vec<(String, String)> = vec![];
     // The text of the open fenced code block, line by line.
     let mut code: Vec<CodePiece> = vec![];
+    // The table cell the events are in.
+    let mut cell: Option<Range<usize>> = None;
     let inline = |d: &mut Decorations, range: Range<usize>, token: &Range<usize>| {
         push_split(text, d, range, Reveal::Token(token.clone()), true);
     };
@@ -392,6 +397,9 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
                         quotes.clear();
                     }
                     quote_depth += 1;
+                }
+                if let Tag::TableCell = tag {
+                    cell = Some(r.clone());
                 }
                 let nested = stack.iter().any(|f| f.tag.is_container());
                 let tag_kind = match &tag {
@@ -438,6 +446,9 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
                 let Some(f) = stack.pop() else { continue };
                 if let Some(parent) = stack.last_mut() {
                     widen(&mut parent.inner, &f.range);
+                }
+                if let TagEnd::TableCell = end {
+                    cell = None;
                 }
                 if let TagEnd::List(_) = end {
                     numbered.pop();
@@ -582,6 +593,16 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
                     glyph: Some(Glyph::Checkbox { checked }),
                 });
             }
+            Event::InlineHtml(tag) if is_br(&tag) => {
+                if let Some(cell) = &cell {
+                    d.marks.push(Mark {
+                        range: r,
+                        reveal: Reveal::Block(cell.clone()),
+                        hide: false,
+                        glyph: Some(Glyph::Break),
+                    });
+                }
+            }
             Event::Rule => {
                 let r = trim_newlines(text, r);
                 d.spans.push(Span {
@@ -631,6 +652,14 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
         .max()
         .unwrap_or(0);
     d
+}
+
+/// `tag` is a line break: `<br>`, `<br/>` or `<br />`, in any case.
+fn is_br(tag: &str) -> bool {
+    tag.strip_prefix('<')
+        .and_then(|t| t.strip_suffix('>'))
+        .map(|t| t.strip_suffix('/').unwrap_or(t).trim_end())
+        .is_some_and(|t| t.eq_ignore_ascii_case("br"))
 }
 
 /// A setext heading: its text is followed by a line break, then the
@@ -1335,6 +1364,26 @@ mod tests {
             .map(|m| &t[m.range.clone()])
             .collect();
         assert_eq!(m, ["> ", "    > "]);
+    }
+
+    #[test]
+    fn line_breaks_in_table_cells_are_glyphs() {
+        let t = "| a<br>b | <BR/> **c<br />d** |\n|---|---|\n| `<br>` | <b>x |\n\np<br>q\n";
+        assert_eq!(
+            glyphs(t),
+            [
+                ("<br>", Glyph::Break),
+                ("<BR/>", Glyph::Break),
+                ("<br />", Glyph::Break)
+            ]
+        );
+        // Each shows as written while the caret is in its cell.
+        let d = decorate(t, 0);
+        let m = &d.marks.iter().find(|m| m.glyph.is_some()).unwrap();
+        let Reveal::Block(cell) = &m.reveal else {
+            panic!("{m:?}")
+        };
+        assert_eq!(t[cell.clone()].trim(), "a<br>b");
     }
 
     fn glyphs(t: &str) -> Vec<(&str, Glyph)> {

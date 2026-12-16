@@ -180,6 +180,23 @@ impl Rows {
         }
     }
 
+    /// Text of several lines (a table cell's, broken by `<br>`): each
+    /// piece, already cut into rows, with where it starts in the whole
+    /// text, `len` long. What stands between two pieces belongs to the
+    /// row before it, but is not drawn: a caret at that row's end is
+    /// before it.
+    pub(crate) fn join(pieces: Vec<(usize, Self)>, len: usize) -> Self {
+        let mut out = Self {
+            len,
+            ..Self::default()
+        };
+        for (at, p) in pieces {
+            out.starts.extend(p.starts.iter().map(|s| at + s));
+            out.rows.extend(p.rows);
+        }
+        out
+    }
+
     pub(crate) fn count(&self) -> usize {
         self.rows.len()
     }
@@ -257,8 +274,14 @@ impl Rows {
         }
     }
 
+    /// Where a caret goes for the end of `row`, not the last.
     fn last_char(&self, row: usize) -> usize {
         let r = self.range(row);
+        let text = self.rows[row].text.len();
+        if text < r.len() {
+            // The row ends at a line break, not where it wrapped.
+            return r.start + text;
+        }
         r.start + last_grapheme(&self.rows[row].text)
     }
 }
@@ -288,6 +311,49 @@ impl Rows {
         }
         out
     }
+}
+
+/// The widest a table column is kept for its longest word's sake; longer
+/// words (a URL) break.
+const WORD_MAX: f32 = 160.0;
+
+/// How wide each column of a table is drawn, `pad` included, to fit in
+/// `avail`. `cols` gives each column's widest line and longest word, less
+/// `pad`. A table that fits keeps its natural widths. Otherwise columns no
+/// wider than an even share keep theirs, and the others give way in
+/// proportion to what they hold, down to their longest word (`WORD_MAX` at
+/// most). A table too wide even so is as wide as those minimums: it
+/// scrolls.
+pub(crate) fn fit_columns(cols: &[(f32, f32)], pad: f32, avail: f32) -> Vec<f32> {
+    let natural: Vec<f32> = cols.iter().map(|c| c.0 + pad).collect();
+    if natural.iter().sum::<f32>() <= avail {
+        return natural;
+    }
+    let least: Vec<f32> = cols
+        .iter()
+        .map(|c| c.1.min(WORD_MAX).min(c.0) + pad)
+        .collect();
+    let share = avail / cols.len() as f32;
+    // First with the narrow columns kept whole; if that leaves the others
+    // too little, with every column giving way.
+    for keep in [share, 0.0] {
+        let kept = |i: usize| natural[i] <= keep;
+        let low = |i: usize| if kept(i) { natural[i] } else { least[i] };
+        let (mut lows, mut give) = (0.0, 0.0);
+        for (i, w) in natural.iter().enumerate() {
+            lows += low(i);
+            give += w - low(i);
+        }
+        if lows <= avail && give > 0.0 {
+            let k = (avail - lows) / give;
+            return natural
+                .iter()
+                .enumerate()
+                .map(|(i, w)| low(i) + ((w - low(i)) * k).floor())
+                .collect();
+        }
+    }
+    least
 }
 
 /// Prose's readable measure in Live Preview and Reading Mode: about 80
@@ -458,6 +524,31 @@ impl LineLens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_fit_the_text_column() {
+        let sum = |w: &[f32]| w.iter().sum::<f32>();
+        // It fits: natural widths.
+        assert_eq!(
+            fit_columns(&[(50., 20.), (80., 40.)], 16., 640.),
+            [66., 96.]
+        );
+        // A narrow column keeps its width; the long one takes the rest.
+        let w = fit_columns(&[(50., 20.), (3000., 60.)], 16., 640.);
+        assert_eq!(w[0], 66.);
+        assert!(sum(&w) <= 640. && sum(&w) > 638., "{w:?}");
+        // Two long ones share by what they hold.
+        let w = fit_columns(&[(1000., 60.), (3000., 60.)], 16., 640.);
+        assert!(sum(&w) <= 640. && sum(&w) > 637., "{w:?}");
+        assert!(w[1] > 1.8 * w[0] && w[0] >= 76., "{w:?}");
+        // A URL does not hold its column wide.
+        let w = fit_columns(&[(2000., 2000.), (300., 50.), (300., 50.)], 16., 640.);
+        assert!(sum(&w) <= 640., "{w:?}");
+        // Too many columns: each as wide as its longest word, and no less.
+        let w = fit_columns(&[(300., 90.); 12], 16., 640.);
+        assert_eq!(w, [106.; 12]);
+        assert!(fit_columns(&[], 16., 640.).is_empty());
+    }
 
     /// Monospace glyphs, `w` wide.
     fn mono(text: &str, w: f32) -> (Vec<(usize, f32)>, f32) {

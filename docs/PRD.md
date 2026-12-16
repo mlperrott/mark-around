@@ -150,7 +150,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - **Soft wrapping:** wrapping is visual only; the file's lines are never changed.
   - Prose (paragraphs, headings, list items, blockquotes, alerts, footnotes) wraps to the text column in every View Mode and Pane. A list item's later visual lines start under its text, not its marker.
   - Live Preview and Reading Mode keep prose to a readable measure (about 80 characters), centred in a wide window. Source Mode uses the full width.
-  - Tables and fenced code blocks don't wrap in Live Preview and Reading Mode: a line wider than the room is cut off with a fade at its edge (code at the column's edge, tables at the window's). Source Mode wraps every line, code included.
+  - Table cells wrap inside their columns (section 4.4). Fenced code blocks don't wrap in Live Preview and Reading Mode: a line wider than the text column is cut off with a fade at its edge, and so is a table shown as raw text while a selection reaches across its cells, at the window's edge. Source Mode wraps every line, code included.
   - Up and Down move by visual line, keeping the caret's x. Home and End go to the start and end of the caret's visual line (a wrapped visual line ends before the space it broke at; one broken inside a word too long for the column ends before its last character, as the offset at the break is drawn at the next visual line's start); `Cmd/Ctrl+Home/End` go to the Document's start and end.
   - The platforms' standard text keys, with Shift extending the selection for the moves. On macOS, `Cmd+Left/Right` go to the start and end of the caret's visual line, as Home and End do; `Cmd+Up/Down` go to the Document's start and end; `Option+Left/Right` move by a word; `Option+Backspace/Delete` delete the previous or next word; `Cmd+Backspace/Delete` delete to the visual line's start or end (at its start or end, they delete a character, joining lines as Backspace and Delete do). On Windows and Linux, `Ctrl+Left/Right` move by a word and `Ctrl+Backspace/Delete` delete the previous or next word. With a selection, every delete key deletes the selection. Each word or line-edge deletion is one undo step of its own (section 4.1). In Live Preview a word or line-edge deletion acts on the text as drawn: the word is found in the drawn text; a token whose drawn text all goes goes whole, its hidden delimiters and a link's destination included; a token partly deleted keeps its hidden delimiters; and revealed delimiters (the caret's token) are deleted as text, but when one goes the token's others go too, so none is left orphaned. Source Mode deletes the raw text. These are caret keys, not commands: they have no Action, menu item or Command Palette entry.
 - **Lists and quotes:** in a list item, task item or block quote line, in Live Preview and Source Mode alike (Reading Mode is locked):
@@ -178,10 +178,12 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - **Rendering:**
   - Valid GFM tables render as a styled grid.
   - Missing cells render empty.
+  - A table is no wider than the text column. Columns shrink in proportion to their content and cells wrap, breaking a word too long for its column (a URL). A table too wide even then scrolls sideways by itself: with the trackpad, `Shift`+wheel, the slim scrollbar under it, or by following the caret. Each view of a Document keeps its own sideways scroll, and it is never saved.
+  - `<br>` in a cell is drawn as a line break, and as raw `<br>` in the cell holding the caret.
   - **Overflow Cells** are hidden but kept in the text.
 - **Keyboard:**
   - `Tab` / `Shift+Tab` moves between cells. `Tab` in the last cell appends a row.
-  - Arrow keys cross cell boundaries.
+  - Arrow keys cross cell boundaries. In a cell of several visual lines, Up and Down move through them before changing row.
   - The text keys act within the cell: Home and End (and `Cmd+Left/Right` on macOS) go to the cell's text's start and end, and deleting a word or to the line's edge stops at the cell's text, as a Cell Edit.
   - `Enter` moves down a row. `Shift+Enter` inserts `<br>`; this is configurable.
 - **Live Preview inside cells:** bold, links and inline code render inside cells.

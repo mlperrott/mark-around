@@ -405,6 +405,50 @@ impl Editor {
         true
     }
 
+    /// Up or Down with the caret in a grid cell: to the next row of its
+    /// text, or past the first or last, of the cell above or below, keeping
+    /// to the x it started at. False when neither cell has more than one
+    /// row, or there is no cell that way: `cell_key` goes by the cell then.
+    pub(crate) fn cell_vertical(&mut self, down: bool, window: &gpui_kit::Window) -> bool {
+        if !self.sel().is_empty() {
+            return false;
+        }
+        let Some(cur) = self.cell_cursor() else {
+            return false;
+        };
+        let line = cur.line_of_row(cur.row);
+        let (row, x) = self.point_at(line, self.caret, window);
+        let goal = self.goal_x.unwrap_or(x);
+        let rows = self.cell_rows(line, cur.col, window);
+        let (line, row) = if down && row + 1 < rows {
+            (line, row + 1)
+        } else if !down && row > 0 {
+            (line, row - 1)
+        } else {
+            let next = if down {
+                Some(cur.row + 1).filter(|&r| r < cur.model.table.rows())
+            } else {
+                cur.row.checked_sub(1)
+            };
+            let Some(next) = next.filter(|&r| cur.text(r, cur.col).is_some()) else {
+                return false;
+            };
+            let line = cur.line_of_row(next);
+            let there = self.cell_rows(line, cur.col, window);
+            if rows <= 1 && there <= 1 {
+                return false;
+            }
+            (line, if down { 0 } else { there.saturating_sub(1) })
+        };
+        let Some(to) = self.cell_offset(line, cur.col, row, goal, window) else {
+            return false;
+        };
+        let to = self.buffer.grapheme_floor(to);
+        self.move_to(to, false, true);
+        self.goal_x = Some(goal);
+        true
+    }
+
     /// A navigation key with the caret in a grid cell: the arrows, Home and
     /// End, Enter (down a row) and Shift+Enter (`<br>`). Returns false when
     /// the key is not for the table.

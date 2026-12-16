@@ -111,8 +111,12 @@ struct Editor {
     column: wrap::Column,
     /// Where this view's scroll position is held (`canvas::ScrollAnchor`).
     scroll_anchor: Option<canvas::ScrollAnchor>,
+    /// How far this view's wide tables are scrolled sideways.
+    table_scrolls: canvas::TableScrolls,
     /// A scrollbar thumb being dragged, in any view of the Document.
     scrollbar_drag: Option<canvas::ScrollDrag>,
+    /// The same for a wide table's scrollbar.
+    table_bar_drag: Option<canvas::TableBarDrag>,
     live: live::LiveState,
     /// Image state not derived from the text (`images.rs`).
     images: images::EditorImages,
@@ -402,7 +406,9 @@ impl Editor {
             ime_line: None,
             column: Default::default(),
             scroll_anchor: None,
+            table_scrolls: Default::default(),
             scrollbar_drag: None,
+            table_bar_drag: None,
             live: live::LiveState::new(mode),
             images: Default::default(),
             disk,
@@ -764,12 +770,12 @@ impl Editor {
                     if reading {
                         line = self.live.geometry.shown_line(line);
                     }
-                    row = self.row_count(line, window) - 1;
+                    row = self.row_count(line, goal, window) - 1;
                 } else {
                     self.move_to(0, extend, false);
                     return;
                 }
-            } else if row + 1 < *rows.get_or_insert_with(|| self.row_count(line, window)) {
+            } else if row + 1 < *rows.get_or_insert_with(|| self.row_count(line, goal, window)) {
                 row += 1;
             } else if let Some(next) =
                 (line + 1..n).find(|&l| !(reading && self.live.geometry.hidden(l)))
@@ -958,6 +964,13 @@ impl Editor {
         // insert table rows) or text (Option+letter on macOS, through the
         // input handler): never the unmodified key's, so it is left alone.
         if m.alt {
+            return;
+        }
+        // In a cell of several rows, Up and Down go by row.
+        let by_row = !cmd && !shift && matches!(k.key.as_str(), "up" | "down");
+        if by_row && self.cell_vertical(k.key == "down", window) {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if !cmd && table_key && self.cell_key(k.key.as_str(), shift) {
