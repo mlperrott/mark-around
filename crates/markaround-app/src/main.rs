@@ -15,6 +15,12 @@ use tab_order::TabSection as _;
 
 const PAGE_LINES: isize = 30;
 const GROUP_PAUSE: Duration = Duration::from_millis(300);
+
+#[cfg(test)]
+thread_local! {
+    /// How much longer each journal write takes: a slow disk, for tests.
+    static JOURNAL_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
 pub(crate) const LINE_H: f32 = 22.0;
 /// The margin around the text: room for table grips at the left.
 pub(crate) const PAD: f32 = 24.0;
@@ -578,12 +584,14 @@ impl Editor {
         self.drag_unit = None;
         self.drop_hint = None;
         self.drop_table_ui();
-        self.last_edit = Instant::now();
         // Uncommitted IME preedit is not the user's text yet: don't journal
         // it (and don't fsync on every composition keystroke).
         if self.marked.is_none() && !self.journal_held {
             self.sync_journal();
         }
+        // After the journal: a slow disk is not a pause in typing, and must
+        // not split one edit's undo step.
+        self.last_edit = Instant::now();
     }
 
     /// Drop the table and code block UI state that names lines, offsets or
@@ -604,6 +612,8 @@ impl Editor {
     /// buffer differs from disk, removed once it matches again.
     fn sync_journal(&mut self) {
         if let Some(j) = &self.journal {
+            #[cfg(test)]
+            std::thread::sleep(JOURNAL_DELAY.get());
             let _ = if self.buffer.is_dirty() {
                 j.write(self.base_hash, &self.buffer.save_bytes())
             } else {
