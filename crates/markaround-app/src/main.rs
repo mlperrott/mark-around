@@ -591,6 +591,7 @@ impl Editor {
     fn drop_table_ui(&mut self) {
         self.cell_sel = None;
         self.grip_drag = None;
+        self.table_bar_drag = None;
         self.drag_cell = None;
         self.pending_table = None;
         self.table_hover = None;

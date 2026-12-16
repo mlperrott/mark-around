@@ -255,9 +255,10 @@ pub(crate) struct LiveState {
     mermaid: Option<bool>,
     /// The Document path their sources were resolved against.
     images_doc: Option<PathBuf>,
-    /// Measured column widths by table content key (`TableModel::key`).
+    /// Measured column widths (each one's widest line and longest word) by
+    /// table content key (`TableModel::key`).
     /// Keyed by content, so an edit can't make them stale.
-    pub(crate) col_widths: HashMap<u64, Rc<Vec<f32>>>,
+    pub(crate) col_widths: HashMap<u64, Vec<(f32, f32)>>,
     /// Measured cell widths of one table row (each cell's widest line and
     /// longest word), by what its shaping reads (`canvas::row_key`), so an
     /// edit re-measures only the row it changed.
@@ -504,7 +505,7 @@ impl LiveState {
     }
 
     /// Remember measured column widths, keeping the cache bounded.
-    pub(crate) fn keep_widths(&mut self, key: u64, w: Rc<Vec<f32>>) {
+    pub(crate) fn keep_widths(&mut self, key: u64, w: Vec<(f32, f32)>) {
         if self.col_widths.len() >= WIDTH_CACHE {
             self.col_widths.clear();
         }
@@ -625,7 +626,10 @@ impl Editor {
                     Some(m) => {
                         let cells = m.lines.get(i).map_or(&[][..], |l| &l.cells);
                         let len: usize = cells.iter().flatten().map(|c| c.len()).sum();
-                        let room = wrap - 2.0 * crate::canvas::CELL_PAD * m.aligns.len() as f32;
+                        let n = m.aligns.len() as f32;
+                        // A table with no room to wrap in scrolls instead.
+                        let room = (wrap - 2.0 * crate::canvas::CELL_PAD * n)
+                            .max(crate::canvas::MIN_CELL_W * n);
                         LineBox {
                             row_h: LINE_H,
                             rows: estimate_rows(len as u32 + 1, PROSE_EM, crate::FONT_SIZE, room),

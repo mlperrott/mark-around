@@ -54,7 +54,7 @@ const CHECKBOX: f32 = 13.0;
 /// Space between a table cell's border and its text.
 pub(crate) const CELL_PAD: f32 = 8.0;
 /// The narrowest a table column's text area is drawn.
-const MIN_CELL_W: f32 = 16.0;
+pub(crate) const MIN_CELL_W: f32 = 16.0;
 
 /// An alert's colour.
 fn alert_color(kind: Alert) -> Rgba {
@@ -87,6 +87,8 @@ struct PaintedLine {
     indent: Pixels,
     /// A table row's cells; `rows` is then empty.
     cells: Vec<PaintedCell>,
+    /// How much of a table row's width shows: the rest is scrolled out.
+    shows: Pixels,
 }
 
 /// One table cell as drawn. Positions are from the left of the text area.
@@ -187,16 +189,26 @@ impl PaintedLine {
         cells_rows(&self.cells).max(self.rows.count()).max(1)
     }
 
+    /// `x` brought into what shows of a table row: a point beside a table
+    /// scrolled sideways is not on a column that is scrolled out.
+    fn table_x(&self, x: Pixels) -> Pixels {
+        x.min(self.shows - px(1.)).max(px(0.))
+    }
+
     /// For a table row: the display offset nearest `x` (from the left of the
     /// text area) on row `row`, in the column under it. None for the
     /// delimiter row.
     fn table_index_for_x(&self, row: usize, x: Pixels) -> Option<usize> {
+        let x = self.table_x(x);
         Some(cell_under(&self.cells, x)?.closest(row, x))
     }
 
     /// For a table row: the display offset of the character drawn at `x` on
     /// row `row`.
     fn table_char_at(&self, row: usize, x: Pixels) -> Option<usize> {
+        if x >= self.shows {
+            return None;
+        }
         let c = self.cells.iter().find(|c| c.x <= x && x < c.x + c.w)?;
         // Padding and alignment space before the text is no character.
         if row >= c.rows.count() || x < c.row_x(row) {
@@ -319,8 +331,11 @@ impl TableBox {
                 Some(hit.0)
             }
             crate::structure::Axis::Col => {
-                let last = self.cols.len().checked_sub(1)?;
-                Some(self.cols.iter().position(|c| p.x < c.1).unwrap_or(last))
+                // Only where the drop line can be seen: not on a column
+                // scrolled out.
+                let mut shown = self.cols.iter().enumerate().filter(|(_, c)| c.0 < c.1);
+                let last = shown.clone().next_back()?.0;
+                Some(shown.find(|(_, c)| p.x < c.1).map_or(last, |c| c.0))
             }
         }
     }
@@ -332,7 +347,10 @@ impl TableBox {
             return;
         }
         let w = self.right - self.left;
-        let y = self.bottom.min(view_bottom - px(TABLE_BAR_HIT));
+        let y = self
+            .bottom
+            .min(view_bottom - px(TABLE_BAR_HIT))
+            .max(self.top);
         let track = Bounds::new(point(self.left, y), size(w, px(TABLE_BAR_HIT)));
         let thumb_w = (w * (w / (w + self.max_x))).max(px(THUMB_MIN)).min(w);
         let x = self.left + (w - thumb_w) * (self.scroll_x / self.max_x);
@@ -639,10 +657,22 @@ fn cell_widths(view: &LineView, cell: &CellView, header: bool, window: &Window) 
     for p in cell_pieces(view, cell) {
         let shaped = shape_piece(view, p, header, window);
         widest = widest.max(f32::from(shaped.width).ceil());
+        // Where each glyph starts, in text order: x_for_index would go
+        // through the whole line for every word.
+        let mut glyphs: Vec<(usize, Pixels)> = shaped
+            .runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter().map(|g| (g.index, g.position.x)))
+            .collect();
+        glyphs.sort_by_key(|g| g.0);
+        let x_at = |i: usize| {
+            let g = glyphs.get(glyphs.partition_point(|g| g.0 < i));
+            g.map_or(shaped.width, |g| g.1)
+        };
         let mut at = 0;
         for w in shaped.text.split_inclusive(char::is_whitespace) {
             let end = at + w.trim_end().len();
-            let wide = shaped.x_for_index(end) - shaped.x_for_index(at);
+            let wide = x_at(end) - x_at(at);
             word = word.max(f32::from(wide).abs().ceil());
             at += w.len();
         }
@@ -701,20 +731,20 @@ fn row_widths(e: &mut Editor, line: usize, t: &TableRow, window: &Window) -> Rc<
 
 /// The widths of a table's columns, padding included: the widest of its
 /// rows' cells, made to fit the text column (`fit_columns`). Kept by the
-/// table's content, the text column's width and the caret line's `row_key`;
-/// on a miss (an edit), only rows not measured before are shaped
+/// table's content and the caret line's `row_key`, before fitting, so a
+/// resize only fits them again; on a miss (an edit), only rows not measured before are shaped
 /// (`row_widths`), so typing in a cell re-measures its row alone.
-fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Rc<Vec<f32>> {
-    let avail = e.column.width;
+fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Vec<f32> {
+    let fit = |w: &[(f32, f32)], avail| crate::wrap::fit_columns(w, 2.0 * CELL_PAD, avail);
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let caret = row.caret_line.map(|l| (l, row_key(e, l, row)));
-        (row.key, avail.to_bits(), caret).hash(&mut h);
+        (row.key, caret).hash(&mut h);
         h.finish()
     };
     if let Some(w) = e.live.col_widths.get(&key) {
-        return w.clone();
+        return fit(w, e.column.width);
     }
     // Not `row.cells`: the row asking may be the delimiter row.
     let mut w = vec![(MIN_CELL_W, MIN_CELL_W); row.cols];
@@ -727,9 +757,9 @@ fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Rc<Vec<f32>
             *slot = (slot.0.max(x.0), slot.1.max(x.1));
         }
     }
-    let w = Rc::new(crate::wrap::fit_columns(&w, 2.0 * CELL_PAD, avail));
-    e.live.keep_widths(key, Rc::clone(&w));
-    w
+    let fitted = fit(&w, e.column.width);
+    e.live.keep_widths(key, w);
+    fitted
 }
 
 /// The cells of grid row `t` (`view` is its line's view), laid out in its
@@ -1321,9 +1351,7 @@ impl Element for EditorCanvas {
                         let top = bounds.top() + pad + px(top) - scroll_y;
                         // What shows of the table: its text column's width
                         // of it, from as far as it is scrolled.
-                        let total = px(table_columns(e, t, window).iter().sum::<f32>());
-                        let max_x = e.table_room(t, window);
-                        let scroll_x = e.table_scroll(t, window);
+                        let (total, max_x, scroll_x) = e.table_extent(t, window);
                         let left = text_left;
                         let right = (left + total - scroll_x).min(left + px(e.column.width));
                         for c in &mut cells {
@@ -1523,6 +1551,7 @@ impl Element for EditorCanvas {
                             wrap: None,
                             indent: px(0.),
                             cells,
+                            shows: right - left,
                         });
                         continue;
                     }
@@ -1753,6 +1782,7 @@ impl Element for EditorCanvas {
                         wrap,
                         indent,
                         cells: vec![],
+                        shows: px(0.),
                     });
                 }
                 // Each fenced block's box, and its copy button while the
@@ -2669,23 +2699,32 @@ impl Editor {
         frame.insert(line, shaped);
     }
 
-    /// How far the table of grid row `t` can be scrolled sideways: 0 when
-    /// it fits the text column.
-    fn table_room(&mut self, t: &TableRow, window: &Window) -> Pixels {
+    /// How wide the table of grid row `t` is, how far it can be scrolled
+    /// sideways (0 when it fits the text column), and how far it is.
+    fn table_extent(&mut self, t: &TableRow, window: &Window) -> (Pixels, Pixels, Pixels) {
         let total: f32 = table_columns(self, t, window).iter().sum();
-        px((total - self.column.width).max(0.))
+        let max = px((total - self.column.width).max(0.));
+        let at = if max > px(0.) {
+            self.scrolled_to(self.buffer.line_start(t.lines.start))
+                .min(max)
+        } else {
+            px(0.)
+        };
+        (px(total), max, at)
     }
 
     /// How far it is scrolled.
     fn table_scroll(&mut self, t: &TableRow, window: &Window) -> Pixels {
-        let max = self.table_room(t, window);
-        if max <= px(0.) {
-            return px(0.);
-        }
-        let start = self.buffer.line_start(t.lines.start);
+        self.table_extent(t, window).2
+    }
+
+    /// How far the table starting at byte `start` was last scrolled, which
+    /// may be further than it now goes. A painted `TableBox` says how far it
+    /// was when drawn: several events can come between two paints.
+    fn scrolled_to(&mut self, start: usize) -> Pixels {
         self.carry_table_scrolls();
         let at = self.table_scrolls.at.iter().find(|s| s.0 == start);
-        at.map_or(px(0.), |s| s.1).min(max)
+        at.map_or(px(0.), |s| s.1)
     }
 
     /// Bring `table_scrolls` up to date with the text.
@@ -2698,8 +2737,13 @@ impl Editor {
         if !s.at.is_empty() {
             let mut starts: Vec<usize> = s.at.iter().map(|a| a.0).collect();
             if self.buffer.map_offsets_before(s.revision, &mut starts) {
-                for (a, start) in s.at.iter_mut().zip(starts) {
-                    a.0 = start;
+                // In order, so that of tables now at one byte the last is
+                // kept: those before it were deleted.
+                let mut at: Vec<_> = s.at.drain(..).zip(starts).collect();
+                at.sort_by_key(|((was, _), _)| *was);
+                for ((_, x), start) in at {
+                    s.at.retain(|a| a.0 != start);
+                    s.at.push((start, x));
                 }
             } else {
                 s.at.clear();
@@ -2727,11 +2771,10 @@ impl Editor {
         let Some(t) = frame.get(&line).and_then(|f| f.0.table.as_ref()) else {
             return false;
         };
-        let max = self.table_room(t, window);
+        let (_, max, was) = self.table_extent(t, window);
         if max <= px(0.) {
             return false;
         }
-        let was = self.table_scroll(t, window);
         let w = px(self.column.width);
         let margin = px(TABLE_MARGIN).min(w / 4.);
         let to = was.max(x + margin - w).min(x - margin).clamp(px(0.), max);
@@ -2792,13 +2835,12 @@ impl Editor {
     /// The wheel turned by `dx` sideways at `p`: scroll the wide table
     /// there. False if there is none.
     fn wheel_table(&mut self, p: Point<Pixels>, dx: Pixels) -> bool {
-        let Some((start, x)) = self
-            .wide_table_at(p, false)
-            .map(|b| (b.span_start, (b.scroll_x - dx).clamp(px(0.), b.max_x)))
-        else {
+        let at = self.wide_table_at(p, false);
+        let Some((start, max)) = at.map(|b| (b.span_start, b.max_x)) else {
             return false;
         };
-        self.scroll_table_to(start, x);
+        let was = self.scrolled_to(start).min(max);
+        self.scroll_table_to(start, (was - dx).clamp(px(0.), max));
         true
     }
 
@@ -2808,7 +2850,8 @@ impl Editor {
         let Some((b, bar)) = self.wide_table_at(p, true).and_then(|b| Some((b, b.bar?))) else {
             return false;
         };
-        let (start, scroll_x, max, w) = (b.span_start, b.scroll_x, b.max_x, b.right - b.left);
+        let (start, max, w) = (b.span_start, b.max_x, b.right - b.left);
+        let scroll_x = self.scrolled_to(start).min(max);
         if bar.thumb.left() <= p.x && p.x < bar.thumb.right() {
             let room = (w - bar.thumb.size.width).max(px(1.));
             self.table_bar_drag = Some(TableBarDrag {
@@ -2834,11 +2877,12 @@ impl Editor {
             .layout
             .as_ref()
             .and_then(|l| l.tables.iter().find(|b| b.span_start == d.span_start))
-            .map(|b| (b.scroll_x, b.max_x));
-        let Some((was, max)) = found else {
+            .map(|b| b.max_x);
+        let Some(max) = found else {
             return false;
         };
         let to = (d.scroll_x + (p.x - d.from_x) * d.per_px).clamp(px(0.), max);
+        let was = self.scrolled_to(d.span_start);
         self.scroll_table_to(d.span_start, to);
         to != was
     }
@@ -3003,19 +3047,11 @@ impl Editor {
         window: &Window,
     ) -> usize {
         if self.line_view(line).table.is_some() {
-            // A grid row: in the cell under x, as painted, or shaped now
-            // when it is not; else (the delimiter row) its start, which
-            // settles into its first cell.
-            let painted = self
-                .layout
-                .as_ref()
-                .and_then(|l| l.lines.iter().find(|pl| pl.line == line))
-                .map(|pl| pl.table_index_for_x(row, x).map(|d| pl.view.buf_of(d)));
-            let buf = match painted {
-                Some(b) => b,
-                None => cell_index_for_x(self, line, row, x, window)
-                    .map(|d| self.line_view(line).buf_of(d)),
-            };
+            // A grid row: in the cell under x, as it is now, not as last
+            // painted; else (the delimiter row) its start, which settles
+            // into its first cell.
+            let buf = cell_index_for_x(self, line, row, x, window)
+                .map(|d| self.line_view(line).buf_of(d));
             return self.line_offset(line, buf.unwrap_or(0));
         }
         let (view, rows) = self.visual_line(line, window);
@@ -3178,7 +3214,7 @@ impl Editor {
     fn table_col_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
         let left = self.layout.as_ref()?.text_left;
         let (pl, _) = self.painted_line_at(p)?;
-        let x = p.x - left;
+        let x = pl.table_x(p.x - left);
         pl.view.table.as_ref()?;
         let last = pl.cells.len().checked_sub(1)?;
         Some(pl.cells.iter().position(|c| x < c.x + c.w).unwrap_or(last))
@@ -4539,6 +4575,93 @@ mod tests {
         redraw(w, &mut vcx);
         let x = w.update(&mut vcx, |e, _, _| state(e).0).unwrap();
         assert!(x < max);
+    }
+
+    #[gpui_kit::test]
+    fn what_is_scrolled_out_of_a_wide_table_is_not_hit(cx: &mut TestAppContext) {
+        use super::Chrome;
+        let doc = wide_doc();
+        let (w, mut vcx) = painted(cx, &doc);
+        redraw(w, &mut vcx);
+        let start = doc.find('|').unwrap();
+        w.update(&mut vcx, |e, _, _| {
+            // Two turns of the wheel before a paint add up.
+            let p = on_row(e, 4, 0, px(60.));
+            assert!(e.wheel_table(p, px(-300.)));
+            assert!(e.wheel_table(p, px(-2.)));
+            assert_eq!(e.scrolled_to(start), px(302.));
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            let width = px(e.column.width);
+            let shown: Vec<usize> = {
+                let cells = &line_of(e, 4).cells;
+                let shows = |c: &super::PaintedCell| c.x + c.w > px(0.) && c.x < width;
+                (0..cells.len()).filter(|&i| shows(&cells[i])).collect()
+            };
+            let (first, last) = (shown[0], shown[shown.len() - 1]);
+            assert!(first > 0 && last < 11, "{shown:?}");
+            // Beside the table: no character, and the caret goes to the
+            // nearest column that shows.
+            for (x, col) in [(width + px(30.), last), (px(-30.), first)] {
+                let p = on_row(e, 4, 0, x);
+                assert_eq!(e.char_at_point(p), None);
+                assert_eq!(e.table_col_at_point(p), Some(col));
+                let o = e.offset_at_point(p).unwrap();
+                e.move_to(o, false, false);
+                assert_eq!(e.cell_cursor().unwrap().col, col);
+                // A dragged column drops there too.
+                let t = &e.layout.as_ref().unwrap().tables[0];
+                assert_eq!(t.drop_at(crate::structure::Axis::Col, p), Some(col));
+            }
+            let t = &e.layout.as_ref().unwrap().tables[0];
+            let grips = t
+                .chrome
+                .iter()
+                .filter(|c| matches!(c.0, Chrome::ColGrip(_)));
+            assert!(grips.count() <= shown.len());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_deleted_tables_sideways_scroll_goes_with_it(cx: &mut TestAppContext) {
+        let one = wide_doc();
+        let (w, mut vcx) = painted(cx, &format!("{one}\n{one}"));
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| {
+            let a = one.find('|').unwrap();
+            let b = one.len() + 1 + a;
+            // The later table first: the order they were scrolled in is not
+            // the order they are in.
+            e.scroll_table_to(b, px(20.));
+            e.scroll_table_to(a, px(50.));
+            e.replace_raw(a..b, "", true);
+            assert_eq!(e.scrolled_to(a), px(20.));
+            assert_eq!(e.table_scrolls.at.len(), 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn moving_into_a_table_last_painted_as_text_keeps_the_column(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, DOC);
+        let pos = |s: &str| DOC.find(s).unwrap();
+        w.update(&mut vcx, |e, _, cx| {
+            e.move_to(pos("1 |"), false, false);
+            e.move_to(pos("2 |"), true, false);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, window, _| {
+            assert!(line_of(e, 4).cells.is_empty(), "painted as text");
+            e.move_to(DOC.len(), false, false);
+            let (_, x) = super::cell_point(e, 4, pos("2 |"), window).unwrap();
+            assert_eq!(e.offset_in_row(4, 0, x, window), pos("2 |"));
+        })
+        .unwrap();
     }
 
     /// Reading Mode: a plain click follows a link (with the opener the

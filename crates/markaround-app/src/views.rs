@@ -385,6 +385,7 @@ impl Editor {
         }
         let before = self.parked.len();
         self.parked.retain(|s| s.id != id);
+        self.table_bar_drag = self.table_bar_drag.filter(|d| d.view != id);
         self.parked.len() != before
     }
 
