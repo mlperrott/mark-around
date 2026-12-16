@@ -1429,7 +1429,8 @@ fn open_at_launch(
                 cx.update(|cx| workspace::open_window_or_report(Some(dir), inside, cx))
                     .await;
             }
-            // Each remaining file is a Loose Document in its own window.
+            // The remaining files, Loose Documents, share the window used last,
+            // or a new one.
             cx.update(|cx| os_open::open(files, cx)).await;
             cx.update(|cx| os_open::open(sent, cx)).await;
         })

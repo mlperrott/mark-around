@@ -33,7 +33,7 @@ A Document with no file yet, made by New File. It is called `Untitled.md` wherev
 _Avoid_: New document, unsaved file, "Untitled" without the extension
 
 **Loose Document**:
-A Document opened on its own, outside any open Folder, in its own window.
+A Document outside its window's Folder, or in a window with no Folder. It can share a window with other Documents, including a Folder's.
 _Avoid_: Standalone file, single-file mode
 
 **Outline**:
