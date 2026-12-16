@@ -1013,7 +1013,9 @@ impl Editor {
         }
         let plan = self.attach_plan(cx);
         // Local time, when the paste was made.
-        let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
+        let stamp = jiff::ZonedDateTime::now()
+            .strftime("%Y%m%d-%H%M%S")
+            .to_string();
         let work = cx
             .background_executor()
             .spawn(async move { vec![place_bytes(&img, &stamp, &plan)] });

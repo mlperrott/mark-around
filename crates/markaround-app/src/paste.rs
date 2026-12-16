@@ -1624,7 +1624,7 @@ mod tests {
             // lands in.
             let assets = d.path().join("assets");
             std::fs::create_dir(&assets).unwrap();
-            let now = jiff::Zoned::now();
+            let now = jiff::ZonedDateTime::now();
             let mut taken = vec![];
             for s in 0..5 {
                 let t = now.checked_add(jiff::SignedDuration::from_secs(s)).unwrap();
