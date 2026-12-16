@@ -922,7 +922,8 @@ impl Element for EditorCanvas {
                 // Wait for a real viewport before consuming the request.
                 if e.follow_caret && view_h > px(0.) {
                     // In a Diagram drawn in Reading Mode, its header row.
-                    let caret_line = e.live.geometry.shown_line(e.buffer.line_of(e.caret));
+                    let line = e.buffer.line_of(e.caret);
+                    let caret_line = e.live.geometry.shown_line(line);
                     e.measure(caret_line, window, &mut frame);
                     let row = e.caret_row(caret_line, &frame);
                     let g = &e.live.geometry;
@@ -931,13 +932,19 @@ impl Element for EditorCanvas {
                     let caret_top = line_top + row_h * row as f32;
                     // Keep a margin, but never more than fits around one row.
                     let margin = pad.min(((view_h - row_h) / 2.).max(px(0.)));
+                    // Of a Diagram, the whole picture if there is room.
+                    let caret_h = if line == caret_line {
+                        row_h
+                    } else {
+                        px(g.height(caret_line)).min(view_h - margin * 2.)
+                    };
                     if std::mem::take(&mut e.reveal_top) {
                         // A jump to a heading (the Outline): its line at the top.
                         e.scroll_y = line_top - margin;
                     } else if caret_top - margin < e.scroll_y {
                         e.scroll_y = caret_top - margin;
-                    } else if caret_top + row_h + margin > e.scroll_y + view_h {
-                        e.scroll_y = caret_top + row_h + margin - view_h;
+                    } else if caret_top + caret_h + margin > e.scroll_y + view_h {
+                        e.scroll_y = caret_top + caret_h + margin - view_h;
                     }
                     e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll(e));
                     e.follow_caret = false;
@@ -1493,7 +1500,7 @@ impl Element for EditorCanvas {
                                 }
                                 tint = Some(c.opacity(DIAGRAM_TINT_ALPHA));
                             }
-                            if tint.is_none() && over(&sel) {
+                            if tint.is_none() && !sel.is_empty() && over(&sel) {
                                 let c: Hsla = pal().accent.into();
                                 tint = Some(c.opacity(DIAGRAM_TINT_ALPHA));
                             }
@@ -1554,7 +1561,8 @@ impl Element for EditorCanvas {
                         let row = (bottom - top).min(line_h);
                         let y = top + (row - px(COPY_H)) / 2.;
                         let mut right = col_right - px(COPY_PAD);
-                        let drawn = e.diagram_at(b.block.start).is_some();
+                        let line = e.buffer.line_of(b.block.start);
+                        let drawn = looks.iter().any(|l| l.current && l.lines.contains(&line));
                         if drawn && right - px(MENU_W + MENU_GAP) - copy_w >= b.left {
                             let at = point(right - px(MENU_W), y);
                             b.menu = Some(Bounds::new(at, size(px(MENU_W), px(COPY_H))));

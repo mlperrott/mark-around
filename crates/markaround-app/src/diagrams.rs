@@ -165,9 +165,7 @@ struct Slot {
 
 /// A picture's pixels.
 struct Raster {
-    /// How wide they are, and how wide they are being drawn again.
-    width: u32,
-    drawing: Option<u32>,
+    drawing: bool,
     image: Option<Arc<RenderImage>>,
     bytes: usize,
     used: Instant,
@@ -176,7 +174,8 @@ struct Raster {
 #[derive(Default)]
 struct Inner {
     slots: HashMap<Key, Slot>,
-    pixels: HashMap<Key, Raster>,
+    /// By the width asked for, which a picture too large is drawn under.
+    pixels: HashMap<(Key, u32), Raster>,
     owners: HashMap<Owner, Key>,
     next: u64,
 }
@@ -192,6 +191,9 @@ pub(crate) struct DiagramStore {
     /// Diagrams drawn (for tests of the cache).
     #[cfg(test)]
     pub(crate) runs: std::cell::Cell<usize>,
+    /// Pictures drawn again at another width.
+    #[cfg(test)]
+    rasters: std::cell::Cell<usize>,
 }
 
 struct StoreGlobal(Rc<DiagramStore>);
@@ -211,6 +213,8 @@ impl DiagramStore {
             app: cx.to_async(),
             #[cfg(test)]
             runs: Default::default(),
+            #[cfg(test)]
+            rasters: Default::default(),
         });
         cx.set_global(StoreGlobal(store.clone()));
         store
@@ -235,7 +239,7 @@ impl DiagramStore {
         owner: Owner,
         key: &Key,
         edited: bool,
-        width: impl Fn(f32) -> f32 + Send + 'static,
+        width: impl Fn(f32) -> u32 + Send + 'static,
     ) {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
@@ -284,13 +288,22 @@ impl DiagramStore {
                     return;
                 }
                 turns.0.send(()).await.ok();
+                // Its source may have changed while it waited.
+                if !me.upgrade().is_some_and(|me| current(&me)) {
+                    turns.1.try_recv().ok();
+                    return;
+                }
                 let (source, theme) = (key.source.clone(), theme(key.appearance));
                 let result = bg
                     .spawn(async move {
                         let d = render(&source, &theme, fonts(), &cancel)?;
+                        if cancel.is_cancelled() {
+                            return Err(Failure::Cancelled);
+                        }
                         // Its pixels in the same go: one redraw shows it.
-                        let p = raster(&d.svg, width(d.width), fonts()).map_err(Failure::Error)?;
-                        Ok((d, p))
+                        let w = width(d.width);
+                        let p = raster(&d.svg, w as f32, fonts()).map_err(Failure::Error)?;
+                        Ok((d, w, p))
                     })
                     .await;
                 turns.1.try_recv().ok();
@@ -300,8 +313,8 @@ impl DiagramStore {
                 #[cfg(test)]
                 me.runs.set(me.runs.get() + 1);
                 let done = match result {
-                    Ok((diagram, pixels)) => {
-                        me.keep_pixels(&key, pixels);
+                    Ok((diagram, width, pixels)) => {
+                        me.keep_pixels(&key, width, pixels);
                         Ok(Rc::new(Picture {
                             key: key.clone(),
                             diagram,
@@ -321,44 +334,65 @@ impl DiagramStore {
             .detach();
     }
 
-    /// `p`'s pixels, `width` across if they are ready so; else as they were
-    /// last drawn, or None, while they are drawn again.
+    /// `p`'s pixels, `width` across if they are ready; else those last used
+    /// of another width, or None, while they are drawn. Two places may show
+    /// it at two widths, so each width has pixels of its own.
     fn pixels(self: &Rc<Self>, p: &Rc<Picture>, width: u32) -> Option<Arc<RenderImage>> {
         let mut inner = self.inner.borrow_mut();
-        let r = inner.pixels.entry(p.key.clone()).or_insert_with(|| Raster {
-            width: 0,
-            drawing: None,
-            image: None,
-            bytes: 0,
-            used: Instant::now(),
+        let now = Instant::now();
+        let place = (p.key.clone(), width);
+        if let Some(r) = inner.pixels.get_mut(&place) {
+            r.used = now;
+            if r.image.is_some() {
+                return r.image.clone();
+            }
+        }
+        let mut drawing = false;
+        let mut other: Option<&mut Raster> = None;
+        for (_, r) in inner.pixels.iter_mut().filter(|((k, _), _)| *k == p.key) {
+            drawing |= r.drawing;
+            if r.image.is_some() && other.as_ref().is_none_or(|o| o.used < r.used) {
+                other = Some(r);
+            }
+        }
+        let image = other.and_then(|r| {
+            r.used = now;
+            r.image.clone()
         });
-        r.used = Instant::now();
-        let image = r.image.clone();
-        if r.width.abs_diff(width) <= 1 || r.drawing.is_some() {
+        // One width at a time, so a window being resized asks only for the
+        // latest. One that failed is not asked for again.
+        if drawing || inner.pixels.contains_key(&place) {
             return image;
         }
-        r.drawing = Some(width);
-        let (me, p, bg) = (Rc::downgrade(self), p.clone(), self.bg.clone());
+        inner.pixels.insert(
+            place,
+            Raster {
+                drawing: true,
+                image: None,
+                bytes: 0,
+                used: now,
+            },
+        );
+        #[cfg(test)]
+        self.rasters.set(self.rasters.get() + 1);
+        let (me, p) = (Rc::downgrade(self), p.clone());
+        let (bg, turns) = (self.bg.clone(), self.turns.clone());
         self.fg
             .spawn(async move {
+                turns.0.send(()).await.ok();
                 let svg = p.diagram.svg.clone();
                 let pixels = bg
                     .spawn(async move { raster(&svg, width as f32, fonts()) })
                     .await;
+                turns.1.try_recv().ok();
                 let Some(me) = me.upgrade() else { return };
                 match pixels {
-                    Ok(pixels) => {
-                        me.keep_pixels(&p.key, pixels);
-                        // A picture too large is drawn smaller: not asked
-                        // for again at this width.
-                        if let Some(r) = me.inner.borrow_mut().pixels.get_mut(&p.key) {
-                            r.width = width;
-                        }
-                    }
+                    Ok(pixels) => me.keep_pixels(&p.key, width, pixels),
                     Err(e) => {
                         eprintln!("MarkAround: a diagram's pixels: {e}");
-                        if let Some(r) = me.inner.borrow_mut().pixels.get_mut(&p.key) {
-                            (r.width, r.drawing) = (width, None);
+                        let place = (p.key.clone(), width);
+                        if let Some(r) = me.inner.borrow_mut().pixels.get_mut(&place) {
+                            r.drawing = false;
                         }
                     }
                 }
@@ -368,21 +402,20 @@ impl DiagramStore {
         image
     }
 
-    fn keep_pixels(&self, key: &Key, p: markaround_mermaid::Pixels) {
-        let (width, bytes) = (p.width, p.rgba.len());
+    fn keep_pixels(&self, key: &Key, width: u32, p: markaround_mermaid::Pixels) {
+        let bytes = p.rgba.len();
         let Some(rgba) = image::RgbaImage::from_raw(p.width, p.height, p.rgba) else {
             return;
         };
         let mut inner = self.inner.borrow_mut();
         let new = Raster {
-            width,
-            drawing: None,
+            drawing: false,
             image: Some(crate::images::to_render(rgba)),
             bytes,
             used: Instant::now(),
         };
         let mut dropped = vec![];
-        if let Some(old) = inner.pixels.insert(key.clone(), new) {
+        if let Some(old) = inner.pixels.insert((key.clone(), width), new) {
             dropped.extend(old.image);
         }
         inner.evict_pixels(&mut dropped);
@@ -431,7 +464,7 @@ impl Inner {
             let oldest = self
                 .pixels
                 .iter()
-                .filter(|(_, r)| r.drawing.is_none() && now.duration_since(r.used) >= IN_USE)
+                .filter(|(_, r)| !r.drawing && now.duration_since(r.used) >= IN_USE)
                 .min_by_key(|(_, r)| r.used)
                 .map(|(k, _)| k.clone());
             let Some(r) = oldest.and_then(|k| self.pixels.remove(&k)) else {
@@ -514,7 +547,9 @@ impl DiagramBlock {
             } else {
                 old.iter().find(|o| o.key == n.key)
             };
-            n.last = from.and_then(|o| o.last.clone());
+            if n.last.is_none() {
+                n.last = from.and_then(|o| o.last.clone());
+            }
         }
     }
 }
@@ -526,6 +561,8 @@ pub(crate) struct DiagramLook {
     /// Its source is hidden: only its header row and picture show.
     pub hidden: bool,
     pub picture: Option<Rc<Picture>>,
+    /// The picture is of the source as it is now.
+    pub current: bool,
     /// The picture is of an earlier source: this one has an error.
     pub stale: bool,
     pub error: Option<Rc<str>>,
@@ -563,6 +600,11 @@ impl DiagramLook {
 /// size, or shrunk to fit.
 fn fit(w: f32, room: f32) -> f32 {
     (room.max(MIN_W) / w.max(1.0)).min(1.0)
+}
+
+/// `w` logical pixels in whole device pixels.
+fn device_width(w: f32, scale: f32) -> u32 {
+    (w * scale).round().max(1.0) as u32
 }
 
 impl Editor {
@@ -608,6 +650,7 @@ impl Editor {
             .into_iter()
             .map(|mut b| {
                 let drawn = store.get(&b.key.now());
+                let current = matches!(drawn, Some(Ok(_)));
                 let error = match drawn {
                     Some(Ok(p)) => {
                         b.last = Some(p);
@@ -626,6 +669,7 @@ impl Editor {
                 let look = DiagramLook {
                     lines: b.lines.clone(),
                     hidden: !shown && picture.is_some(),
+                    current,
                     stale: error.is_some(),
                     picture,
                     error,
@@ -654,7 +698,7 @@ impl Editor {
                     (me, self.view, i),
                     &b.key.now(),
                     self.reveals(b),
-                    move |w| w * fit(w, room) * scale,
+                    move |w| device_width(w * fit(w, room), scale),
                 );
             }
         }
@@ -662,29 +706,22 @@ impl Editor {
 
     /// The pixels to draw `look`'s picture with, if they are ready.
     pub(crate) fn diagram_pixels(&self, look: &DiagramLook) -> Option<Arc<RenderImage>> {
-        let width = (look.size.0 * self.images.metrics.1).round().max(1.0);
+        let width = device_width(look.size.0, self.images.metrics.1);
         self.diagram_store
             .as_ref()?
-            .pixels(look.picture.as_ref()?, width as u32)
+            .pixels(look.picture.as_ref()?, width)
     }
 
-    /// The picture of the Diagram holding `offset`, when its source as it
-    /// is now is drawn; for copying it.
-    pub(crate) fn diagram_at(&mut self, offset: usize) -> Option<Rc<Picture>> {
-        let line = self.buffer.line_of(offset.min(self.buffer.len_bytes()));
-        self.diagram_looks()
-            .into_iter()
-            .find(|l| l.lines.contains(&line))
-            .filter(|l| l.error.is_none())?
-            .picture
-            .filter(|p| {
-                // Not the picture of an earlier source, while this one is
-                // being drawn.
-                let blocks = &self.live.diagrams;
-                blocks
-                    .iter()
-                    .any(|b| b.lines.contains(&line) && b.key.now() == p.key)
-            })
+    /// The first line and the picture of the Diagram holding `offset`, when
+    /// its source as it is now is drawn; for copying it.
+    pub(crate) fn diagram_at(&mut self, offset: usize) -> Option<(usize, Rc<Picture>)> {
+        if offset > self.buffer.len_bytes() {
+            return None;
+        }
+        let line = self.buffer.line_of(offset);
+        let looks = self.diagram_looks();
+        let l = looks.into_iter().find(|l| l.lines.contains(&line))?;
+        Some((l.lines.start, l.picture.filter(|_| l.current)?))
     }
 }
 
@@ -713,15 +750,10 @@ impl Editor {
         to: CopyAs,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(p) = self.diagram_at(offset) else {
+        let Some((first, p)) = self.diagram_at(offset) else {
             return false;
         };
-        let line = self.buffer.line_of(offset);
-        let blocks = &self.live.diagrams;
-        let Some(first) = blocks.iter().find(|b| b.lines.contains(&line)) else {
-            return false;
-        };
-        let start = self.buffer.line_start(first.lines.start);
+        let start = self.buffer.line_start(first);
         match to {
             CopyAs::Svg => {
                 cx.write_to_clipboard(ClipboardItem::new_string(p.diagram.svg.clone()));
@@ -826,10 +858,13 @@ impl Editor {
     /// The Diagrams drawn as pictures, for assistive technology: where each
     /// is, its name and its source.
     pub(crate) fn diagram_names(&mut self) -> Vec<(Range<usize>, String, String)> {
+        // Only the lines the tree holds: each has its source copied.
+        let (first, last) = crate::a11y::window_lines(&self.buffer, self.caret);
         let looks = self.diagram_looks();
         looks
             .iter()
             .zip(&self.live.diagrams)
+            .filter(|(l, _)| l.lines.start < last && first < l.lines.end)
             .filter_map(|(l, b)| {
                 let p = l.picture.as_ref().filter(|_| l.hidden)?;
                 let start = self.buffer.line_start(b.lines.start);
@@ -1000,7 +1035,7 @@ mod tests {
         settle(w, &mut vcx);
         with(w, &mut vcx, |e| {
             let p = e.diagram_at(at).expect("drawn again");
-            assert!(p.diagram.svg.contains("Ending"));
+            assert!(p.1.diagram.svg.contains("Ending"));
             // Broken: dimmed, with the reason.
             e.delete(true);
         });
@@ -1081,6 +1116,66 @@ mod tests {
             let looks = e.diagram_looks();
             assert!(looks.iter().all(|l| l.hidden), "{looks:?}");
             assert_eq!(looks[0].x, 2.0 * COLUMN_W);
+        });
+    }
+
+    /// The same Diagram at two widths keeps pixels for both: neither takes
+    /// the other's place, which would have them drawn again for ever.
+    #[gpui_kit::test]
+    fn one_diagram_at_two_widths_settles(cx: &mut TestAppContext) {
+        let source = format!(
+            "flowchart LR\n    A --> {}\n",
+            "B --> C --> D --> E --> F --> G --> H --> I --> J --> K --> L --> M --> N --> O --> P"
+        );
+        let block = format!("```mermaid\n{source}```\n");
+        let quoted: String = block.lines().map(|l| format!("> {l}\n")).collect();
+        let text = format!("top\n\n{block}\n{quoted}");
+        let (w, mut vcx) = editor(cx, &text, ViewMode::Live);
+        settle(w, &mut vcx);
+        let widths = with(w, &mut vcx, |e| {
+            let l = e.diagram_looks();
+            assert!(l.iter().all(|l| l.hidden));
+            (l[0].size.0, l[1].size.0)
+        });
+        assert!(widths.0 > widths.1 + 2.0, "{widths:?}");
+        let rasters = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| DiagramStore::global(cx).rasters.get())
+        };
+        let drawn = rasters(&mut vcx);
+        assert_eq!((runs(&mut vcx), drawn), (1, 1));
+        settle(w, &mut vcx);
+        assert_eq!(rasters(&mut vcx), drawn);
+    }
+
+    /// Reading Mode hides every Diagram's source: the arrows go past it.
+    #[gpui_kit::test]
+    fn arrows_go_past_a_diagram_in_reading_mode(cx: &mut TestAppContext) {
+        let (w, mut vcx) = editor(cx, &doc(FLOW), ViewMode::Reading);
+        let mut step = |dir: isize| {
+            w.update(&mut vcx, |e, window, _| {
+                e.vertical(dir, false, window);
+                e.buffer.line_of(e.caret)
+            })
+            .unwrap()
+        };
+        assert_eq!([step(1), step(1), step(1), step(1)], [1, 2, 6, 7]);
+        assert_eq!([step(-1), step(-1), step(-1)], [6, 2, 1]);
+    }
+
+    /// An edit looks only at the blocks it touched, not at every other
+    /// Diagram again.
+    #[gpui_kit::test]
+    fn an_edit_leaves_other_blocks_alone(cx: &mut TestAppContext) {
+        let text = format!("- a\n- b\n\n{}", doc(FLOW).repeat(20));
+        let (w, mut vcx) = editor(cx, &text, ViewMode::Live);
+        with(w, &mut vcx, |e| {
+            let was: Vec<_> = e.diagrams().iter().map(|d| d.lines.clone()).collect();
+            let scans = e.live.diagram_scans;
+            assert!(e.replace_range(3..3, "\n- c", true));
+            let now: Vec<_> = e.diagrams().iter().map(|d| d.lines.clone()).collect();
+            let moved: Vec<_> = was.iter().map(|l| l.start + 1..l.end + 1).collect();
+            assert_eq!(now, moved);
+            assert_eq!(e.live.diagram_scans, scans + 1, "the list");
         });
     }
 
@@ -1253,7 +1348,7 @@ mod tests {
             panic!("no picture");
         };
         let img = image::load_from_memory(&png.bytes).unwrap().into_rgba8();
-        let d = with(w, &mut vcx, |e| e.diagram_at(at).unwrap());
+        let d = with(w, &mut vcx, |e| e.diagram_at(at).unwrap().1);
         assert!((img.width() as f32 - d.diagram.width * 2.0).abs() <= 1.0);
         let bg = Appearance::Light.palette().code_block_bg;
         assert_eq!(f32::from(img.get_pixel(0, 0)[0]) / 255.0, bg.r);
@@ -1313,7 +1408,14 @@ mod tests {
             assert!(l.hidden);
             let y = px(e.geometry_rc().y_of(l.lines.start));
             let view = e.layout.as_ref().unwrap().bounds.size.height;
-            assert!(e.scroll_y <= y + px(crate::PAD) && y < e.scroll_y + view);
+            assert!(e.scroll_y <= y + px(crate::PAD));
+            // All of it, not only its header row.
+            let end = y + px(e.geometry_rc().height(l.lines.start) + crate::PAD);
+            assert!(
+                end <= e.scroll_y + view,
+                "{end:?} {:?} {view:?}",
+                e.scroll_y
+            );
         });
     }
 

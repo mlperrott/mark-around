@@ -27,7 +27,7 @@ opt-level = 3
 [profile.dev.package.markaround-search]
 opt-level = 3
 
-# The shipped binary (PRD 3: under 80 MB uncompressed). `release` stays the
+# The shipped binary (PRD 3: under 100 MB uncompressed). `release` stays the
 # fast-to-build profile the weekly property tests use. Measured on Linux
 # x86_64: plain release 55 MB; "s" + fat LTO + strip 23.4 MB; + abort 20.8 MB;
 # "z" 19.2 MB, with Xvfb startup 103 ms vs 97 ms for "s" (noise-level). If a
@@ -35,13 +35,15 @@ opt-level = 3
 # The tree-sitter grammars (markaround-highlight) took it from 25.6 MB to
 # 69.9 MB: SQL 13.4 MB, C# 7.2 MB, Swift 4.1 MB, C++ and Kotlin 3.4 MB each,
 # TypeScript 2.8 MB, the other twenty under 2.1 MB each.
+# Diagrams took it from 70.4 MB to 91.6 MB: merman and its use 13.0 MB,
+# unwinding 5.6 MB (below), the Mermaid grammar 2.6 MB.
 [profile.dist]
 inherits = "release"
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
-# Not `panic = "abort"`, which would save ~10%: a panic in the Diagram
+# Not `panic = "abort"`, which would save 5.6 MB: a panic in the Diagram
 # renderer must be one Diagram's error, not the end of the app (ADR-0005).
 # Any other panic still ends it (`abort_on_panic` in markaround-app's
 # main.rs); the recovery journal keeps the user's edits.

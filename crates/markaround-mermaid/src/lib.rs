@@ -26,6 +26,8 @@ use std::time::Duration;
 
 /// Longer sources are not drawn.
 pub const MAX_SOURCE: usize = 256 * 1024;
+/// Nor kept, if the SVG is longer.
+const MAX_SVG: usize = 4 * 1024 * 1024;
 /// A render or raster that takes longer than this is given up.
 const TIME: Duration = Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 5 });
 /// The widest or tallest raster, in pixels, and the most pixels in one.
@@ -42,6 +44,10 @@ pub struct Cancel(OperationControl);
 impl Cancel {
     pub fn cancel(&self) {
         self.0.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
     }
 }
 
@@ -142,6 +148,9 @@ fn draw(
         svg = draw(request.with_background(Color::rgb(r, g, b)))?;
     }
     let svg = svg.svg().to_string();
+    if svg.len() > MAX_SVG {
+        return Err(Failure::Error("The diagram is too large to draw.".into()));
+    }
     let size = fonts.tree(&svg).map_err(Failure::Error)?.size();
     Ok(Diagram {
         svg,

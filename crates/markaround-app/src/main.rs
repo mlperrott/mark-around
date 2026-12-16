@@ -750,6 +750,9 @@ impl Editor {
         let mut line = self.buffer.line_of(self.caret);
         let (mut row, x) = self.point_at(line, self.caret, window);
         let goal = *self.goal_x.get_or_insert(x);
+        // Reading Mode never shows a drawn Diagram's source, so its lines
+        // are stepped over; in Live Preview the caret there reveals them.
+        let reading = self.live.mode == live::ViewMode::Reading;
         // `line`'s row count, asked once per line (a page is many steps).
         let mut rows = None;
         for _ in 0..dir.unsigned_abs() {
@@ -758,6 +761,9 @@ impl Editor {
                     row -= 1;
                 } else if line > 0 {
                     line -= 1;
+                    if reading {
+                        line = self.live.geometry.shown_line(line);
+                    }
                     row = self.row_count(line, window) - 1;
                 } else {
                     self.move_to(0, extend, false);
@@ -765,8 +771,10 @@ impl Editor {
                 }
             } else if row + 1 < *rows.get_or_insert_with(|| self.row_count(line, window)) {
                 row += 1;
-            } else if line + 1 < n {
-                line += 1;
+            } else if let Some(next) =
+                (line + 1..n).find(|&l| !(reading && self.live.geometry.hidden(l)))
+            {
+                line = next;
                 row = 0;
                 rows = None;
             } else {

@@ -245,6 +245,11 @@ pub(crate) struct LiveState {
     images: Vec<BlockImage>,
     /// The Diagrams (`diagrams.rs`), in order, nested ones too.
     pub(crate) diagrams: Vec<DiagramBlock>,
+    /// The top-level blocks looked at for them, in order.
+    diagram_spans: Vec<DiagramSpan>,
+    /// Blocks looked at for Diagrams (for tests of the above).
+    #[cfg(test)]
+    pub(crate) diagram_scans: usize,
     /// The Document says "mermaid" somewhere, so it may hold a Diagram.
     /// Edits set it from what they insert; None: to be looked at again.
     mermaid: Option<bool>,
@@ -351,6 +356,30 @@ fn opens_front_matter(buffer: &Buffer) -> bool {
     markaround_syntax::front_matter::opens(line)
 }
 
+/// A top-level block that may hold Diagrams, as last looked at.
+struct DiagramSpan {
+    /// From the start of its first line.
+    span: Range<usize>,
+    line: usize,
+    /// How many of the Document's Diagrams are in it.
+    diagrams: usize,
+}
+
+/// Where the text at `span` is after `edit` (start, removed length, inserted
+/// length); None if the edit touched it.
+fn moved(
+    span: &Range<usize>,
+    (start, removed, inserted): (usize, usize, usize),
+) -> Option<Range<usize>> {
+    if span.end < start {
+        Some(span.clone())
+    } else if span.start > start + removed {
+        Some(span.start - removed + inserted..span.end - removed + inserted)
+    } else {
+        None
+    }
+}
+
 /// A block of `kind` is or may hold a fenced code block.
 fn may_hold_diagram(kind: BlockKind) -> bool {
     matches!(
@@ -389,6 +418,9 @@ impl LiveState {
             generation: 0,
             images: vec![],
             diagrams: vec![],
+            diagram_spans: vec![],
+            #[cfg(test)]
+            diagram_scans: 0,
             mermaid: None,
             images_doc: None,
             col_widths: HashMap::new(),
@@ -812,6 +844,7 @@ impl Editor {
             self.live.tables.clear();
             self.live.images.clear();
             self.live.diagrams.clear();
+            self.live.diagram_spans.clear();
             self.live.geometry_key = None;
             self.live.generation += 1;
             let l = &mut self.live;
@@ -892,7 +925,14 @@ impl Editor {
                         let i = self.live.images.partition_point(|x| x.line < line);
                         self.live.images.insert(i, b);
                     }
-                    self.refresh_diagrams_around(start);
+                    // Only a paragraph or heading changed: Diagrams below it
+                    // are where they were, some bytes on.
+                    let edit = (start, removed.len(), len);
+                    for s in &mut self.live.diagram_spans {
+                        if let Some(span) = moved(&s.span, edit) {
+                            s.span = span;
+                        }
+                    }
                     return;
                 }
                 edit = Some((start, removed.len(), len));
@@ -957,7 +997,7 @@ impl Editor {
             .into_iter()
             .filter_map(|l| self.find_block_image(l))
             .collect();
-        self.refresh_diagrams();
+        self.refresh_diagrams(edit);
     }
 
     /// The Document may hold a Diagram: it says "mermaid" somewhere.
@@ -969,11 +1009,24 @@ impl Editor {
             .get_or_insert_with(|| names_mermaid(buffer.bytes_from(0)))
     }
 
-    /// Find every Diagram again.
-    fn refresh_diagrams(&mut self) {
+    /// Find the Diagrams again after the block index changed. With `edit`,
+    /// a block it did not touch that is found again where it should be
+    /// keeps those it had; any other is looked at.
+    fn refresh_diagrams(&mut self, edit: Option<(usize, usize, usize)>) {
         let old = std::mem::take(&mut self.live.diagrams);
+        let old_spans = std::mem::take(&mut self.live.diagram_spans);
         if !self.says_mermaid() {
             return;
+        }
+        // By where each is now: its end, its line before and its Diagrams.
+        let mut kept = HashMap::new();
+        let mut i = 0;
+        for s in &old_spans {
+            let its = old.get(i..i + s.diagrams).unwrap_or_default();
+            i += s.diagrams;
+            if let Some(now) = edit.and_then(|e| moved(&s.span, e)) {
+                kept.insert(now.start, (now.end, s.line, its));
+            }
         }
         let blocks: Vec<Range<usize>> = self
             .live
@@ -985,42 +1038,32 @@ impl Editor {
             .collect();
         let mut new = vec![];
         for b in blocks {
-            new.extend(self.diagrams_in(b));
+            let line = self.buffer.line_of(b.start);
+            let span = self.buffer.line_start(line)..b.end;
+            let had = new.len();
+            match kept.get(&span.start).filter(|k| k.0 == span.end) {
+                Some((_, was, its)) => new.extend(its.iter().cloned().map(|mut d| {
+                    d.lines = d.lines.start - was + line..d.lines.end - was + line;
+                    d
+                })),
+                None => new.extend(self.diagrams_in(b)),
+            }
+            self.live.diagram_spans.push(DiagramSpan {
+                span,
+                line,
+                diagrams: new.len() - had,
+            });
         }
         DiagramBlock::inherit(&mut new, &old);
         self.live.diagrams = new;
     }
 
-    /// Find the Diagrams of the top-level block around `at` again, after an
-    /// edit there that moved no line and changed no block's kind.
-    fn refresh_diagrams_around(&mut self, at: usize) {
-        if !self.says_mermaid() {
-            return;
-        }
-        // Ends included: text was typed or deleted at the end of the last
-        // block.
-        let blocks = self.live.blocks.blocks();
-        let i = blocks.partition_point(|b| b.range.end < at);
-        let around: Vec<Range<usize>> = blocks[i..]
-            .iter()
-            .take_while(|b| b.range.start <= at)
-            .filter(|b| may_hold_diagram(b.kind))
-            .map(|b| b.range.clone())
-            .collect();
-        for block in around {
-            let last = block.end.saturating_sub(1).max(block.start);
-            let lines = self.buffer.line_of(block.start)..self.buffer.line_of(last) + 1;
-            let mut new = self.diagrams_in(block);
-            let all = &mut self.live.diagrams;
-            let a = all.partition_point(|d| d.lines.end <= lines.start);
-            let b = all.partition_point(|d| d.lines.start < lines.end).max(a);
-            DiagramBlock::inherit(&mut new, all.get(a..b).unwrap_or_default());
-            all.splice(a..b, new);
-        }
-    }
-
     /// The Diagrams in the top-level block at `range`.
     fn diagrams_in(&mut self, range: Range<usize>) -> Vec<DiagramBlock> {
+        #[cfg(test)]
+        {
+            self.live.diagram_scans += 1;
+        }
         let bytes = self.buffer.bytes_from(range.start);
         if !names_mermaid(bytes.take(range.len())) {
             return vec![];
