@@ -242,7 +242,7 @@ impl Ribbon {
     /// Document.
     pub(crate) fn dismiss_overlay(this: &Entity<Self>, window: &mut Window, cx: &mut App) -> bool {
         let r = this.read(cx);
-        if !r.overlay || r.lang_open || r.picker_open {
+        if !r.overlay || r.lang_open || r.diagram_open || r.picker_open {
             return false;
         }
         cx.stop_propagation();
@@ -285,6 +285,7 @@ impl Ribbon {
         self.overlay = false;
         self.picker_open = false;
         self.lang_open = false;
+        self.diagram_open = false;
         if refocus && self.keytips.is_off() {
             if self.has_keyboard(window, cx) {
                 self.restore_focus(window, cx);
@@ -511,6 +512,7 @@ impl Ribbon {
                     // grid picker are the overlay's own.
                     if strip.get().is_some_and(|b| b.contains(&ev.position))
                         || r.lang_open
+                        || r.diagram_open
                         || r.picker_open
                     {
                         return;

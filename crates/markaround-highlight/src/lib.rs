@@ -124,6 +124,7 @@ pub enum Lang {
     Kotlin,
     Lua,
     Make,
+    Mermaid,
     Php,
     Python,
     Ruby,
@@ -138,7 +139,7 @@ pub enum Lang {
 }
 
 impl Lang {
-    pub const ALL: [Lang; 26] = [
+    pub const ALL: [Lang; 27] = [
         Lang::Bash,
         Lang::C,
         Lang::Cpp,
@@ -154,6 +155,7 @@ impl Lang {
         Lang::Kotlin,
         Lang::Lua,
         Lang::Make,
+        Lang::Mermaid,
         Lang::Php,
         Lang::Python,
         Lang::Ruby,
@@ -195,6 +197,7 @@ impl Lang {
             "kotlin" | "kt" | "kts" => Lang::Kotlin,
             "lua" => Lang::Lua,
             "make" | "makefile" | "mk" | "mak" => Lang::Make,
+            "mermaid" | "mmd" => Lang::Mermaid,
             "php" => Lang::Php,
             "python" | "py" | "python3" | "py3" | "pyi" | "gyp" => Lang::Python,
             "ruby" | "rb" | "gemspec" | "rake" => Lang::Ruby,
@@ -317,6 +320,11 @@ impl Grammar {
                 Lang::Make => (
                     tree_sitter_make::LANGUAGE,
                     tree_sitter_make::HIGHLIGHTS_QUERY.into(),
+                    "",
+                ),
+                Lang::Mermaid => (
+                    tree_sitter_mermaid::LANGUAGE,
+                    tree_sitter_mermaid::HIGHLIGHTS_QUERY.into(),
                     "",
                 ),
                 Lang::Php => (

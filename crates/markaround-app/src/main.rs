@@ -32,6 +32,7 @@ mod cells;
 mod cli_install;
 mod clipboard_html;
 mod code_font;
+mod diagrams;
 mod edit;
 mod find;
 mod find_bar;
@@ -115,6 +116,10 @@ struct Editor {
     live: live::LiveState,
     /// Image state not derived from the text (`images.rs`).
     images: images::EditorImages,
+    /// The app's drawn Diagrams (`diagrams.rs`), once painted.
+    diagram_store: Option<std::rc::Rc<diagrams::DiagramStore>>,
+    /// The open menu of a Diagram, if any.
+    diagram_menu: Option<diagrams::DiagramMenu>,
     /// The file as last read or saved; `None` if it did not exist.
     disk: Option<DiskStamp>,
     /// An external change waiting for the user (the banner).
@@ -151,7 +156,7 @@ struct Editor {
     chrome_hover: Option<(usize, canvas::Chrome)>,
     /// The fenced code block under the pointer, by its start, whose copy
     /// button shows; and whether the pointer is on the button.
-    code_hover: Option<(usize, bool)>,
+    code_hover: Option<(usize, canvas::CodeHit)>,
     /// The fenced code block whose code was just copied, by its start, and
     /// the timer that clears it: its button says "Copied" for a moment.
     code_copied: Option<(usize, Task<()>)>,
@@ -414,6 +419,8 @@ impl Editor {
             chrome_hover: None,
             code_hover: None,
             code_copied: None,
+            diagram_store: None,
+            diagram_menu: None,
             grip_drag: None,
             drag_cell: None,
             focus_mode: false,
@@ -453,6 +460,7 @@ impl Editor {
             }
         };
         a11y::Snapshot {
+            pictures: self.diagram_names(),
             revision,
             tree,
             anchor: self.anchor,
@@ -742,6 +750,9 @@ impl Editor {
         let mut line = self.buffer.line_of(self.caret);
         let (mut row, x) = self.point_at(line, self.caret, window);
         let goal = *self.goal_x.get_or_insert(x);
+        // Reading Mode never shows a drawn Diagram's source, so its lines
+        // are stepped over; in Live Preview the caret there reveals them.
+        let reading = self.live.mode == live::ViewMode::Reading;
         // `line`'s row count, asked once per line (a page is many steps).
         let mut rows = None;
         for _ in 0..dir.unsigned_abs() {
@@ -750,6 +761,9 @@ impl Editor {
                     row -= 1;
                 } else if line > 0 {
                     line -= 1;
+                    if reading {
+                        line = self.live.geometry.shown_line(line);
+                    }
                     row = self.row_count(line, window) - 1;
                 } else {
                     self.move_to(0, extend, false);
@@ -757,8 +771,10 @@ impl Editor {
                 }
             } else if row + 1 < *rows.get_or_insert_with(|| self.row_count(line, window)) {
                 row += 1;
-            } else if line + 1 < n {
-                line += 1;
+            } else if let Some(next) =
+                (line + 1..n).find(|&l| !(reading && self.live.geometry.hidden(l)))
+            {
+                line = next;
                 row = 0;
                 rows = None;
             } else {
@@ -1171,6 +1187,7 @@ impl Editor {
             .flex()
             .flex_col()
             .child(document)
+            .children(self.diagram_menu_element(view))
             .tab_section(tab_order::DOCUMENT);
         // The banner and the status bar are outside the Editor element, so
         // their buttons are in the focus order: in the Editor, Tab is a
@@ -1437,7 +1454,22 @@ fn quit_unless_a_window_opens(cx: &mut App) {
     .detach();
 }
 
+/// End the app on a panic, once it is reported: carrying on with state half
+/// changed could harm the user's file, and the recovery journal has their
+/// edits. Only a panic while drawing a Diagram is let through, to become
+/// that Diagram's error (ADR-0005): it holds none of the app's state.
+fn abort_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        if !markaround_mermaid::contained() {
+            std::process::abort();
+        }
+    }));
+}
+
 fn main() {
+    abort_on_panic();
     // Not `args()`: a path that is not UTF-8 must not panic.
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     // A MarkAround already running takes the paths, and this launch ends;

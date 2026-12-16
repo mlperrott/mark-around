@@ -29,6 +29,9 @@ fn info_strings_name_languages_by_first_word_and_alias() {
         ("Dockerfile", Some(Lang::Dockerfile)),
         ("makefile", Some(Lang::Make)),
         ("patch", Some(Lang::Diff)),
+        ("mermaid", Some(Lang::Mermaid)),
+        ("Mermaid", Some(Lang::Mermaid)),
+        ("mmd", Some(Lang::Mermaid)),
         ("{.python}", Some(Lang::Python)),
         ("{python linenos=true}", Some(Lang::Python)),
         ("  json  title=x", Some(Lang::Json)),
@@ -94,6 +97,28 @@ fn python_json_and_diff() {
             .any(|(t, r)| t.starts_with("+new") && *r == Role::Inserted),
         "{s:?}"
     );
+}
+
+#[test]
+fn mermaid_diagrams_and_their_front_matter() {
+    let s = spans(
+        Lang::Mermaid,
+        "---\nconfig:\n  theme: dark\n---\nflowchart TD\n  %% note\n  A[\"Go\"] --> B\n",
+    );
+    assert!(has(&s, "flowchart", Role::Keyword), "{s:?}");
+    assert!(has(&s, "config:", Role::Property), "{s:?}");
+    assert!(
+        s.iter()
+            .any(|(t, r)| t.contains("note") && *r == Role::Comment),
+        "{s:?}"
+    );
+    assert!(has(&s, "-->", Role::Punctuation), "{s:?}");
+    let s = spans(
+        Lang::Mermaid,
+        "sequenceDiagram\n  participant A\n  A->>B: hi\n",
+    );
+    assert!(has(&s, "sequenceDiagram", Role::Keyword), "{s:?}");
+    assert!(has(&s, "participant", Role::Keyword), "{s:?}");
 }
 
 #[test]

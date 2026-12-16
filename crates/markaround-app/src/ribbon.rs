@@ -85,6 +85,7 @@ actions!(
         InsertRule,
         InsertFootnote,
         InsertCodeBlock,
+        InsertDiagram,
         InsertInlineMath,
         InsertMathBlock,
         ToggleSourceMode,
@@ -164,6 +165,7 @@ assets::icon_assets!(
         SeparatorHorizontal,
         Superscript,
         SquareCode,
+        Workflow,
         DollarSign,
         Sigma,
         FilePenLine,
@@ -502,6 +504,7 @@ pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>)
     let el = edit::<InsertRule, _>(el, cx, Editor::insert_rule);
     let el = edit::<InsertFootnote, _>(el, cx, Editor::insert_footnote);
     let el = edit::<InsertCodeBlock, _>(el, cx, |e| e.insert_code_block(""));
+    let el = edit::<InsertDiagram, _>(el, cx, |e| e.insert_diagram(crate::insert::DIAGRAMS[0].1));
     let el = edit::<InsertInlineMath, _>(el, cx, Editor::insert_inline_math);
     let el = edit::<InsertMathBlock, _>(el, cx, Editor::insert_math_block);
     let el = edit::<ToggleSourceMode, _>(el, cx, |e| {
@@ -867,6 +870,8 @@ pub(crate) struct Ribbon {
     /// Its free-text language field, made on first render (it needs the
     /// window), and the subscription to its Enter.
     lang_input: Option<(Entity<InputState>, Subscription)>,
+    /// The diagram button's list of types is open.
+    pub(crate) diagram_open: bool,
     /// The table at the caret, while it is in one: Table Tools shows, and
     /// the Home tab's block commands are off (they would break the table).
     table: Option<TableState>,
@@ -931,6 +936,7 @@ impl Ribbon {
             split: false,
             outline: false,
             lang_open: false,
+            diagram_open: false,
             lang_input: None,
             table: None,
             convertible: false,
@@ -1067,6 +1073,7 @@ impl Ribbon {
             if !enabled {
                 self.picker_open = false;
                 self.lang_open = false;
+                self.diagram_open = false;
             }
             cx.notify();
         }
@@ -1147,6 +1154,7 @@ impl Ribbon {
             // The pickers belong to the Insert tab.
             self.picker_open = false;
             self.lang_open = false;
+            self.diagram_open = false;
             if tab == RibbonTab::Insert {
                 // Not kept up to date while the tab was hidden.
                 let editor = self.editor.as_ref().and_then(WeakEntity::upgrade);
@@ -1162,6 +1170,20 @@ impl Ribbon {
         if let Some(e) = self.editor.as_ref().and_then(|e| e.upgrade()) {
             e.update(cx, |e, cx| {
                 e.insert_code_block(lang);
+                cx.notify();
+            });
+        }
+        if let Some(t) = &self.target {
+            window.focus(t, cx);
+        }
+    }
+
+    /// The type list chose the Diagram `source` to start from.
+    fn insert_diagram(&mut self, source: &str, window: &mut Window, cx: &mut App) {
+        self.diagram_open = false;
+        if let Some(e) = self.editor.as_ref().and_then(|e| e.upgrade()) {
+            e.update(cx, |e, cx| {
+                e.insert_diagram(source);
                 cx.notify();
             });
         }
@@ -1402,6 +1424,70 @@ impl Ribbon {
                     )
             });
         self.with_badge(popover, "insert-code-block")
+    }
+
+    /// The Insert tab's diagram button: a list of types, each inserting a
+    /// small Diagram of that type to start from.
+    fn diagram_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let b = Button::new("insert-diagram").ghost();
+        let b = if self.display == DisplayMode::Classic {
+            self.face(b, assets::IconName::Workflow, "Diagram")
+        } else {
+            // As the code block button: room for the caret.
+            b.child(Icon::new(assets::IconName::Workflow))
+        };
+        let trigger = b
+            .dropdown_caret(true)
+            .accessibility_label("Insert Diagram")
+            .tooltip_with_action("Diagram", &InsertDiagram, Some("Editor"))
+            .debug_selector(|| "insert-diagram".into())
+            .disabled(!self.enabled);
+        // Disabled, it opens nothing (see `language_picker`).
+        if !self.enabled {
+            return self.with_badge(trigger, "insert-diagram");
+        }
+        let me = cx.entity().downgrade();
+        let toggled = me.clone();
+        let popover = Popover::new("diagram-type")
+            .trigger(trigger)
+            .open(self.diagram_open)
+            .on_open_change(move |open, _, cx| {
+                let _ = toggled.update(cx, |r, cx| {
+                    r.diagram_open = *open && r.enabled;
+                    cx.notify();
+                });
+            })
+            .content(move |_, _, cx| {
+                let popover = cx.entity().downgrade();
+                let mut grid = div().flex().flex_wrap().w(px(300.));
+                for (i, (label, source)) in crate::insert::DIAGRAMS.iter().enumerate() {
+                    let (me, pop) = (me.clone(), popover.clone());
+                    grid = grid.child(
+                        div().w(px(150.)).child(
+                            Button::new(("diagram-type", i))
+                                .ghost()
+                                .label(*label)
+                                .debug_selector(move || format!("diagram-{label}"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = me.update(cx, |r, cx| {
+                                        r.insert_diagram(source, window, cx);
+                                        cx.notify();
+                                    });
+                                    let _ = pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                }),
+                        ),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p_1()
+                    .text_size(px(12.))
+                    .child("Diagram type")
+                    .child(grid)
+            });
+        self.with_badge(popover, "insert-diagram")
     }
 
     /// The View tab's View Mode control: one button per mode, the current
@@ -2137,6 +2223,7 @@ impl Ribbon {
                         g = self.put(g, self.command_button(b, self.enabled, cx), b.id);
                         if b.id == "insert-rule" {
                             g = g.content(self.language_picker(window, cx));
+                            g = g.content(self.diagram_picker(cx));
                         }
                     }
                     bar = bar.content(sep()).content(self.group(g, label));

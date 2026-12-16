@@ -1,0 +1,14 @@
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant M as MarkAround
+    U->>M: Type a line
+    activate M
+    M-->>U: Draw the diagram
+    deactivate M
+    Note over U,M: Nothing is saved yet
+    alt Saves
+      U->>M: Cmd+S
+    else Closes
+      M->>U: Ask first
+    end

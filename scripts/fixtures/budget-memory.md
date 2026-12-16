@@ -81,6 +81,13 @@ all: build
 	cargo build
 ```
 
+```mermaid
+flowchart TD
+    A[Start] --> B{Ready?}
+    B -->|yes| C[Draw]
+    B -->|no| A
+```
+
 ```php
 <?php echo "tagged"; ?>
 ```

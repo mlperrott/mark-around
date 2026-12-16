@@ -65,13 +65,19 @@ impl Ribbon {
                 on && convertible,
             ),
         ];
-        // The rest of the Insert tab, with the code block's list (its
-        // Action is the shortcut's: a block with no language) after the
+        // The rest of the Insert tab, with the code block's and the
+        // diagram's lists (their Actions are a block with no language and
+        // the first type) after the
         // rule, where the tab shows it.
         let insert = INSERT_GROUPS.iter().flat_map(|g| g.2.iter()).flat_map(|b| {
-            let code = (b.id == "insert-rule")
-                .then(|| cmd("Insert", "Insert Code Block", Box::new(InsertCodeBlock), on));
-            std::iter::once(cmd("Insert", b.label, (b.action)(), on)).chain(code)
+            let code = (b.id == "insert-rule").then(|| {
+                [
+                    cmd("Insert", "Insert Code Block", Box::new(InsertCodeBlock), on),
+                    cmd("Insert", "Insert Diagram", Box::new(InsertDiagram), on),
+                ]
+            });
+            std::iter::once(cmd("Insert", b.label, (b.action)(), on))
+                .chain(code.into_iter().flatten())
         });
         // The View Modes: each runs the Action that leads to it from the
         // current mode, as its button does; the current one does nothing.
@@ -318,6 +324,6 @@ mod tests {
         }
         // Home, headings, Insert, View (with the Appearance's three),
         // Table Tools.
-        assert_eq!(all.len(), 11 + 7 + 9 + 9 + 3 + 12);
+        assert_eq!(all.len(), 11 + 7 + 10 + 9 + 3 + 12);
     }
 }

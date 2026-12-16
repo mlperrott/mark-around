@@ -15,13 +15,21 @@
 pub(crate) struct LineBox {
     /// The height of one row of the line's text.
     pub row_h: f32,
-    /// Its rows: 1 unless it wraps.
+    /// Its rows: 1 unless it wraps; 0 only for [`LineBox::HIDDEN`].
     pub rows: u32,
     /// Height under its text (a block image).
     pub extra: f32,
 }
 
 impl LineBox {
+    /// A line that takes no height: one of a Diagram drawn in place of its
+    /// source (`diagrams.rs`), whose header row stands for it.
+    pub(crate) const HIDDEN: Self = Self {
+        row_h: 0.0,
+        rows: 0,
+        extra: 0.0,
+    };
+
     pub(crate) fn plain(row_h: f32) -> Self {
         Self {
             row_h,
@@ -45,12 +53,13 @@ pub(crate) struct Geometry {
 
 impl Geometry {
     /// `n` lines, line `l`'s box `f(l)`. A box whose height is not positive
-    /// is taken as one row of `line_h`: no line may vanish.
+    /// is taken as one row of `line_h`: no line may vanish, unless it is
+    /// [`LineBox::HIDDEN`] on purpose.
     pub(crate) fn new(line_h: f32, n: usize, mut f: impl FnMut(usize) -> LineBox) -> Self {
         let boxes: Vec<LineBox> = (0..n)
             .map(|l| {
                 let b = f(l);
-                if b.height() > 0.0 && b.row_h > 0.0 {
+                if b == LineBox::HIDDEN || b.height() > 0.0 && b.row_h > 0.0 {
                     b
                 } else {
                     LineBox::plain(line_h)
@@ -110,13 +119,25 @@ impl Geometry {
         self.get(line).rows.max(1) as usize
     }
 
-    /// Set `line`'s row count, as measured. True if it changed.
+    /// `line` takes no height: it is not drawn.
+    pub(crate) fn hidden(&self, line: usize) -> bool {
+        self.boxes.get(line) == Some(&LineBox::HIDDEN)
+    }
+
+    /// The line `line` is drawn as: itself, or for a hidden one the line
+    /// above it that stands for it.
+    pub(crate) fn shown_line(&self, line: usize) -> usize {
+        (0..=line).rev().find(|&l| !self.hidden(l)).unwrap_or(line)
+    }
+
+    /// Set `line`'s row count, as measured. True if it changed. A hidden
+    /// line stays hidden.
     pub(crate) fn set_rows(&mut self, line: usize, rows: usize) -> bool {
         let Some(b) = self.boxes.get_mut(line) else {
             return false;
         };
         let rows = rows.max(1) as u32;
-        if b.rows == rows {
+        if b.rows == rows || *b == LineBox::HIDDEN {
             return false;
         }
         let before = b.height();
@@ -130,7 +151,8 @@ impl Geometry {
         true
     }
 
-    /// The line containing `y`, clamped to `0..n_lines`.
+    /// The line containing `y`, clamped to `0..n_lines`. Never a hidden
+    /// line, but for the last one when `y` is past the end.
     pub(crate) fn line_at(&self, y: f32, n_lines: usize) -> usize {
         if n_lines == 0 || y <= 0.0 {
             return 0;
@@ -233,6 +255,31 @@ mod tests {
         assert_eq!(g.y_of(8), g.y_of(6) + 40.0);
         assert_eq!(g.line_at(g.y_of(7) + 1.0, 9), 7);
         assert!(!g.set_rows(99, 2));
+    }
+
+    #[test]
+    fn hidden_lines_take_no_height_and_are_never_hit() {
+        let mut g = Geometry::new(20.0, 8, |l| match l {
+            2 => LineBox {
+                row_h: 20.0,
+                rows: 1,
+                extra: 100.0,
+            },
+            3..=5 => LineBox::HIDDEN,
+            _ => LineBox::plain(20.0),
+        });
+        assert_eq!(g.y_of(3), 160.0);
+        assert_eq!(g.y_of(6), 160.0);
+        assert_eq!(g.height(4), 0.0);
+        assert!(g.hidden(4) && !g.hidden(2) && !g.hidden(99));
+        assert_eq!((g.shown_line(5), g.shown_line(6)), (2, 6));
+        assert!(!g.set_rows(4, 3), "measuring doesn't bring one back");
+        for y in 0..200 {
+            let l = g.line_at(y as f32, 8);
+            assert!(!g.hidden(l), "{y}: {l}");
+        }
+        assert_eq!(g.line_at(159.0, 8), 2);
+        assert_eq!(g.line_at(160.0, 8), 6);
     }
 
     #[test]

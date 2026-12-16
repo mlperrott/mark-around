@@ -8,6 +8,7 @@
 //! (`Editor::locked`); selection and copy still work, and a click on a
 //! link follows it.
 
+use crate::diagrams::{names_mermaid, DiagramBlock, DiagramLook};
 use crate::geometry::{Geometry, LineBox};
 use crate::images::BlockImage;
 use crate::preview::{Cursor, LineView};
@@ -242,6 +243,16 @@ pub(crate) struct LiveState {
     generation: u64,
     /// Block images (`images.rs`), by line.
     images: Vec<BlockImage>,
+    /// The Diagrams (`diagrams.rs`), in order, nested ones too.
+    pub(crate) diagrams: Vec<DiagramBlock>,
+    /// The top-level blocks looked at for them, in order.
+    diagram_spans: Vec<DiagramSpan>,
+    /// Blocks looked at for Diagrams (for tests of the above).
+    #[cfg(test)]
+    pub(crate) diagram_scans: usize,
+    /// The Document says "mermaid" somewhere, so it may hold a Diagram.
+    /// Edits set it from what they insert; None: to be looked at again.
+    mermaid: Option<bool>,
     /// The Document path their sources were resolved against.
     images_doc: Option<PathBuf>,
     /// Measured column widths by table content key (`TableModel::key`).
@@ -300,6 +311,9 @@ pub(crate) struct GeometryKey {
     raw: Range<usize>,
     /// The block image line heights.
     images: Vec<(usize, f32)>,
+    /// The Diagrams' lines, whether their source is hidden, and the height
+    /// under them.
+    diagrams: Vec<(Range<usize>, bool, f32)>,
     /// `LiveState::generation`, in rendered views.
     generation: u64,
     /// `LineLens::revision`: lines came or went.
@@ -342,6 +356,42 @@ fn opens_front_matter(buffer: &Buffer) -> bool {
     markaround_syntax::front_matter::opens(line)
 }
 
+/// A top-level block that may hold Diagrams, as last looked at.
+struct DiagramSpan {
+    /// From the start of its first line.
+    span: Range<usize>,
+    line: usize,
+    /// How many of the Document's Diagrams are in it.
+    diagrams: usize,
+}
+
+/// Where the text at `span` is after `edit` (start, removed length, inserted
+/// length); None if the edit touched it.
+fn moved(
+    span: &Range<usize>,
+    (start, removed, inserted): (usize, usize, usize),
+) -> Option<Range<usize>> {
+    if span.end < start {
+        Some(span.clone())
+    } else if span.start > start + removed {
+        Some(span.start - removed + inserted..span.end - removed + inserted)
+    } else {
+        None
+    }
+}
+
+/// A block of `kind` is or may hold a fenced code block.
+fn may_hold_diagram(kind: BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::CodeBlock
+            | BlockKind::BlockQuote
+            | BlockKind::Alert
+            | BlockKind::List
+            | BlockKind::Footnote
+    )
+}
+
 /// Rows a line of `len` bytes is estimated to wrap to.
 fn estimate_rows(len: u32, em: f32, size: f32, wrap: f32) -> u32 {
     if wrap <= 0.0 || len <= 1 {
@@ -367,6 +417,11 @@ impl LiveState {
             code_lines: vec![],
             generation: 0,
             images: vec![],
+            diagrams: vec![],
+            diagram_spans: vec![],
+            #[cfg(test)]
+            diagram_scans: 0,
+            mermaid: None,
             images_doc: None,
             col_widths: HashMap::new(),
             row_widths: HashMap::new(),
@@ -424,6 +479,13 @@ impl LiveState {
                 self.fences = Some(true);
             }
         }
+        if self.mermaid == Some(false) {
+            // As for a fence: the word may be made of both sides.
+            let near = buffer
+                .bytes_from(start.saturating_sub(6))
+                .take(inserted_len + start.min(6) + 6);
+            self.mermaid = Some(names_mermaid(near));
+        }
         // It touched what `opens_front_matter` reads of the first line.
         if start <= FIRST_LINE && buffer.bytes_from(0).take(start).all(|b| b != b'\n') {
             self.front_matter = opens_front_matter(buffer);
@@ -469,6 +531,7 @@ impl LiveState {
         self.pending = Pending::Full;
         self.outline_changes = markaround_syntax::outline::Changes::All;
         self.fences = None;
+        self.mermaid = None;
         self.decos.clear();
         self.code.edited();
         self.cell_hint = None;
@@ -491,19 +554,24 @@ impl Editor {
     pub(crate) fn geometry_rc(&mut self) -> Rc<Geometry> {
         self.refresh_live();
         let rendered = self.live.mode.rendered();
-        let (raw, images, generation) = if rendered {
+        let (raw, images, diagrams, generation) = if rendered {
             (
                 self.raw_tables(),
                 self.image_line_heights(),
+                self.diagram_looks()
+                    .iter()
+                    .map(|d: &DiagramLook| (d.lines.clone(), d.hidden, d.under()))
+                    .collect(),
                 self.live.generation,
             )
         } else {
-            (0..0, vec![], 0)
+            (0..0, vec![], vec![], 0)
         };
         let key = GeometryKey {
             rendered,
             raw,
             images,
+            diagrams,
             generation,
             lines: self.live.lens.revision(&self.buffer),
             wrap: self.column.width.to_bits(),
@@ -529,6 +597,22 @@ impl Editor {
         }
         // Lines of their own: one row each, of these heights.
         let mut fixed: Vec<(usize, LineBox)> = vec![];
+        // First: of two boxes for a line, the first counts.
+        for (lines, hidden, under) in &key.diagrams {
+            let at = if *hidden { lines.start } else { lines.end - 1 };
+            fixed.extend(lines.clone().map(|l| {
+                let b = match (l == at, *hidden) {
+                    (true, _) => LineBox {
+                        row_h: LINE_H,
+                        rows: 1,
+                        extra: *under,
+                    },
+                    (false, true) => LineBox::HIDDEN,
+                    (false, false) => LineBox::plain(LINE_H),
+                };
+                (l, b)
+            }));
+        }
         for (i, t) in self.live.tables.iter().enumerate() {
             let grid = t.model.is_some() && !key.raw.contains(&i);
             for l in t.lines.clone() {
@@ -580,6 +664,16 @@ impl Editor {
             return &[];
         }
         &self.live.images
+    }
+
+    /// The Diagrams, in order, current with the buffer; none in Source
+    /// Mode.
+    pub(crate) fn diagrams(&mut self) -> &[DiagramBlock] {
+        self.refresh_live();
+        if !self.live.mode.rendered() {
+            return &[];
+        }
+        &self.live.diagrams
     }
 
     /// The block image on `line`, if any, current with the buffer.
@@ -749,6 +843,8 @@ impl Editor {
             self.live.code_lines.clear();
             self.live.tables.clear();
             self.live.images.clear();
+            self.live.diagrams.clear();
+            self.live.diagram_spans.clear();
             self.live.geometry_key = None;
             self.live.generation += 1;
             let l = &mut self.live;
@@ -829,6 +925,14 @@ impl Editor {
                         let i = self.live.images.partition_point(|x| x.line < line);
                         self.live.images.insert(i, b);
                     }
+                    // Only a paragraph or heading changed: Diagrams below it
+                    // are where they were, some bytes on.
+                    let edit = (start, removed.len(), len);
+                    for s in &mut self.live.diagram_spans {
+                        if let Some(span) = moved(&s.span, edit) {
+                            s.span = span;
+                        }
+                    }
                     return;
                 }
                 edit = Some((start, removed.len(), len));
@@ -893,6 +997,85 @@ impl Editor {
             .into_iter()
             .filter_map(|l| self.find_block_image(l))
             .collect();
+        self.refresh_diagrams(edit);
+    }
+
+    /// The Document may hold a Diagram: it says "mermaid" somewhere.
+    fn says_mermaid(&mut self) -> bool {
+        let buffer = &self.buffer;
+        *self
+            .live
+            .mermaid
+            .get_or_insert_with(|| names_mermaid(buffer.bytes_from(0)))
+    }
+
+    /// Find the Diagrams again after the block index changed. With `edit`,
+    /// a block it did not touch that is found again where it should be
+    /// keeps those it had; any other is looked at.
+    fn refresh_diagrams(&mut self, edit: Option<(usize, usize, usize)>) {
+        let old = std::mem::take(&mut self.live.diagrams);
+        let old_spans = std::mem::take(&mut self.live.diagram_spans);
+        if !self.says_mermaid() {
+            return;
+        }
+        // By where each is now: its end, its line before and its Diagrams.
+        let mut kept = HashMap::new();
+        let mut i = 0;
+        for s in &old_spans {
+            let its = old.get(i..i + s.diagrams).unwrap_or_default();
+            i += s.diagrams;
+            if let Some(now) = edit.and_then(|e| moved(&s.span, e)) {
+                kept.insert(now.start, (now.end, s.line, its));
+            }
+        }
+        let blocks: Vec<Range<usize>> = self
+            .live
+            .blocks
+            .blocks()
+            .iter()
+            .filter(|b| may_hold_diagram(b.kind))
+            .map(|b| b.range.clone())
+            .collect();
+        let mut new = vec![];
+        for b in blocks {
+            let line = self.buffer.line_of(b.start);
+            let span = self.buffer.line_start(line)..b.end;
+            let had = new.len();
+            match kept.get(&span.start).filter(|k| k.0 == span.end) {
+                Some((_, was, its)) => new.extend(its.iter().cloned().map(|mut d| {
+                    d.lines = d.lines.start - was + line..d.lines.end - was + line;
+                    d
+                })),
+                None => new.extend(self.diagrams_in(b)),
+            }
+            self.live.diagram_spans.push(DiagramSpan {
+                span,
+                line,
+                diagrams: new.len() - had,
+            });
+        }
+        DiagramBlock::inherit(&mut new, &old);
+        self.live.diagrams = new;
+    }
+
+    /// The Diagrams in the top-level block at `range`.
+    fn diagrams_in(&mut self, range: Range<usize>) -> Vec<DiagramBlock> {
+        #[cfg(test)]
+        {
+            self.live.diagram_scans += 1;
+        }
+        let bytes = self.buffer.bytes_from(range.start);
+        if !names_mermaid(bytes.take(range.len())) {
+            return vec![];
+        }
+        self.decorate_blocks(std::slice::from_ref(&range));
+        let Some(d) = self.live.decos.get(&range.start) else {
+            return vec![];
+        };
+        d.fences
+            .iter()
+            .filter_map(|f| DiagramBlock::of(f, d, &self.buffer))
+            .collect()
     }
 
     /// The block image on `line`: a top-level paragraph of that one line

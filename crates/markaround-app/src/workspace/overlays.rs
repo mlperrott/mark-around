@@ -535,12 +535,16 @@ impl Workspace {
         let in_code = editor
             .as_ref()
             .is_some_and(|e| e.update(cx, |e, _| e.caret_in_fenced_code()));
+        let on_diagram = editor
+            .as_ref()
+            .is_some_and(|e| e.update(cx, |e, _| e.diagram_at(e.caret).is_some()));
         let edit = crate::edit::edit_commands()
             .into_iter()
             .map(move |(label, action)| {
                 let on = match label {
                     "Copy" | "Select All" => has_editor,
                     "Copy Code Block" => in_code,
+                    "Copy Diagram as PNG" | "Copy Diagram as SVG" => on_diagram,
                     "Undo" | "Redo" => writable,
                     _ => editable,
                 };
@@ -1030,10 +1034,12 @@ mod tests {
         // MarkAround have none either.
         // Nor do the Display Modes by name: a shortcut cycles them; nor
         // the Appearances, a setting chosen once; nor Copy Code Block,
-        // whose button is on the block.
+        // whose button is on the block, or the Diagram copies, in its
+        // menu; nor Insert Diagram, which opens a picker.
         assert_eq!(
             missing,
             [
+                "Insert Diagram",
                 "Live Preview",
                 "Appearance: System",
                 "Appearance: Light",
@@ -1044,6 +1050,8 @@ mod tests {
                 "Hide Ribbon",
                 "About MarkAround",
                 "Copy Code Block",
+                "Copy Diagram as PNG",
+                "Copy Diagram as SVG",
                 "Block Remote Images"
             ]
         );
