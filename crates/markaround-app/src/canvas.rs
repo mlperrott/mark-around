@@ -417,26 +417,25 @@ pub(crate) struct ScrollAnchor {
 
 impl ScrollAnchor {
     /// The line to hold still, and the scroll offset less its top. `edited`:
-    /// the user is typing, which holds the caret's line if it was in view,
-    /// still starts a line (Backspace may have joined it to the one above)
-    /// and the edit was not above it (Undo may be anywhere).
-    /// None if the edits since are no longer known.
+    /// the user is typing, which holds the caret's line if it was in view
+    /// and nothing before it was edited. Otherwise (Backspace joined it to
+    /// the line above, a table was rewritten, Undo went elsewhere) the top
+    /// line is held. None if the edits since are no longer known.
     fn held(&self, e: &Editor, edited: bool) -> Option<(usize, f32)> {
         let b = &e.buffer;
-        let map = |offset: usize| {
-            let mut o = [offset];
-            let known =
-                self.revision == b.revision() || b.map_offsets_before(self.revision, &mut o);
-            (known && o[0] <= b.len_bytes()).then_some(o[0])
-        };
         let shown = |o: usize| e.live.geometry.shown_line(b.line_of(o));
         if let Some((offset, dy)) = self.caret.filter(|_| edited) {
-            let o = map(offset)?;
-            if b.line_start(b.line_of(o)) == o && e.caret >= o {
-                return Some((shown(o), dy));
+            // Then it is still where the line starts.
+            let after = b
+                .edits_since(self.revision)
+                .is_some_and(|mut edits| edits.all(|(start, _, _)| start >= offset));
+            if after && e.caret >= offset {
+                return Some((shown(offset), dy));
             }
         }
-        map(self.offset).map(|o| (shown(o), self.dy))
+        let mut o = [self.offset];
+        let known = self.revision == b.revision() || b.map_offsets_before(self.revision, &mut o);
+        (known && o[0] <= b.len_bytes()).then(|| (shown(o[0]), self.dy))
     }
 }
 
@@ -937,8 +936,12 @@ impl Element for EditorCanvas {
                         keep = Some(line);
                     }
                 }
-                let max_scroll = |e: &Editor| e.max_scroll(view_h);
-                e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll(e));
+                // With a line held, not clamped until what is in view is
+                // measured: by the estimates, the held line may seem to
+                // need a scroll offset past either end.
+                if keep.is_none() {
+                    e.scroll_y = e.scroll_y.clamp(px(0.), e.max_scroll(view_h));
+                }
                 // A request to scroll to the top dropped before it was met
                 // (`follow_caret` cleared) must not apply to a later one.
                 if !e.follow_caret {
@@ -950,7 +953,8 @@ impl Element for EditorCanvas {
                     // between it and the held one, which an edit put back
                     // to estimates: measure what is in view first, or the
                     // view would jump by how far off they are.
-                    if keep.is_some() {
+                    // Not for a jump to the top of the view, wherever it is.
+                    if keep.is_some() && !e.reveal_top {
                         e.measure_in_view(keep, view_h, window, &mut frame);
                     }
                     // In a Diagram drawn in Reading Mode, its header row.
@@ -978,7 +982,7 @@ impl Element for EditorCanvas {
                     } else if caret_top + caret_h + margin > e.scroll_y + view_h {
                         e.scroll_y = caret_top + caret_h + margin - view_h;
                     }
-                    e.scroll_y = e.scroll_y.clamp(px(0.), max_scroll(e));
+                    e.scroll_y = e.scroll_y.clamp(px(0.), e.max_scroll(view_h));
                     e.follow_caret = false;
                     // Measuring what is around it must not move it.
                     keep = Some(caret_line);
@@ -2415,12 +2419,13 @@ impl Editor {
 
     /// Measure the lines in a view `view_h` tall, holding `keep` (or the
     /// top line, when that is out of view) where it is on screen: lines
-    /// above it that change height move the scroll offset with them. Only
-    /// these lines are shaped; the rest keep their estimates, so a resize
-    /// costs no more in a long Document than in a short one. Measuring
-    /// changes heights, which brings other lines into view: repeat until a
-    /// pass measures nothing new, so every line then painted is measured.
-    /// Each line is measured at most once a frame, so this ends.
+    /// above it that change height move the scroll offset with them, as far
+    /// as the Document's ends allow. Only these lines are shaped; the rest
+    /// keep their estimates, so a resize costs no more in a long Document
+    /// than in a short one. Measuring changes heights, which brings other
+    /// lines into view: repeat until a pass measures nothing new, so every
+    /// line then painted is measured. Each line is measured at most once a
+    /// frame, so this ends.
     fn measure_in_view(
         &mut self,
         keep: Option<usize>,
@@ -2429,29 +2434,24 @@ impl Editor {
         frame: &mut Frame,
     ) {
         let n_lines = self.buffer.len_lines();
-        let top_line = |e: &Self| {
-            e.live
-                .geometry
-                .line_at(f32::from(e.scroll_y - px(PAD)), n_lines)
-        };
-        let mut keep = keep
-            .filter(|&l| l < n_lines && self.line_in_view(l, view_h))
-            .unwrap_or_else(|| top_line(self));
-        let mut at = px(self.live.geometry.y_of(keep)) - self.scroll_y;
+        let keep = keep.filter(|&l| l < n_lines && self.line_in_view(l, view_h));
+        let keep = keep.unwrap_or_else(|| {
+            self.scroll_y = self.scroll_y.clamp(px(0.), self.max_scroll(view_h));
+            let y = f32::from(self.scroll_y - px(PAD));
+            self.live.geometry.line_at(y, n_lines)
+        });
+        // From the offset as it came, which may be past an end until the
+        // lines are measured: each pass clamps afresh.
+        let at = px(self.live.geometry.y_of(keep)) - self.scroll_y;
         loop {
             let before = frame.len();
+            self.scroll_y =
+                (px(self.live.geometry.y_of(keep)) - at).clamp(px(0.), self.max_scroll(view_h));
             let (first, last) = painted_range(&self.live.geometry, self.scroll_y, view_h, n_lines);
             for l in first..last {
                 self.measure(l, window, frame);
             }
-            self.scroll_y = px(self.live.geometry.y_of(keep)) - at;
-            let held = self.scroll_y;
-            self.scroll_y = self.scroll_y.clamp(px(0.), self.max_scroll(view_h));
-            if self.scroll_y != held {
-                // Clamped at an end: hold what is at the top now.
-                keep = top_line(self);
-                at = px(self.live.geometry.y_of(keep)) - self.scroll_y;
-            }
+            // Nothing new, so no height changed since the offset was set.
             if frame.len() == before {
                 break;
             }
@@ -4957,6 +4957,92 @@ mod tests {
                 redraw(w, &mut vcx);
                 let now = w.update(&mut vcx, |e, _, _| y(e)).unwrap();
                 assert!((now - before - h).abs() < 0.5, "{before} + {h}, not {now}");
+            }
+        }
+    }
+
+    /// The same at either end of the Document, where the estimates would
+    /// put the scroll offset past the end (found by the Neon review).
+    #[gpui_kit::test]
+    fn typing_holds_the_view_at_the_documents_ends(cx: &mut TestAppContext) {
+        let top = |e: &Editor, line: usize| {
+            let l = e.layout.as_ref().unwrap();
+            f32::from(px(l.geometry.y_of(line)) - l.scroll_y)
+        };
+        for para in ["WOMWM MAWMW ".repeat(30), "illi till fill ".repeat(30)] {
+            let (w, mut vcx) = painted(cx, &format!("{para}\n\n").repeat(60));
+            for (scroll, nth) in [(0., 4), (0., 0), (1e6, 1), (1e6, 4)] {
+                w.update(&mut vcx, |e, _, cx| {
+                    e.move_to(0, false, false);
+                    e.follow_caret = false;
+                    e.scroll_y = px(scroll);
+                    cx.notify();
+                })
+                .unwrap();
+                redraw(w, &mut vcx);
+                let (line, at) = w
+                    .update(&mut vcx, |e, _, _| {
+                        let l = e.layout.as_ref().unwrap();
+                        let line = l.lines[nth].line;
+                        let start = e.buffer.line_start(line);
+                        // In a row that is in view.
+                        let end = e.buffer.line_end(line);
+                        let scroll = e.scroll_y;
+                        e.move_to(if scroll > px(0.) { end } else { start }, false, false);
+                        (line, scroll)
+                    })
+                    .unwrap();
+                redraw(w, &mut vcx);
+                let before = w.update(&mut vcx, |e, _, _| top(e, line)).unwrap();
+                w.update(&mut vcx, |e, _, _| e.insert("a", false)).unwrap();
+                redraw(w, &mut vcx);
+                w.update(&mut vcx, |e, _, _| {
+                    let now = top(e, line);
+                    assert!(
+                        (now - before).abs() < 0.5,
+                        "line {line} at {at:?}: {before} then {now}"
+                    );
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    /// An edit that starts above the caret's line holds the top line: the
+    /// lines above stay, and the caret's moves up (found by the Neon
+    /// review).
+    #[gpui_kit::test]
+    fn deleting_above_the_carets_line_holds_the_top_line(cx: &mut TestAppContext) {
+        for nl in ["\n", "\r\n"] {
+            let (w, mut vcx) = painted(cx, &format!("line{nl}{nl}").repeat(200));
+            w.update(&mut vcx, |e, _, cx| {
+                e.move_to(0, false, false);
+                e.follow_caret = false;
+                e.scroll_y = px(1000.);
+                cx.notify();
+            })
+            .unwrap();
+            redraw(w, &mut vcx);
+            // Backspace onto the empty line above, then a selection from
+            // the start of an earlier line.
+            for back in [1, 4] {
+                let before = w
+                    .update(&mut vcx, |e, _, _| {
+                        let l = e.layout.as_ref().unwrap();
+                        let line = (l.lines[10].line..)
+                            .find(|&l| e.buffer.line_end(l) > e.buffer.line_start(l))
+                            .unwrap();
+                        let at = e.buffer.line_start(line);
+                        e.move_to(e.buffer.line_start(line - back), false, false);
+                        e.move_to(at, true, false);
+                        e.scroll_y
+                    })
+                    .unwrap();
+                redraw(w, &mut vcx);
+                w.update(&mut vcx, |e, _, _| e.delete(false)).unwrap();
+                redraw(w, &mut vcx);
+                let now = w.update(&mut vcx, |e, _, _| e.scroll_y).unwrap();
+                assert_eq!(now, before, "{back} lines deleted, {nl:?}");
             }
         }
     }

@@ -505,6 +505,8 @@ impl Workspace {
                     // Each file opened in another window while this one
                     // was opening (a drop or a followed link there), which
                     // now shows it: this window has nothing to show.
+                    // Until it goes, nothing else may open in it.
+                    ws.closing_window = true;
                     window.defer(cx, |window, _| window.remove_window());
                 }
             }
@@ -1099,7 +1101,7 @@ impl Workspace {
         false
     }
 
-    /// The window is closing, asking about its Dirty tabs.
+    /// The window is closing, perhaps once its Dirty tabs have been asked.
     pub(crate) fn is_closing(&self) -> bool {
         self.closing_window
     }

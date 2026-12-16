@@ -70,7 +70,7 @@ pub(crate) fn open_each(paths: Vec<PathBuf>, cx: &mut App) -> Task<Vec<Result<()
 
 /// Open one path; a new window has opened once the task is done.
 fn open_one(path: PathBuf, cx: &mut App) -> Task<Result<()>> {
-    let windows = workspace::all(cx);
+    let windows = windows_staying(cx);
     if path.is_dir() {
         let root = canonical_path(&path);
         let open = windows
@@ -97,7 +97,7 @@ fn open_one(path: PathBuf, cx: &mut App) -> Task<Result<()>> {
             return Task::ready(Ok(()));
         }
     }
-    let home = folder_window_for(&path, &windows, cx).or_else(|| last_used_window(cx));
+    let home = folder_window_for(&path, &windows, cx).or_else(|| windows.first().cloned());
     match home {
         Some((h, ws)) => Task::ready(h.update(cx, |_, window, cx| {
             ws.update(cx, |ws, cx| ws.open_path(path, window, cx));
@@ -112,12 +112,12 @@ fn opened(opening: Task<Result<AnyWindowHandle>>, cx: &mut App) -> Task<Result<(
     cx.spawn(async move |_| opening.await.map(|_| ()))
 }
 
-/// The window used most recently. Not one that is closing: the file's tab
-/// would go with it.
-fn last_used_window(cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
-    crate::agents::windows_by_use(cx)
-        .into_iter()
-        .find(|(_, ws)| !ws.read(cx).is_closing())
+/// The windows a path can open in, the one used most recently first. Not
+/// those that are closing: what opens there would go with them.
+fn windows_staying(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
+    let mut windows = crate::agents::windows_by_use(cx);
+    windows.retain(|(_, ws)| !ws.read(cx).is_closing());
+    windows
 }
 
 /// A window with no Folder and nothing but an untitled tab nobody typed in.
@@ -314,12 +314,8 @@ mod tests {
         assert_eq!(windows(cx)[2], ["loose3.md"]);
     }
 
-    /// A tab added to a window asking "Save changes?" before it closes
-    /// would close with it.
-    #[gpui_kit::test]
-    fn a_closing_window_takes_no_file(cx: &mut TestAppContext) {
-        let d = setup(cx);
-        os_open(cx, &[d.path().join("loose1.md")]);
+    /// Close the first window, its active Document Dirty: it asks.
+    fn close_dirty(cx: &mut TestAppContext) {
         let (h, ws) = cx.update(|cx| workspace::all(cx)[0].clone());
         cx.update(|cx| {
             h.update(cx, |_, window, cx| {
@@ -332,8 +328,32 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    /// A tab added to a window asking "Save changes?" before it closes
+    /// would close with it.
+    #[gpui_kit::test]
+    fn a_closing_window_takes_no_file(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        os_open(cx, &[d.path().join("loose1.md")]);
+        close_dirty(cx);
         os_open(cx, &[d.path().join("loose2.md")]);
         assert_eq!(windows(cx), [["loose1.md"], ["loose2.md"]]);
+    }
+
+    /// Nor does a closing Folder window, though the file is in its Folder
+    /// (found by the Neon review).
+    #[gpui_kit::test]
+    fn a_closing_folder_window_takes_no_file(cx: &mut TestAppContext) {
+        let d = setup(cx);
+        let docs = d.path().join("docs");
+        os_open(cx, &[docs.clone(), docs.join("a.md")]);
+        close_dirty(cx);
+        os_open(cx, &[docs.join("deep/b.md")]);
+        assert_eq!(windows(cx), [["a.md"], ["b.md"]]);
+        // The Folder itself opens in a window that stays.
+        os_open(cx, &[docs]);
+        assert_eq!(windows(cx).len(), 3);
     }
 
     #[gpui_kit::test]
