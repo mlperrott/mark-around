@@ -232,13 +232,15 @@ impl DiagramStore {
     }
 
     /// `owner` shows `key`: draw it, unless that is done or under way,
-    /// after a pause if it is being `edited`. `width` tells how many pixels
+    /// after a pause if it is being `edited`. `last` is the picture the owner
+    /// holds, taken back if it is this one and was forgotten. `width` tells how many pixels
     /// wide a Diagram of some width will be shown.
     fn want(
         self: &Rc<Self>,
         owner: Owner,
         key: &Key,
         edited: bool,
+        last: Option<&Rc<Picture>>,
         width: impl Fn(f32) -> u32 + Send + 'static,
     ) {
         let mut inner = self.inner.borrow_mut();
@@ -257,6 +259,14 @@ impl DiagramStore {
         }
         if inner.slots.len() >= MAX_SLOTS {
             inner.make_room();
+        }
+        if let Some(p) = last.filter(|p| p.key == *key) {
+            let slot = Slot {
+                state: State::Done(Ok(p.clone())),
+                used: Instant::now(),
+            };
+            inner.slots.insert(key.clone(), slot);
+            return;
         }
         let cancel = Cancel::default();
         inner.next += 1;
@@ -649,7 +659,10 @@ impl Editor {
         let (blocks, looks) = blocks
             .into_iter()
             .map(|mut b| {
-                let drawn = store.get(&b.key.now());
+                let key = b.key.now();
+                // The store may have forgotten what the block still holds.
+                let held = || b.last.clone().filter(|p| p.key == key).map(Ok);
+                let drawn = store.get(&key).or_else(held);
                 let current = matches!(drawn, Some(Ok(_)));
                 let error = match drawn {
                     Some(Ok(p)) => {
@@ -698,6 +711,7 @@ impl Editor {
                     (me, self.view, i),
                     &b.key.now(),
                     self.reveals(b),
+                    b.last.as_ref(),
                     move |w| device_width(w * fit(w, room), scale),
                 );
             }
@@ -1160,6 +1174,88 @@ mod tests {
         };
         assert_eq!([step(1), step(1), step(1), step(1)], [1, 2, 6, 7]);
         assert_eq!([step(-1), step(-1), step(-1)], [6, 2, 1]);
+    }
+
+    /// A picture the store forgot to make room is taken back from its block.
+    #[gpui_kit::test]
+    fn a_forgotten_picture_is_not_drawn_again(cx: &mut TestAppContext) {
+        let text = doc(FLOW);
+        let (w, mut vcx) = editor(cx, &text, ViewMode::Live);
+        let drawn = runs(&mut vcx);
+        vcx.update(|_, cx| DiagramStore::global(cx).inner.borrow_mut().slots.clear());
+        let at = text.find("A[").unwrap();
+        with(w, &mut vcx, |e| assert!(e.diagram_at(at).is_some()));
+        settle(w, &mut vcx);
+        with(w, &mut vcx, |e| assert!(e.diagram_at(at).is_some()));
+        assert_eq!(runs(&mut vcx), drawn);
+    }
+
+    /// After any edits, the Diagrams kept from before are those a fresh look
+    /// at the whole Document finds.
+    #[gpui_kit::test]
+    fn any_edits_keep_the_diagrams_found_current(cx: &mut TestAppContext) {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        const PIECES: [&str; 18] = [
+            "\n",
+            "\n\n",
+            "```mermaid\n",
+            "```\n",
+            "```",
+            "~~~mermaid\n",
+            "~~~\n",
+            "pie\n",
+            "mermaid",
+            "> ",
+            "- ",
+            "  ",
+            "    ",
+            "é",
+            "| a |\n",
+            "# h\n",
+            "\r\n",
+            "\n- x\n\n  ```mermaid\n  pie\n  ```\n",
+        ];
+        const TEXT: &str = "intro\n\n```mermaid\npie\n```\n\n- x\n\n  ```mermaid\n  a\n  ```\n\n\
+            para\n\n> ```mermaid\n> b\n> ```\n\n~~~mermaid\nc\n~~~\n\nend\n";
+        let (w, vcx) = editor(cx, TEXT, ViewMode::Live);
+        let vcx = RefCell::new(vcx);
+        let seen = |e: &mut Editor| -> Vec<_> {
+            e.diagrams()
+                .iter()
+                .map(|d| {
+                    (
+                        d.lines.clone(),
+                        d.key.source.to_string(),
+                        d.quotes,
+                        d.columns,
+                    )
+                })
+                .collect()
+        };
+        let edit = (any::<prop::sample::Index>(), 0usize..12, 0..PIECES.len());
+        let edits = prop::collection::vec(edit, 1..12);
+        TestRunner::new(Config::default())
+            .run(&edits, |edits| {
+                with(w, &mut vcx.borrow_mut(), |e| {
+                    e.buffer = Buffer::open(TEXT.as_bytes()).unwrap();
+                    e.live.reset();
+                    e.diagrams();
+                    for (at, remove, piece) in edits {
+                        let len = e.buffer.len_bytes();
+                        let at = e.buffer.grapheme_floor(at.index(len + 1));
+                        let end = e.buffer.grapheme_floor((at + remove).min(len)).max(at);
+                        e.replace_range(at..end, PIECES[piece], true);
+                        // Each edit builds on what the one before kept.
+                        e.diagrams();
+                    }
+                    let kept = seen(e);
+                    e.live.reset();
+                    prop_assert_eq!(kept, seen(e), "{:?}", e.buffer.text());
+                    Ok(())
+                })
+            })
+            .unwrap();
     }
 
     /// An edit looks only at the blocks it touched, not at every other
