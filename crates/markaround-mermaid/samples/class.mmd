@@ -1,0 +1,10 @@
+classDiagram
+    class Animal {
+      +String name
+      +int age
+      +isMammal() bool
+    }
+    Animal <|-- Duck
+    Animal <|-- Fish
+    Duck : +swim()
+    Fish : -int sizeInFeet

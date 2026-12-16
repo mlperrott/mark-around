@@ -15,6 +15,8 @@ markaround-text = { path = "../markaround-text" }
 markaround-syntax = { path = "../markaround-syntax" }
 # Fenced code blocks' syntax highlighting (highlight.rs).
 markaround-highlight = { path = "../markaround-highlight" }
+# Draws Mermaid Diagrams (diagrams.rs, ADR-0005).
+markaround-mermaid = { path = "../markaround-mermaid" }
 markaround-table = { path = "../markaround-table" }
 markaround-search = { path = "../markaround-search" }
 markaround-html = { path = "../markaround-html" }

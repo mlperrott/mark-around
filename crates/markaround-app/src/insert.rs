@@ -41,6 +41,48 @@ pub(crate) const LANGUAGES: &[&str] = &[
     "yaml",
 ];
 
+/// The diagram button's types, the commonest first: a name, and a small
+/// Diagram to start from.
+pub(crate) const DIAGRAMS: &[(&str, &str)] = &[
+    (
+        "Flowchart",
+        "flowchart TD\n    A[Start] --> B{Ready?}\n    B -->|Yes| C[Go]\n    B -->|No| A",
+    ),
+    (
+        "Sequence",
+        "sequenceDiagram\n    participant A as Alice\n    participant B as Bob\n    A->>B: Hello\n    B-->>A: Hi",
+    ),
+    (
+        "Class",
+        "classDiagram\n    class Animal {\n        +String name\n        +speak()\n    }\n    Animal <|-- Dog",
+    ),
+    (
+        "State",
+        "stateDiagram-v2\n    [*] --> Idle\n    Idle --> Running: start\n    Running --> Idle: stop\n    Running --> [*]",
+    ),
+    (
+        "Entity Relationship",
+        "erDiagram\n    CUSTOMER ||--o{ ORDER : places\n    ORDER ||--|{ ITEM : contains",
+    ),
+    (
+        "Gantt",
+        "gantt\n    title Plan\n    dateFormat YYYY-MM-DD\n    section Work\n    Design :a, 2026-01-05, 5d\n    Build :after a, 10d",
+    ),
+    ("Pie", "pie title Pets\n    \"Dogs\" : 5\n    \"Cats\" : 3"),
+    (
+        "Mind Map",
+        "mindmap\n    root((Idea))\n        First\n            Detail\n        Second",
+    ),
+    (
+        "Timeline",
+        "timeline\n    title History\n    2024 : Idea\n    2025 : First version\n    2026 : Release",
+    ),
+    (
+        "Git Graph",
+        "gitGraph\n    commit\n    branch feature\n    commit\n    checkout main\n    merge feature",
+    ),
+];
+
 /// A link or image destination as written, so it reads back as `url`:
 /// bare when it can be, else in `<…>`. A bare one can't hold spaces,
 /// angle brackets or unbalanced parentheses, and its backslashes may
@@ -353,6 +395,19 @@ impl Editor {
         let eol = self.buffer.line_ending().as_str();
         let open = format!("{fence}{info}{eol}");
         self.insert_block_at(&format!("{open}{eol}{fence}"), open.len())
+    }
+
+    /// The Diagram `source` on its own block, with the caret at its start.
+    pub(crate) fn insert_diagram(&mut self, source: &str) -> bool {
+        if self.locked() {
+            return false;
+        }
+        self.end_composition();
+        let eol = self.buffer.line_ending().as_str();
+        let fence = fence_for(source);
+        let open = format!("{fence}mermaid{eol}");
+        let source = source.replace('\n', eol);
+        self.insert_block_at(&format!("{open}{source}{eol}{fence}"), open.len())
     }
 
     /// `$$` lines around the selected lines, or an empty math block on

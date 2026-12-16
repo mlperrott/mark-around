@@ -24,7 +24,9 @@ actions!(
         Cut,
         Copy,
         SelectAll,
-        CopyCodeBlock
+        CopyCodeBlock,
+        CopyDiagramPng,
+        CopyDiagramSvg
     ]
 );
 
@@ -83,6 +85,12 @@ pub(crate) fn on_actions<E: InteractiveElement>(
     let el = on::<CopyCodeBlock, _>(el, view, cx, |e, _, cx| {
         e.copy_code_block(e.caret, cx);
     });
+    let el = on::<CopyDiagramPng, _>(el, view, cx, |e, _, cx| {
+        e.copy_diagram(e.caret, crate::diagrams::CopyAs::Png, cx);
+    });
+    let el = on::<CopyDiagramSvg, _>(el, view, cx, |e, _, cx| {
+        e.copy_diagram(e.caret, crate::diagrams::CopyAs::Svg, cx);
+    });
     on::<SelectAll, _>(el, view, cx, |e, _, _| e.select_all())
 }
 
@@ -116,6 +124,13 @@ impl Editor {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.say_copied(f.range.start, "Code copied", cx);
+        true
+    }
+
+    /// The fenced block starting at `block` was copied: its copy button says
+    /// so for a moment, and `said` is announced.
+    pub(crate) fn say_copied(&mut self, block: usize, said: &str, cx: &mut Context<Self>) {
         // Replacing the timer of an earlier copy drops it: only this one
         // clears the label.
         let timer = cx.spawn(async move |e, cx| {
@@ -126,9 +141,8 @@ impl Editor {
             })
             .ok();
         });
-        self.code_copied = Some((f.range.start, timer));
-        self.a11y_notice = Some((self.caret, "Code copied".to_string()));
-        true
+        self.code_copied = Some((block, timer));
+        self.a11y_notice = Some((self.caret, said.to_string()));
     }
 
     /// The caret is in a fenced code block, for Copy Code Block.
@@ -164,13 +178,15 @@ pub(crate) fn forward_to_text_fields<E: InteractiveElement>(el: E) -> E {
 
 /// The commands as the Command Palette and the menus name them: (label,
 /// Action).
-pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 8] {
+pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 10] {
     [
         ("Undo", Box::new(Undo)),
         ("Redo", Box::new(Redo)),
         ("Cut", Box::new(Cut)),
         ("Copy", Box::new(Copy)),
         ("Copy Code Block", Box::new(CopyCodeBlock)),
+        ("Copy Diagram as PNG", Box::new(CopyDiagramPng)),
+        ("Copy Diagram as SVG", Box::new(CopyDiagramSvg)),
         ("Paste", Box::new(crate::Paste)),
         ("Paste as Plain Text", Box::new(crate::PasteAsPlainText)),
         ("Select All", Box::new(SelectAll)),

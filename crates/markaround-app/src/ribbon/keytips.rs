@@ -72,6 +72,7 @@ const INSERT_TIPS: &[(&str, &str)] = &[
     ("insert-image", "P"),
     ("insert-rule", "R"),
     ("insert-code-block", "C"),
+    ("insert-diagram", "D"),
     ("insert-math-block", "M"),
     ("insert-inline-math", "E"),
     ("insert-footnote", "F"),
@@ -205,6 +206,7 @@ impl Ribbon {
         Some(match id {
             "insert-table" => target(Box::new(InsertTable), on),
             "insert-code-block" => target(Box::new(InsertCodeBlock), on),
+            "insert-diagram" => target(Box::new(InsertDiagram), on),
             _ if id == CSV_TO_TABLE.id => target((CSV_TO_TABLE.action)(), on && self.convertible),
             "file-tree" => target(Box::new(ToggleFileTree), self.tree.is_some()),
             "outline" => target(Box::new(ToggleOutline), self.has_editor),
@@ -247,7 +249,7 @@ impl Ribbon {
             self.keytips_off(true, window, cx);
             return;
         }
-        if self.lang_open || self.picker_open || self.file_menu_open() {
+        if self.lang_open || self.diagram_open || self.picker_open || self.file_menu_open() {
             return;
         }
         let composing = self

@@ -490,15 +490,7 @@ fn describe(e: image::ImageError) -> String {
 }
 
 fn svg_tree(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
-    use resvg::usvg::{fontdb, ImageHrefResolver, Options};
-    // The system's fonts, for SVG text: read once, on first use (off the
-    // UI thread, as all of this is).
-    static FONTS: std::sync::OnceLock<Arc<fontdb::Database>> = std::sync::OnceLock::new();
-    let fonts = FONTS.get_or_init(|| {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    });
+    use resvg::usvg::{ImageHrefResolver, Options};
     // An SVG image is drawn alone: its own `<image>` elements are not
     // loaded. The default resolver would read any path they name (on
     // Windows, `\\host\share` connects to that host) and decode
@@ -508,7 +500,9 @@ fn svg_tree(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
         resolve_string: Box::new(|_, _| None),
     };
     let options = Options {
-        fontdb: fonts.clone(),
+        // The system's fonts, for SVG text: read on first use, off the UI
+        // thread, as all of this is.
+        fontdb: crate::diagrams::fonts().database().clone(),
         image_href_resolver,
         ..Options::default()
     };
@@ -561,7 +555,7 @@ fn load(
                     disk.put(&key, &entry).ok();
                 }
             }
-            Ok((render(rgba), size))
+            Ok((to_render(rgba), size))
         }
         ImageSource::Remote(url) => {
             let key = format!("remote:{url}");
@@ -575,7 +569,7 @@ fn load(
                 // them, the image is fetched again.
                 disk.put(&key, &bytes).ok();
             }
-            Ok((render(rgba), size))
+            Ok((to_render(rgba), size))
         }
         ImageSource::Invalid(why) => Err(why.clone()),
     }
@@ -591,7 +585,7 @@ fn cached_downsample(entry: &[u8]) -> Option<(Arc<RenderImage>, Size)> {
         h,
         vector: false,
     };
-    Some((render(img.into_rgba8()), size))
+    Some((to_render(img.into_rgba8()), size))
 }
 
 /// Decode an image (a GIF's or WebP's first frame), downsampled to fit
@@ -661,7 +655,7 @@ pub(crate) fn decode_limits() -> image::Limits {
 }
 
 /// GPUI's image: one BGRA frame.
-fn render(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
+pub(crate) fn to_render(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
     for p in rgba.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
@@ -883,7 +877,7 @@ pub(crate) mod tests {
     fn pixels_not_drawn_lately_are_evicted_though_sized() {
         let mut inner = Inner::default();
         let long_ago = Instant::now() - IN_USE * 2;
-        let big = || render(image::RgbaImage::new(2048, 2048));
+        let big = || to_render(image::RgbaImage::new(2048, 2048));
         for (i, drawn) in [long_ago, Instant::now()].into_iter().enumerate() {
             let image = big();
             inner.mem += bytes_of(&image);

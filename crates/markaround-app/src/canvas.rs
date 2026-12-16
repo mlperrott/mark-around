@@ -46,7 +46,9 @@ fn prose_family(window: &Window) -> SharedString {
         .clone()
 }
 /// Room for one block quote's bar, by which quoted text is indented.
-const QUOTE_STEP: f32 = 16.0;
+pub(crate) const QUOTE_STEP: f32 = 16.0;
+/// How far a code block's background starts left of its text.
+pub(crate) const CODE_INSET: f32 = 6.0;
 const QUOTE_BAR_W: f32 = 3.0;
 const CHECKBOX: f32 = 13.0;
 /// Space between a table cell's border and its text.
@@ -252,6 +254,26 @@ pub(crate) struct CodeBox {
     /// wide enough for it. Laid out whether shown or not, so a click that
     /// beats the hover repaint still lands.
     pub button: Option<Bounds<Pixels>>,
+    /// The button right of it that opens a Diagram's menu, when the block
+    /// is one and its picture shows.
+    pub menu: Option<Bounds<Pixels>>,
+}
+
+/// What of a fenced code block is under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodeHit {
+    Block,
+    Copy,
+    /// The button that opens a Diagram's menu.
+    Menu,
+}
+
+/// A Diagram as painted, for hit-testing: where its picture and error are.
+struct DiagramBox {
+    lines: Range<usize>,
+    /// Its source is hidden: a click on it reveals the source.
+    hidden: bool,
+    bounds: Bounds<Pixels>,
 }
 
 impl CodeBox {
@@ -263,6 +285,14 @@ impl CodeBox {
 /// The copy button's height, and its padding either side of its label.
 const COPY_H: f32 = 18.0;
 const COPY_PAD: f32 = 6.0;
+/// The width of the button that opens a Diagram's menu, and its gap.
+const MENU_W: f32 = 20.0;
+const MENU_GAP: f32 = 4.0;
+/// How strongly the veil over an out-of-date Diagram, and the tint over
+/// one holding a match or a selection, cover it.
+const STALE_ALPHA: f32 = 0.55;
+const DIAGRAM_TINT_ALPHA: f32 = 0.3;
+const DIAGRAM_CURRENT_ALPHA: f32 = 0.55;
 /// Space between Front Matter's fence, which shows, and its badge.
 const BADGE_GAP: f32 = 8.0;
 
@@ -285,6 +315,8 @@ pub(crate) struct CanvasLayout {
     pub(crate) remote_buttons: Vec<Bounds<Pixels>>,
     /// The fenced code blocks painted.
     pub(crate) code_boxes: Vec<CodeBox>,
+    /// The Diagrams painted.
+    diagrams: Vec<DiagramBox>,
     /// The canvas's hitbox: hovered unless something is over it.
     pub(crate) hitbox: Hitbox,
     /// The window x where the text column starts.
@@ -293,6 +325,15 @@ pub(crate) struct CanvasLayout {
     pub(crate) scrollbar: Option<Scrollbar>,
     /// The Appearance its lines were shaped in: their colours are theirs.
     appearance: crate::appearance::Appearance,
+}
+
+impl CanvasLayout {
+    /// The Diagram painted at `p`, if its source is hidden.
+    fn hidden_diagram(&self, p: Point<Pixels>) -> Option<&DiagramBox> {
+        self.diagrams
+            .iter()
+            .find(|d| d.hidden && d.bounds.contains(&p))
+    }
 }
 
 /// The vertical scrollbar as painted: its track along the canvas's right
@@ -830,6 +871,7 @@ impl Element for EditorCanvas {
         self.editor.update(cx, |e, cx| {
             e.in_view(view, |e| {
                 e.attach_images(cx);
+                e.attach_diagrams(cx);
                 // A file drag that left the window, or was dropped elsewhere,
                 // sends this Editor nothing more.
                 if !cx.has_active_drag() {
@@ -862,7 +904,7 @@ impl Element for EditorCanvas {
                     let known = a.revision == e.buffer.revision()
                         || e.buffer.map_offsets_before(a.revision, &mut o);
                     if known && o[0] <= e.buffer.len_bytes() {
-                        let line = e.buffer.line_of(o[0]);
+                        let line = e.live.geometry.shown_line(e.buffer.line_of(o[0]));
                         let top = e.live.geometry.y_of(line);
                         e.scroll_y = px(top + a.dy) + (e.scroll_y - a.scroll_y);
                         keep = Some(line);
@@ -879,7 +921,8 @@ impl Element for EditorCanvas {
                 }
                 // Wait for a real viewport before consuming the request.
                 if e.follow_caret && view_h > px(0.) {
-                    let caret_line = e.buffer.line_of(e.caret);
+                    // In a Diagram drawn in Reading Mode, its header row.
+                    let caret_line = e.live.geometry.shown_line(e.buffer.line_of(e.caret));
                     e.measure(caret_line, window, &mut frame);
                     let row = e.caret_row(caret_line, &frame);
                     let g = &e.live.geometry;
@@ -1020,8 +1063,10 @@ impl Element for EditorCanvas {
                 let mut checks = vec![];
                 let mut images = vec![];
                 let mut remote_buttons = vec![];
+                let looks = e.diagram_looks();
+                let mut diagrams: Vec<DiagramBox> = vec![];
                 // The rows of fenced code blocks: (block, header row, top,
-                // bottom, left).
+                // bottom, left). A Diagram's picture is part of its row.
                 let mut code_rows: Vec<(Range<usize>, bool, Pixels, Pixels, Pixels)> = vec![];
                 let mut painted = vec![];
                 // Where the text of lines outside grid tables is drawn, from
@@ -1032,6 +1077,9 @@ impl Element for EditorCanvas {
                 let mut drop_caret = None;
                 let drop_hint = e.drop_hint;
                 for line in first..last {
+                    if g.hidden(line) {
+                        continue;
+                    }
                     let (top, h) = (g.y_of(line), px(g.height(line)));
                     if lit.as_ref().is_some_and(|l| !l.contains(&line)) {
                         let y = bounds.top() + pad + px(top) - scroll_y;
@@ -1253,7 +1301,16 @@ impl Element for EditorCanvas {
                     let row_h = px(g.row_h(line));
                     // A block image's line: a row of text, then the image.
                     let image = e.block_image_at(line);
-                    let text_h = if image.is_some() { row_h } else { h };
+                    // As is a Diagram's, then its picture and error.
+                    let look = looks
+                        .get(looks.partition_point(|d| d.lines.end <= line))
+                        .filter(|d| d.line() == line && d.under() > 0.0);
+                    let text_h = if image.is_some() || look.is_some() {
+                        row_h
+                    } else {
+                        h
+                    };
+                    let block_h = if look.is_some() { h } else { text_h };
                     let origin = point(text_left + indent, bounds.top() + pad + px(top) - scroll_y);
                     let start = e.buffer.line_start(line);
                     let end = e.buffer.line_end(line);
@@ -1263,22 +1320,22 @@ impl Element for EditorCanvas {
                         let (r, x) = rows.position(d(o));
                         point(origin.x + x, origin.y + row_h * r as f32)
                     };
-                    if view.code_block && col_right > origin.x - px(6.0) {
+                    if view.code_block && col_right > origin.x - px(CODE_INSET) {
                         quads.push(fill(
                             Bounds::from_corners(
-                                point(origin.x - px(6.0), origin.y),
-                                point(col_right, origin.y + text_h),
+                                point(origin.x - px(CODE_INSET), origin.y),
+                                point(col_right, origin.y + block_h),
                             ),
                             pal().code_block_bg,
                         ));
                     }
                     if let Some(f) = &view.fence {
-                        let left = origin.x - px(6.0);
+                        let left = origin.x - px(CODE_INSET);
                         code_rows.push((
                             f.block.clone(),
                             f.header,
                             origin.y,
-                            origin.y + text_h,
+                            origin.y + block_h,
                             left,
                         ));
                         // The badge, where the hidden fence was, or after
@@ -1298,7 +1355,7 @@ impl Element for EditorCanvas {
                         text_left,
                         col_right,
                         origin,
-                        text_h,
+                        block_h,
                         row_h,
                         &mut quads,
                         &mut checks,
@@ -1415,6 +1472,50 @@ impl Element for EditorCanvas {
                         );
                         remote_buttons.extend(r);
                     }
+                    if let Some(d) = look {
+                        let at = Bounds::from_corners(
+                            point(origin.x - px(CODE_INSET), origin.y + row_h),
+                            point(col_right, origin.y + h),
+                        );
+                        // What is marked in source that does not show marks
+                        // the whole picture.
+                        let mut tint = None;
+                        if d.hidden {
+                            let start = e.buffer.line_start(d.lines.start);
+                            let end = e.buffer.line_end(d.lines.end - 1);
+                            let over = |r: &Range<usize>| r.start < end && start < r.end;
+                            let found = finds.iter().filter(|f| over(&f.0));
+                            let current: Hsla = pal().find_current.into();
+                            for (_, c) in found {
+                                if *c == current {
+                                    tint = Some(c.opacity(DIAGRAM_CURRENT_ALPHA));
+                                    break;
+                                }
+                                tint = Some(c.opacity(DIAGRAM_TINT_ALPHA));
+                            }
+                            if tint.is_none() && over(&sel) {
+                                let c: Hsla = pal().accent.into();
+                                tint = Some(c.opacity(DIAGRAM_TINT_ALPHA));
+                            }
+                        }
+                        paint_diagram(
+                            e,
+                            d,
+                            at,
+                            origin.x,
+                            tint,
+                            window,
+                            &mut quads,
+                            &mut lines,
+                            &mut over,
+                            &mut images,
+                        );
+                        diagrams.push(DiagramBox {
+                            lines: d.lines.clone(),
+                            hidden: d.hidden,
+                            bounds: at,
+                        });
+                    }
                     painted.push(PaintedLine {
                         line,
                         rows,
@@ -1446,11 +1547,20 @@ impl Element for EditorCanvas {
                             top,
                             bottom,
                             button: None,
+                            menu: None,
                         }),
                     }
                     if let Some(b) = code_boxes.last_mut().filter(|_| header) {
-                        let y = top + (bottom - top - px(COPY_H)) / 2.;
-                        let x = col_right - px(COPY_PAD) - copy_w;
+                        let row = (bottom - top).min(line_h);
+                        let y = top + (row - px(COPY_H)) / 2.;
+                        let mut right = col_right - px(COPY_PAD);
+                        let drawn = e.diagram_at(b.block.start).is_some();
+                        if drawn && right - px(MENU_W + MENU_GAP) - copy_w >= b.left {
+                            let at = point(right - px(MENU_W), y);
+                            b.menu = Some(Bounds::new(at, size(px(MENU_W), px(COPY_H))));
+                            right -= px(MENU_W + MENU_GAP);
+                        }
+                        let x = right - copy_w;
                         // In a pane too narrow for it, no button: one
                         // sticking out of the block would be cut off.
                         b.button = (x >= b.left)
@@ -1464,20 +1574,23 @@ impl Element for EditorCanvas {
                     if hover.is_none() && !copied {
                         continue;
                     }
-                    let hot = hover.is_some_and(|h| h.1);
                     let label = if copied { "Copied" } else { "Copy" };
-                    let ink = if hot { pal().text } else { pal().muted };
-                    let shaped = shape_small(label, ink, window);
-                    let x = r.left() + (r.size.width - shaped.width) / 2.;
-                    let bg = if hot {
-                        pal().surface_hover
-                    } else {
-                        pal().surface
-                    };
-                    buttons.push((
-                        quad(r, px(4.), bg, px(1.), pal().border, BorderStyle::Solid),
-                        (point(x, r.top()), r.size.height, shaped, None),
-                    ));
+                    let menu = b.menu.map(|m| (m, CodeHit::Menu, "\u{25BE}"));
+                    for (r, hit, label) in [(r, CodeHit::Copy, label)].into_iter().chain(menu) {
+                        let hot = hover.is_some_and(|h| h.1 == hit);
+                        let ink = if hot { pal().text } else { pal().muted };
+                        let shaped = shape_small(label, ink, window);
+                        let x = r.left() + (r.size.width - shaped.width) / 2.;
+                        let bg = if hot {
+                            pal().surface_hover
+                        } else {
+                            pal().surface
+                        };
+                        buttons.push((
+                            quad(r, px(4.), bg, px(1.), pal().border, BorderStyle::Solid),
+                            (point(x, r.top()), r.size.height, shaped, None),
+                        ));
+                    }
                 }
                 // A tint in view keeps fading: the next frame repaints it.
                 if tint_shown {
@@ -1580,6 +1693,10 @@ impl Element for EditorCanvas {
                 let total = px(g.y_of(n_lines) + 2.0 * PAD);
                 // Code the lines drawn asked to have highlighted.
                 e.spawn_highlights(cx);
+                // Diagrams in view or a view's height from it.
+                let (near, _) = painted_range(g, scroll_y - view_h, view_h, n_lines);
+                let (_, far) = painted_range(g, scroll_y + view_h, view_h, n_lines);
+                e.want_diagrams(near..far, cx.entity_id());
                 Prepaint {
                     lines,
                     under,
@@ -1602,6 +1719,7 @@ impl Element for EditorCanvas {
                         tables: boxes,
                         remote_buttons,
                         code_boxes,
+                        diagrams,
                         hitbox: hitbox.clone(),
                         text_left,
                         scrollbar: Scrollbar::new(bounds, total, scroll_y, max_scroll),
@@ -1637,6 +1755,7 @@ impl Element for EditorCanvas {
                 tables: vec![],
                 remote_buttons: vec![],
                 code_boxes: vec![],
+                diagrams: vec![],
                 hitbox,
                 text_left: bounds.left(),
                 scrollbar: None,
@@ -1749,10 +1868,21 @@ impl Element for EditorCanvas {
                     let plain = ev.click_count == 1 && !ev.modifiers.shift;
                     // A code block's copy button copies its code, in Live
                     // Preview and Reading Mode alike; the caret stays.
-                    if let Some((start, true)) = e.code_hover_at(ev.position).filter(|_| plain) {
-                        e.copy_code_block(start, cx);
-                        cx.notify();
-                        return;
+                    match e.code_hover_at(ev.position).filter(|_| plain) {
+                        Some((start, CodeHit::Copy)) => {
+                            e.copy_code_block(start, cx);
+                            cx.notify();
+                            return;
+                        }
+                        Some((start, CodeHit::Menu)) => {
+                            e.open_diagram_menu(start, ev.position, window, cx);
+                            // Or the editor, focused by a click, would take
+                            // the keyboard from the menu.
+                            window.prevent_default();
+                            cx.notify();
+                            return;
+                        }
+                        _ => {}
                     }
                     // In Reading Mode a click follows a link (PRD 4.3);
                     // checkboxes and table chrome are locked.
@@ -1794,7 +1924,10 @@ impl Element for EditorCanvas {
                             return;
                         }
                     }
-                    e.dragging = true;
+                    // A click on a Diagram reveals its source, which moves
+                    // what is under the pointer: no drag selects from there.
+                    e.dragging = e.live.mode == crate::live::ViewMode::Reading
+                        || !e.on_hidden_diagram(ev.position);
                     e.click(ev.position, ev.click_count, ev.modifiers.shift);
                     // A drag from a cell to another selects cells, to
                     // edit; while locked, it selects text to copy.
@@ -1925,6 +2058,50 @@ fn chip_fade(b: Bounds<Pixels>, cut: Pixels, bg: Rgba) -> Option<PaintQuad> {
         q.bounds = Bounds::from_corners(point(inner, q.bounds.top()), q.bounds.bottom_right());
     }
     (q.bounds.right() > q.bounds.left()).then_some(q)
+}
+
+/// Draw what is under a Diagram's line, as `d` says: its picture and why
+/// its source can't be drawn, in `at`, the block's background there. The
+/// block's text starts at `left`. `tint` covers a picture that holds a match
+/// or is selected.
+#[allow(clippy::too_many_arguments)]
+fn paint_diagram(
+    e: &mut Editor,
+    d: &crate::diagrams::DiagramLook,
+    at: Bounds<Pixels>,
+    left: Pixels,
+    tint: Option<Hsla>,
+    window: &Window,
+    quads: &mut Vec<PaintQuad>,
+    lines: &mut Vec<TextRow>,
+    over: &mut Vec<PaintQuad>,
+    images: &mut Vec<(Bounds<Pixels>, std::sync::Arc<RenderImage>)>,
+) {
+    use crate::diagrams::{ERROR_H, PAD};
+    if d.picture.is_some() {
+        let (w, h) = d.size;
+        let place = Bounds::new(
+            point(left + px(d.x), at.top() + px(PAD)),
+            size(px(w), px(h)),
+        );
+        images.extend(e.diagram_pixels(d).map(|image| (place, image)));
+        if d.stale {
+            let veil: Hsla = pal().code_block_bg.into();
+            over.push(fill(place, veil.opacity(STALE_ALPHA)));
+        }
+        over.extend(tint.map(|t| fill(place, t)));
+    }
+    if let Some(why) = &d.error {
+        let top = at.top() + px(d.picture_h());
+        let strip = Bounds::from_corners(point(at.left(), top), at.bottom_right());
+        quads.push(fill(strip, pal().error_chip_bg));
+        let shaped = shape_small(why, pal().error, window);
+        let cut = (at.right() - px(COPY_PAD)).max(at.left());
+        if left + shaped.width > cut {
+            over.push(cut_fade(cut, top, px(ERROR_H), pal().error_chip_bg));
+        }
+        lines.push((point(left, top), px(ERROR_H), shaped, Some(cut)));
+    }
 }
 
 /// Draw block image `b` with its top left at `at`: its pixels, a
@@ -2166,7 +2343,11 @@ fn tint_shows(q: &Bounds<Pixels>, view: &Bounds<Pixels>) -> bool {
 fn painted_range(g: &Geometry, scroll_y: Pixels, view_h: Pixels, n_lines: usize) -> (usize, usize) {
     let pad = px(PAD);
     let first = g.line_at(f32::from(scroll_y - pad), n_lines);
-    let last = (g.line_at(f32::from(scroll_y + view_h - pad), n_lines) + 1).min(n_lines);
+    let mut last = (g.line_at(f32::from(scroll_y + view_h - pad), n_lines) + 1).min(n_lines);
+    // A Diagram's hidden lines come with its header row.
+    while last < n_lines && g.hidden(last) {
+        last += 1;
+    }
     (first, last)
 }
 
@@ -2198,7 +2379,7 @@ impl Editor {
     /// Shape `line` for this frame (once) and set its row count in the
     /// geometry. A table row drawn as a grid is one row, not shaped here.
     fn measure(&mut self, line: usize, window: &Window, frame: &mut Frame) {
-        if frame.contains_key(&line) {
+        if frame.contains_key(&line) || self.live.geometry.hidden(line) {
             return;
         }
         let view = self.line_view(line);
@@ -2513,6 +2694,11 @@ impl Editor {
         if y >= g.y_of(n_lines) {
             return Some(self.buffer.len_bytes());
         }
+        if let Some(d) = l.hidden_diagram(p) {
+            // On a picture: the start of its source.
+            let first = (d.lines.start + 1).min(n_lines.saturating_sub(1));
+            return Some(self.buffer.line_start(first));
+        }
         let Some(pl) = l.lines.iter().find(|pl| pl.line == line) else {
             // Outside the painted window (dragging past the viewport).
             let before = l.lines.first().is_none_or(|pl| line < pl.line);
@@ -2566,11 +2752,26 @@ impl Editor {
     }
 
     /// The fenced code block painted at window position `p`, by its start,
-    /// and whether `p` is on its copy button.
-    pub(crate) fn code_hover_at(&self, p: Point<Pixels>) -> Option<(usize, bool)> {
+    /// and what of it is there.
+    pub(crate) fn code_hover_at(&self, p: Point<Pixels>) -> Option<(usize, CodeHit)> {
         let l = self.layout.as_ref()?;
         let b = l.code_boxes.iter().find(|b| b.contains(p))?;
-        Some((b.block.start, b.button.is_some_and(|r| r.contains(&p))))
+        let on = |r: Option<Bounds<Pixels>>| r.is_some_and(|r| r.contains(&p));
+        let hit = if on(b.button) {
+            CodeHit::Copy
+        } else if on(b.menu) {
+            CodeHit::Menu
+        } else {
+            CodeHit::Block
+        };
+        Some((b.block.start, hit))
+    }
+
+    /// `p` is on a Diagram whose source is hidden.
+    fn on_hidden_diagram(&self, p: Point<Pixels>) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|l| l.hidden_diagram(p).is_some())
     }
 
     /// The first line of the grid table at or near window position `p`.
@@ -3575,7 +3776,10 @@ mod tests {
         vcx.simulate_mouse_move(over, None, Modifiers::none());
         vcx.run_until_parked();
         w.update(vcx, |e, _, _| {
-            assert_eq!(e.code_hover, Some((CODE.find("```").unwrap(), false)));
+            assert_eq!(
+                e.code_hover,
+                Some((CODE.find("```").unwrap(), super::CodeHit::Block))
+            );
             let l = e.layout.as_ref().unwrap();
             assert_eq!(l.code_boxes.len(), 1);
             l.code_boxes[0]

@@ -684,6 +684,8 @@ impl Sink for gpui_kit::A11ySubtreeBuilder<'_> {
 
 /// What the document node shows for one frame.
 pub(crate) struct Snapshot {
+    /// The Diagrams drawn as pictures: where, their names and sources.
+    pub pictures: Vec<(std::ops::Range<usize>, String, String)>,
     /// The `Buffer::revision` the tree was built from.
     pub revision: u64,
     pub tree: Rc<DocumentTree>,
@@ -763,7 +765,20 @@ impl Snapshot {
             builder.push(out[i], node);
         }
         for (i, b) in tree.blocks.iter().enumerate() {
-            let mut node = block_node(b);
+            let picture = self.pictures.iter().find(|(r, ..)| {
+                matches!(b.kind, NodeKind::CodeBlock { .. })
+                    && b.range.start < r.end
+                    && r.start < b.range.end
+            });
+            let mut node = match picture {
+                Some((_, name, source)) => {
+                    let mut p = Node::new(Role::Image);
+                    p.set_label(name.clone());
+                    p.set_description(source.clone());
+                    p
+                }
+                None => block_node(b),
+            };
             node.set_children(
                 tree.kids[i]
                     .iter()
@@ -1353,6 +1368,7 @@ pub(crate) mod tests {
         fn of(t: &DocumentTree) -> Self {
             let at = t.runs.runs[0].start;
             Snapshot {
+                pictures: vec![],
                 revision: 1,
                 tree: Rc::new(t.clone()),
                 anchor: at,
@@ -1366,6 +1382,7 @@ pub(crate) mod tests {
     /// The nodes a frame pushes, with their ids.
     fn nodes_of(s: &Snapshot) -> Vec<(NodeId, Node)> {
         let s = Snapshot {
+            pictures: vec![],
             tree: s.tree.clone(),
             cell: s.cell.clone(),
             ..*s
@@ -1450,6 +1467,7 @@ pub(crate) mod tests {
 
     fn snapshot(text: &str, anchor: usize, caret: usize, cell: Option<&str>) -> Snapshot {
         Snapshot {
+            pictures: vec![],
             revision: 1,
             tree: Rc::new(tree_at(text, caret)),
             anchor,

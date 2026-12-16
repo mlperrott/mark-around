@@ -1,0 +1,8 @@
+flowchart LR
+    A[Open file] --> B{Is it Markdown?}
+    B -->|Yes| C[Render it]
+    B -->|No| D[Say so]
+    C --> E((Done))
+    subgraph one [Editing]
+      C --> F[(Journal)]
+    end

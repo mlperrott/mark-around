@@ -69,7 +69,7 @@ pub(crate) struct ViewSlot {
     pending_table: Option<crate::structure::PendingStructural>,
     table_hover: Option<usize>,
     chrome_hover: Option<(usize, crate::canvas::Chrome)>,
-    code_hover: Option<(usize, bool)>,
+    code_hover: Option<(usize, crate::canvas::CodeHit)>,
     grip_drag: Option<crate::structure::GripDrag>,
     drag_cell: Option<crate::structure::DragCell>,
     focus_mode: bool,
