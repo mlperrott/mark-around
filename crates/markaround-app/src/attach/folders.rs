@@ -6,9 +6,9 @@ use super::*;
 /// The file a paste of image data wrote, and the folders it made for it
 /// (the attachments folder, and any missing above it), deepest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Written {
-    pub file: PathBuf,
-    pub made: Vec<PathBuf>,
+pub(super) struct Written {
+    pub(super) file: PathBuf,
+    pub(super) made: Vec<PathBuf>,
 }
 
 /// Take away each file of `written` again, then each folder made for them

@@ -87,13 +87,13 @@ pub(crate) use place::pasted_extension;
 use place::*;
 
 /// The extensions of the images the canvas draws.
-pub(crate) const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg"];
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
 /// The setting naming the attachments folder.
-pub(crate) const FOLDER_KEY: &str = "attachments_folder";
+const FOLDER_KEY: &str = "attachments_folder";
 
 /// The attachments folder when the setting is absent.
-pub(crate) const DEFAULT_FOLDER: &str = "assets";
+const DEFAULT_FOLDER: &str = "assets";
 
 /// `p` names an image the canvas draws, by its extension.
 pub(crate) fn is_image(p: &Path) -> bool {
@@ -104,19 +104,19 @@ pub(crate) fn is_image(p: &Path) -> bool {
 
 /// Where images dropped on a Document go, as known when they are dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Plan {
+struct Plan {
     /// The Document's folder; `None` for an Untitled Document.
-    pub doc_dir: Option<PathBuf>,
+    doc_dir: Option<PathBuf>,
     /// The Folder open in the Document's window (canonical).
-    pub folder: Option<PathBuf>,
+    folder: Option<PathBuf>,
     /// Where images from elsewhere are copied; `None` links them in place.
-    pub attachments: Option<PathBuf>,
+    attachments: Option<PathBuf>,
 }
 
 impl Plan {
     /// The plan for the Document at `doc`, in a window with Folder
     /// `folder` open, with `setting` the attachments folder setting.
-    pub(crate) fn new(doc: Option<&Path>, folder: Option<&Path>, setting: Option<&str>) -> Self {
+    fn new(doc: Option<&Path>, folder: Option<&Path>, setting: Option<&str>) -> Self {
         let doc_dir = doc.and_then(Path::parent).map(|d| {
             if d.as_os_str().is_empty() {
                 PathBuf::from(".")
@@ -140,17 +140,17 @@ impl Plan {
 
 /// An image placed for linking: its alt text and destination, as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Placed {
-    pub alt: String,
-    pub dest: String,
+struct Placed {
+    alt: String,
+    dest: String,
     /// What a paste of image data wrote for it, which is no one else's:
     /// removed again if the image is not inserted. None for a dropped or
     /// pasted file and its copy, which are kept.
-    pub written: Option<Written>,
+    written: Option<Written>,
 }
 
 impl Placed {
-    pub(crate) fn markdown(&self) -> String {
+    fn markdown(&self) -> String {
         format!("![{}]({})", self.alt, self.dest)
     }
 }
@@ -256,10 +256,9 @@ impl Editor {
 
     /// Insert the image files among `paths` at `spot`, copying them to the
     /// attachments folder first if they must be (see the module docs), in
-    /// the resident view: the one dropped on or pasted in.
-    /// The other files, Markdown included (a drop opens those before it
-    /// gets here), are named in the status line. True if images are on
-    /// their way.
+    /// the resident view: the one dropped on or pasted in. The other files,
+    /// Markdown included (a drop opens those before it gets here), are
+    /// named in the status line. True if images are on their way.
     pub(crate) fn insert_image_files(
         &mut self,
         paths: &[PathBuf],
@@ -407,7 +406,7 @@ impl Editor {
     /// the Document, at `path`. Returns what a paste wrote for images not
     /// inserted, which is no one's, nor are the folders it made for them:
     /// for the caller to take away (`remove_written`) off the UI thread.
-    pub(crate) fn finish_image_files(
+    fn finish_image_files(
         &mut self,
         placed: Vec<Result<Placed, String>>,
         spot: Spot,
@@ -469,7 +468,7 @@ impl Editor {
     /// Insert Markdown images `images` at `spot`, as the module docs say:
     /// on an empty line each on its own block, else inline with spaces
     /// between. One undo step; the caret ends after them.
-    pub(crate) fn insert_images(&mut self, images: &[String], spot: Spot) -> bool {
+    fn insert_images(&mut self, images: &[String], spot: Spot) -> bool {
         if self.locked() || images.is_empty() {
             return false;
         }

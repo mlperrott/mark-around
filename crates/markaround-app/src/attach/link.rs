@@ -26,7 +26,7 @@ pub(super) fn alt_text(p: &Path) -> String {
 }
 
 /// One path component as written in a link: UTF-8, with the characters
-/// listed in the module docs `%XX`-escaped. A `\\` is refused.
+/// listed in the docs of `attach.rs` `%XX`-escaped. A `\\` is refused.
 fn encode(part: &std::ffi::OsStr) -> Result<String, String> {
     let s = part
         .to_str()
