@@ -20,6 +20,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 mod code;
+#[cfg(test)]
+mod drawing_tests;
 mod frame;
 mod grid;
 mod measure;
