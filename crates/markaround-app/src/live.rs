@@ -1701,19 +1701,10 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::ViewMode;
+    use crate::test_support::editor;
     use crate::{Editor, LINE_H};
-    use gpui_kit::{TestAppContext, WindowHandle};
+    use gpui_kit::TestAppContext;
     use markaround_text::Buffer;
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
-    }
 
     /// Source Mode, which decorates blocks only to find fenced code,
     /// decorates only blocks that can hold it.

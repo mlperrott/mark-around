@@ -14,33 +14,12 @@
 //! by hand or by another MarkAround is kept; a file that exists but cannot
 //! be read is never overwritten.
 
+use crate::paths::{write_whole, Durability};
 use gpui_kit::{App, Global};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The settings file's name in the config directory.
 const FILE: &str = "settings.conf";
-
-/// The per-user config directory: `$XDG_CONFIG_HOME/markaround` (or
-/// `~/.config/markaround`) on Linux and BSD, `~/Library/Application
-/// Support/MarkAround` on macOS, `%APPDATA%\MarkAround` on Windows.
-fn config_dir() -> Option<PathBuf> {
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    if cfg!(target_os = "windows") {
-        return env("APPDATA").map(|d| d.join("MarkAround"));
-    }
-    if cfg!(target_os = "macos") {
-        return env("HOME").map(|h| h.join("Library/Application Support/MarkAround"));
-    }
-    env("XDG_CONFIG_HOME")
-        .or_else(|| env("HOME").map(|h| h.join(".config")))
-        .map(|d| d.join("markaround"))
-}
 
 /// Where the settings file is. `None` in tests, which never touch the
 /// user's real settings (a test that saves passes its own path).
@@ -48,7 +27,7 @@ pub(crate) fn settings_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    config_dir().map(|d| d.join(FILE))
+    crate::paths::config_dir().map(|d| d.join(FILE))
 }
 
 /// The file's lines, kept verbatim except for the values set, and
@@ -146,7 +125,7 @@ impl UserSettings {
         };
         let mut on_disk = read(path)?;
         on_disk.set(key, value);
-        write_atomically(path, &on_disk.to_text())?;
+        write_whole(path, on_disk.to_text().as_bytes(), Durability::Synced)?;
         self.settings = on_disk;
         Ok(())
     }
@@ -159,37 +138,6 @@ fn read(path: &Path) -> std::io::Result<Settings> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(e) => Err(e),
     }
-}
-
-/// Write `text` to `path` whole: to a temporary file of this process's
-/// own, synced, then renamed over it, so a crash never leaves half a file
-/// and two MarkArounds saving at once never write into one temporary
-/// file. The temporary file is removed if anything fails.
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = tmp_path(path);
-    let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        // Best effort: the write's own error is the one to report.
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
-/// A temporary file next to `path`, unique to this process and save.
-fn tmp_path(path: &Path) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.{n}.tmp", std::process::id()));
-    path.with_file_name(name)
 }
 
 /// The value of `key` in the user's settings.
@@ -295,11 +243,5 @@ mod tests {
         let s = Settings::parse("\u{feff}ribbon_display = classic\n");
         assert_eq!(s.get("ribbon_display"), Some("classic"));
         assert_eq!(s.to_text(), "\u{feff}ribbon_display = classic\n");
-    }
-
-    #[test]
-    fn temporary_files_are_unique() {
-        let p = std::path::Path::new("/x/settings.conf");
-        assert_ne!(super::tmp_path(p), super::tmp_path(p));
     }
 }

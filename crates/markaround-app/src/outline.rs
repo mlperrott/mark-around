@@ -216,22 +216,12 @@ fn visible_rows(o: &Outline, collapsed: &HashSet<u64>) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use crate::live::ViewMode;
+    use crate::test_support::editor;
     use crate::Editor;
-    use gpui_kit::{TestAppContext, WindowHandle};
+    use gpui_kit::TestAppContext;
     use markaround_syntax::commands::Command;
-    use markaround_text::Buffer;
 
     const DOC: &str = "intro\n\n# **One**\n\ntext\n\n## [Two](u)\n\n### Three\n\n# Four\n";
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
-    }
 
     fn titles(e: &mut Editor) -> Vec<(usize, String)> {
         e.outline_view()

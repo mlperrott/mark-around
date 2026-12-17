@@ -185,31 +185,16 @@ impl Editor {
         };
         // The patch as the smallest replacement: the row's common start and
         // end stay as they are.
-        let (o, n) = (old.as_bytes(), patch.text.as_bytes());
-        let mut pre = o.iter().zip(n).take_while(|(a, b)| a == b).count();
-        while !(old.is_char_boundary(pre) && patch.text.is_char_boundary(pre)) {
-            pre -= 1;
-        }
-        let max_suf = o.len().min(n.len()) - pre;
-        let mut suf = o
-            .iter()
-            .rev()
-            .zip(n.iter().rev())
-            .take(max_suf)
-            .take_while(|(a, b)| a == b)
-            .count();
-        while !(old.is_char_boundary(o.len() - suf) && patch.text.is_char_boundary(n.len() - suf)) {
-            suf -= 1;
-        }
-        let edit = line.start + pre..line.end - suf;
-        let with = patch.text.get(pre..n.len() - suf).unwrap_or("");
-        if edit.is_empty() && with.is_empty() {
+        if let Some((r, with)) = crate::find::smallest_edit(&old, &patch.text) {
+            let edit = line.start + r.start..line.start + r.end;
+            if self.replace_raw(edit, with, boundary).is_none() {
+                return Some(None);
+            }
+        } else {
             // Nothing changes (a space taken by the padding), but it is
             // still an edit: a word boundary for undo, and the caret moves.
             self.group_boundary(boundary);
             self.after_edit();
-        } else if self.replace_raw(edit, with, boundary).is_none() {
-            return Some(None);
         }
         let landed = line.start + patch.inserted.start..line.start + patch.inserted.end;
         self.caret = landed.end;
@@ -626,19 +611,10 @@ impl Editor {
 #[cfg(test)]
 #[allow(clippy::string_slice)]
 mod tests {
+    use crate::test_support::editor;
     use crate::Editor;
-    use gpui_kit::{EntityInputHandler, TestAppContext, VisualTestContext, WindowHandle};
+    use gpui_kit::{EntityInputHandler, TestAppContext, VisualTestContext};
     use markaround_text::Buffer;
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
-    }
 
     fn text(e: &Editor) -> String {
         e.buffer.text()

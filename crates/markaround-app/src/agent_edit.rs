@@ -240,18 +240,8 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::live::ViewMode;
-    use gpui_kit::{TestAppContext, WindowHandle};
-    use markaround_text::Buffer;
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
-    }
+    use crate::test_support::editor;
+    use gpui_kit::TestAppContext;
 
     /// Every byte: the whole Document in view.
     const EVERYWHERE: Range<usize> = 0..usize::MAX;

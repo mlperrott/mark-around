@@ -273,7 +273,7 @@ mod tests {
     use super::{Notice, INFO_FOR};
     use crate::workspace::Workspace;
     use crate::Editor;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use std::time::Duration;
 
     struct Win {
@@ -298,17 +298,8 @@ mod tests {
         crate::ribbon::bind_keys_for_tests(cx);
         // In the Document, Tab is a tab.
         cx.update(crate::bind_editor_keys);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
         let p = path.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(None, vec![p], window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let vcx = VisualTestContext::from_window(w.into(), cx);
-        vcx.run_until_parked();
+        let (ws, vcx) = crate::test_support::open_workspace(cx, None, vec![p]);
         let editor = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
         let mut win = Win {
             _dir: dir,

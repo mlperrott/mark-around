@@ -8,37 +8,21 @@
 //! means when evicting. Everything here is best effort: a cache that
 //! cannot be read or written just misses.
 
+use crate::paths::{write_whole, Durability};
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 /// The default cap: 200 MB.
 pub(crate) const DISK_CAP: u64 = 200 * 1024 * 1024;
 
-/// Where the cache lives: `$XDG_CACHE_HOME/markaround/images` (else
-/// `~/.cache`) on Linux, `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on
-/// Windows.
+/// Where the cache lives: `images` in the cache directory.
 pub(crate) fn default_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("markaround-test-cache-{}", std::process::id()));
     }
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let base = if cfg!(target_os = "windows") {
-        env("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        env("HOME").map(|h| h.join("Library/Caches"))
-    } else {
-        env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache")))
-    };
-    base.unwrap_or_else(std::env::temp_dir)
-        .join("markaround")
-        .join("images")
+    crate::paths::cache_dir().join("images")
 }
 
 #[derive(Debug)]
@@ -85,22 +69,13 @@ impl DiskCache {
         if size > self.cap {
             return Ok(());
         }
-        fs::create_dir_all(&self.dir)?;
         let path = self.file(key);
         let mut data = Vec::with_capacity(size as usize);
         data.extend_from_slice(&(key.len() as u32).to_le_bytes());
         data.extend_from_slice(key.as_bytes());
         data.extend_from_slice(bytes);
-        // Written aside, then moved in: a reader never sees half an entry.
-        // The name is this write's own: two threads may store one key.
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
-        if let Err(e) = fs::write(&tmp, &data).and_then(|()| fs::rename(&tmp, &path)) {
-            // Best effort: what is left is only a stray temporary file.
-            fs::remove_file(&tmp).ok();
-            return Err(e);
-        }
+        // Whole: a reader never sees half an entry.
+        write_whole(&path, &data, Durability::Cached)?;
         self.evict(&path);
         Ok(())
     }

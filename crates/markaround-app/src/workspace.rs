@@ -2197,24 +2197,14 @@ mod tests {
     /// represents its file (the macOS title's Cmd-click menu).
     #[gpui_kit::test]
     fn the_window_names_the_focused_file_without_its_folders(cx: &mut TestAppContext) {
-        use gpui_kit::{AppContext as _, Entity, VisualTestContext};
         let (d, _) = files(&[("a.md", "a")]);
         // Opened by a path with `..` (a followed link): the window still
         // represents the file by its absolute, canonical path (Neon).
         fs::create_dir(d.path().join("sub")).unwrap();
         let p = vec![d.path().join("sub").join("..").join("a.md")];
         crate::ribbon::init_for_tests(cx);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
         let dir = d.path().to_path_buf();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(Some(dir), p, window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let mut cx = VisualTestContext::from_window(w.into(), cx);
-        cx.run_until_parked();
+        let (ws, mut cx) = crate::test_support::open_workspace(cx, Some(dir), p);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
         let file = fs::canonicalize(d.path().join("a.md")).unwrap();
         assert_eq!(cx.window_title().as_deref(), Some("a.md — MarkAround"));
@@ -2448,20 +2438,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn the_grid_picker_inserts_the_table_hovered(cx: &mut TestAppContext) {
-        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+        use gpui_kit::Modifiers;
         let (_d, p) = files(&[("a.md", "para\n")]);
         crate::ribbon::init_for_tests(cx);
         crate::ribbon::bind_keys_for_tests(cx);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(None, p, window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws = slot.borrow().clone().unwrap();
-        let mut vcx = VisualTestContext::from_window(w.into(), cx);
-        vcx.run_until_parked();
+        let (ws, mut vcx) = crate::test_support::open_workspace(cx, None, p);
         let (ribbon, editor) = ws.read_with(&vcx, |ws, _| {
             (ws.ribbon.clone(), ws.active_editor().cloned().unwrap())
         });
@@ -3138,20 +3119,11 @@ mod tests {
     /// the language field lives only while its list is open.
     #[gpui_kit::test]
     fn locked_pickers_open_nothing(cx: &mut TestAppContext) {
-        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+        use gpui_kit::{Modifiers, VisualTestContext};
         let (_d, p) = files(&[("a.md", "para\n")]);
         crate::ribbon::init_for_tests(cx);
         crate::ribbon::bind_keys_for_tests(cx);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(None, p, window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws = slot.borrow().clone().unwrap();
-        let mut vcx = VisualTestContext::from_window(w.into(), cx);
-        vcx.run_until_parked();
+        let (ws, mut vcx) = crate::test_support::open_workspace(cx, None, p);
         let (ribbon, editor) = ws.read_with(&vcx, |ws, _| {
             (ws.ribbon.clone(), ws.active_editor().cloned().unwrap())
         });

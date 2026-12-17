@@ -282,7 +282,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::Workspace;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use std::fs;
     use std::path::PathBuf;
 
@@ -321,16 +321,7 @@ mod tests {
         crate::ribbon::init_for_tests(cx);
         cx.update(crate::bind_all_keys);
         let dir = d.path().to_path_buf();
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(Some(dir), open, window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let cx = VisualTestContext::from_window(w.into(), cx);
-        cx.run_until_parked();
+        let (ws, cx) = crate::test_support::open_workspace(cx, Some(dir), open);
         Win { ws, cx, _dir: d }
     }
 

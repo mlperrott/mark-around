@@ -480,19 +480,9 @@ mod tests {
     use super::*;
     use crate::live::ViewMode;
     use crate::preview::LineView;
-    use gpui_kit::{TestAppContext, VisualTestContext, WindowHandle};
+    use crate::test_support::editor;
+    use gpui_kit::{TestAppContext, VisualTestContext};
     use markaround_highlight::highlight;
-    use markaround_text::Buffer;
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
-    }
 
     /// The text of `line` drawn with role `role`.
     fn coloured(v: &LineView, role: Role) -> Vec<String> {

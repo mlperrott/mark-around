@@ -1213,9 +1213,10 @@ mod tests {
     use super::{
         absolute_dest, alt_text, is_image, link_dest, place, publish, Placed, Plan, Spot, Written,
     };
+    use crate::test_support::editor;
     use crate::Editor;
     use gpui_kit::{Task, TestAppContext, WindowHandle};
-    use markaround_text::Buffer;
+
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -1807,16 +1808,6 @@ mod tests {
             place(&d.path().join("dir.png"), &plan).unwrap_err(),
             "dir.png: not a file"
         );
-    }
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
     }
 
     const A: &str = "![a](a.png)";

@@ -1079,7 +1079,6 @@ impl Ribbon {
         }
     }
 
-    /// Show the window's Folder tree state (see `tree`).
     /// Tell the Ribbon whether the editor area is split.
     pub(crate) fn set_split(&mut self, split: bool, cx: &mut Context<Self>) {
         if self.split != split {
@@ -1088,6 +1087,7 @@ impl Ribbon {
         }
     }
 
+    /// Show the window's Folder tree state (see `tree`).
     pub(crate) fn set_tree(&mut self, tree: Option<bool>, cx: &mut Context<Self>) {
         if self.tree != tree {
             self.tree = tree;
@@ -2394,10 +2394,10 @@ pub(crate) fn init_for_tests(cx: &mut gpui_kit::TestAppContext) {
 mod tests {
     use super::{bind_keys, Ribbon, F};
     use crate::live::ViewMode;
+    use crate::test_support::editor;
     use crate::Editor;
     use gpui_kit::{AppContext as _, TestAppContext, WindowHandle};
     use markaround_syntax::commands::Command;
-    use markaround_text::Buffer;
 
     /// Table Tools' commands each have their own icon: none looks like
     /// another (the same icon, turned the same way), and none like the
@@ -2424,16 +2424,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
     }
 
     fn select(cx: &mut TestAppContext, w: WindowHandle<Editor>, anchor: usize, caret: usize) {

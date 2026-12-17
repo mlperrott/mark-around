@@ -101,9 +101,9 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use crate::live::ViewMode;
-    use crate::workspace::Workspace;
+
     use crate::Editor;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
     /// The platform's modifier for Undo.
     const M: &str = if cfg!(target_os = "macos") {
@@ -127,16 +127,7 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             crate::ribbon::init_for_tests(cx);
             cx.update(crate::bind_all_keys);
-            let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-            let keep = slot.clone();
-            let w = cx.add_window(move |window, cx| {
-                let ws = cx.new(|cx| Workspace::new(None, vec![path], window, cx));
-                *keep.borrow_mut() = Some(ws.clone());
-                gpui_kit::base::Root::new(ws, window, cx)
-            });
-            let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-            let mut vcx = VisualTestContext::from_window(w.into(), cx);
-            vcx.run_until_parked();
+            let (ws, mut vcx) = crate::test_support::open_workspace(cx, None, vec![path]);
             let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
             let focus = e.read_with(&vcx, |e, _| e.focus.clone());
             vcx.update(|window, cx| window.focus(&focus, cx));

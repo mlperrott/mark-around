@@ -691,20 +691,11 @@ impl Editor {
 #[allow(clippy::string_slice)]
 mod tests {
     use super::{Outcome, TableCommand as C};
+    use crate::test_support::editor;
     use crate::Editor;
-    use gpui_kit::{TestAppContext, WindowHandle};
+    use gpui_kit::TestAppContext;
     use markaround_table::Align;
     use markaround_text::Buffer;
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
-    }
 
     fn after(e: &mut Editor, s: &str) {
         let at = e.buffer.text().find(s).unwrap() + s.len();

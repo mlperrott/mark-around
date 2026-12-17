@@ -148,7 +148,7 @@ impl Ribbon {
 #[cfg(test)]
 mod tests {
     use crate::workspace::Workspace;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
     fn window(
         cx: &mut TestAppContext,
@@ -165,16 +165,7 @@ mod tests {
             .collect();
         crate::ribbon::init_for_tests(cx);
         cx.update(crate::bind_all_keys);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(None, paths, window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let cx = VisualTestContext::from_window(w.into(), cx);
-        cx.run_until_parked();
+        let (ws, cx) = crate::test_support::open_workspace(cx, None, paths);
         (d, ws, cx)
     }
 
@@ -319,22 +310,12 @@ mod tests {
         /// new Display Mode.
         #[gpui_kit::test]
         fn with_no_document_the_keyboard_goes_back(cx: &mut TestAppContext) {
-            use gpui_kit::AppContext as _;
             // An empty Folder's window: no Document.
             let d = tempfile::tempdir().unwrap();
             let dir = d.path().to_path_buf();
             crate::ribbon::init_for_tests(cx);
             cx.update(crate::bind_all_keys);
-            let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-            let keep = slot.clone();
-            let w = cx.add_window(move |window, cx| {
-                let ws = cx.new(|cx| Workspace::new(Some(dir), vec![], window, cx));
-                *keep.borrow_mut() = Some(ws.clone());
-                gpui_kit::base::Root::new(ws, window, cx)
-            });
-            let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-            let mut cx = VisualTestContext::from_window(w.into(), cx);
-            cx.run_until_parked();
+            let (ws, mut cx) = crate::test_support::open_workspace(cx, Some(dir), vec![]);
             assert_eq!(ws.read_with(&cx, |ws, _| ws.editors().count()), 0);
             let ribbon = ws.read_with(&cx, |ws, _| ws.ribbon().clone());
             let elsewhere = cx.update(|window, cx| {

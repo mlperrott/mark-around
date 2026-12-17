@@ -1,7 +1,7 @@
 //! GFM table model and serialization (ADR-0002).
 //!
 //! * Cell Edit: rewrites only the edited row, keeping its pipe style, padding
-//!   and Overflow Cells (`Table::cell_edit`).
+//!   and Overflow Cells (`Table::cell_splice`).
 //! * Structural Table Edit: rewrites the whole table padded and rectangular
 //!   (`Table::structural_edit`), refusing to drop Overflow Cells unless told
 //!   and saying how many it would drop.
@@ -310,27 +310,6 @@ impl Table {
         )
     }
 
-    pub fn overflow_cells(&self) -> usize {
-        self.rows
-            .iter()
-            .map(|r| r.segs.len().saturating_sub(self.cols))
-            .sum()
-    }
-
-    /// Cell Edit: returns the byte range (in the table text) of the row's
-    /// line and its replacement, with `new` as the cell's whole text.
-    /// Everything else is untouched.
-    pub fn cell_edit(
-        &self,
-        row: usize,
-        col: usize,
-        new: &str,
-    ) -> Result<(Range<usize>, String), EditError> {
-        let len = self.cell(row, col).ok_or(EditError::OutOfRange)?.len();
-        let p = self.cell_splice(row, col, 0..len, new)?;
-        Ok((p.line, p.text))
-    }
-
     /// Cell Edit as a splice: replace `within` (byte offsets from the start
     /// of the cell's text, as `cell_range` gives it; it may reach into the
     /// whitespace after the text, up to the cell's next pipe) with
@@ -583,21 +562,6 @@ impl Table {
         } else {
             ""
         }
-    }
-
-    /// Whole-table padded form (no trailing newline). Fails on Overflow Cells
-    /// unless `drop_overflow` (the caller has confirmed with the user).
-    pub fn serialize_padded(&self, eol: &str, drop_overflow: bool) -> Result<String, EditError> {
-        let n = self.overflow_cells();
-        if n > 0 && !drop_overflow {
-            return Err(EditError::DropsOverflow(n));
-        }
-        Ok(Self::pad_all(
-            &self.grid(),
-            &self.aligns,
-            self.indent(),
-            eol,
-        ))
     }
 
     /// How many Overflow Cells `edit` would drop: those in the rows it
@@ -856,17 +820,6 @@ impl Table {
         Ok(out)
     }
 
-    /// Byte range (in the table text) of the whole table: from its first
-    /// byte to the end of its last line, without a final line break.
-    pub fn text_range(&self) -> Range<usize> {
-        let end = self
-            .rows
-            .last()
-            .map_or(0, |r| r.line.end)
-            .max(self.delim.line.end);
-        0..end
-    }
-
     /// Byte range (in the table text) of row `row`'s line, without its line
     /// break. Row 0 is the header; the delimiter row is not counted.
     pub fn row_line(&self, row: usize) -> Option<Range<usize>> {
@@ -890,6 +843,42 @@ impl Table {
     /// Delimiter row line range (useful for hit-testing).
     pub fn delimiter_line(&self) -> Range<usize> {
         self.delim.line.clone()
+    }
+}
+
+/// What only the tests ask of a table.
+#[cfg(test)]
+impl Table {
+    /// How many Overflow Cells the table holds.
+    fn overflow_cells(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|r| r.segs.len().saturating_sub(self.cols))
+            .sum()
+    }
+
+    /// A Cell Edit of the cell's whole text: the range of the row's line
+    /// and its replacement.
+    fn cell_edit(
+        &self,
+        row: usize,
+        col: usize,
+        new: &str,
+    ) -> Result<(Range<usize>, String), EditError> {
+        let len = self.cell(row, col).ok_or(EditError::OutOfRange)?.len();
+        let p = self.cell_splice(row, col, 0..len, new)?;
+        Ok((p.line, p.text))
+    }
+
+    /// The whole table's range: from its first byte to the end of its last
+    /// line, without a final line break.
+    fn text_range(&self) -> Range<usize> {
+        let end = self
+            .rows
+            .last()
+            .map_or(0, |r| r.line.end)
+            .max(self.delim.line.end);
+        0..end
     }
 }
 
@@ -1231,7 +1220,7 @@ mod tests {
             Err(EditError::DropsOverflow(1))
         );
         let out = t.structural_edit(&edit, "\n", true).unwrap();
-        assert!(!out.contains('z'));
+        assert!(out.contains("| x   |  y  |") && !out.contains('z'));
         // Deleting the row that holds them drops nothing the user kept.
         let del = Structural::DeleteRows(2..3);
         assert_eq!(t.overflow_dropped_by(&del), 0);
@@ -1239,14 +1228,6 @@ mod tests {
             t.structural_edit(&del, "\n", false).unwrap(),
             "| a   |  b  |\n| --- | :-: |\n| 1   |  2  |"
         );
-        assert_eq!(
-            t.serialize_padded("\n", false),
-            Err(EditError::DropsOverflow(1))
-        );
-        assert!(t
-            .serialize_padded("\n", true)
-            .unwrap()
-            .contains("| x   |  y  |"));
     }
 
     fn edit(s: &str, e: Structural) -> String {
