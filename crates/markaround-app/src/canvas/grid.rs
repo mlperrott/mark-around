@@ -5,17 +5,17 @@ use super::*;
 
 /// A row of a grid table, as placed for this frame. Its cells are placed
 /// from `left`, scrolled as the table is.
-pub(super) struct GridRow<'a> {
+struct GridRow<'a> {
     line: usize,
-    pub(super) row: &'a TableRow,
+    row: &'a TableRow,
     view: &'a LineView,
-    pub(super) cells: &'a [PaintedCell],
+    cells: &'a [PaintedCell],
     /// What shows of the table: its text column's width of it, from as far
     /// as it is scrolled.
-    pub(super) left: Pixels,
-    pub(super) right: Pixels,
-    pub(super) top: Pixels,
-    pub(super) h: Pixels,
+    left: Pixels,
+    right: Pixels,
+    top: Pixels,
+    h: Pixels,
     /// The line's text, without the line break.
     start: usize,
     end: usize,
@@ -81,7 +81,7 @@ impl Drawing {
             view: &view,
             cells: &cells,
             left,
-            right: (left + total - scroll_x).min(left + px(e.view.column.width)),
+            right: (left + total - scroll_x).min(s.col_right),
             top: s.top(line),
             h: px(s.geometry.height(line)),
             start: e.buffer.line_start(line),
@@ -316,6 +316,47 @@ impl Drawing {
             let mark = dragged.and_then(|g| drop_mark(b, g));
             quads.extend(mark.map(|m| fill(m, pal().caret)));
         }
+    }
+}
+
+/// The grid of table row `r`: stripes, borders and the header rule.
+fn table_quads(r: &GridRow, layers: &mut Layers) {
+    let (t, left, right, top, h) = (r.row, r.left, r.right, r.top, r.h);
+    let row = |y0: Pixels, y1: Pixels, color: Rgba| {
+        fill(
+            Bounds::from_corners(point(left, y0), point(right, y1)),
+            color,
+        )
+    };
+    if t.kind == RowKind::Delimiter {
+        layers.quads.push(row(top, top + h, pal().table_grid));
+        return;
+    }
+    let striped = match t.kind {
+        RowKind::Body(i) => i % 2 == 1,
+        _ => true,
+    };
+    if striped {
+        layers.under.push(row(top, top + h, pal().table_stripe));
+    }
+    if t.kind == RowKind::Header {
+        layers.quads.push(row(top, top + px(1.), pal().table_grid));
+    } else {
+        layers
+            .quads
+            .push(row(top + h - px(1.), top + h, pal().table_grid));
+    }
+    let mut rule = |x: Pixels| {
+        layers.quads.push(fill(
+            Bounds::new(point(left + x, top), size(px(1.), h)),
+            pal().table_grid,
+        ))
+    };
+    for c in r.cells {
+        rule(c.x);
+    }
+    if let Some(c) = r.cells.last() {
+        rule(c.x + c.w - px(1.));
     }
 }
 

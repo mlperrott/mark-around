@@ -1,6 +1,6 @@
-//! A frame of the canvas: what it is drawn from (`FrameView`), and the drawing,
-//! line by line (`Drawing`). Text lines are drawn in `text.rs`, rows of grid
-//! tables in `grid.rs`, code blocks' buttons in `code.rs`.
+//! A frame of the canvas: what it is drawn from (`FrameView`), and the
+//! drawing, line by line (`Drawing`). Text lines are drawn in `text.rs`, grid
+//! tables in `grid.rs`, fenced code blocks' boxes and buttons in `code.rs`.
 
 use super::*;
 
@@ -40,10 +40,10 @@ pub(super) struct FrameView {
     /// Where lines that don't wrap (other than code) are cut off: short of
     /// the scrollbar.
     pub(super) cut_right: Pixels,
-    pub(super) scroll_y: Pixels,
+    scroll_y: Pixels,
     pub(super) geometry: Rc<Geometry>,
     /// The lines in view.
-    pub(super) lines: Range<usize>,
+    lines: Range<usize>,
     /// Reading Mode has no caret to type at, nor table chrome.
     pub(super) reading: bool,
     pub(super) show_caret: bool,

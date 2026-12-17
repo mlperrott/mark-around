@@ -35,7 +35,6 @@ mod text;
 pub(crate) use code::CodeHit;
 use code::*;
 use frame::*;
-use grid::*;
 use paint::*;
 use scroll::*;
 pub(crate) use scroll::{ScrollAnchor, ScrollDrag};

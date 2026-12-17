@@ -3,6 +3,8 @@
 
 use super::*;
 
+const QUOTE_BAR_W: f32 = 3.0;
+const CHECKBOX: f32 = 13.0;
 /// The stub that shows a selected line break.
 const BREAK_W: f32 = 6.0;
 /// How strongly the tint over a Diagram holding a match or a selection, and
@@ -13,7 +15,7 @@ const DIAGRAM_CURRENT_ALPHA: f32 = 0.55;
 /// A line outside grid tables, as placed for this frame.
 pub(super) struct TextLine<'a> {
     pub(super) view: &'a LineView,
-    pub(super) rows: &'a Rows,
+    rows: &'a Rows,
     /// Its text, without the line break.
     start: usize,
     end: usize,
@@ -228,5 +230,68 @@ impl FrameView {
         }
         let accent: Hsla = pal().accent.into();
         (!self.sel.is_empty() && over(&self.sel)).then(|| accent.opacity(DIAGRAM_TINT_ALPHA))
+    }
+}
+
+/// Quote bars, a rule, and task checkboxes for line `l`, drawn `h` tall; the
+/// text column runs from `left` to `right`.
+fn block_quads(l: &TextLine, left: Pixels, right: Pixels, h: Pixels, layers: &mut Layers) {
+    let &TextLine {
+        view,
+        rows,
+        origin,
+        row_h,
+        ..
+    } = l;
+    for (i, kind) in view.quotes.iter().enumerate() {
+        let x = left + px(QUOTE_STEP * i as f32);
+        layers.quads.push(fill(
+            Bounds::new(point(x, origin.y), size(px(QUOTE_BAR_W), h)),
+            kind.map_or(pal().quote_bar, alert_color),
+        ));
+    }
+    if view.rule && right > origin.x {
+        let y = origin.y + h / 2. - px(1.);
+        layers.quads.push(fill(
+            Bounds::from_corners(point(origin.x, y), point(right, y + px(2.))),
+            pal().rule,
+        ));
+    }
+    for t in &view.tasks {
+        let ((r, x0), (_, x1)) = (rows.position(t.disp.start), rows.position(t.disp.end));
+        let side = px(CHECKBOX);
+        let y = origin.y + row_h * r as f32;
+        let at = point(origin.x + (x0 + x1 - side) / 2., y + (row_h - side) / 2.);
+        let b = Bounds::new(at, size(side, side));
+        layers.quads.push(if t.checked {
+            quad(
+                b,
+                px(3.),
+                pal().link,
+                px(0.),
+                pal().link,
+                BorderStyle::Solid,
+            )
+        } else {
+            quad(
+                b,
+                px(3.),
+                pal().background,
+                px(1.),
+                pal().checkbox_border,
+                BorderStyle::Solid,
+            )
+        });
+        if t.checked {
+            let mut p = PathBuilder::stroke(px(1.8));
+            let s = f32::from(side);
+            let pt = |fx: f32, fy: f32| point(at.x + px(s * fx), at.y + px(s * fy));
+            p.move_to(pt(0.25, 0.52));
+            p.line_to(pt(0.43, 0.70));
+            p.line_to(pt(0.76, 0.32));
+            if let Ok(path) = p.build() {
+                layers.checks.push(path);
+            }
+        }
     }
 }

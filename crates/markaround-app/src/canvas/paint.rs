@@ -1,10 +1,8 @@
-//! The shapes under and over the text: fades, chips, images, Diagrams, and
-//! table and block backgrounds.
+//! The shapes under and over the text that its lines share: fades, carets,
+//! chips, images and Diagrams.
 
 use super::*;
 
-const QUOTE_BAR_W: f32 = 3.0;
-const CHECKBOX: f32 = 13.0;
 /// How strongly the veil over an out-of-date Diagram covers it.
 const STALE_ALPHA: f32 = 0.55;
 
@@ -242,116 +240,6 @@ pub(super) fn block_image(
         }
     }
     None
-}
-
-/// The grid of table row `r`: stripes, borders and the header rule.
-pub(super) fn table_quads(r: &GridRow, layers: &mut Layers) {
-    let (t, left, right, top, h) = (r.row, r.left, r.right, r.top, r.h);
-    let row = |y0: Pixels, y1: Pixels, color: Rgba| {
-        fill(
-            Bounds::from_corners(point(left, y0), point(right, y1)),
-            color,
-        )
-    };
-    if t.kind == RowKind::Delimiter {
-        layers.quads.push(row(top, top + h, pal().table_grid));
-        return;
-    }
-    let striped = match t.kind {
-        RowKind::Body(i) => i % 2 == 1,
-        _ => true,
-    };
-    if striped {
-        layers.under.push(row(top, top + h, pal().table_stripe));
-    }
-    if t.kind == RowKind::Header {
-        layers.quads.push(row(top, top + px(1.), pal().table_grid));
-    } else {
-        layers
-            .quads
-            .push(row(top + h - px(1.), top + h, pal().table_grid));
-    }
-    let mut rule = |x: Pixels| {
-        layers.quads.push(fill(
-            Bounds::new(point(left + x, top), size(px(1.), h)),
-            pal().table_grid,
-        ))
-    };
-    for c in r.cells {
-        rule(c.x);
-    }
-    if let Some(c) = r.cells.last() {
-        rule(c.x + c.w - px(1.));
-    }
-}
-
-/// Quote bars, a rule, and task checkboxes for line `l`, drawn `h` tall; the
-/// text column runs from `left` to `right`.
-pub(super) fn block_quads(
-    l: &TextLine,
-    left: Pixels,
-    right: Pixels,
-    h: Pixels,
-    layers: &mut Layers,
-) {
-    let &TextLine {
-        view,
-        rows,
-        origin,
-        row_h,
-        ..
-    } = l;
-    for (i, kind) in view.quotes.iter().enumerate() {
-        let x = left + px(QUOTE_STEP * i as f32);
-        layers.quads.push(fill(
-            Bounds::new(point(x, origin.y), size(px(QUOTE_BAR_W), h)),
-            kind.map_or(pal().quote_bar, alert_color),
-        ));
-    }
-    if view.rule && right > origin.x {
-        let y = origin.y + h / 2. - px(1.);
-        layers.quads.push(fill(
-            Bounds::from_corners(point(origin.x, y), point(right, y + px(2.))),
-            pal().rule,
-        ));
-    }
-    for t in &view.tasks {
-        let ((r, x0), (_, x1)) = (rows.position(t.disp.start), rows.position(t.disp.end));
-        let side = px(CHECKBOX);
-        let y = origin.y + row_h * r as f32;
-        let at = point(origin.x + (x0 + x1 - side) / 2., y + (row_h - side) / 2.);
-        let b = Bounds::new(at, size(side, side));
-        layers.quads.push(if t.checked {
-            quad(
-                b,
-                px(3.),
-                pal().link,
-                px(0.),
-                pal().link,
-                BorderStyle::Solid,
-            )
-        } else {
-            quad(
-                b,
-                px(3.),
-                pal().background,
-                px(1.),
-                pal().checkbox_border,
-                BorderStyle::Solid,
-            )
-        });
-        if t.checked {
-            let mut p = PathBuilder::stroke(px(1.8));
-            let s = f32::from(side);
-            let pt = |fx: f32, fy: f32| point(at.x + px(s * fx), at.y + px(s * fy));
-            p.move_to(pt(0.25, 0.52));
-            p.line_to(pt(0.43, 0.70));
-            p.line_to(pt(0.76, 0.32));
-            if let Ok(path) = p.build() {
-                layers.checks.push(path);
-            }
-        }
-    }
 }
 
 /// Whether a tint drawn as `q` can be seen in `view`: it has an area, and

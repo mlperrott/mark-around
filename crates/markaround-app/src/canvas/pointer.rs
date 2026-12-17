@@ -139,7 +139,8 @@ impl Editor {
     /// Chrome is laid out for every table, shown or not, so a click that
     /// beats the hover repaint still lands: any point on it is near its
     /// table, so the pointer is over the table. None of it covers another
-    /// block's text (see `prepaint`), so it takes no click meant for that.
+    /// block's text (see `Drawing::table_chrome`), so it takes no click
+    /// meant for that.
     pub(crate) fn chrome_at(&self, p: Point<Pixels>) -> Option<(usize, usize, Chrome)> {
         let l = self.view.layout.as_ref()?;
         l.tables.iter().find_map(|b| {
