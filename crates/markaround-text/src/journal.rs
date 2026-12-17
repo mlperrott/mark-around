@@ -1,6 +1,7 @@
 //! Crash-recovery journal: unsaved work is written beside, never into, the
 //! real file (PRD 4.1). The journal is a snapshot of the buffer's bytes.
 
+use crate::Snapshot;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -42,24 +43,34 @@ impl Journal {
         &self.path
     }
 
-    /// Atomically replace the journal: write a unique temp file, fsync it,
-    /// then rename over the journal. `base_hash` is `content_hash` of the
-    /// file's bytes on disk when the edits started.
-    pub fn write(&self, base_hash: u64, bytes: &[u8]) -> io::Result<()> {
+    /// Atomically replace the journal with `text`'s bytes: write a temporary
+    /// file, fsync it, then rename it over the journal. `base_hash` is
+    /// `content_hash` of the file's bytes on disk when the edits started.
+    /// One write at a time: `JournalWriter` sees to that.
+    pub fn write(&self, base_hash: u64, text: &Snapshot) -> io::Result<()> {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
         let tmp = self
             .path
             .with_extension(format!("{}.tmp", std::process::id()));
-        {
-            let mut f = fs::File::create(&tmp)?;
+        let written = (|| {
+            let mut f = io::BufWriter::with_capacity(1 << 16, fs::File::create(&tmp)?);
             f.write_all(MAGIC)?;
             f.write_all(&base_hash.to_le_bytes())?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
+            for chunk in text.saved_chunks() {
+                f.write_all(chunk)?;
+            }
+            f.flush()?;
+            f.get_ref().sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &self.path)
+        })();
+        if written.is_err() {
+            // Best effort: on a full disk, half a journal takes up room.
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, &self.path)
+        written
     }
 
     /// Recovered work, if a well-formed journal exists. A malformed journal
@@ -95,6 +106,10 @@ impl Journal {
 mod tests {
     use super::*;
 
+    fn snapshot(bytes: &[u8]) -> Snapshot {
+        crate::Buffer::open(bytes).unwrap().snapshot()
+    }
+
     #[test]
     fn write_read_clear_leaves_document_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -103,8 +118,11 @@ mod tests {
         let j = Journal::new(&dir.path().join("journal"), &doc);
         assert_eq!(j.read().unwrap(), None);
         let base = content_hash(b"saved");
-        j.write(base, b"unsaved \xEF\xBB\xBF\r\n").unwrap();
-        j.write(base, b"unsaved 2").unwrap();
+        // Every byte comes back, the byte order marks included.
+        let odd = b"\xEF\xBB\xBFunsaved \xEF\xBB\xBF\r\n\r";
+        j.write(base, &snapshot(odd)).unwrap();
+        assert_eq!(j.read().unwrap().unwrap().bytes, odd);
+        j.write(base, &snapshot(b"unsaved 2")).unwrap();
         let r = j.read().unwrap().unwrap();
         assert_eq!((r.base_hash, r.bytes.as_slice()), (base, &b"unsaved 2"[..]));
         fs::write(j.path(), b"garbage").unwrap();

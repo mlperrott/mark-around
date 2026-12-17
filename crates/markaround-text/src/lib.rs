@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod journal;
+pub mod journal_writer;
 
 use ropey::Rope;
 use std::collections::VecDeque;
@@ -69,11 +70,22 @@ pub enum OpenError {
 /// A Buffer's text at one moment: later edits to the Buffer do not reach
 /// it.
 #[derive(Debug, Clone)]
-pub struct Snapshot(Rope);
+pub struct Snapshot {
+    rope: Rope,
+    bom: bool,
+}
 
 impl Snapshot {
+    /// The text, without its byte order mark.
     pub fn text(&self) -> String {
-        self.0.to_string()
+        self.rope.to_string()
+    }
+
+    /// The Document's bytes, piece by piece: what `Buffer::save_bytes`
+    /// gave at that moment.
+    pub fn saved_chunks(&self) -> impl Iterator<Item = &[u8]> {
+        let bom = self.bom.then_some(BOM);
+        bom.into_iter().chain(self.rope.chunks().map(str::as_bytes))
     }
 }
 
@@ -287,12 +299,9 @@ impl Buffer {
     }
 
     pub fn save_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.rope.len_bytes() + 3);
-        if self.bom {
-            out.extend_from_slice(BOM);
-        }
-        for chunk in self.rope.chunks() {
-            out.extend_from_slice(chunk.as_bytes());
+        let mut out = Vec::with_capacity(self.rope.len_bytes() + BOM.len());
+        for chunk in self.snapshot().saved_chunks() {
+            out.extend_from_slice(chunk);
         }
         out
     }
@@ -323,7 +332,10 @@ impl Buffer {
     /// The text as it is now, taken in O(1) (the rope's nodes are shared,
     /// not copied), to read later or on another thread.
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot(self.rope.clone())
+        Snapshot {
+            rope: self.rope.clone(),
+            bom: self.bom,
+        }
     }
 
     fn check_range(&self, range: &Range<usize>) -> Result<(), RangeError> {

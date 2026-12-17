@@ -998,48 +998,6 @@ mod tests {
         assert_eq!(text(&cx, &e), doc);
     }
 
-    /// Every journal write on this thread is slow until this is dropped.
-    struct SlowJournal;
-
-    impl SlowJournal {
-        fn of(delay: std::time::Duration) -> Self {
-            crate::JOURNAL_DELAY.set(delay);
-            Self
-        }
-    }
-
-    impl Drop for SlowJournal {
-        fn drop(&mut self) {
-            crate::JOURNAL_DELAY.set(std::time::Duration::ZERO);
-        }
-    }
-
-    /// A journal write slower than the typing pause is not a pause: one
-    /// deletion of several ranges, and a run of typing, stay one undo step
-    /// each.
-    #[gpui_kit::test]
-    fn a_slow_journal_does_not_split_an_undo_step(cx: &mut TestAppContext) {
-        let doc = "**bold\ntext**\n\n| **ab cd**ef | x |\n|---|---|\n| 1 | 2 |\n";
-        let (e, mut cx, _d) = window(cx, doc);
-        assert!(e.read_with(&cx, |e, _| e.journal.is_some()));
-        let delay = crate::GROUP_PAUSE + std::time::Duration::from_millis(50);
-        let _slow = SlowJournal::of(delay);
-        for at in [
-            doc.find("text**").unwrap() + "text**".len(),
-            doc.find("ef").unwrap() + 2,
-        ] {
-            put(&mut cx, &e, at);
-            press(&mut cx, &e, &format!("{WORD}-backspace"));
-            assert_ne!(text(&cx, &e), doc, "deleted at {at}");
-            press(&mut cx, &e, &format!("{M}-z"));
-            assert_eq!(text(&cx, &e), doc, "the deletion at {at}");
-            cx.simulate_input("xy");
-            assert_eq!(text(&cx, &e).len(), doc.len() + 2, "typed at {at}");
-            press(&mut cx, &e, &format!("{M}-z"));
-            assert_eq!(text(&cx, &e), doc, "the typing at {at}");
-        }
-    }
-
     /// Source Mode draws every byte, so a word deletion is of the raw text.
     #[gpui_kit::test]
     fn word_deletion_in_source_mode_is_raw(cx: &mut TestAppContext) {

@@ -289,6 +289,7 @@ mod tests {
     use crate::Editor;
     use gpui_kit::{EntityInputHandler, TestAppContext, WindowHandle};
     use markaround_text::journal::Journal;
+    use markaround_text::journal_writer::JournalWriter;
 
     /// Run `f` on the editor with a window and context.
     fn with<R>(
@@ -374,13 +375,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = editor(cx, "ab");
         with(cx, w, |e, win, cx| {
-            e.journal = Some(Journal::new(dir.path(), &dir.path().join("doc.md")));
+            e.journal = Some(JournalWriter::new(Journal::new(
+                dir.path(),
+                &dir.path().join("doc.md"),
+            )));
             at_end(e);
             e.replace_and_mark_text_in_range(None, "n", None, win, cx);
             e.replace_and_mark_text_in_range(Some(0..1), "", None, win, cx);
             assert!(e.marked.is_none());
             assert_eq!(e.buffer.text(), "bn");
-            assert!(e.journal.as_ref().unwrap().read().unwrap().is_some());
+            assert!(e
+                .journal
+                .as_ref()
+                .unwrap()
+                .settled()
+                .read()
+                .unwrap()
+                .is_some());
             at_end(e);
             e.replace_text_in_range(None, "z", win, cx);
             e.undo();
@@ -393,18 +404,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = editor(cx, "hello");
         with(cx, w, |e, win, cx| {
-            e.journal = Some(Journal::new(dir.path(), &dir.path().join("doc.md")));
+            e.journal = Some(JournalWriter::new(Journal::new(
+                dir.path(),
+                &dir.path().join("doc.md"),
+            )));
             at_end(e);
             e.replace_and_mark_text_in_range(None, "k", None, win, cx);
             e.replace_and_mark_text_in_range(None, "ka", None, win, cx);
             // Preedit is never journaled.
-            assert!(e.journal.as_ref().unwrap().read().unwrap().is_none());
+            assert!(e
+                .journal
+                .as_ref()
+                .unwrap()
+                .settled()
+                .read()
+                .unwrap()
+                .is_none());
             e.replace_and_mark_text_in_range(None, "", None, win, cx);
             assert_eq!(e.buffer.text(), "hello");
             assert!(!e.buffer.is_dirty());
             assert_eq!(e.caret, 5);
             assert_eq!(e.buffer.undo(), None);
-            assert!(e.journal.as_ref().unwrap().read().unwrap().is_none());
+            assert!(e
+                .journal
+                .as_ref()
+                .unwrap()
+                .settled()
+                .read()
+                .unwrap()
+                .is_none());
             // X11/Wayland cancel by replacing the marked range with "".
             e.replace_and_mark_text_in_range(None, "k", None, win, cx);
             e.replace_text_in_range(Some(5..6), "", win, cx);

@@ -9,6 +9,7 @@
 use crate::{journal_dir, Editor};
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
+use markaround_text::journal_writer::JournalWriter;
 use markaround_text::TextChange;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -218,6 +219,11 @@ pub(crate) fn lexical(p: &Path) -> PathBuf {
     join_folded(Path::new(""), &absolute(p))
 }
 
+/// The recovery journal of the Document at canonical path `key`.
+pub(crate) fn journal_at(key: &Path) -> JournalWriter {
+    JournalWriter::new(Journal::new(&journal_dir(), key))
+}
+
 fn absolute(p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
@@ -341,7 +347,13 @@ impl Editor {
         // Dropped with the Editor, which cancels the loop at once.
         self.poll = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(POLL).await;
-            if this.update(cx, |e, cx| e.spawn_check(cx)).is_err() {
+            let looked = this.update(cx, |e, cx| {
+                e.spawn_check(cx);
+                if e.follow_journal() {
+                    cx.notify();
+                }
+            });
+            if looked.is_err() {
                 break;
             }
         }));
@@ -455,7 +467,7 @@ impl Editor {
                         self.sync_journal();
                     }
                     if was.is_some() {
-                        self.status.clear();
+                        self.settle_status();
                     }
                     let access = self.follow_access();
                     return was.is_some() || access;
@@ -524,7 +536,7 @@ impl Editor {
             Some(External::Deleted) => self.base_hash = content_hash(b""),
             None => return,
         }
-        self.status.clear();
+        self.settle_status();
         if self.read_only.is_none() {
             // Undoing back to the old saved state no longer matches the file.
             self.buffer.mark_unsaved();
@@ -593,7 +605,7 @@ impl Editor {
         self.settle_in_cell();
         self.base_hash = content_hash(bytes);
         self.external = None;
-        self.status.clear();
+        self.settle_status();
         // The path may be a link retargeted to another file.
         self.images.forget_canon();
         self.after_edit();
@@ -676,11 +688,15 @@ impl Editor {
     /// After a successful write to `path`: make it the Document's file, with
     /// a journal keyed by its canonical path (which exists only now).
     pub(crate) fn adopt_path(&mut self, path: &Path) {
-        if let Some(j) = &self.journal {
-            let _ = j.clear();
+        if let Some(j) = &mut self.journal {
+            j.clear();
         }
-        let key = canonical_path(path);
-        self.journal = Some(Journal::new(&journal_dir(), &key));
+        // The same file's journal is kept: another would wait for this one,
+        // and saving must not hang with the journal's disk.
+        let at = Journal::new(&journal_dir(), &canonical_path(path));
+        if self.journal.as_ref().map(JournalWriter::path) != Some(at.path()) {
+            self.journal = Some(JournalWriter::new(at));
+        }
         self.path = Some(path.to_path_buf());
         // The file exists now: its canonical path may differ.
         self.images.forget_canon();
@@ -769,8 +785,8 @@ impl Editor {
                     }
                     Some("Don't Save") => {
                         // The user discarded the work: no recovery for it.
-                        if let Some(j) = &e.journal {
-                            let _ = j.clear();
+                        if let Some(j) = &mut e.journal {
+                            j.clear();
                         }
                         cx.emit(CloseEvent::Closed);
                     }
@@ -1466,11 +1482,13 @@ mod tests {
         let journal = with(cx, &d, |e, win, cx| {
             type_at_end(e, "y");
             e.request_close(win, cx);
-            e.journal.as_ref().unwrap().path().to_path_buf()
+            e.journal.as_ref().unwrap().settled().path().to_path_buf()
         });
         assert!(journal.exists());
         cx.simulate_prompt_answer("Don't Save");
         cx.run_until_parked();
+        // Removed in the background, and before the file is opened again.
+        super::journal_at(&super::canonical_path(&d.path));
         assert!(!journal.exists());
         assert_eq!(fs::read(&d.path).unwrap(), b"x");
         assert_eq!(*log.borrow(), [CloseEvent::Closed]);
@@ -1505,7 +1523,7 @@ mod tests {
         let d = open(cx, b"x");
         with(cx, &d, |e, _, _| {
             type_at_end(e, "y");
-            let journal = e.journal.as_ref().unwrap().path().to_path_buf();
+            let journal = e.journal.as_ref().unwrap().settled().path().to_path_buf();
             assert!(journal.exists());
             let bad = d.path.parent().unwrap().join("no-such-dir").join("b.md");
             assert!(!e.write_to(&bad));
@@ -1513,6 +1531,58 @@ mod tests {
             assert!(journal.exists(), "unsaved work is still recoverable");
             assert!(e.buffer.is_dirty());
             assert!(!e.check_disk(), "still compared with the right file");
+        });
+    }
+
+    /// The journal can't be written: the user is told once, and no longer
+    /// once it can.
+    #[gpui_kit::test]
+    fn work_that_cannot_be_journaled_is_told(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the journal's directory should be.
+        let at = dir.path().join("journal");
+        fs::write(&at, "").unwrap();
+        with(cx, &d, |e, _, cx| {
+            let journal = markaround_text::journal::Journal::new(&at, &d.path);
+            e.journal = Some(super::JournalWriter::new(journal));
+            let settled = |e: &mut Editor| {
+                e.journal.as_ref().unwrap().settled();
+                e.follow_journal()
+            };
+            type_at_end(e, "y");
+            assert!(settled(e));
+            let said = e.status.text().unwrap().to_string();
+            assert!(said.contains("not protected from a crash"), "{said}");
+            e.status.clear();
+            type_at_end(e, "z");
+            assert!(!settled(e) && e.status.get().is_none(), "dismissed");
+            // Saved, and the new work can't be kept either: told again.
+            e.save(cx);
+            let journal = markaround_text::journal::Journal::new(&at, &d.path);
+            e.journal = Some(super::JournalWriter::new(journal));
+            type_at_end(e, "a");
+            assert!(settled(e));
+            assert_eq!(e.status.text(), Some(said.as_str()));
+            fs::remove_file(&at).unwrap();
+            type_at_end(e, "!");
+            assert!(settled(e) && e.status.get().is_none());
+        });
+    }
+
+    /// Undoing back to the saved text, and Save, leave no journal.
+    #[gpui_kit::test]
+    fn a_clean_document_has_no_journal(cx: &mut TestAppContext) {
+        let d = open(cx, b"x");
+        with(cx, &d, |e, _, cx| {
+            let exists = |e: &Editor| e.journal.as_ref().unwrap().settled().path().exists();
+            type_at_end(e, "y");
+            assert!(exists(e));
+            e.undo();
+            assert!(!exists(e));
+            type_at_end(e, "z");
+            e.save(cx);
+            assert!(!exists(e));
         });
     }
 
@@ -1537,7 +1607,7 @@ mod tests {
             .update(cx, |e, _, _| {
                 e.insert("UNSAVED", true);
                 e.sync_journal();
-                e.journal.as_ref().unwrap().path().to_path_buf()
+                e.journal.as_ref().unwrap().settled().path().to_path_buf()
             })
             .unwrap();
         let expected = markaround_text::journal::Journal::new(
@@ -1554,6 +1624,7 @@ mod tests {
             assert_eq!(e.status.text(), Some("Recovered unsaved changes."));
             e.save(cx);
             assert_eq!(fs::read(&path).unwrap(), b"UNSAVED");
+            assert_eq!(e.journal.as_ref().unwrap().settled().path(), journal);
             assert!(!journal.exists());
         })
         .unwrap();
@@ -1570,7 +1641,7 @@ mod tests {
         let journal = with(cx, &d, |e, _, _| {
             type_at_end(e, "\0b");
             e.sync_journal();
-            e.journal.as_ref().unwrap().path().to_path_buf()
+            e.journal.as_ref().unwrap().settled().path().to_path_buf()
         });
         let stale = journal.with_extension("stale");
         // A crash: the window never closes. The next launch opens the file.
@@ -1845,7 +1916,10 @@ mod tests {
         let id = w
             .update(cx, |e, window, cx| {
                 e.watch(window, cx);
-                assert_eq!(e.journal.as_ref().unwrap().path(), journal_of(&target));
+                assert_eq!(
+                    e.journal.as_ref().unwrap().settled().path(),
+                    journal_of(&target)
+                );
                 cx.entity_id()
             })
             .unwrap();
@@ -1863,7 +1937,10 @@ mod tests {
         w.update(cx, |e, _, cx| {
             e.insert("A", true);
             assert!(e.try_save(cx).is_ok());
-            assert_eq!(e.journal.as_ref().unwrap().path(), journal_of(&target));
+            assert_eq!(
+                e.journal.as_ref().unwrap().settled().path(),
+                journal_of(&target)
+            );
         })
         .unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"A");
@@ -1971,7 +2048,10 @@ mod tests {
                 &fs::canonicalize(&path).unwrap(),
             );
             // Reopening looks the journal up by the canonical path.
-            assert_eq!(e.journal.as_ref().unwrap().path(), expected.path());
+            assert_eq!(
+                e.journal.as_ref().unwrap().settled().path(),
+                expected.path()
+            );
             assert!(expected.path().exists());
         })
         .unwrap();
@@ -2007,7 +2087,7 @@ mod tests {
             assert_eq!(e.buffer.text(), "base\nmine");
             assert!(e.buffer.is_dirty());
             assert_eq!(e.read_only, None);
-            assert!(e.journal.as_ref().unwrap().path().exists());
+            assert!(e.journal.as_ref().unwrap().settled().path().exists());
             assert!(e.status.get().is_some());
             e.undo();
             assert_eq!(e.buffer.text(), "base\n", "undo history kept");
@@ -2042,7 +2122,7 @@ mod tests {
             e.check_disk();
             assert_eq!(e.external, None);
             assert!(!e.buffer.is_dirty());
-            assert!(!e.journal.as_ref().unwrap().path().exists());
+            assert!(!e.journal.as_ref().unwrap().settled().path().exists());
             // And it follows the file silently again.
             fs::write(&d.path, b"theirs, longer\n").unwrap();
             e.check_disk();
