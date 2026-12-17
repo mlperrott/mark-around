@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// The Insert tab's grid picker: the largest table it offers.
+const PICKER_ROWS: usize = 8;
+const PICKER_COLS: usize = 10;
+
 impl Ribbon {
     /// The language list chose `lang` for a new code block.
     fn insert_code_block(&mut self, lang: &str, window: &mut Window, cx: &mut App) {

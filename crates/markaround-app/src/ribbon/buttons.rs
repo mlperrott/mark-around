@@ -181,8 +181,8 @@ pub(super) const VIEW_MODES: &[(&str, &str, assets::IconName, ViewMode)] = &[
     ),
 ];
 
-/// The Action of a split pane button, by its id (`view_panes`).
-pub(crate) fn pane_action(id: &str) -> Box<dyn Action> {
+/// The Action of a split pane button, by its id (`Ribbon::view_panes`).
+pub(super) fn pane_action(id: &str) -> Box<dyn Action> {
     match id {
         "split-right" => Box::new(crate::workspace::SplitRight),
         "split-down" => Box::new(crate::workspace::SplitDown),
@@ -193,7 +193,7 @@ pub(crate) fn pane_action(id: &str) -> Box<dyn Action> {
 
 /// The shortcut Action that goes from View Mode `from` to `to`: Source
 /// Mode's toggle or Reading Mode's, which both lead back to Live Preview.
-pub(crate) fn mode_action(from: ViewMode, to: ViewMode) -> Box<dyn Action> {
+pub(super) fn mode_action(from: ViewMode, to: ViewMode) -> Box<dyn Action> {
     match (from, to) {
         (_, ViewMode::Source) | (ViewMode::Source, ViewMode::Live) => Box::new(ToggleSourceMode),
         _ => Box::new(ToggleReadingMode),
@@ -339,7 +339,7 @@ pub(crate) struct HomeButton {
     /// Shown pressed when this returns `Some(true)`; `None` for a plain button.
     pub(super) active: fn(F) -> Option<bool>,
     /// A block command, off in a table cell.
-    pub(crate) block: bool,
+    pub(super) block: bool,
 }
 
 const fn home(

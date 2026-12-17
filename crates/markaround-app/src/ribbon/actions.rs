@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The table the Insert Table shortcut makes: rows (with the header) and
+/// columns.
+const DEFAULT_TABLE: (usize, usize) = (3, 3);
+
 pub(crate) fn bind_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere (as in `workspace::bind_keys`).
     let mac = cfg!(target_os = "macos");
@@ -122,7 +126,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 }
 
 /// The settings file's key for the KeyTips shortcut.
-pub(crate) const KEYTIPS_SETTING: &str = "keytips_shortcut";
+const KEYTIPS_SETTING: &str = "keytips_shortcut";
 
 /// The KeyTips shortcut when the settings name none: F10 on Windows and
 /// Linux (Office's), Cmd+Alt+K on macOS.
@@ -162,9 +166,9 @@ fn keytips_binding(cx: &App) -> KeyBinding {
 }
 
 /// Register the Ribbon's own Workspace-wide Actions (Display Modes, the
-/// Appearance and KeyTips) on the Workspace's element. `modal`: whether the Quick
-/// Switcher or Command Palette has the keyboard, so KeyTips must not take
-/// it.
+/// Appearance and KeyTips) on the Workspace's element. `modal`: whether the
+/// Quick Switcher or Command Palette has the keyboard, so KeyTips must not
+/// take it.
 pub(crate) fn on_workspace_actions<E: InteractiveElement>(
     el: E,
     ribbon: &Entity<Ribbon>,
@@ -224,7 +228,7 @@ fn choose_appearance<A: Action>(
     }
 }
 
-/// Register the Home commands' Actions on the Editor's element.
+/// Register the Ribbon's editing and View Mode Actions on the Editor's element.
 pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>) -> E {
     fn on<A: Action, E: InteractiveElement>(el: E, cx: &mut Context<Editor>, cmd: Command) -> E {
         el.on_action(cx.listener(move |e, _: &A, _, cx| {

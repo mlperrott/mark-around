@@ -1,13 +1,13 @@
-//! The Ribbon (PRD 4.5), and the GPUI Actions
-//! behind it: the Home tab, the Insert tab (`insert.rs`), the View tab
-//! (View Modes, the file tree, Focus mode, split panes), and the Table
-//! Tools Contextual Tab, shown last, only while the caret is in a table,
-//! so the other tabs never shift. Each button dispatches
-//! the same Action as its shortcut, to the active Editor (the file tree's
-//! and the panes' go on up to the Workspace); the Editor runs the command
-//! as one undo step of minimal text edits (`markaround_syntax::commands`, ADR-0002), or for Table
-//! Tools as one Structural Table Edit (`structure.rs`). In Reading Mode
-//! every editing button is off; the View tab stays on.
+//! The Ribbon (PRD 4.5), and the GPUI Actions behind it: the Home tab, the
+//! Insert tab (`insert.rs`), the View tab (View Modes, the file tree, Focus
+//! mode, split panes), and the Table Tools Contextual Tab, shown last, only
+//! while the caret is in a table, so the other tabs never shift. Each button
+//! dispatches the same Action as its shortcut, to the active Editor (the
+//! file tree's and the panes' go on up to the Workspace); the Editor runs
+//! the command as one undo step of minimal text edits
+//! (`markaround_syntax::commands`, ADR-0002), or for Table Tools as one
+//! Structural Table Edit (`structure.rs`). In Reading Mode every editing
+//! button is off; the View tab stays on.
 //!
 //! Live state: the Ribbon observes the active Editor. Whenever the Editor
 //! notifies (an edit, a caret move), and before the frame is drawn, the
@@ -118,7 +118,7 @@ actions!(
         RibbonCollapsed,
         RibbonHidden,
         CycleRibbonDisplayMode,
-        // The Appearance (`palette.rs`): the system's, or always Light
+        // The Appearance (`appearance.rs`): the system's, or always Light
         // or Dark.
         AppearanceSystem,
         AppearanceLight,
@@ -131,12 +131,6 @@ actions!(
     ]
 );
 
-/// The Insert tab's grid picker: the largest table it offers.
-pub(crate) const PICKER_ROWS: usize = 8;
-pub(crate) const PICKER_COLS: usize = 10;
-/// The table the Insert Table shortcut makes: rows (with the header) and
-/// columns.
-pub(crate) const DEFAULT_TABLE: (usize, usize) = (3, 3);
 /// The Ribbon's height in Compact mode: one row.
 const RIBBON_H: f32 = 34.0;
 
@@ -249,7 +243,7 @@ pub(crate) struct Ribbon {
     /// window), and the subscription to its Enter.
     lang_input: Option<(Entity<InputState>, Subscription)>,
     /// The diagram button's list of types is open.
-    pub(crate) diagram_open: bool,
+    diagram_open: bool,
     /// The table at the caret, while it is in one: Table Tools shows, and
     /// the Home tab's block commands are off (they would break the table).
     table: Option<TableState>,
@@ -543,7 +537,7 @@ impl Ribbon {
     }
 
     /// The Ribbon as a cached view: laid out at a fixed height and only
-    /// re-rendered when `sync` notifies it.
+    /// re-rendered when `refresh` notifies it.
     ///
     /// Not cached while assistive technology is connected: GPUI does not
     /// replay a reused view's accessibility nodes, so a cached Ribbon
@@ -595,7 +589,7 @@ impl Ribbon {
 
     /// Whether a Home button is on: a block command in a table cell would
     /// break the table.
-    pub(crate) fn home_enabled(&self, b: &HomeButton) -> bool {
+    fn home_enabled(&self, b: &HomeButton) -> bool {
         self.enabled && !(b.block && self.table.is_some())
     }
 
@@ -809,9 +803,7 @@ impl Ribbon {
         }
         g
     }
-}
 
-impl Ribbon {
     /// The open tab's commands, in groups.
     fn command_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Toolbar {
         // Classic mode's groups are set apart by their captions.

@@ -18,7 +18,7 @@ pub(super) const NEAR_LINES: usize = 64;
 /// `context` (the top-level blocks around the selection): inline syntax is
 /// parsed in its block, so an indented list item is not taken for code and
 /// a span crossing a line break is seen whole.
-pub(crate) fn plan(
+fn plan(
     buffer: &markaround_text::Buffer,
     cmd: Command,
     anchor: usize,
@@ -261,7 +261,8 @@ impl Editor {
     }
 }
 
-/// Kept apart from `tests`, whose `gpui_kit::*` glob shadows `#[test]`.
+/// Imports by name: the `gpui_kit::*` this file takes from `ribbon.rs` would
+/// shadow `#[test]`.
 #[cfg(test)]
 #[allow(clippy::string_slice)]
 mod round_trip {
