@@ -1386,22 +1386,20 @@ mod tests {
     }
 
     /// A reload that brings a fence in or takes it out is noticed by
-    /// Source Mode, from the buffer in place.
+    /// Source Mode.
     #[gpui_kit::test]
     fn a_reload_adding_or_removing_a_fence_is_noticed_in_source_mode(cx: &mut TestAppContext) {
         let d = open(cx, b"Text\n");
         with(cx, &d, |e, _, _| {
             e.set_view_mode(crate::live::ViewMode::Source);
-            e.line_view(0);
-            assert!(e.live.blocks().blocks().is_empty());
+            assert!(!e.caret_in_fenced_code());
             fs::write(&d.path, b"Text\n\n```rust\nlet a = 1;\n```\n").unwrap();
             e.check_disk();
-            e.line_view(0);
-            assert!(!e.live.blocks().blocks().is_empty(), "a fence came");
+            e.move_to(15, false, false);
+            assert!(e.caret_in_fenced_code(), "a fence came");
             fs::write(&d.path, b"Text\n\nlet a = 1;\n").unwrap();
             e.check_disk();
-            e.line_view(0);
-            assert!(e.live.blocks().blocks().is_empty(), "the fence went");
+            assert!(!e.caret_in_fenced_code(), "the fence went");
         });
     }
 

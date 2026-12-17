@@ -34,7 +34,7 @@ impl Lines for BufferLines<'_> {
 impl Editor {
     /// What `line` is to Enter and Tab, from the block index.
     fn line_role(&mut self, line: usize) -> Option<Role> {
-        self.list_index();
+        self.block_index();
         continuation::role(self.live.blocks(), &BufferLines(&self.buffer), line)
     }
 

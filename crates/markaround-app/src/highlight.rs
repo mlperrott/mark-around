@@ -545,8 +545,7 @@ mod tests {
         .unwrap();
     }
 
-    /// Source Mode keeps no block index for a Document without fences;
-    /// typing one keeps it, and the code is highlighted at once.
+    /// A fence typed in Source Mode is highlighted at once.
     #[gpui_kit::test]
     fn source_mode_highlights_a_fence_once_one_is_typed(cx: &mut TestAppContext) {
         highlight(Lang::Rust, "");
@@ -554,15 +553,13 @@ mod tests {
         w.update(cx, |e, _, _| {
             e.set_view_mode(ViewMode::Source);
             e.line_view(0);
-            assert!(e.live.blocks().blocks().is_empty());
             let end = e.buffer.len_bytes();
             assert!(e.replace_range(end..end, "```rust\nlet a = 1;\n```\n", true));
             assert_eq!(coloured(&e.line_view(2), Role::Keyword), ["let"]);
             assert!(coloured(&e.line_view(1), Role::Keyword).is_empty());
-            // An undo is looked at afresh: no fence, no index.
             e.undo();
             e.line_view(0);
-            assert!(e.live.blocks().blocks().is_empty());
+            assert_eq!(e.live.blocks().blocks().len(), 1);
         })
         .unwrap();
     }
@@ -808,9 +805,8 @@ mod tests {
         v.runs.iter().any(|(_, st)| st.syntax.is_some())
     }
 
-    /// Found by the Neon review: Source Mode kept no block index for a
-    /// Document with Front Matter but no fenced code, so its YAML or TOML
-    /// was never highlighted. Typing or deleting the opening fence's
+    /// Found by the Neon review: in a Document with Front Matter but no
+    /// fenced code, its YAML or TOML was never highlighted. Typing or deleting the opening fence's
     /// last character turns that on and off.
     #[gpui_kit::test]
     fn source_mode_highlights_front_matter_without_fences(cx: &mut TestAppContext) {
@@ -820,10 +816,9 @@ mod tests {
         w.update(cx, |e, _, _| {
             e.set_view_mode(ViewMode::Source);
             assert!(any_colour(&e.line_view(1)), "YAML");
-            // A dash goes: no Front Matter, no index.
+            // A dash goes: no Front Matter.
             assert!(e.replace_range(0..1, "", true));
-            e.line_view(1);
-            assert!(e.live.blocks().blocks().is_empty(), "no fence left");
+            assert!(!any_colour(&e.line_view(1)), "no fence left");
             // Typed back, it is highlighted again.
             assert!(e.replace_range(0..0, "-", true));
             assert!(any_colour(&e.line_view(1)), "typed back");
@@ -863,60 +858,20 @@ mod tests {
     }
 
     /// Source Mode notices a fence made by deleting what kept three
-    /// backticks apart; a lone backtick or tilde typed makes none, so
-    /// the block index is not kept for it; and deleting the last fence
-    /// lets it go again.
+    /// backticks apart, and one unmade by deleting a backtick.
     #[gpui_kit::test]
     fn source_mode_follows_fences_made_and_unmade_by_any_edit(cx: &mut TestAppContext) {
         highlight(Lang::Rust, "");
         let w = editor(cx, "Text\n\n``x`rust\nlet a = 1;\n");
         w.update(cx, |e, _, _| {
             e.set_view_mode(ViewMode::Source);
-            e.line_view(0);
-            assert!(e.live.blocks().blocks().is_empty());
-            // A lone backtick and tilde: no fence.
-            assert!(e.replace_range(0..0, "`", true));
-            assert!(e.replace_range(0..0, "~", true));
-            e.line_view(0);
-            assert!(e.live.blocks().blocks().is_empty(), "no fence typed");
-            assert!(e.replace_range(0..2, "", true));
-            e.line_view(0);
-            assert!(e.live.blocks().blocks().is_empty());
+            assert!(coloured(&e.line_view(3), Role::Keyword).is_empty());
             // Deleting the x joins the backticks into a fence.
             let x = e.buffer.text().find("x`").unwrap();
             assert!(e.replace_range(x..x + 1, "", true));
             assert_eq!(coloured(&e.line_view(3), Role::Keyword), ["let"]);
-            // Deleting a backtick of the only fence: no index again.
             assert!(e.replace_range(x - 1..x, "", true));
-            e.line_view(0);
-            assert!(e.live.blocks().blocks().is_empty(), "no fence left");
-        })
-        .unwrap();
-    }
-
-    /// The Document is searched for a fence only in Source Mode, where it
-    /// decides whether the block index is kept, and not when the index is
-    /// kept anyway.
-    #[gpui_kit::test]
-    fn only_source_mode_looks_for_fences(cx: &mut TestAppContext) {
-        let w = editor(cx, DOC);
-        w.update(cx, |e, _, _| {
-            for mode in [ViewMode::Live, ViewMode::Reading] {
-                e.set_view_mode(mode);
-                e.insert("a", false);
-                e.line_view(0);
-            }
-            assert_eq!(e.live.fence_scans, 0, "rendered views");
-            e.live.outline_index = true;
-            e.set_view_mode(ViewMode::Source);
-            e.live.reset();
-            e.line_view(0);
-            assert_eq!(e.live.fence_scans, 0, "the index is kept anyway");
-            e.live.outline_index = false;
-            e.live.reset();
-            e.line_view(0);
-            assert_eq!(e.live.fence_scans, 1);
-            assert!(!e.live.blocks().blocks().is_empty());
+            assert!(coloured(&e.line_view(3), Role::Keyword).is_empty());
         })
         .unwrap();
     }

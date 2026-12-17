@@ -4863,13 +4863,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));
-        // In Source Mode, whose block index is kept without assistive
-        // technology, to highlight the code, then with it.
+        // In Source Mode, without assistive technology, then with it.
         w.update(&mut vcx, |e, _, _| {
             e.toggle_view_mode();
-            e.drop_a11y_index();
             assert!(e.caret_in_fenced_code());
-            assert!(!e.live.blocks().blocks().is_empty(), "kept for the fence");
         })
         .unwrap();
         assert_eq!(copied(w, &mut vcx).as_deref(), Some("  x;\n"));

@@ -27,8 +27,6 @@ pub(crate) struct OutlinePanel {
     cursor_row: usize,
     /// The Document, view and current heading last scrolled to.
     followed: Option<(EntityId, ViewId, Option<u64>)>,
-    /// The Editor whose block index is kept for the panel.
-    pub(crate) editor: Option<WeakEntity<Editor>>,
 }
 
 impl OutlinePanel {
@@ -40,7 +38,6 @@ impl OutlinePanel {
             cursor: None,
             cursor_row: 0,
             followed: None,
-            editor: None,
         }
     }
 }
@@ -66,24 +63,11 @@ impl Workspace {
             if p.focus.contains_focused(window, cx) {
                 self.focus_editor(window, cx);
             }
-            self.follow_outline(None, cx);
         }
         let shown = self.outline.shown;
         self.update_ribbon(cx, move |r, cx| r.set_outline(shown, cx));
         crate::settings::set(cx, SETTING, if shown { "shown" } else { "hidden" });
         cx.notify();
-    }
-
-    /// Keep the block index for `editor` only: the one the panel shows.
-    pub(crate) fn follow_outline(&mut self, editor: Option<&Entity<Editor>>, cx: &mut App) {
-        let was = self.outline.editor.as_ref().and_then(WeakEntity::upgrade);
-        if was.as_ref().map(Entity::entity_id) == editor.map(Entity::entity_id) {
-            return;
-        }
-        if let Some(e) = was {
-            e.update(cx, |e, _| e.drop_outline_index());
-        }
-        self.outline.editor = editor.map(Entity::downgrade);
     }
 
     /// What the panel shows: the focused pane's active Document, and that
@@ -214,7 +198,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let target = self.outline_target().filter(|_| self.outline.shown);
-        self.follow_outline(target.as_ref().map(|t| &t.0), cx);
         let (editor, view_id) = target?;
         let view = self.outline_rows(cx)?;
         let focused = self.outline.focus.contains_focused(window, cx);
@@ -488,8 +471,6 @@ mod tests {
         assert_eq!(labels, ["One", "Two", "Three", "Four"]);
         w.keys(SHORTCUT);
         assert!(!w.shown());
-        // Hidden, the Document keeps no index for it.
-        assert!(!w.editor.read_with(&w.cx, |e, _| e.live.outline_index));
         assert!(w.items().is_empty());
         assert!(w.in_document());
         assert!(!ribbon.read_with(&w.cx, |r, _| r.outline_shown()));
@@ -614,11 +595,9 @@ mod tests {
         w.cx.run_until_parked();
         let labels: Vec<String> = w.items().into_iter().map(|i| i.0).collect();
         assert_eq!(labels, ["One", "Two", "Three", "Four", "Five"]);
-        // A new tab without headings: an empty Outline; the first
-        // Document no longer keeps an index for it.
+        // A new tab without headings: an empty Outline.
         w.ws.update_in(&mut w.cx, |ws, window, cx| ws.add_tab(None, window, cx));
         w.cx.run_until_parked();
-        assert!(!w.editor.read_with(&w.cx, |e, _| e.live.outline_index));
         assert!(w.items().is_empty());
         assert!(w.cx.debug_bounds("outline-panel").is_some());
     }
@@ -755,7 +734,6 @@ mod tests {
         w.ws.update_in(&mut w.cx, |ws, window, cx| ws.open_path(b, window, cx));
         w.cx.run_until_parked();
         assert_eq!(w.drawn().0, ["Bee", "Sting"]);
-        assert!(!w.editor.read_with(&w.cx, |e, _| e.live.outline_index));
         w.keys(FOCUS_OTHER);
         assert_eq!(w.drawn(), (strings(&TITLES), Some("Three".into())));
         // Moved to the pane that shows it too, that pane's view stays.
@@ -835,15 +813,9 @@ mod tests {
             .update(&mut w.cx, |e, _| e.set_view_mode(ViewMode::Source));
         append(&mut w, "\n## Six\n");
         assert_eq!(w.drawn().0, [&TITLES[..], &["Five", "Six"]].concat());
-        assert!(w.editor.read_with(&w.cx, |e, _| e.live.outline_index));
-        // Hidden: no view draws from the index, so it goes.
+        // Edited while hidden, it is current when shown again.
         w.keys(SHORTCUT);
         assert!(!w.shown());
-        w.editor.update(&mut w.cx, |e, _| {
-            assert!(!e.live.outline_index);
-            e.refresh_live_for_tests();
-            assert!(e.live.blocks().blocks().is_empty());
-        });
         append(&mut w, "\n# Seven\n");
         w.keys(SHORTCUT);
         assert_eq!(
