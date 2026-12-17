@@ -9,8 +9,8 @@ const CHECKBOX: f32 = 13.0;
 const BREAK_W: f32 = 6.0;
 /// How strongly the tint over a Diagram holding a match or a selection, and
 /// over one holding the current match, covers it.
-const DIAGRAM_TINT_ALPHA: f32 = 0.3;
-const DIAGRAM_CURRENT_ALPHA: f32 = 0.55;
+pub(super) const DIAGRAM_TINT_ALPHA: f32 = 0.3;
+pub(super) const DIAGRAM_CURRENT_ALPHA: f32 = 0.55;
 
 /// A line outside grid tables, as placed for this frame.
 pub(super) struct TextLine<'a> {
