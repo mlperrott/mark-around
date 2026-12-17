@@ -8,6 +8,7 @@
 
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
+use markaround_text::journal_writer::{self, JournalWriter};
 use markaround_text::{Buffer, Reverted, TextChange};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -16,11 +17,8 @@ use tab_order::TabSection as _;
 const PAGE_LINES: isize = 30;
 const GROUP_PAUSE: Duration = Duration::from_millis(300);
 
-#[cfg(test)]
-thread_local! {
-    /// How much longer each journal write takes: a slow disk, for tests.
-    static JOURNAL_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
-}
+/// How long the app, ending, waits for unsaved work to reach the disk.
+const LAST_WRITES: Duration = Duration::from_secs(3);
 pub(crate) const LINE_H: f32 = 22.0;
 /// The margin around the text: room for table grips at the left.
 pub(crate) const PAD: f32 = 24.0;
@@ -97,7 +95,9 @@ struct Editor {
     /// Document when the Notice clears while the × has it.
     notice_focus: Option<FocusHandle>,
     read_only: Option<String>,
-    journal: Option<Journal>,
+    journal: Option<JournalWriter>,
+    /// The Notice last shown because the journal could not be written.
+    journal_failure: Option<String>,
     last_edit: Instant,
     focus: FocusHandle,
     scroll_y: Pixels,
@@ -343,7 +343,7 @@ impl Editor {
         // finds its journal again, before and after its first save.
         let journal = path
             .as_ref()
-            .map(|p| Journal::new(&journal_dir(), &lifecycle::canonical_path(p)));
+            .map(|p| lifecycle::journal_at(&lifecycle::canonical_path(p)));
         if let Some(p) = &path {
             match std::fs::read(p) {
                 Ok(bytes) => {
@@ -352,13 +352,23 @@ impl Editor {
                     buffer = b;
                     read_only = not_text.or_else(|| file_read_only(p));
                     if read_only.is_none() {
-                        recover(journal.as_ref(), &bytes, &mut buffer, &mut status);
+                        recover(
+                            journal.as_ref().map(JournalWriter::settled),
+                            &bytes,
+                            &mut buffer,
+                            &mut status,
+                        );
                     }
                 }
                 // A missing file is a new document to be created on save; its
                 // unsaved text may still be in the journal, based on no bytes.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    recover(journal.as_ref(), b"", &mut buffer, &mut status);
+                    recover(
+                        journal.as_ref().map(JournalWriter::settled),
+                        b"",
+                        &mut buffer,
+                        &mut status,
+                    );
                 }
                 Err(e) => {
                     read_only = Some(format!("Cannot read file ({e}); read-only."));
@@ -382,6 +392,7 @@ impl Editor {
             status,
             read_only,
             journal,
+            journal_failure: None,
             last_edit: Instant::now(),
             // The Document is a tab stop: Tab from the controls before it
             // (`tab_order.rs`) reaches it. In it, Tab is a tab (`InsertTab`).
@@ -568,12 +579,10 @@ impl Editor {
         self.drop_hint = None;
         self.drop_table_ui();
         // Uncommitted IME preedit is not the user's text yet: don't journal
-        // it (and don't fsync on every composition keystroke).
+        // it.
         if self.marked.is_none() && !self.journal_held {
             self.sync_journal();
         }
-        // After the journal: a slow disk is not a pause in typing, and must
-        // not split one edit's undo step.
         self.last_edit = Instant::now();
     }
 
@@ -592,18 +601,38 @@ impl Editor {
     }
 
     /// Keep the recovery journal in step with the buffer: written while the
-    /// buffer differs from disk, removed once it matches again.
+    /// buffer differs from disk, removed once it matches again. Both in the
+    /// background: typing never waits for the disk.
     fn sync_journal(&mut self) {
-        if let Some(j) = &self.journal {
-            #[cfg(test)]
-            if !JOURNAL_DELAY.get().is_zero() {
-                std::thread::sleep(JOURNAL_DELAY.get());
-            }
-            let _ = if self.buffer.is_dirty() {
-                j.write(self.base_hash, &self.buffer.save_bytes())
+        if let Some(j) = &mut self.journal {
+            if self.buffer.is_dirty() {
+                j.write(self.base_hash, self.buffer.snapshot());
             } else {
-                j.clear()
-            };
+                j.clear();
+            }
+        }
+    }
+
+    /// Say so while unsaved work can't be journaled (a full disk), once,
+    /// and take the Notice down when it can be again. Returns true if
+    /// anything changed.
+    fn follow_journal(&mut self) -> bool {
+        let failure = self.journal.as_ref().and_then(|j| j.failure());
+        match (failure, &self.journal_failure) {
+            (Some(why), None) => {
+                let text = format!("Unsaved changes are not protected from a crash: {why}");
+                self.status.set(notice::Notice::error(text.clone()));
+                self.journal_failure = Some(text);
+                true
+            }
+            (None, Some(shown)) => {
+                if self.status.text() == Some(shown) {
+                    self.status.clear();
+                }
+                self.journal_failure = None;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1476,6 +1505,7 @@ fn abort_on_panic() {
     std::panic::set_hook(Box::new(move |info| {
         report(info);
         if !markaround_mermaid::contained() {
+            journal_writer::finish_all(LAST_WRITES);
             std::process::abort();
         }
     }));
@@ -1526,6 +1556,11 @@ fn main() {
         });
         bind_all_keys(cx);
         app_menu::init(cx);
+        cx.on_app_quit(|_| {
+            journal_writer::finish_all(LAST_WRITES);
+            async {}
+        })
+        .detach();
         cli_install::init(cx);
         // Startup's windows open first: an Agent or Finder asking during
         // startup waits for them (its socket is already bound).
