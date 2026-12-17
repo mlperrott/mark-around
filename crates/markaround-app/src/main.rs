@@ -8,7 +8,7 @@
 
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
-use markaround_text::Buffer;
+use markaround_text::{Buffer, Reverted, TextChange};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tab_order::TabSection as _;
@@ -675,21 +675,39 @@ impl Editor {
             return None;
         }
         self.group_boundary(boundary);
-        let removed = self.buffer.slice(r.clone()).unwrap_or_default();
-        if self.buffer.replace(r.clone(), text).is_err() {
-            return None;
-        }
-        self.live
-            .lens
-            .edited(&self.buffer, r.start, &removed, text.len());
-        self.live
-            .note_edit(&self.buffer, r.start, removed, text.len());
+        let replaced = self.buffer.replace(r.clone(), text).ok()?;
+        self.live.follow(&self.buffer, TextChange::Span(replaced));
         self.caret = r.start + text.len();
         self.anchor = self.caret;
         self.goal_x = None;
         self.follow_caret = true;
         self.after_edit();
         Some(r.start..self.caret)
+    }
+
+    /// Replace every one of `edits` (sorted, disjoint ranges of the text as
+    /// it is now), as one undo step of its own: a composition is committed
+    /// first, every view's caret and selection stay on their text, and the
+    /// journal is written once. False if the Buffer refuses a range: then
+    /// nothing changed.
+    fn replace_in_place(&mut self, edits: &[(std::ops::Range<usize>, &str)]) -> bool {
+        let before = self.buffer.revision();
+        // It closes the composition's undo group, once it accepts them all.
+        let Ok(change) = self.buffer.replace_all(edits) else {
+            return false;
+        };
+        self.marked = None;
+        // The other views' carets follow when they are next drawn
+        // (`views.rs`).
+        let mut o = [self.caret, self.anchor];
+        self.buffer.map_offsets(before, &mut o);
+        [self.caret, self.anchor] = o;
+        self.live.follow(&self.buffer, change);
+        self.goal_x = None;
+        self.after_edit();
+        // A lone caret stays in a cell, off a pipe an edit added.
+        self.settle_in_cell();
+        true
     }
 
     /// Backspace (`forward` false) or Delete: the selection, or a
@@ -800,11 +818,8 @@ impl Editor {
             return;
         }
         self.end_composition();
-        if let Some(c) = self.buffer.undo() {
-            self.live.reset();
-            self.move_to(c, false, false);
-            self.after_edit();
-        }
+        let done = self.buffer.undo();
+        self.follow_step(done);
     }
 
     fn redo(&mut self) {
@@ -813,9 +828,15 @@ impl Editor {
             return;
         }
         self.end_composition();
-        if let Some(c) = self.buffer.redo() {
-            self.live.reset();
-            self.move_to(c, false, false);
+        let done = self.buffer.redo();
+        self.follow_step(done);
+    }
+
+    /// An undo or redo, if there was one, is made: catch up with it.
+    fn follow_step(&mut self, done: Option<Reverted>) {
+        if let Some(Reverted { caret, change }) = done {
+            self.live.follow(&self.buffer, change);
+            self.move_to(caret, false, false);
             self.after_edit();
         }
     }

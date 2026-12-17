@@ -408,14 +408,12 @@ impl BlockIndex {
             return false;
         };
         let global = |t: &str| t.contains(['`', '~', '$', '<']);
-        let Some(inserted) = start.checked_add(new_len).and_then(|e| slice(start..e)) else {
+        if removed.contains(['\n', '\r']) || global(removed) {
             return false;
-        };
-        if removed.contains(['\n', '\r'])
-            || inserted.contains(['\n', '\r'])
-            || global(removed)
-            || global(&inserted)
-        {
+        }
+        // Right after a CR, an edit without a line break can still make or
+        // unmake one: it may part the CR from its LF, or join them.
+        if start > 0 && slice(start - 1..start).as_deref() == Some("\r") {
             return false;
         }
         let delta = new_len as isize - old_len as isize;
@@ -429,6 +427,13 @@ impl BlockIndex {
         else {
             return false;
         };
+        // Read only now: it may be long.
+        let Some(inserted) = start.checked_add(new_len).and_then(|e| slice(start..e)) else {
+            return false;
+        };
+        if inserted.contains(['\n', '\r']) || global(&inserted) {
+            return false;
+        }
         let b = &self.blocks[i];
         // A whole whitespace-only line lies between new-text offsets `a`
         // and `z`. Touching ranges, or only indentation between them, is
@@ -815,6 +820,28 @@ mod tests {
                 BlockKind::Heading(2)
             ]
         );
+    }
+
+    /// The fast path says no line moved, so an edit that parts a CRLF, or
+    /// joins one, is not for it though it holds no line break.
+    #[test]
+    fn parting_or_joining_a_crlf_is_not_the_fast_path() {
+        for (old, new, start, removed, len) in [
+            ("a\r\nb\n\n# h\n", "a\rx\nb\n\n# h\n", 2, "", 1),
+            ("a\rx\nb\n\n# h\n", "a\r\nb\n\n# h\n", 2, "x", 0),
+        ] {
+            let mut index = BlockIndex::parse(old);
+            let fast = index.reparse_with(
+                |r| new.get(r).map(str::to_owned),
+                || new.to_owned(),
+                new.len(),
+                start,
+                removed,
+                len,
+            );
+            assert!(!fast, "{new:?}");
+            assert_eq!(index.blocks(), BlockIndex::parse(new).blocks());
+        }
     }
 
     #[test]

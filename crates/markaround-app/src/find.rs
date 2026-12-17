@@ -743,45 +743,15 @@ impl Editor {
         self.tables_now(text)
     }
 
-    /// Make `p`'s edits as one undo step, as an Agent Edit is made: a
-    /// composition is committed first, every view's caret and selection
-    /// stay on their text, and the journal is written once.
+    /// Make `p`'s edits as one undo step, as an Agent Edit is made.
     fn apply_plan(&mut self, p: &Plan) {
         if p.edits.is_empty() {
             return;
         }
-        if self.marked.take().is_some() {
-            self.buffer.commit_group();
-        }
-        let before = self.buffer.revision();
-        let removed = match p.edits.as_slice() {
-            [(r, _)] => self.buffer.slice(r.clone()),
-            _ => None,
-        };
         let edits: Vec<_> = p.edits.iter().map(|(r, s)| (r.clone(), &**s)).collect();
         // `plan` gives sorted, disjoint ranges on char boundaries of this
-        // very text, so the Buffer refuses nothing; were it to, nothing
-        // changed.
-        if self.buffer.replace_all(&edits).is_err() {
-            return;
-        }
-        let mut o = [self.caret, self.anchor];
-        self.buffer.map_offsets(before, &mut o);
-        [self.caret, self.anchor] = o;
-        match (p.edits.as_slice(), removed) {
-            ([(r, new)], Some(removed)) => {
-                self.live
-                    .lens
-                    .edited(&self.buffer, r.start, &removed, new.len());
-                self.live
-                    .note_edit(&self.buffer, r.start, removed, new.len());
-            }
-            _ => self.live.reset(),
-        }
-        self.goal_x = None;
-        self.after_edit();
-        // A lone caret stays in a cell, off a pipe a Cell Edit added.
-        self.settle_in_cell();
+        // very text, so nothing is refused; were it to be, nothing changed.
+        self.replace_in_place(&edits);
     }
 }
 

@@ -262,9 +262,9 @@ impl Editor {
             self.sync_journal();
             return true;
         }
-        if self.buffer.cancel_open_group().is_some() {
+        if let Some(undone) = self.buffer.cancel_open_group() {
             // As a cancelled composition is (`ime.rs`).
-            self.live.reset();
+            self.live.follow(&self.buffer, undone.change);
             self.after_edit();
         }
         self.anchor = anchor;

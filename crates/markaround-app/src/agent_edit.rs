@@ -149,45 +149,15 @@ impl Editor {
                 ranges: vec![],
             });
         }
-        // A composition becomes text as typed, its own undo step, before
-        // the Agent's; the journal is written once, after both.
-        if self.marked.take().is_some() {
-            self.buffer.commit_group();
-        }
-        let before = self.buffer.revision();
-        let removed = match pieces.as_slice() {
-            [p] => self.buffer.slice(p.range.clone()),
-            _ => None,
-        };
         let edits: Vec<_> = pieces
             .iter()
             .map(|p| (p.range.clone(), p.text.as_str()))
             .collect();
         // `plan` gives sorted, disjoint ranges on char boundaries of this
-        // very text, so the Buffer refuses nothing; were it to, nothing
-        // changed.
-        if self.buffer.replace_all(&edits).is_err() {
+        // very text, so nothing is refused; were it to be, nothing changed.
+        if !self.replace_in_place(&edits) {
             return Err(AgentEditError::NoMatch { replacement: 0 });
         }
-        // This View's caret and selection stay on their text; the others'
-        // follow when they are next drawn (`views.rs`), as one change.
-        let mut o = [self.caret, self.anchor];
-        self.buffer.map_offsets(before, &mut o);
-        [self.caret, self.anchor] = o;
-        match (pieces.as_slice(), removed) {
-            ([p], Some(removed)) => {
-                let start = p.range.start;
-                self.live
-                    .lens
-                    .edited(&self.buffer, start, &removed, p.text.len());
-                self.live
-                    .note_edit(&self.buffer, start, removed, p.text.len());
-            }
-            _ => self.live.reset(),
-        }
-        self.goal_x = None;
-        self.after_edit();
-        self.settle_in_cell();
         let ranges = agent::landed(&pieces);
         self.tint(&ranges, now);
         Ok(AgentEditReport {
