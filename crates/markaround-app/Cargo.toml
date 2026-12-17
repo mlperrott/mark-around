@@ -26,7 +26,7 @@ markaround-ipc = { path = "../markaround-ipc" }
 # and the open-documents channel add no new crates.
 async-channel = "2"
 # Image formats Live Preview renders (PRD 4.3), and BMP and TIFF, which
-# pasted screenshots are re-encoded from (attach.rs); GPUI enables these
+# pasted screenshots are re-encoded from (attach/place.rs); GPUI enables these
 # and more, at this version, so they add no crates.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 # Local time, for a pasted screenshot's file name (attach.rs); already in
