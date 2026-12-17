@@ -112,9 +112,7 @@ impl Editor {
         let id = cx.entity_id();
         // By id, not path: the path may resolve elsewhere by now.
         let release = cx.on_release(move |_, cx| {
-            if cx.try_global::<OpenPaths>().is_some() {
-                cx.global_mut::<OpenPaths>().0.retain(|_, v| *v != id);
-            }
+            open_paths::release(id, cx);
         });
         self.subscriptions.push(release);
     }

@@ -18,7 +18,6 @@ mod open_paths;
 mod paths;
 
 pub(crate) use disk::{DiskStamp, External};
-use open_paths::*;
 pub(crate) use open_paths::{editor_at_key, editor_for, open_key};
 use paths::*;
 pub(crate) use paths::{canonical_path, lexical, resolve_links};

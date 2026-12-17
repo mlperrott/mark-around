@@ -6,7 +6,7 @@ use std::collections::HashMap;
 /// Which Editor has each file open, app-wide: a file is open at most once,
 /// so two Editors never write the same file or share its journal.
 #[derive(Default)]
-pub(super) struct OpenPaths(pub(super) HashMap<PathBuf, EntityId>);
+struct OpenPaths(HashMap<PathBuf, EntityId>);
 
 impl Global for OpenPaths {}
 
@@ -32,6 +32,13 @@ pub(crate) fn open_key(id: EntityId, cx: &App) -> Option<PathBuf> {
 /// The Editor registered under exactly `key` (`open_key`).
 pub(crate) fn editor_at_key(key: &Path, cx: &App) -> Option<EntityId> {
     cx.try_global::<OpenPaths>()?.0.get(key).copied()
+}
+
+/// Editor `id` is gone: its path is free to open again.
+pub(super) fn release(id: EntityId, cx: &mut App) {
+    if cx.try_global::<OpenPaths>().is_some() {
+        cx.global_mut::<OpenPaths>().0.retain(|_, v| *v != id);
+    }
 }
 
 impl Editor {
