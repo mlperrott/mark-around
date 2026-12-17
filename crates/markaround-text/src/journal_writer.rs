@@ -399,20 +399,24 @@ mod tests {
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
         );
-        let mut hung = writer(a.path(), SLOW * 4);
+        let mut hung = writer(a.path(), SLOW * 6);
         let held = writer(b.path(), Duration::ZERO);
         let mut w = writer(c.path(), Duration::ZERO);
         hung.write(0, text("hung"));
         w.write(0, text("a"));
-        begun(&w);
+        w.settled();
+        // As if that write had failed, so that the next is `RETRY` away.
+        lock(&w.shared.state).failure = Some("full".into());
         w.write(0, text("b"));
         let t = Instant::now();
         let lock_held = lock(&held.shared.state);
-        // Less than `PACE`: only hurried is it written by then.
-        finish_all(PACE / 2);
+        // Less than `RETRY`: only hurried is it written by then. Not much
+        // less, as a busy test machine's disk may be slow.
+        finish_all(SLOW * 2);
+        let took = t.elapsed();
         drop(lock_held);
         assert_eq!(kept(&w.shared.journal), Some("b".into()));
-        assert!(t.elapsed() < SLOW * 3, "{:?}", t.elapsed());
+        assert!(took < SLOW * 5, "{took:?}");
         let all = lock(&ALL);
         finish_all(Duration::from_secs(10));
         drop(all);
