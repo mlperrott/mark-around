@@ -636,6 +636,13 @@ impl Editor {
         }
     }
 
+    /// Take down the Notice, its cause being settled. If it said that work
+    /// can't be journaled, and it still can't, it is said again.
+    fn settle_status(&mut self) {
+        self.status.clear();
+        self.journal_failure = None;
+    }
+
     /// End any IME composition, keeping its text as typed: it becomes its
     /// own undo step and is journaled.
     fn end_composition(&mut self) {
@@ -974,7 +981,7 @@ impl Editor {
                 self.base_hash = content_hash(&bytes);
                 self.disk = Some(stamp);
                 self.external = None;
-                self.status.clear();
+                self.settle_status();
                 // Clears the old journal, and keys the new one by the
                 // canonical path now that the file exists.
                 self.adopt_path(path);

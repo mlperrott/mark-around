@@ -9,21 +9,28 @@
 //! What a crash of the computer may lose is the typing since the last
 //! finished write: at most `PACE` or one write's time, whichever is more,
 //! and one write's time. That is under a second unless a write takes half
-//! a second. Closing a Document, quitting and a crash of the app itself
-//! lose nothing: each waits for what is left (`settled`, `finish_all`,
-//! dropping the writer).
+//! a second. Quitting and a crash of the app itself wait for what is left
+//! (`finish_all`). A writer dropped still does what it was asked for, and
+//! a new one on the same journal first waits for it.
 
 use crate::journal::Journal;
 use crate::Snapshot;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 /// The least time from the start of one write to the start of the next,
 /// unless someone waits for it: fast typing in a long Document does not
 /// write all of it at every key.
 pub const PACE: Duration = Duration::from_millis(250);
+
+/// The same after a write that failed. It is tried again even if nothing
+/// more is typed: room may be made on a full disk, and a virus scanner
+/// lets go of a file.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// Longer than any of the locks here is held by a thread that runs.
+const HELD: Duration = Duration::from_millis(50);
 
 /// What to bring the journal to.
 enum Job {
@@ -53,6 +60,9 @@ struct Shared {
     /// How much longer each write takes: a slow disk.
     #[cfg(test)]
     delay: Mutex<Duration>,
+    /// Each write done: its text, when it began and when it ended.
+    #[cfg(test)]
+    log: Mutex<Vec<(String, Instant, Instant)>>,
 }
 
 /// Every writer alive, for `finish_all`.
@@ -64,27 +74,43 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The lock, or None if it is not to be had: this very thread may hold it,
+/// when it panicked.
+fn lock_if_free<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    let end = Instant::now() + HELD;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(TryLockError::WouldBlock) => return None,
+        }
+    }
+}
+
 impl Shared {
-    fn run(&self, job: Job) {
+    /// Do `job`; returns why it failed.
+    fn run(&self, job: &Job) -> Option<String> {
+        #[cfg(test)]
+        let begun = Instant::now();
         #[cfg(test)]
         std::thread::sleep(*lock(&self.delay));
-        let failure = match job {
-            Job::Write { base_hash, text } => self
-                .journal
-                .write(base_hash, &text)
-                .err()
-                .map(|e| e.to_string()),
+        match job {
+            Job::Write { base_hash, text } => {
+                let failure = self.journal.write(*base_hash, text).err();
+                #[cfg(test)]
+                lock(&self.log).push((text.text(), begun, Instant::now()));
+                failure.map(|e| e.to_string())
+            }
             Job::Clear => {
                 // One left behind matches its file, or is offered as
                 // recovered work: never a loss.
                 let _ = self.journal.clear();
                 None
             }
-        };
-        let mut s = lock(&self.state);
-        s.failure = failure;
-        s.busy = false;
-        self.changed.notify_all();
+        }
     }
 
     /// The writer's thread: do each job as it comes, until closing.
@@ -93,8 +119,9 @@ impl Shared {
         loop {
             let mut s = lock(&self.state);
             let job = loop {
+                let pace = if s.failure.is_some() { RETRY } else { PACE };
                 let rest = match begun {
-                    Some(t) if s.waiting == 0 && !s.closing => PACE.saturating_sub(t.elapsed()),
+                    Some(t) if s.waiting == 0 && !s.closing => pace.saturating_sub(t.elapsed()),
                     _ => Duration::ZERO,
                 };
                 if s.next.is_some() && !rest.is_zero() {
@@ -114,58 +141,64 @@ impl Shared {
             s.busy = true;
             drop(s);
             begun = Some(Instant::now());
-            self.run(job);
+            let failure = self.run(&job);
+            let mut s = lock(&self.state);
+            // Again later, unless there is newer text, or someone who would
+            // wait for ever.
+            if failure.is_some() && s.next.is_none() && s.waiting == 0 && !s.closing {
+                s.next = Some(job);
+            }
+            s.failure = failure;
+            s.busy = false;
+            self.changed.notify_all();
         }
     }
 
-    /// Wait until every job asked for is done, or `limit` has passed.
-    fn finish(&self, limit: Option<Duration>) {
-        let end = limit.map(|l| Instant::now() + l);
+    /// Wait until every job asked for is done.
+    fn finish(&self) {
         let mut s = lock(&self.state);
         s.waiting += 1;
         self.changed.notify_all();
         while s.next.is_some() || s.busy {
-            s = match end {
-                None => self.changed.wait(s).unwrap_or_else(PoisonError::into_inner),
-                Some(end) => {
-                    let left = end.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    self.changed
-                        .wait_timeout(s, left)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0
-                }
-            };
+            s = self.changed.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
         s.waiting -= 1;
     }
 }
 
 /// A Document's recovery journal, written in the background. Dropping it
-/// waits for what is left to write.
+/// does not wait: what was asked for is still done.
 pub struct JournalWriter {
     shared: Arc<Shared>,
     /// Started by the first job: most Documents are only read.
-    thread: Option<JoinHandle<()>>,
+    started: bool,
 }
 
 impl JournalWriter {
+    /// The writer of `journal`, once any other has done what it was asked
+    /// for: that of a Document just closed, whose Editor may still be held
+    /// by the frame on screen.
     pub fn new(journal: Journal) -> Self {
+        let mut before: Vec<_> = lock(&ALL).iter().filter_map(Weak::upgrade).collect();
+        before.retain(|w| w.journal.path() == journal.path());
+        for w in before {
+            w.finish();
+        }
         let shared = Arc::new(Shared {
             journal,
             state: Mutex::default(),
             changed: Condvar::new(),
             #[cfg(test)]
             delay: Mutex::default(),
+            #[cfg(test)]
+            log: Mutex::default(),
         });
         let mut all = lock(&ALL);
         all.retain(|w| w.strong_count() > 0);
         all.push(Arc::downgrade(&shared));
         Self {
             shared,
-            thread: None,
+            started: false,
         }
     }
 
@@ -189,12 +222,12 @@ impl JournalWriter {
     /// takes another journal.
     pub fn clear_now(&mut self) {
         self.clear();
-        self.shared.finish(None);
+        self.shared.finish();
     }
 
     /// The journal itself, once everything asked for is done.
     pub fn settled(&self) -> &Journal {
-        self.shared.finish(None);
+        self.shared.finish();
         &self.shared.journal
     }
 
@@ -204,20 +237,22 @@ impl JournalWriter {
     }
 
     fn ask(&mut self, job: Job) {
-        if self.thread.is_none() {
+        if !self.started {
             let shared = self.shared.clone();
-            self.thread = std::thread::Builder::new()
+            self.started = std::thread::Builder::new()
                 .name("journal".into())
                 .spawn(move || shared.work())
-                .ok();
+                .is_ok();
         }
-        if self.thread.is_none() {
+        if !self.started {
             // No thread to be had: the user waits rather than lose work.
-            lock(&self.shared.state).busy = true;
-            return self.shared.run(job);
+            let failure = self.shared.run(&job);
+            lock(&self.shared.state).failure = failure;
+            return;
         }
-        lock(&self.shared.state).next = Some(job);
+        let replaced = lock(&self.shared.state).next.replace(job);
         self.shared.changed.notify_all();
+        drop(replaced); // a whole text, maybe: not under the lock
     }
 }
 
@@ -225,19 +260,43 @@ impl Drop for JournalWriter {
     fn drop(&mut self) {
         lock(&self.shared.state).closing = true;
         self.shared.changed.notify_all();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join(); // a panic there was reported already
-        }
     }
 }
 
 /// Wait until every Document's journal is as asked for, but no longer than
-/// `limit` in all: as the app ends, however it ends.
+/// about `limit` in all: as the app ends, however it ends. Safe in a panic
+/// hook, whichever thread panicked.
 pub fn finish_all(limit: Duration) {
     let end = Instant::now() + limit;
-    let all: Vec<_> = lock(&ALL).iter().filter_map(Weak::upgrade).collect();
+    let Some(all) = lock_if_free(&ALL).map(|all| all.clone()) else {
+        return;
+    };
+    let mut all: Vec<_> = all.iter().filter_map(Weak::upgrade).collect();
+    // All at once, so that one slow disk does not hold up the others.
+    all.retain(|w| {
+        let Some(mut s) = lock_if_free(&w.state) else {
+            return false;
+        };
+        s.waiting += 1;
+        w.changed.notify_all();
+        true
+    });
     for w in all {
-        w.finish(Some(end.saturating_duration_since(Instant::now())));
+        let Some(mut s) = lock_if_free(&w.state) else {
+            continue;
+        };
+        while s.next.is_some() || s.busy {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            s = w
+                .changed
+                .wait_timeout(s, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        s.waiting -= 1;
     }
 }
 
@@ -250,7 +309,7 @@ mod tests {
     const SLOW: Duration = Duration::from_millis(300);
 
     /// `finish_all` reaches the writers of other tests too, and hurries
-    /// them: not while one measures its pace.
+    /// them: not while one measures its pace or its retries.
     static ALONE: Mutex<()> = Mutex::new(());
 
     fn text(s: &str) -> Snapshot {
@@ -268,9 +327,9 @@ mod tests {
         Some(String::from_utf8(r.bytes).unwrap())
     }
 
-    /// Wait until the thread has begun the job asked for.
+    /// Wait until the thread has begun the job asked for (or done it).
     fn begun(w: &JournalWriter) {
-        while !lock(&w.shared.state).busy {
+        while lock(&w.shared.state).next.is_some() {
             std::thread::yield_now();
         }
     }
@@ -301,10 +360,10 @@ mod tests {
         w.write(0, text("b"));
         begun(&w);
         w.clear();
-        // Another Document of the same file, as after Save As or reopening.
-        drop(w);
+        // The file opened again, while the frame on screen still holds the
+        // Editor that was closed.
         let again = writer(d.path(), Duration::ZERO);
-        assert_eq!(kept(again.settled()), None);
+        assert_eq!(kept(&again.shared.journal), None);
         // And work after a removal is kept.
         let mut w = writer(d.path(), SLOW);
         w.clear();
@@ -324,41 +383,76 @@ mod tests {
         finish_all(Duration::from_secs(10));
         assert_eq!(kept(&w.shared.journal), Some("b".into()));
         w.write(0, text("c"));
-        let j = Journal::new(d.path(), Path::new("/a.md"));
-        drop(w);
-        assert_eq!(kept(&j), Some("c".into()));
-        // A disk that hangs does not keep the app from ending.
-        let mut w = writer(d.path(), SLOW);
-        w.write(0, text("d"));
         let t = Instant::now();
-        w.shared.finish(Some(Duration::from_millis(20)));
-        assert!(t.elapsed() < SLOW);
+        drop(w);
+        assert!(t.elapsed() < SLOW, "closing does not wait for the disk");
+        // Still done as the app ends, and before the file opens again.
+        let again = writer(d.path(), Duration::ZERO);
+        assert_eq!(kept(&again.shared.journal), Some("c".into()));
     }
 
-    /// While typing goes on without a pause, what is on disk is never a
-    /// second old.
+    /// A disk that hangs, or a panic on a journal's own thread or under its
+    /// lock, neither keeps the app from ending nor loses the work in other
+    /// Documents.
+    #[test]
+    fn one_stuck_journal_holds_up_no_other() {
+        let _alone = lock(&ALONE);
+        let (a, b, c) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let mut hung = writer(a.path(), SLOW * 4);
+        let held = writer(b.path(), Duration::ZERO);
+        let mut w = writer(c.path(), Duration::ZERO);
+        hung.write(0, text("hung"));
+        w.write(0, text("a"));
+        begun(&w);
+        w.write(0, text("b"));
+        let t = Instant::now();
+        let lock_held = lock(&held.shared.state);
+        // Less than `PACE`: only hurried is it written by then.
+        finish_all(PACE / 2);
+        drop(lock_held);
+        assert_eq!(kept(&w.shared.journal), Some("b".into()));
+        assert!(t.elapsed() < SLOW * 3, "{:?}", t.elapsed());
+        let all = lock(&ALL);
+        finish_all(Duration::from_secs(10));
+        drop(all);
+        hung.settled();
+    }
+
+    /// While typing goes on without a pause, the disk is never further
+    /// behind than the module says, which is well under a second here; and
+    /// not every edit is written.
     #[test]
     fn typing_is_on_disk_within_a_second() {
         let _alone = lock(&ALONE);
         let d = tempfile::tempdir().unwrap();
         let mut w = writer(d.path(), Duration::from_millis(100));
         let start = Instant::now();
-        let mut writes = std::collections::BTreeSet::new();
         while start.elapsed() < Duration::from_secs(2) {
-            let now = start.elapsed().as_millis() as u64;
-            w.write(0, text(&now.to_string()));
+            w.write(0, text(&start.elapsed().as_millis().to_string()));
             std::thread::sleep(Duration::from_millis(10));
-            let on_disk: u64 = kept(&w.shared.journal).map_or(0, |t| t.parse().unwrap());
-            writes.insert(on_disk);
-            let age = start.elapsed().as_millis() as u64 - on_disk;
-            assert!(age < 1000, "{age} ms old");
         }
-        // Paced, not one write for each edit.
-        assert!((2..=10).contains(&writes.len()), "{}", writes.len());
+        let log = lock(&w.shared.log).clone();
+        assert!(log.len() >= 2);
+        // Counted from the writes' own times: a test machine may be slow.
+        let longest = log.iter().map(|(_, from, to)| *to - *from).max().unwrap();
+        let most = PACE.max(longest) + longest + Duration::from_millis(250);
+        for pair in log.windows(2) {
+            let [(text, begun, _), (_, next, done)] = pair else {
+                unreachable!()
+            };
+            assert!(*next - *begun >= PACE);
+            let typed = start + Duration::from_millis(text.parse().unwrap());
+            assert!(*done - typed < most, "{:?} old", *done - typed);
+        }
     }
 
     #[test]
     fn a_failure_is_told_until_a_write_succeeds() {
+        let _alone = lock(&ALONE);
         let d = tempfile::tempdir().unwrap();
         // The journal's directory can't be made: a file has its name.
         let dir = d.path().join("journal");
@@ -367,10 +461,18 @@ mod tests {
         w.write(0, text("a"));
         w.settled();
         assert!(w.failure().is_some());
-        fs::remove_file(&dir).unwrap();
+        // Tried again by itself once nobody waits.
         w.write(0, text("b"));
-        assert_eq!(kept(w.settled()), Some("b".into()));
-        assert_eq!(w.failure(), None);
+        while lock(&w.shared.log).len() < 2 {
+            std::thread::yield_now();
+        }
+        fs::remove_file(&dir).unwrap();
+        let t = Instant::now();
+        while w.failure().is_some() {
+            assert!(t.elapsed() < RETRY * 10);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(kept(&w.shared.journal), Some("b".into()));
     }
 
     /// What an edit waits for: the write itself before, and now only being

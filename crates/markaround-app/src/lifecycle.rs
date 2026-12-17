@@ -467,7 +467,7 @@ impl Editor {
                         self.sync_journal();
                     }
                     if was.is_some() {
-                        self.status.clear();
+                        self.settle_status();
                     }
                     let access = self.follow_access();
                     return was.is_some() || access;
@@ -536,7 +536,7 @@ impl Editor {
             Some(External::Deleted) => self.base_hash = content_hash(b""),
             None => return,
         }
-        self.status.clear();
+        self.settle_status();
         if self.read_only.is_none() {
             // Undoing back to the old saved state no longer matches the file.
             self.buffer.mark_unsaved();
@@ -605,7 +605,7 @@ impl Editor {
         self.settle_in_cell();
         self.base_hash = content_hash(bytes);
         self.external = None;
-        self.status.clear();
+        self.settle_status();
         // The path may be a link retargeted to another file.
         self.images.forget_canon();
         self.after_edit();
@@ -1537,7 +1537,7 @@ mod tests {
         // A file where the journal's directory should be.
         let at = dir.path().join("journal");
         fs::write(&at, "").unwrap();
-        with(cx, &d, |e, _, _| {
+        with(cx, &d, |e, _, cx| {
             let journal = markaround_text::journal::Journal::new(&at, &d.path);
             e.journal = Some(super::JournalWriter::new(journal));
             let settled = |e: &mut Editor| {
@@ -1551,7 +1551,13 @@ mod tests {
             e.status.clear();
             type_at_end(e, "z");
             assert!(!settled(e) && e.status.get().is_none(), "dismissed");
-            e.status.set(crate::notice::Notice::error(said));
+            // Saved, and the new work can't be kept either: told again.
+            e.save(cx);
+            let journal = markaround_text::journal::Journal::new(&at, &d.path);
+            e.journal = Some(super::JournalWriter::new(journal));
+            type_at_end(e, "a");
+            assert!(settled(e));
+            assert_eq!(e.status.text(), Some(said.as_str()));
             fs::remove_file(&at).unwrap();
             type_at_end(e, "!");
             assert!(settled(e) && e.status.get().is_none());
