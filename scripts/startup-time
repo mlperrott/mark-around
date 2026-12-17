@@ -65,4 +65,4 @@ for i in $(seq "$runs"); do
   times+=("$ms")
 done
 median=$(printf '%s\n' "${times[@]}" | sort -n | sed -n "$(((runs + 1) / 2))p")
-echo "median: ${median} ms (software rendering; budget on reference hardware is 150 ms)"
+echo "median: ${median} ms (software rendering; budget on reference hardware is 250 ms)"

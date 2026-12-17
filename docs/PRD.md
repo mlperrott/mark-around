@@ -298,10 +298,10 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
   - A table range mounts a grid model. Edits update the grid immediately and emit one transactional text patch, which is one undo entry.
 - **Ribbon state:** on a selection change, the app queries the block index at the cursor to build an `ActiveFormatFlags` bitmask. The Ribbon re-renders only when the bitmask changes.
 - **Background services:**
-  - `notify` watches the file system, with debouncing.
+  - Files are polled for outside changes: the open Documents every second, a Folder window's tree every 2 seconds.
   - Full-text search uses `ignore` + `grep-searcher`.
   - `nucleo` does fuzzy matching.
-- **Assets:** SVG icons are embedded through GPUI's `AssetSource`. Platform icon bundles are generated in CI from the master SVG.
+- **Assets:** SVG icons are embedded through GPUI's `AssetSource`. Platform icon bundles are generated from the master SVG by `scripts/make-icons` and committed; a test fails while they are stale.
 - **Workspace crates:**
 
 | Crate | Responsibility | Depends on GPUI? |
@@ -311,8 +311,11 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 | `markaround-highlight` | Fenced code blocks' syntax highlighting (tree-sitter) | No |
 | `markaround-mermaid` | Diagrams: Mermaid source to SVG and pixels (merman, resvg) | No |
 | `markaround-table` | Grid model, row and whole-table serialization | No |
+| `markaround-search` | Fuzzy matching, the Folder's file index, full-text search, Find in a Document | No |
+| `markaround-html` | Pasted HTML to Markdown | No |
 | `markaround-ipc` | The Agent CLI's protocol, socket path and transport (section 4.9) | No |
 | `markaround-cli` | The `markaround` command-line tool | No |
+| `markaround-icons` | Renders the app icon into the platform icon files | No |
 | `markaround-app` | Shell, Ribbon, canvas `Element` | Yes |
 
 - **Testing:**
