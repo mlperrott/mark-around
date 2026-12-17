@@ -107,6 +107,116 @@ impl ScrollAnchor {
 }
 
 impl Editor {
+    /// Settle where the view, `view_h` tall, is scrolled for this frame, and
+    /// measure the lines in view into `frame`.
+    pub(super) fn settle_scroll(&mut self, view_h: Pixels, window: &mut Window, frame: &mut Frame) {
+        let before = self.view.scroll_y;
+        let mut keep = self.hold_anchor();
+        // With a line held, not clamped until what is in view is measured:
+        // by the estimates, the held line may seem to need a scroll offset
+        // past either end.
+        if keep.is_none() {
+            self.view.scroll_y = before.clamp(px(0.), self.max_scroll(view_h));
+        }
+        // A request to scroll to the top dropped before it was met
+        // (`follow_caret` cleared) must not apply to a later one.
+        if !self.view.follow_caret {
+            self.view.reveal_top = false;
+        }
+        let mut scrolled_x = false;
+        // Wait for a real viewport before consuming the request.
+        if self.view.follow_caret && view_h > px(0.) {
+            let line = self.scroll_to_caret(keep, view_h, window, frame);
+            self.view.follow_caret = false;
+            // Measuring what is around it must not move it.
+            keep = Some(line);
+            // Nor sideways, in a wide table.
+            scrolled_x = self.follow_caret_in_table(line, frame, window);
+        }
+        self.measure_in_view(keep, view_h, window, frame);
+        // Keep the IME candidate window next to the text when it moves.
+        if self.view.marked.is_some() && (scrolled_x || self.view.scroll_y != before) {
+            window.invalidate_character_coordinates();
+        }
+    }
+
+    /// The line that was at the top stays there, through edits and lines
+    /// above it changing height (re-wrapped, measured); while typing, the
+    /// caret's line does. Returns the line held.
+    fn hold_anchor(&mut self) -> Option<usize> {
+        let a = self.view.scroll_anchor.take()?;
+        let edited = self.view.follow_caret && a.revision != self.buffer.revision();
+        let (line, dy) = a.held(self, edited)?;
+        let top = self.view.geometry.y_of(line);
+        self.view.scroll_y = px(top + dy) + (self.view.scroll_y - a.scroll_y);
+        Some(line)
+    }
+
+    /// Scroll the caret into view, or to the top of it if asked to
+    /// (`reveal_top`), from where `keep` is held. Returns the line it shows
+    /// on.
+    fn scroll_to_caret(
+        &mut self,
+        keep: Option<usize>,
+        view_h: Pixels,
+        window: &Window,
+        frame: &mut Frame,
+    ) -> usize {
+        // Where the caret is on screen depends on the lines between it and
+        // the held one, which an edit put back to estimates: measure what is
+        // in view first, or the view would jump by how far off they are.
+        // Not for a jump to the top of the view, wherever it is.
+        if keep.is_some() && !self.view.reveal_top {
+            self.measure_in_view(keep, view_h, window, frame);
+        }
+        // In a Diagram drawn in Reading Mode, its header row.
+        let line = self.buffer.line_of(self.view.caret);
+        let caret_line = self.view.geometry.shown_line(line);
+        self.measure(caret_line, window, frame);
+        let row = self.caret_row(caret_line, frame);
+        let g = &self.view.geometry;
+        let row_h = px(g.row_h(caret_line));
+        let line_top = px(g.y_of(caret_line) + PAD);
+        let caret_top = line_top + row_h * row as f32;
+        // Keep a margin, but never more than fits around one row.
+        let margin = px(PAD).min(((view_h - row_h) / 2.).max(px(0.)));
+        // Of a Diagram, the whole picture if there is room.
+        let caret_h = if line == caret_line {
+            row_h
+        } else {
+            px(g.height(caret_line)).min(view_h - margin * 2.)
+        };
+        let mut y = self.view.scroll_y;
+        if std::mem::take(&mut self.view.reveal_top) {
+            // A jump to a heading (the Outline): its line at the top.
+            y = line_top - margin;
+        } else if caret_top - margin < y {
+            y = caret_top - margin;
+        } else if caret_top + caret_h + margin > y + view_h {
+            y = caret_top + caret_h + margin - view_h;
+        }
+        self.view.scroll_y = y.clamp(px(0.), self.max_scroll(view_h));
+        caret_line
+    }
+
+    /// What holds the view, `view_h` tall with line `first` at its top, where
+    /// it is until the next frame.
+    pub(super) fn anchor_at(&self, first: usize, view_h: Pixels) -> ScrollAnchor {
+        let (g, b, scroll_y) = (&self.view.geometry, &self.buffer, self.view.scroll_y);
+        let held = |line| (b.line_start(line), f32::from(scroll_y) - g.y_of(line));
+        let caret_line = g.shown_line(b.line_of(self.view.caret));
+        let (offset, dy) = held(first);
+        ScrollAnchor {
+            offset,
+            revision: b.revision(),
+            dy,
+            scroll_y,
+            caret: self
+                .line_in_view(caret_line, view_h)
+                .then(|| held(caret_line)),
+        }
+    }
+
     /// The furthest a view `view_h` tall scrolls.
     pub(super) fn max_scroll(&self, view_h: Pixels) -> Pixels {
         let end = self.view.geometry.y_of(self.buffer.len_lines());
