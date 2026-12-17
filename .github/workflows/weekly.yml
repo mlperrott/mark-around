@@ -60,7 +60,7 @@ jobs:
           key: proptest-release
       # The incremental-reparse property test must agree with a full parse.
       # A failing seed is saved to proptest-regressions/: commit it.
-      - run: cargo test --release -p markaround-syntax -p markaround-text -p markaround-table
+      - run: cargo test --release -p markaround-syntax -p markaround-text -p markaround-table -p markaround-html
         env:
           PROPTEST_CASES: "1000000"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -102,20 +102,19 @@ jobs:
             echo "built=false" >> "$GITHUB_OUTPUT"
           fi
         shell: bash
+      - name: Headless display and software Vulkan
+        if: ${{ !cancelled() && steps.built.outputs.built == 'true' }}
+        run: sudo apt-get install -y xvfb xdotool mesa-vulkan-drivers
       # Process start to a mapped window, software rendering: a trend, not a
-      # gate (the 150 ms budget is measured on reference hardware).
+      # gate (the 250 ms budget is measured on reference hardware).
       - name: Startup smoke
         # Still runs when the size gate fails, if the binary was built.
         if: ${{ !cancelled() && steps.built.outputs.built == 'true' }}
         continue-on-error: true
-        run: |
-          sudo apt-get install -y xvfb xdotool mesa-vulkan-drivers
-          scripts/startup-time 5
+        run: scripts/startup-time 5
       # Idle memory with every grammar built, against the committed
       # baseline: a hard gate, like size.yml's budget-memory job.
       - name: Idle memory
         if: ${{ !cancelled() && steps.built.outputs.built == 'true' }}
-        run: |
-          sudo apt-get install -y xvfb xdotool mesa-vulkan-drivers
-          scripts/budget-memory target/dist/markaround-app
+        run: scripts/budget-memory target/dist/markaround-app
         shell: bash
