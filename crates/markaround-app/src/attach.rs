@@ -867,8 +867,8 @@ impl Editor {
     /// The selection as it is now, for a paste.
     pub(crate) fn selection_spot(&self) -> Spot {
         Spot::Selection {
-            anchor: self.anchor,
-            caret: self.caret,
+            anchor: self.view.anchor,
+            caret: self.view.caret,
         }
     }
 
@@ -876,7 +876,7 @@ impl Editor {
     fn image_lock(&self) -> Option<&'static str> {
         if self.read_only.is_some() {
             Some("the Document is read-only")
-        } else if self.live.mode == crate::live::ViewMode::Reading {
+        } else if self.view.mode == crate::live::ViewMode::Reading {
             Some("Reading Mode is locked for editing")
         } else {
             None
@@ -895,6 +895,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let over = self
+            .view
             .layout
             .as_ref()
             .is_some_and(|l| l.hitbox.is_hovered(window));
@@ -907,8 +908,8 @@ impl Editor {
         } else {
             None
         };
-        if hint != self.drop_hint {
-            self.drop_hint = hint;
+        if hint != self.view.drop_hint {
+            self.view.drop_hint = hint;
             cx.notify();
         }
     }
@@ -929,13 +930,13 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drop_hint = None;
+        self.view.drop_hint = None;
         let (docs, rest): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .iter()
             .cloned()
             .partition(|p| markaround_search::index::is_markdown(p) && p.is_file());
         if !docs.is_empty() {
-            let (handle, editor, view) = (window.window_handle(), cx.entity_id(), self.view);
+            let (handle, editor, view) = (window.window_handle(), cx.entity_id(), self.view.id);
             // The Workspace can't be updated from inside this Editor's update.
             cx.defer(move |cx| {
                 crate::workspace::open_dropped_in_window(handle, (editor, view), docs, cx);
@@ -945,9 +946,9 @@ impl Editor {
         // one (an edit since), the caret.
         let at = self
             .drop_point(window.mouse_position())
-            .unwrap_or(self.caret);
+            .unwrap_or(self.view.caret);
         if self.insert_image_files(&rest, Spot::At(at), cx) {
-            window.focus(&self.focus, cx);
+            window.focus(&self.view.focus, cx);
         }
         cx.notify();
     }
@@ -1042,7 +1043,7 @@ impl Editor {
         spot: Spot,
         cx: &mut Context<Self>,
     ) {
-        let (revision, path, view) = (self.buffer.revision(), self.path.clone(), self.view);
+        let (revision, path, view) = (self.buffer.revision(), self.path.clone(), self.view.id);
         // A Markdown file dropped with them must not replace this tab
         // before they land in it.
         self.images_pending += 1;
@@ -1094,7 +1095,7 @@ impl Editor {
         if let Some((placed, path)) = job {
             let spot = match spot {
                 Spot::At(_) => spot,
-                Spot::Selection { .. } => Spot::At(self.caret),
+                Spot::Selection { .. } => Spot::At(self.view.caret),
             };
             return self.finish_image_files(placed, spot, revision, path);
         }
@@ -1141,11 +1142,11 @@ impl Editor {
         let spot = match spot {
             Spot::At(o) if unchanged && self.buffer.is_caret_boundary(o) => spot,
             Spot::Selection { anchor, caret }
-                if unchanged && (anchor, caret) == (self.anchor, self.caret) =>
+                if unchanged && (anchor, caret) == (self.view.anchor, self.view.caret) =>
             {
                 spot
             }
-            _ => Spot::At(self.caret),
+            _ => Spot::At(self.view.caret),
         };
         let inserted = images.is_empty() || self.insert_images(&images, spot);
         if !inserted {
@@ -1178,13 +1179,13 @@ impl Editor {
             }
             self.move_to(o, false, false);
         }
-        let line = self.buffer.line_of(self.caret);
+        let line = self.buffer.line_of(self.view.caret);
         // Not in code, Front Matter, HTML or math, whose blank lines are
         // its own text: blank lines added there would change it.
         let empty_line = self.sel().is_empty()
             && self.cell_cursor().is_none()
             && self.buffer.line_text(line).is_empty()
-            && !self.literal_at(self.caret);
+            && !self.literal_at(self.view.caret);
         if empty_line {
             let eol = self.buffer.line_ending().as_str();
             let block = images.join(&eol.repeat(2));
@@ -1824,7 +1825,7 @@ mod tests {
                 e.buffer.text(),
                 format!("one\r\n\r\n{A}\r\n\r\n{B}\r\n\r\ntwo\r\n")
             );
-            assert_eq!(e.caret, e.buffer.text().find(B).unwrap() + B.len());
+            assert_eq!(e.view.caret, e.buffer.text().find(B).unwrap() + B.len());
             // One undo step, back to the bytes as they were.
             e.undo();
             assert_eq!(e.buffer.text(), doc);
@@ -1863,7 +1864,7 @@ mod tests {
             assert!(e.insert_images(&[A.into(), B.into()], Spot::At(6)));
             assert_eq!(e.buffer.text(), format!("hello {A} {B}world\n"));
             assert_eq!(
-                (e.anchor, e.caret),
+                (e.view.anchor, e.view.caret),
                 (6 + A.len() + 1 + B.len(), 6 + A.len() + 1 + B.len())
             );
             e.undo();
@@ -1975,7 +1976,7 @@ mod tests {
         let refuse = |cx: &mut TestAppContext, placed: Vec<Result<Placed, String>>| {
             w.update(cx, |e, _, cx| {
                 e.path = Some(doc.clone());
-                e.live.mode = crate::live::ViewMode::Reading;
+                e.view.mode = crate::live::ViewMode::Reading;
                 e.insert_when_placed(Task::ready(placed), Spot::At(0), cx);
             })
             .unwrap();
@@ -2266,7 +2267,7 @@ mod tests {
     ) -> gpui_kit::Point<gpui_kit::Pixels> {
         w.update(cx, |ws, _, cx| {
             let e = ws.active_editor().unwrap().read(cx);
-            let l = e.layout.as_ref().expect("painted");
+            let l = e.view.layout.as_ref().expect("painted");
             let b = l.bounds;
             gpui_kit::point(
                 l.text_left + gpui_kit::px(dx),
@@ -2282,7 +2283,7 @@ mod tests {
     ) -> (String, Option<usize>, String) {
         w.update(cx, |ws, _, cx| {
             let e = ws.active_editor().unwrap().read(cx);
-            (e.buffer.text(), e.drop_hint, e.file_name())
+            (e.buffer.text(), e.view.drop_hint, e.file_name())
         })
         .unwrap()
     }
@@ -2416,7 +2417,7 @@ mod tests {
             .update(cx, |ws, _, cx| {
                 ws.active_editor().unwrap().update(cx, |e, _| {
                     let (b, left) = {
-                        let l = e.layout.as_ref().expect("painted");
+                        let l = e.view.layout.as_ref().expect("painted");
                         (l.bounds, l.text_left)
                     };
                     let g = e.geometry_rc();
@@ -2542,7 +2543,7 @@ mod tests {
             }
         });
         let mut vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
-        w.update(&mut vcx, |e, window, cx| window.focus(&e.focus, cx))
+        w.update(&mut vcx, |e, window, cx| window.focus(&e.view.focus, cx))
             .unwrap();
         let item = ClipboardItem {
             entries: vec![

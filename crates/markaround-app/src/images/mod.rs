@@ -110,6 +110,7 @@ impl Look {
 }
 
 /// An Editor's image state that is not derived from the text.
+#[derive(Default)]
 pub(crate) struct EditorImages {
     store: Option<Rc<ImageStore>>,
     /// Remote images allowed for this Document until it closes.
@@ -120,9 +121,6 @@ pub(crate) struct EditorImages {
     pub blocked: bool,
     /// The Folder open in this Document's window (canonical).
     pub folder: Option<PathBuf>,
-    /// The text column's width and the display's scale, from the last
-    /// paint: block image heights depend on them.
-    pub metrics: (f32, f32),
     /// The Document's path, and its canonical form; dropped when the
     /// Document takes a new path (`adopt_path`).
     pub(crate) canon: Option<(PathBuf, PathBuf)>,
@@ -133,21 +131,6 @@ pub(crate) struct EditorImages {
     /// again until the Document is opened again (or Block Remote Images
     /// blocks them anew). The images stay blocked.
     pub(crate) banner_dismissed: bool,
-}
-
-impl Default for EditorImages {
-    fn default() -> Self {
-        Self {
-            store: None,
-            once: false,
-            blocked: false,
-            folder: None,
-            metrics: (600.0, 1.0),
-            canon: None,
-            status_path: None,
-            banner_dismissed: false,
-        }
-    }
 }
 
 impl EditorImages {
@@ -231,7 +214,7 @@ impl Editor {
     /// The height of each line holding a block image: a row for its text,
     /// then the image.
     pub(crate) fn image_line_heights(&mut self) -> Vec<(usize, f32)> {
-        let (col_w, scale) = self.images.metrics;
+        let (col_w, scale) = self.view.metrics;
         let images = self.block_images().to_vec();
         images
             .iter()

@@ -161,12 +161,12 @@ impl Editor {
     /// between the caret and the reach (at a row's edge, where the
     /// deletion takes a character, joining lines).
     fn delete_shown(&mut self, forward: bool, reach: Reach, window: Option<&Window>) -> bool {
-        if self.live.mode != ViewMode::Live {
+        if self.view.mode != ViewMode::Live {
             return false;
         }
-        let line = self.buffer.line_of(self.caret);
+        let line = self.buffer.line_of(self.view.caret);
         let start = self.buffer.line_start(line);
-        let col = self.caret - start;
+        let col = self.view.caret - start;
         let (view, disp) = match (reach, window) {
             (Reach::Word, _) => {
                 let view = self.line_view(line);
@@ -223,7 +223,7 @@ impl Editor {
         {
             return;
         }
-        let caret = self.caret;
+        let caret = self.view.caret;
         let before: usize = del
             .iter()
             .map(|r| r.end.min(caret).saturating_sub(r.start))
@@ -237,8 +237,8 @@ impl Editor {
         if !done {
             return;
         }
-        self.caret = caret - before;
-        self.anchor = self.caret;
+        self.view.caret = caret - before;
+        self.view.anchor = self.view.caret;
         self.settle_in_cell();
     }
 
@@ -247,27 +247,27 @@ impl Editor {
         if self.clear_cell_selection() || self.cell_delete(forward, reach).is_some() {
             return;
         }
-        if self.caret == self.anchor && self.delete_shown(forward, reach, window) {
+        if self.view.caret == self.view.anchor && self.delete_shown(forward, reach, window) {
             return;
         }
-        if self.caret == self.anchor {
+        if self.view.caret == self.view.anchor {
             let to = match reach {
-                Reach::Char => self.caret,
-                Reach::Word if forward => self.buffer.next_word_end(self.caret),
-                Reach::Word => self.buffer.prev_word_start(self.caret),
+                Reach::Char => self.view.caret,
+                Reach::Word if forward => self.buffer.next_word_end(self.view.caret),
+                Reach::Word => self.buffer.prev_word_start(self.view.caret),
                 // The row is shaped only here: a locked Document, a
                 // selection or a cell never needs it.
-                Reach::RowEdge => window.map_or(self.caret, |w| self.row_edge(forward, w)),
+                Reach::RowEdge => window.map_or(self.view.caret, |w| self.row_edge(forward, w)),
             };
             let ahead = if forward {
-                to > self.caret
+                to > self.view.caret
             } else {
-                to < self.caret
+                to < self.view.caret
             };
-            self.anchor = match (ahead, forward) {
+            self.view.anchor = match (ahead, forward) {
                 (true, _) => to,
-                (false, true) => self.buffer.next_grapheme(self.caret),
-                (false, false) => self.buffer.prev_grapheme(self.caret),
+                (false, true) => self.buffer.next_grapheme(self.view.caret),
+                (false, false) => self.buffer.prev_grapheme(self.view.caret),
             };
         }
         if self.sel().is_empty() {
@@ -366,7 +366,7 @@ mod tests {
         cx.update(crate::bind_all_keys);
         let (ws, mut vcx) = crate::test_support::open_workspace(cx, None, vec![path]);
         let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = e.read_with(&vcx, |e, _| e.focus.clone());
+        let focus = e.read_with(&vcx, |e, _| e.view.focus.clone());
         vcx.update(|window, cx| window.focus(&focus, cx));
         vcx.run_until_parked();
         (e, vcx, d)
@@ -395,7 +395,7 @@ mod tests {
 
     /// (anchor, caret).
     fn sel(cx: &VisualTestContext, e: &Entity<Editor>) -> (usize, usize) {
-        e.read_with(cx, |e, _| (e.anchor, e.caret))
+        e.read_with(cx, |e, _| (e.view.anchor, e.view.caret))
     }
 
     fn put(cx: &mut VisualTestContext, e: &Entity<Editor>, at: usize) {
@@ -490,7 +490,7 @@ mod tests {
                     e.replace_and_mark_text_in_range(None, s, None, window, cx)
                 })
             });
-            assert!(e.read_with(cx, |e, _| e.marked.is_some()), "composing");
+            assert!(e.read_with(cx, |e, _| e.view.marked.is_some()), "composing");
         };
         for (at, keys) in [
             (7, format!("{WORD}-backspace")),
@@ -500,7 +500,7 @@ mod tests {
             put(&mut cx, &e, at);
             compose(&mut cx, "n");
             press(&mut cx, &e, &keys);
-            assert!(e.read_with(&cx, |e, _| e.marked.is_none()), "{keys}");
+            assert!(e.read_with(&cx, |e, _| e.view.marked.is_none()), "{keys}");
             press(&mut cx, &e, &format!("{M}-z"));
             press(&mut cx, &e, &format!("{M}-z"));
             assert_eq!(text(&cx, &e), doc, "{keys}");
@@ -516,7 +516,7 @@ mod tests {
             put(&mut cx, &e, ab + 2);
             compose(&mut cx, "n");
             press(&mut cx, &e, &keys);
-            assert!(e.read_with(&cx, |e, _| e.marked.is_none()), "{keys}");
+            assert!(e.read_with(&cx, |e, _| e.view.marked.is_none()), "{keys}");
             let header = text(&cx, &e).split('\n').nth(2).unwrap().to_string();
             assert_eq!(header.matches('|').count(), 3, "{keys}: {header}");
             press(&mut cx, &e, &format!("{M}-z"));
@@ -659,12 +659,12 @@ mod tests {
         put(&mut cx, &e, cd + 2);
         press(&mut cx, &e, "shift-right");
         assert!(
-            e.read_with(&cx, |e, _| e.cell_sel.is_some()),
+            e.read_with(&cx, |e, _| e.view.cell_sel.is_some()),
             "cells selected"
         );
         let x = doc.find("x |").unwrap();
         press(&mut cx, &e, "end");
-        assert!(e.read_with(&cx, |e, _| e.cell_sel.is_none()));
+        assert!(e.read_with(&cx, |e, _| e.view.cell_sel.is_none()));
         assert_eq!(sel(&cx, &e), (x + 1, x + 1));
     }
 

@@ -82,8 +82,8 @@ impl CellCursor {
 impl Editor {
     /// The caret's cell, when it is in a table drawn as a grid.
     pub(crate) fn cell_cursor(&mut self) -> Option<CellCursor> {
-        let crate::live::GridTable { span, lines, model } = self.grid_table_at(self.caret)?;
-        let (row, col) = self.cell_of(&model, span.start, self.caret)?;
+        let crate::live::GridTable { span, lines, model } = self.grid_table_at(self.view.caret)?;
+        let (row, col) = self.cell_of(&model, span.start, self.view.caret)?;
         Some(CellCursor {
             span,
             lines,
@@ -96,12 +96,12 @@ impl Editor {
     /// Keep a lone caret in a grid table inside a cell: off a pipe, out of
     /// a row's indent or Overflow Cells, and off the delimiter row.
     pub(crate) fn settle_in_cell(&mut self) {
-        if self.caret != self.anchor || self.marked.is_some() {
+        if self.view.caret != self.view.anchor || self.view.marked.is_some() {
             return;
         }
-        if let Some(to) = self.settled(self.caret) {
-            self.caret = to;
-            self.anchor = to;
+        if let Some(to) = self.settled(self.view.caret) {
+            self.view.caret = to;
+            self.view.anchor = to;
         }
     }
 
@@ -131,7 +131,7 @@ impl Editor {
         let (to, hint) = cur.place(row, col, end);
         self.move_to(to, false, false);
         if let Some(col) = hint {
-            self.live.cell_hint = Some((self.caret, col));
+            self.view.cell_hint = Some((self.view.caret, col));
         }
     }
 
@@ -150,7 +150,7 @@ impl Editor {
             return None;
         }
         let t = &model.table;
-        let (row, col) = if r.is_empty() && r.start == self.caret {
+        let (row, col) = if r.is_empty() && r.start == self.view.caret {
             self.cell_of(&model, span.start, r.start)?
         } else {
             t.cell_at(r.start - span.start)?
@@ -158,7 +158,7 @@ impl Editor {
         let within = match t.cell_extent(row, col) {
             Some(x) => {
                 let (mut a, mut b) = (r.start - span.start, r.end - span.start);
-                if a == b && r.start == self.caret {
+                if a == b && r.start == self.view.caret {
                     // A caret on a pipe or in the indent types into the cell.
                     // (Only the caret: any other offset outside the cell is
                     // refused below, never moved into it.)
@@ -197,11 +197,11 @@ impl Editor {
             self.after_edit();
         }
         let landed = line.start + patch.inserted.start..line.start + patch.inserted.end;
-        self.caret = landed.end;
-        self.anchor = landed.end;
-        self.goal_x = None;
-        self.follow_caret = true;
-        if self.marked.is_none() {
+        self.view.caret = landed.end;
+        self.view.anchor = landed.end;
+        self.view.goal_x = None;
+        self.view.follow_caret = true;
+        if self.view.marked.is_none() {
             self.settle_in_cell();
         }
         Some(Some(landed))
@@ -212,14 +212,14 @@ impl Editor {
     /// (`Reach::RowEdge`), stopping at the text's edges. Returns None when the
     /// caret is not in a cell, and otherwise whether something was deleted.
     pub(crate) fn cell_delete(&mut self, forward: bool, reach: Reach) -> Option<bool> {
-        if self.caret != self.anchor {
+        if self.view.caret != self.view.anchor {
             return None;
         }
         let cur = self.cell_cursor()?;
         let (Some(x), Some(text)) = (cur.extent(), cur.text(cur.row, cur.col)) else {
             return Some(false); // a missing cell holds nothing
         };
-        let caret = self.caret.clamp(x.start, x.end);
+        let caret = self.view.caret.clamp(x.start, x.end);
         if let Some(done) = self.cell_delete_shown(forward, reach, caret, &text) {
             return Some(done);
         }
@@ -281,7 +281,7 @@ impl Editor {
         caret: usize,
         text: &Range<usize>,
     ) -> Option<bool> {
-        if self.live.mode != crate::live::ViewMode::Live || reach == Reach::Char {
+        if self.view.mode != crate::live::ViewMode::Live || reach == Reach::Char {
             return None;
         }
         let line = self.buffer.line_of(caret);
@@ -371,7 +371,7 @@ impl Editor {
         if !sel.is_empty() {
             match &t {
                 Some(t) if t.start <= sel.start && sel.end <= t.end => {
-                    self.anchor = self.caret;
+                    self.view.anchor = self.view.caret;
                 }
                 _ => return false,
             }
@@ -379,10 +379,10 @@ impl Editor {
         let Some(t) = t else {
             return self.cell_key(key, false);
         };
-        let to = if right && self.caret < t.end {
-            self.buffer.next_word_end(self.caret).min(t.end)
-        } else if !right && self.caret > t.start {
-            self.buffer.prev_word_start(self.caret).max(t.start)
+        let to = if right && self.view.caret < t.end {
+            self.buffer.next_word_end(self.view.caret).min(t.end)
+        } else if !right && self.view.caret > t.start {
+            self.buffer.prev_word_start(self.view.caret).max(t.start)
         } else {
             return self.cell_key(key, false);
         };
@@ -402,8 +402,8 @@ impl Editor {
             return false;
         };
         let line = cur.line_of_row(cur.row);
-        let (row, x) = self.point_at(line, self.caret, window);
-        let goal = self.goal_x.unwrap_or(x);
+        let (row, x) = self.point_at(line, self.view.caret, window);
+        let goal = self.view.goal_x.unwrap_or(x);
         let rows = self.cell_rows(line, cur.col, window);
         let (line, row) = if down && row + 1 < rows {
             (line, row + 1)
@@ -430,7 +430,7 @@ impl Editor {
         };
         let to = self.buffer.grapheme_floor(to);
         self.move_to(to, false, true);
-        self.goal_x = Some(goal);
+        self.view.goal_x = Some(goal);
         true
     }
 
@@ -454,7 +454,7 @@ impl Editor {
         };
         let (row, col) = (cur.row, cur.col);
         let text = cur.text(row, col);
-        let caret = self.caret;
+        let caret = self.view.caret;
         match key {
             "enter" if shift => {
                 self.insert("<br>", true);
@@ -542,7 +542,7 @@ impl Editor {
             }
             return true;
         };
-        if self.anchor < x.start || self.anchor > x.end {
+        if self.view.anchor < x.start || self.view.anchor > x.end {
             return false;
         }
         let to = if end { text.end } else { text.start };
@@ -572,7 +572,7 @@ impl Editor {
     /// empty row in the table's style, as one undo step. Returns false when
     /// the caret is not in a grid cell.
     pub(crate) fn cell_tab(&mut self, back: bool) -> bool {
-        if self.marked.is_some() {
+        if self.view.marked.is_some() {
             self.end_composition();
         }
         let Some(cur) = self.cell_cursor() else {
@@ -647,7 +647,7 @@ mod tests {
             assert!(e.line_view(4).table.is_some());
             let want = DOC.replace("| 1  |", "| 10\\| |");
             assert_eq!(text(e), want);
-            assert_eq!(e.caret, want.find("\\| |").unwrap() + 2);
+            assert_eq!(e.view.caret, want.find("\\| |").unwrap() + 2);
             assert_eq!(cell(e), Some((1, 0)));
             // CRLF and every byte outside the row are as they were.
             let bytes = e.buffer.save_bytes();
@@ -702,7 +702,7 @@ mod tests {
             // At the end of the cell's text, with inline syntax.
             e.cell_tab(true);
             e.cell_tab(true);
-            assert_eq!(e.caret, DOC.find("**2**").unwrap() + 5);
+            assert_eq!(e.view.caret, DOC.find("**2**").unwrap() + 5);
             e.cell_tab(false);
             e.cell_tab(false);
             // The last cell: a new row, in the last row's style.
@@ -733,38 +733,38 @@ mod tests {
         w.update(cx, |e, _, _| {
             let header = DOC.find("| a").unwrap();
             after(e, "| ");
-            assert_eq!(e.caret, header + 2);
+            assert_eq!(e.view.caret, header + 2);
             // Left at the first cell leaves the table, to the line above.
             assert!(e.cell_key("left", false));
-            assert_eq!(e.caret, header - 2);
+            assert_eq!(e.view.caret, header - 2);
             assert!(!e.cell_key("left", false), "not in a table");
             e.move_to(header + 2, false, false);
             assert!(e.cell_key("right", false));
-            assert_eq!(e.caret, header + 3);
+            assert_eq!(e.view.caret, header + 3);
             assert!(e.cell_key("right", false));
             assert_eq!(cell(e), Some((0, 1)));
-            assert_eq!(e.caret, DOC.find("b |").unwrap());
+            assert_eq!(e.view.caret, DOC.find("b |").unwrap());
             assert!(e.cell_key("left", false));
-            assert_eq!(e.caret, header + 3, "back to the end of `a`");
+            assert_eq!(e.view.caret, header + 3, "back to the end of `a`");
             // Down keeps the column, skipping the delimiter row.
             assert!(e.cell_key("down", false));
             assert_eq!(cell(e), Some((1, 0)));
-            assert_eq!(e.caret, DOC.find("1 ").unwrap() + 1);
+            assert_eq!(e.view.caret, DOC.find("1 ").unwrap() + 1);
             assert!(e.cell_key("up", false));
             assert_eq!(cell(e), Some((0, 0)));
             assert!(e.cell_key("up", false));
-            assert_eq!(e.caret, header - 2, "out of the top");
+            assert_eq!(e.view.caret, header - 2, "out of the top");
             // Home and End are the cell's text.
             after(e, "**2");
             assert!(e.cell_key("home", false));
-            assert_eq!(e.caret, DOC.find("**2").unwrap());
+            assert_eq!(e.view.caret, DOC.find("**2").unwrap());
             assert!(e.cell_key("end", false));
-            assert_eq!(e.caret, DOC.find("**2").unwrap() + 5);
+            assert_eq!(e.view.caret, DOC.find("**2").unwrap() + 5);
             // Right from the last cell leaves at the bottom.
             after(e, "| y");
             assert!(e.cell_key("right", false));
             assert_eq!(cell(e), None);
-            assert_eq!(e.caret, DOC.find("z |\r\n").unwrap() + 5);
+            assert_eq!(e.view.caret, DOC.find("z |\r\n").unwrap() + 5);
             // Shift+arrows extend the selection as text.
             after(e, "| y");
             assert!(!e.cell_key("left", true));
@@ -779,17 +779,21 @@ mod tests {
         w.update(cx, |e, _, _| {
             after(e, "| ");
             e.move_word(true, false);
-            assert_eq!(e.caret, doc.find(" two").unwrap());
+            assert_eq!(e.view.caret, doc.find(" two").unwrap());
             e.move_word(true, false);
-            assert_eq!(e.caret, doc.find(" | b").unwrap(), "the end of the text");
+            assert_eq!(
+                e.view.caret,
+                doc.find(" | b").unwrap(),
+                "the end of the text"
+            );
             // From the text's end, on to the next cell, not over the pipe.
             e.move_word(true, false);
             assert_eq!(cell(e), Some((0, 1)));
-            assert_eq!(e.caret, doc.find("b |").unwrap());
+            assert_eq!(e.view.caret, doc.find("b |").unwrap());
             e.move_word(false, false);
             assert_eq!(cell(e), Some((0, 0)));
             e.move_word(false, false);
-            assert_eq!(e.caret, doc.find("two").unwrap());
+            assert_eq!(e.view.caret, doc.find("two").unwrap());
             // With Shift, the selection grows as text.
             e.move_word(true, true);
             assert_eq!(e.selected_text(), "two");
@@ -797,19 +801,19 @@ mod tests {
             // here at the text's end, so on to the next cell.
             e.move_word(true, false);
             assert_eq!(cell(e), Some((0, 1)));
-            assert_eq!(e.caret, doc.find("b |").unwrap());
+            assert_eq!(e.view.caret, doc.find("b |").unwrap());
             assert!(e.sel().is_empty());
             // And within the text, by a word, from a selection made either
             // way.
             let one = doc.find("one").unwrap();
             e.select_range(one..one + 3);
             e.move_word(true, false);
-            assert_eq!(e.caret, doc.find(" | b").unwrap());
+            assert_eq!(e.view.caret, doc.find(" | b").unwrap());
             assert!(e.sel().is_empty());
             e.select_range(one + 4..one + 7);
-            std::mem::swap(&mut e.anchor, &mut e.caret);
+            std::mem::swap(&mut e.view.anchor, &mut e.view.caret);
             e.move_word(false, false);
-            assert_eq!((e.anchor, e.caret), (one, one));
+            assert_eq!((e.view.anchor, e.view.caret), (one, one));
         })
         .unwrap();
     }
@@ -822,7 +826,7 @@ mod tests {
         let doc = "héllo, wörld\r\n日本 x\r\n";
         let w = editor(cx, doc);
         let cx = &mut VisualTestContext::from_window(w.into(), cx);
-        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+        w.update(cx, |e, window, cx| window.focus(&e.view.focus, cx))
             .unwrap();
         let m = if cfg!(target_os = "macos") {
             "alt"
@@ -830,8 +834,10 @@ mod tests {
             "ctrl"
         };
         let state = |cx: &mut VisualTestContext| {
-            w.update(cx, |e, _, _| (e.anchor, e.caret, e.selected_text()))
-                .unwrap()
+            w.update(cx, |e, _, _| {
+                (e.view.anchor, e.view.caret, e.selected_text())
+            })
+            .unwrap()
         };
         cx.simulate_keystrokes(&format!("{m}-shift-right"));
         assert_eq!(state(cx), (0, 6, "héllo".into()));
@@ -869,7 +875,7 @@ mod tests {
             // Enter in the last row makes a line to type on below.
             assert!(e.cell_key("enter", false));
             assert_eq!(text(e), "| a | b |\n|---|---|\n| 1<br> | 2 |\n");
-            assert_eq!((cell(e), e.caret), (None, e.buffer.len_bytes()));
+            assert_eq!((cell(e), e.view.caret), (None, e.buffer.len_bytes()));
             e.undo();
             assert_eq!(text(e), "| a | b |\n|---|---|\n| 1<br> | 2 |");
             // A pasted line break is `<br>` too.
@@ -897,12 +903,12 @@ mod tests {
             assert_eq!(text(e), DOC.replace("| a  |", "| q  |"));
             // A selection inside a cell keeps the grid and is replaced.
             after(e, "| x");
-            e.move_to(e.caret - 1, true, false);
+            e.move_to(e.view.caret - 1, true, false);
             assert!(e.line_view(5).table.is_some());
             e.insert("XY", true);
             assert!(text(e).contains("| XY | y | z |"));
             // One reaching out of the cell shows the table as text.
-            e.move_to(e.caret + 5, true, false);
+            e.move_to(e.view.caret + 5, true, false);
             assert!(e.line_view(5).table.is_none());
         })
         .unwrap();
@@ -933,11 +939,11 @@ mod tests {
         w.update(cx, |e, win, cx| {
             after(e, "| x");
             e.replace_and_mark_text_in_range(None, "に", None, win, cx);
-            assert_eq!(e.marked, Some(e.caret - 3..e.caret));
+            assert_eq!(e.view.marked, Some(e.view.caret - 3..e.view.caret));
             assert!(e.line_view(5).table.is_some(), "the grid stays up");
             e.replace_and_mark_text_in_range(None, "日本", None, win, cx);
             e.replace_text_in_range(None, "日本", win, cx);
-            assert_eq!(e.marked, None);
+            assert_eq!(e.view.marked, None);
             assert!(text(e).contains("| x日本 | y | z |"));
             assert_eq!(cell(e), Some((2, 0)));
             e.undo();
@@ -1018,9 +1024,9 @@ mod tests {
         w.update(cx, |e, _, _| {
             e.move_to(doc.find("abcd").unwrap() + 2, false, false);
             assert!(e.cell_key("up", false));
-            assert_eq!(e.caret, doc.find('x').unwrap(), "after two clusters");
+            assert_eq!(e.view.caret, doc.find('x').unwrap(), "after two clusters");
             assert!(e.cell_key("down", false));
-            assert_eq!(e.caret, doc.find("cd").unwrap());
+            assert_eq!(e.view.caret, doc.find("cd").unwrap());
         })
         .unwrap();
     }
@@ -1065,7 +1071,7 @@ mod tests {
             assert_eq!(cell(e), Some((0, 1)));
             e.run_command(Command::Bold);
             assert_eq!(text(e), "| a | **** |\n|---|---|\n");
-            assert_eq!((e.anchor, e.caret), (8, 8));
+            assert_eq!((e.view.anchor, e.view.caret), (8, 8));
             e.insert("b", false);
             assert_eq!(text(e), "| a | **b** |\n|---|---|\n");
         })
@@ -1077,20 +1083,20 @@ mod tests {
         let w = editor(cx, DOC);
         w.update(cx, |e, win, cx| {
             after(e, "| x");
-            let x = e.caret;
+            let x = e.view.caret;
             // The IME puts its caret after `|`, which is written `\|`.
             e.replace_and_mark_text_in_range(None, "|に", Some(1..1), win, cx);
             assert!(text(e).contains("| x\\|に | y"));
-            assert_eq!((e.anchor, e.caret), (x + 2, x + 2));
+            assert_eq!((e.view.anchor, e.view.caret), (x + 2, x + 2));
             e.replace_and_mark_text_in_range(None, "a\nb", Some(3..3), win, cx);
             assert!(text(e).contains("| xa<br>b | y"));
-            assert_eq!(e.caret, x + 6);
+            assert_eq!(e.view.caret, x + 6);
             // Cancelled, the caret is back in the cell.
             e.replace_and_mark_text_in_range(None, "", None, win, cx);
             assert_eq!(text(e), DOC);
             let c = e.cell_cursor().unwrap();
             let ext = c.extent().unwrap();
-            assert!(ext.start <= e.caret && e.caret <= ext.end);
+            assert!(ext.start <= e.view.caret && e.view.caret <= ext.end);
         })
         .unwrap();
     }
@@ -1102,8 +1108,8 @@ mod tests {
         std::fs::write(&path, "| a | b |\n|---|---|\n").unwrap();
         let w = cx.add_window(move |_, cx| Editor::open(Some(path), cx.focus_handle()));
         w.update(cx, |e, _, _| {
-            assert_eq!(e.caret, 2, "off the leading pipe");
-            assert_eq!(e.anchor, 2);
+            assert_eq!(e.view.caret, 2, "off the leading pipe");
+            assert_eq!(e.view.anchor, 2);
         })
         .unwrap();
     }
@@ -1129,7 +1135,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(w.into(), cx);
         w.update(cx, |e, window, cx| {
             after(e, "| a");
-            window.focus(&e.focus, cx);
+            window.focus(&e.view.focus, cx);
         })
         .unwrap();
         cx.simulate_keystrokes("tab");
@@ -1205,9 +1211,9 @@ mod tests {
                     assert!(e.line_view(4).table.is_some(), "{ctx}");
                     let c = e.cell_cursor().unwrap_or_else(|| panic!("{ctx}"));
                     if let Some(x) = c.extent() {
-                        assert!(x.start <= e.caret && e.caret <= x.end, "{ctx}");
+                        assert!(x.start <= e.view.caret && e.view.caret <= x.end, "{ctx}");
                     }
-                    assert!(e.buffer.is_caret_boundary(e.caret), "{ctx}");
+                    assert!(e.buffer.is_caret_boundary(e.view.caret), "{ctx}");
                 }
                 while e.buffer.undo().is_some() {}
                 e.live.reset();

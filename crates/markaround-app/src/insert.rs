@@ -211,8 +211,8 @@ impl Editor {
         };
         let (anchor, caret) = (at(pick.start), at(pick.end));
         if self.buffer.is_caret_boundary(anchor) && self.buffer.is_caret_boundary(caret) {
-            self.anchor = anchor;
-            self.caret = caret;
+            self.view.anchor = anchor;
+            self.view.caret = caret;
         }
         true
     }
@@ -253,7 +253,7 @@ impl Editor {
     /// made (nothing is left to redo), and the selection is restored.
     pub(crate) fn edit_together(&mut self, edits: impl FnOnce(&mut Self) -> bool) -> bool {
         self.buffer.commit_group();
-        let (anchor, caret) = (self.anchor, self.caret);
+        let (anchor, caret) = (self.view.anchor, self.view.caret);
         self.journal_held = true;
         let done = edits(self);
         self.journal_held = false;
@@ -264,11 +264,11 @@ impl Editor {
         }
         if let Some(undone) = self.buffer.cancel_open_group() {
             // As a cancelled composition is (`ime.rs`).
-            self.live.follow(&self.buffer, undone.change);
+            self.text_changed(undone.change);
             self.after_edit();
         }
-        self.anchor = anchor;
-        self.caret = caret;
+        self.view.anchor = anchor;
+        self.view.caret = caret;
         false
     }
 
@@ -292,8 +292,8 @@ impl Editor {
             // The reference first, at the caret as it is: in a row without
             // a closing pipe, the cell it names may need the caret's cell
             // hint, which any edit drops.
-            e.caret = at;
-            e.anchor = at;
+            e.view.caret = at;
+            e.view.anchor = at;
             if e.splice(at..at, &reference, true).is_none() {
                 return false;
             }
@@ -440,7 +440,7 @@ impl Editor {
             return false;
         }
         // Onto the line after the rule, if there is one.
-        let line = self.buffer.line_of(self.caret);
+        let line = self.buffer.line_of(self.view.caret);
         if line + 1 < self.buffer.len_lines() {
             let to = self.buffer.line_start(line + 1);
             self.move_to(to, false, false);
@@ -635,7 +635,7 @@ impl Editor {
                     let (x, y) = (a2.read(cx).value(), b2.read(cx).value());
                     let _ = me.update(cx, |e, cx| {
                         done(e, &x, &y);
-                        window.focus(&e.focus, cx);
+                        window.focus(&e.view.focus, cx);
                         cx.notify();
                     });
                     true
@@ -681,12 +681,16 @@ mod tests {
     ) {
         let w = editor(cx, src);
         w.update(cx, |e, _, _| {
-            e.anchor = sel.0;
-            e.caret = sel.1;
+            e.view.anchor = sel.0;
+            e.view.caret = sel.1;
             assert!(f(e), "{src:?}");
             let got = e.buffer.text();
             assert_eq!(got, want, "{src:?}");
-            assert_eq!((e.anchor, e.caret), selected, "selection in {got:?}");
+            assert_eq!(
+                (e.view.anchor, e.view.caret),
+                selected,
+                "selection in {got:?}"
+            );
             // Only inserted: the old text is a subsequence of the new.
             let mut rest = got.as_str();
             for c in src.chars() {
@@ -953,8 +957,8 @@ mod tests {
         let w = editor(cx, doc);
         w.update(cx, |e, _, _| {
             // From the header into the delimiter row: the table shows raw.
-            e.anchor = 2;
-            e.caret = doc.find("---").unwrap() + 1;
+            e.view.anchor = 2;
+            e.view.caret = doc.find("---").unwrap() + 1;
             assert!(!e.insert_footnote());
             assert_eq!(e.buffer.text(), doc);
             assert!(!e.buffer.is_dirty());
@@ -966,8 +970,8 @@ mod tests {
     fn edits_made_together_are_dropped_together(cx: &mut TestAppContext) {
         let w = editor(cx, "abc\n");
         w.update(cx, |e, _, _| {
-            e.anchor = 1;
-            e.caret = 2;
+            e.view.anchor = 1;
+            e.view.caret = 2;
             let made = e.edit_together(|e| {
                 assert!(e.replace_raw(0..0, "x", true).is_some());
                 false
@@ -975,7 +979,7 @@ mod tests {
             assert!(!made);
             assert_eq!(e.buffer.text(), "abc\n");
             assert!(!e.buffer.is_dirty());
-            assert_eq!((e.anchor, e.caret), (1, 2));
+            assert_eq!((e.view.anchor, e.view.caret), (1, 2));
             // Nothing half-done to redo, nor to undo.
             e.redo();
             assert_eq!(e.buffer.text(), "abc\n");
@@ -1161,7 +1165,7 @@ mod tests {
             // The pipe is escaped, so the row keeps its two cells.
             let t = e.buffer.text();
             assert!(t.contains("1[x\\|y](https://e.com)"), "{t}");
-            assert_eq!(&t[e.caret - 1..e.caret], ")");
+            assert_eq!(&t[e.view.caret - 1..e.view.caret], ")");
             e.undo();
             assert_eq!(e.buffer.text(), src);
             // No destination: the caret between the parentheses, past
@@ -1170,7 +1174,7 @@ mod tests {
             assert!(e.insert_link("x|y", ""));
             let t = e.buffer.text();
             assert!(t.contains("1[x\\|y]()"), "{t}");
-            assert_eq!(&t[e.caret - 1..e.caret + 1], "()");
+            assert_eq!(&t[e.view.caret - 1..e.view.caret + 1], "()");
             e.undo();
             assert_eq!(e.buffer.text(), src);
         })

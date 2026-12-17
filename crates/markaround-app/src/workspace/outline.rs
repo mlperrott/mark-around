@@ -389,7 +389,7 @@ mod tests {
         cx.update(crate::bind_all_keys);
         let (ws, mut cx) = crate::test_support::open_workspace(cx, None, vec![p]);
         let editor = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = editor.read_with(&cx, |e, _| e.focus.clone());
+        let focus = editor.read_with(&cx, |e, _| e.view.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
         cx.run_until_parked();
         Win {
@@ -438,14 +438,14 @@ mod tests {
         }
 
         fn in_document(&mut self) -> bool {
-            let f = self.editor.read_with(&self.cx, |e, _| e.focus.clone());
+            let f = self.editor.read_with(&self.cx, |e, _| e.view.focus.clone());
             self.cx.update(|window, _| f.is_focused(window))
         }
 
         fn caret_text(&mut self) -> String {
             self.editor.read_with(&self.cx, |e, _| {
                 let t = e.buffer.text();
-                t.get(e.caret..)
+                t.get(e.view.caret..)
                     .unwrap_or_default()
                     .lines()
                     .next()
@@ -559,8 +559,8 @@ mod tests {
         assert_eq!(w.caret_text(), "# Deep");
         assert!(w.in_document());
         let (scroll, top) = w.editor.update(&mut w.cx, |e, _| {
-            let line = e.buffer.line_of(e.caret);
-            (f32::from(e.scroll_y), e.geometry().y_of(line))
+            let line = e.buffer.line_of(e.view.caret);
+            (f32::from(e.view.scroll_y), e.geometry().y_of(line))
         });
         // The heading's line at the top, below the margin.
         assert!((scroll - top).abs() < 1.0, "{scroll} vs {top}");
@@ -575,11 +575,11 @@ mod tests {
         w.editor.update(&mut w.cx, |e, cx| {
             let four = e.outline_view().rows[3].id;
             assert!(e.go_to_heading(four));
-            e.follow_caret = false;
+            e.view.follow_caret = false;
             cx.notify();
         });
         w.cx.run_until_parked();
-        assert!(!w.editor.read_with(&w.cx, |e, _| e.reveal_top));
+        assert!(!w.editor.read_with(&w.cx, |e, _| e.view.reveal_top));
     }
 
     #[gpui_kit::test]
@@ -773,7 +773,10 @@ mod tests {
         w.keys("end enter");
         let four = DOC.find("# Four").unwrap();
         let (resident, mine_at, other_at, other_top) = w.editor.update(&mut w.cx, |e, _| {
-            let at = |e: &mut Editor, v| e.with_view(v, |e| (e.caret, e.reveal_top)).unwrap();
+            let at = |e: &mut Editor, v| {
+                e.with_view(v, |e| (e.view.caret, e.view.reveal_top))
+                    .unwrap()
+            };
             (e.view_id(), at(e, mine).0, at(e, other).0, at(e, other).1)
         });
         assert_eq!(mine_at, four);

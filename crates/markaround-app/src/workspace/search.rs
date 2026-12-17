@@ -559,8 +559,10 @@ mod tests {
         let e = ws
             .read_with(cx, |ws, _| ws.active_editor().cloned())
             .unwrap();
-        let focused = cx.update(|window, cx| e.read(cx).focus.is_focused(window));
-        e.read_with(cx, |e, _| (e.file_name(), e.anchor, e.caret, focused))
+        let focused = cx.update(|window, cx| e.read(cx).view.focus.is_focused(window));
+        e.read_with(cx, |e, _| {
+            (e.file_name(), e.view.anchor, e.view.caret, focused)
+        })
     }
 
     /// The selection's text in the active Editor.
@@ -809,7 +811,7 @@ mod tests {
             e.update(cx, |e, _| {
                 e.move_to(0, false, false);
                 e.go_to_match(&spot);
-                (e.anchor, e.caret)
+                (e.view.anchor, e.view.caret)
             })
         };
         let spot = |line, range: std::ops::Range<usize>, matched: &str| Spot {
@@ -860,7 +862,11 @@ mod tests {
                     range: range.clone(),
                     matched: matched.clone(),
                 });
-                assert_eq!((e.anchor, e.caret), (range.start, range.end), "{matched}");
+                assert_eq!(
+                    (e.view.anchor, e.view.caret),
+                    (range.start, range.end),
+                    "{matched}"
+                );
                 assert_eq!(
                     e.grid_table_at(range.start).is_none(),
                     raw,

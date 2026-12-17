@@ -741,8 +741,8 @@ impl Workspace {
     pub(crate) fn menu_state(&self, cx: &App) -> crate::app_menu::MenuState {
         let editor = self.active_editor().map(|e| e.read(cx));
         crate::app_menu::MenuState {
-            mode: editor.map(|e| e.live.mode),
-            focus_mode: editor.is_some_and(|e| e.focus_mode),
+            mode: editor.map(|e| e.view.mode),
+            focus_mode: editor.is_some_and(|e| e.view.focus_mode),
             tree: self.folder.is_some() && !self.tree.hidden,
             outline: self.outline.shown,
             appearance: Some(crate::appearance::AppearanceSetting::current(cx)),
@@ -916,7 +916,7 @@ impl Workspace {
                 // The Ribbon follows the view's caret and focus.
                 cx.notify();
             }
-            e.focus.clone()
+            e.view.focus.clone()
         });
         focus.focus(window, cx);
         if let Some(key) = tab.key.clone() {
@@ -2669,7 +2669,7 @@ mod tests {
         // From the Document, Save is the Editor's own, and runs once.
         e.update_in(&mut vcx, |e, window, cx| {
             e.insert("?", true);
-            let focus = e.focus.clone();
+            let focus = e.view.focus.clone();
             window.focus(&focus, cx);
         });
         vcx.run_until_parked();
@@ -2880,7 +2880,7 @@ mod tests {
         ] {
             ws.update_in(&mut vcx, |ws, window, cx| {
                 ws.close_overlay(window, cx);
-                let focus = editor.read(cx).focus.clone();
+                let focus = editor.read(cx).view.focus.clone();
                 window.focus(&focus, cx);
             });
             vcx.run_until_parked();
@@ -3204,7 +3204,7 @@ mod tests {
             assert_ne!(a.view, b.view);
             let e = a.editor.read(cx);
             assert_eq!(e.view_id(), a.view, "the focused pane's view is resident");
-            assert!(e.focus.is_focused(window));
+            assert!(e.view.focus.is_focused(window));
         })
         .unwrap();
         type_in(cx, w, 0, "x");
@@ -3435,7 +3435,7 @@ mod tests {
         editor
             .update(cx, |e, _| {
                 e.with_view(view, |e| {
-                    let l = e.layout.as_ref().expect("painted");
+                    let l = e.view.layout.as_ref().expect("painted");
                     let b = l.bounds;
                     gpui_kit::point(
                         l.text_left + gpui_kit::px(4.0),
@@ -3510,7 +3510,8 @@ mod tests {
         editor.update(&mut vcx, |e, _| {
             assert_eq!(e.buffer.text(), text);
             assert_eq!(e.images_pending, 0);
-            let caret = |e: &mut crate::Editor, v| e.with_view(v, |e| (e.anchor, e.caret));
+            let caret =
+                |e: &mut crate::Editor, v| e.with_view(v, |e| (e.view.anchor, e.view.caret));
             let end = text.find(".png)").unwrap() + 5;
             assert_eq!(caret(e, left), Some((end, end)), "after the image");
             let world = text.find("world").unwrap();
@@ -3520,7 +3521,7 @@ mod tests {
     }
 
     fn hints_of(e: &mut crate::Editor, views: [crate::views::ViewId; 2]) -> [Option<usize>; 2] {
-        views.map(|v| e.with_view(v, |e| e.drop_hint).unwrap())
+        views.map(|v| e.with_view(v, |e| e.view.drop_hint).unwrap())
     }
 
     /// Image files pasted in one pane, which loses focus to the other before
@@ -3581,8 +3582,12 @@ mod tests {
         editor.update(&mut vcx, |e, _| {
             assert_eq!(e.buffer.text(), "say ![pic](pic.png)\n");
             assert_eq!(e.view_id(), left, "focus stays where the user put it");
-            assert_eq!((e.anchor, e.caret), (0, 3), "the left selection is kept");
-            let r = e.with_view(right, |e| (e.anchor, e.caret));
+            assert_eq!(
+                (e.view.anchor, e.view.caret),
+                (0, 3),
+                "the left selection is kept"
+            );
+            let r = e.with_view(right, |e| (e.view.anchor, e.view.caret));
             assert_eq!(r, Some((19, 19)), "after the image, on the right");
         });
 
@@ -3646,7 +3651,7 @@ mod tests {
             assert_eq!(e.buffer.text(), format!("one\n\n{md}\n\ntwo"));
             assert_eq!(e.view_id(), right, "the paste stays in its pane");
             assert_eq!(cell(e), Some((1, 1)), "in the pasting view's last cell");
-            let l = e.with_view(left, |e| (e.anchor, e.caret, cell(e)));
+            let l = e.with_view(left, |e| (e.view.anchor, e.view.caret, cell(e)));
             assert_eq!(l, Some((0, 7 + inserted, None)), "the left one follows");
             e.undo();
         });
@@ -3664,7 +3669,7 @@ mod tests {
         editor.update(&mut vcx, |e, _| {
             assert_eq!(e.buffer.text(), format!("one\n\ntwo\n\n{md}"));
             assert_eq!(cell(e), Some((1, 1)));
-            let l = e.with_view(left, |e| (e.caret == e.anchor, cell(e)));
+            let l = e.with_view(left, |e| (e.view.caret == e.view.anchor, cell(e)));
             assert_eq!(l, Some((true, Some((1, 1)))), "the left one in a cell");
         });
         crate::clipboard_html::set_for_test(None);

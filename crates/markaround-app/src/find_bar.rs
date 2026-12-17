@@ -584,7 +584,7 @@ impl FindBar {
     fn replace_allowed(&self, cx: &mut App) -> bool {
         self.editor().is_some_and(|(e, view)| {
             e.update(cx, |e, _| {
-                e.with_view(view, |e| e.live.mode != crate::live::ViewMode::Reading)
+                e.with_view(view, |e| e.view.mode != crate::live::ViewMode::Reading)
             })
             .unwrap_or(false)
         })

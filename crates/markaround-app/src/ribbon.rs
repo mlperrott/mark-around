@@ -642,9 +642,13 @@ impl Editor {
         } else {
             None
         };
-        let Some((range, with, anchor, caret)) =
-            plan(&self.buffer, cmd, self.anchor, self.caret, context)
-        else {
+        let Some((range, with, anchor, caret)) = plan(
+            &self.buffer,
+            cmd,
+            self.view.anchor,
+            self.view.caret,
+            context,
+        ) else {
             return false;
         };
         self.apply_planned(range, &with, anchor, caret)
@@ -682,8 +686,8 @@ impl Editor {
         // Offsets from the command are checked against the new text before
         // they become the selection.
         if self.buffer.is_caret_boundary(anchor) && self.buffer.is_caret_boundary(caret) {
-            self.anchor = anchor;
-            self.caret = caret;
+            self.view.anchor = anchor;
+            self.view.caret = caret;
         }
         true
     }
@@ -691,14 +695,14 @@ impl Editor {
     /// The formatting at the selection, for the Ribbon. Cached until the
     /// selection, the View Mode or the text changes (`after_edit` drops it).
     pub(crate) fn format_flags(&mut self) -> F {
-        let key = (self.anchor, self.caret, self.live.mode);
-        if let Some((k, f)) = self.format_cache.flags {
+        let key = (self.view.anchor, self.view.caret, self.view.mode);
+        if let Some((k, f)) = self.view.format_cache.flags {
             if k == key {
                 return f;
             }
         }
         let f = self.format_flags_at(self.sel());
-        self.format_cache.flags = Some((key, f));
+        self.view.format_cache.flags = Some((key, f));
         f
     }
 
@@ -779,13 +783,14 @@ impl Editor {
         // An indented code block's range begins after its indent.
         let mut from = self.buffer.line_start(self.buffer.line_of(range.start));
         let mut range = range;
-        let mode = self.live.mode;
+        let mode = self.view.mode;
         if mode == ViewMode::Source && range.len() > LARGE_BLOCK {
             let near = self.lines_near(sel.start);
             from = from.max(near.start);
             range.end = range.end.min(near.end);
         }
         let cached = self
+            .view
             .format_cache
             .block
             .as_ref()
@@ -801,7 +806,7 @@ impl Editor {
             return F::NONE;
         };
         let flags = f.at(sel);
-        self.format_cache.block = Some((mode, f));
+        self.view.format_cache.block = Some((mode, f));
         flags
     }
 }
@@ -982,7 +987,7 @@ impl Ribbon {
                 let enabled = !e.locked();
                 // Reading Mode shows tables rendered, with no caret in a
                 // cell to edit: no Table Tools there.
-                let table = match e.live.mode {
+                let table = match e.view.mode {
                     ViewMode::Reading => None,
                     _ => e.table_state(),
                 };
@@ -991,8 +996,8 @@ impl Ribbon {
                     enabled,
                     table,
                     enabled && insert && e.can_convert_to_table(),
-                    (true, e.live.mode, e.focus_mode),
-                    Some(e.focus.clone()),
+                    (true, e.view.mode, e.view.focus_mode),
+                    Some(e.view.focus.clone()),
                     Some(e.buffer.revision()),
                 )
             }),
@@ -2397,8 +2402,8 @@ mod tests {
 
     fn select(cx: &mut TestAppContext, w: WindowHandle<Editor>, anchor: usize, caret: usize) {
         w.update(cx, |e, _, _| {
-            e.anchor = anchor;
-            e.caret = caret;
+            e.view.anchor = anchor;
+            e.view.caret = caret;
         })
         .unwrap();
     }
@@ -2414,8 +2419,8 @@ mod tests {
         select(cx, w, 0, 8);
         w.update(cx, |e, _, _| {
             e.insert("x", false); // an open typing group before the command
-            e.anchor = 0;
-            e.caret = 3;
+            e.view.anchor = 0;
+            e.view.caret = 3;
             e.run_command(Command::BulletedList);
             assert_eq!(e.buffer.text(), "- x\r\n");
             e.undo();
@@ -2459,8 +2464,8 @@ mod tests {
         w.update(cx, |e, _, _| {
             assert_eq!(e.format_flags(), F::BOLD);
             e.run_command(Command::Bold);
-            let p = e.caret;
-            e.anchor = p;
+            let p = e.view.caret;
+            e.view.anchor = p;
             assert_eq!(e.format_flags(), F::NONE);
             e.toggle_view_mode();
             assert_eq!(e.format_flags(), F::NONE);
@@ -2511,8 +2516,8 @@ mod tests {
                 // The same in Source Mode.
                 e.undo();
                 e.toggle_view_mode();
-                e.anchor = p;
-                e.caret = p;
+                e.view.anchor = p;
+                e.view.caret = p;
                 e.run_command(Command::Bold);
                 assert_eq!(e.buffer.text(), want);
             })
@@ -2554,8 +2559,8 @@ mod tests {
                 for (a, c) in [(p, p + 5), (p, p), (fence, fence)] {
                     w.update(cx, |e, _, _| {
                         e.set_view_mode(mode);
-                        e.anchor = a;
-                        e.caret = c;
+                        e.view.anchor = a;
+                        e.view.caret = c;
                         assert_eq!(e.format_flags(), F::CODE_BLOCK, "{doc:?} {mode:?} {c}");
                         for cmd in [Command::Bold, Command::Italic, Command::InlineCode] {
                             e.run_command(cmd);
@@ -2570,8 +2575,8 @@ mod tests {
             if let Some(b) = body {
                 w.update(cx, |e, _, _| {
                     e.set_view_mode(ViewMode::Source);
-                    e.anchor = b;
-                    e.caret = b + 4;
+                    e.view.anchor = b;
+                    e.view.caret = b + 4;
                     e.run_command(Command::Bold);
                     assert!(e.buffer.text().ends_with("**body**\n"), "{doc:?}");
                 })
@@ -2601,7 +2606,7 @@ mod tests {
             e.set_view_mode(ViewMode::Source);
             assert_eq!(all(e), live);
             let b = doc.find("b\n```").unwrap();
-            (e.anchor, e.caret) = (b, b + 1);
+            (e.view.anchor, e.view.caret) = (b, b + 1);
             e.run_command(Command::Bold);
             assert_eq!(e.buffer.text(), doc, "code takes no formatting");
         })
@@ -2620,7 +2625,7 @@ mod tests {
                 let line = e.buffer.line_start(e.buffer.line_of(p));
                 let flags = e.format_flags_at(line + 9..line + 9);
                 assert_eq!(flags, F::BOLD | F::BULLETED_LIST);
-                let (_, read) = e.format_cache.block.as_ref().unwrap();
+                let (_, read) = e.view.format_cache.block.as_ref().unwrap();
                 assert!(read.range().len() <= 21 * (2 * super::NEAR_LINES + 1));
             }
         })
@@ -2657,8 +2662,8 @@ mod tests {
         assert_eq!(flags(cx, 7), F::BULLETED_LIST | F::TASK_LIST);
         assert_eq!(flags(cx, 11), F::BULLETED_LIST);
         w.update(cx, |e, _, _| {
-            e.anchor = 0;
-            e.caret = 12;
+            e.view.anchor = 0;
+            e.view.caret = 12;
             e.run_command(Command::NumberedList);
         })
         .unwrap();
@@ -2670,8 +2675,8 @@ mod tests {
         let w = editor(cx, "word\n");
         w.update(cx, |e, _, _| {
             e.read_only = Some("read-only".into());
-            e.caret = 2;
-            e.anchor = 2;
+            e.view.caret = 2;
+            e.view.anchor = 2;
             e.run_command(Command::Bold);
             assert_eq!(e.buffer.text(), "word\n");
         })
@@ -2741,7 +2746,7 @@ mod tests {
         // A table command from the Ribbon's Action is one undo step.
         sync(cx, doc.find("1 |").unwrap() + 1);
         let cx = &mut gpui_kit::VisualTestContext::from_window(w.into(), cx);
-        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+        w.update(cx, |e, window, cx| window.focus(&e.view.focus, cx))
             .unwrap();
         cx.update(|window, cx| {
             window.dispatch_action(Box::new(super::InsertRowBelow), cx);
@@ -2793,9 +2798,9 @@ mod tests {
         let w = editor(cx, "word\n");
         let cx = &mut gpui_kit::VisualTestContext::from_window(w.into(), cx);
         w.update(cx, |e, window, cx| {
-            e.caret = 2;
-            e.anchor = 2;
-            window.focus(&e.focus, cx);
+            e.view.caret = 2;
+            e.view.anchor = 2;
+            window.focus(&e.view.focus, cx);
         })
         .unwrap();
         let m = if cfg!(target_os = "macos") {
@@ -2834,7 +2839,7 @@ mod tests {
         let ws = slot.borrow().clone().unwrap();
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         let editor = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = editor.read_with(&vcx, |e, _| e.focus.clone());
+        let focus = editor.read_with(&vcx, |e, _| e.view.focus.clone());
         vcx.update(|window, cx| window.focus(&focus, cx));
         vcx.run_until_parked();
         let fired: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
@@ -2976,7 +2981,7 @@ mod tests {
         cx.update(bind_keys);
         let w = editor(cx, "word\n");
         let cx = &mut gpui_kit::VisualTestContext::from_window(w.into(), cx);
-        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+        w.update(cx, |e, window, cx| window.focus(&e.view.focus, cx))
             .unwrap();
         let m = if cfg!(target_os = "macos") {
             "cmd"
@@ -2984,7 +2989,8 @@ mod tests {
             "ctrl"
         };
         let mode = |cx: &mut gpui_kit::VisualTestContext| {
-            w.update(cx, |e, _, _| (e.live.mode, e.focus_mode)).unwrap()
+            w.update(cx, |e, _, _| (e.view.mode, e.view.focus_mode))
+                .unwrap()
         };
         cx.simulate_keystrokes(&format!("{m}-shift-e"));
         assert_eq!(mode(cx), (ViewMode::Reading, false));

@@ -62,7 +62,8 @@ impl Editor {
         };
         let start = self.buffer.line_start(line);
         let eol = self.buffer.line_ending().as_str();
-        let Some(out) = continuation::enter(&text, start, self.anchor, self.caret, eol, role)
+        let Some(out) =
+            continuation::enter(&text, start, self.view.anchor, self.view.caret, eol, role)
         else {
             return false;
         };
@@ -129,7 +130,7 @@ mod tests {
             cx.update(crate::bind_all_keys);
             let (ws, mut vcx) = crate::test_support::open_workspace(cx, None, vec![path]);
             let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
-            let focus = e.read_with(&vcx, |e, _| e.focus.clone());
+            let focus = e.read_with(&vcx, |e, _| e.view.focus.clone());
             vcx.update(|window, cx| window.focus(&focus, cx));
             e.update(&mut vcx, |e, _| e.set_view_mode(mode));
             vcx.run_until_parked();
@@ -152,7 +153,9 @@ mod tests {
 
         /// The text with the caret at `|` (and the anchor at `^` if apart).
         fn shown(&self) -> String {
-            let (anchor, caret) = self.e.read_with(&self.cx, |e, _| (e.anchor, e.caret));
+            let (anchor, caret) = self
+                .e
+                .read_with(&self.cx, |e, _| (e.view.anchor, e.view.caret));
             let mut t = self.text();
             if anchor != caret {
                 t.insert(anchor.max(caret), if anchor > caret { '^' } else { '|' });
@@ -177,11 +180,11 @@ mod tests {
         }
 
         fn caret(&self) -> usize {
-            self.e.read_with(&self.cx, |e, _| e.caret)
+            self.e.read_with(&self.cx, |e, _| e.view.caret)
         }
 
         fn document_focused(&mut self) -> bool {
-            let focus = self.e.read_with(&self.cx, |e, _| e.focus.clone());
+            let focus = self.e.read_with(&self.cx, |e, _| e.view.focus.clone());
             self.cx.update(|window, _| focus.is_focused(window))
         }
     }

@@ -465,13 +465,13 @@ pub(crate) fn smallest_edit<'a>(old: &str, new: &'a str) -> Option<(Range<usize>
 impl Editor {
     /// Give view `view` its Find Bar's matches, or none (the bar closed).
     pub(crate) fn set_find_marks(&mut self, view: crate::views::ViewId, marks: Option<FindMarks>) {
-        self.with_view(view, |e| e.find = marks);
+        self.with_view(view, |e| e.view.find = marks);
     }
 
     /// View `view` shows Find Bar matches.
     pub(crate) fn has_find_marks(&self, view: crate::views::ViewId) -> bool {
-        if view == self.view {
-            self.find.is_some()
+        if view == self.view.id {
+            self.view.find.is_some()
         } else {
             self.parked_find(view)
         }
@@ -495,7 +495,7 @@ impl Editor {
     /// The resident view's matches, carried to the current text.
     fn find_marks_now(&mut self) -> Option<&FindMarks> {
         let buffer = &self.buffer;
-        let marks = self.find.as_mut()?;
+        let marks = self.view.find.as_mut()?;
         marks.follow(buffer);
         Some(marks)
     }
@@ -592,7 +592,7 @@ impl Editor {
             return;
         }
         self.select_range(r);
-        self.follow_caret = true;
+        self.view.follow_caret = true;
     }
 
     /// Why this Document can't be changed by Replace now, if it can't.
@@ -600,7 +600,7 @@ impl Editor {
         if let Some(why) = &self.read_only {
             return Some(why.clone());
         }
-        if self.live.mode == crate::live::ViewMode::Reading {
+        if self.view.mode == crate::live::ViewMode::Reading {
             return Some("Reading Mode is find-only.".into());
         }
         if self.closing || self.saving_as || self.any_view_asks_about_a_table() {

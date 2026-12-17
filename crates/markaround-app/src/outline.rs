@@ -110,7 +110,7 @@ impl Editor {
     /// The panel's rows and the caret's row.
     pub(crate) fn outline_view(&mut self) -> OutlineView {
         self.outline();
-        let caret = self.caret;
+        let caret = self.view.caret;
         let d = &mut self.outline;
         let Some(o) = d.outline.as_ref() else {
             return OutlineView {
@@ -170,7 +170,7 @@ impl Editor {
             return false;
         }
         self.move_to(start, false, false);
-        self.reveal_top = true;
+        self.view.reveal_top = true;
         true
     }
 }
@@ -378,8 +378,8 @@ mod tests {
             assert!(e.set_outline_expanded(two, Some(false)));
             let collapsed = [(0, "One".into()), (1, "Two".into()), (0, "Four".into())];
             assert_eq!(titles(e), collapsed);
-            e.caret = e.buffer.text().find("Two").unwrap();
-            e.anchor = e.caret;
+            e.view.caret = e.buffer.text().find("Two").unwrap();
+            e.view.anchor = e.view.caret;
             e.run_command(Command::Heading(3));
             assert!(e.buffer.text().contains("\n### Two\n"));
             assert_eq!(titles(e), collapsed);
@@ -400,17 +400,17 @@ mod tests {
     fn the_current_row_is_the_section_holding_the_caret(cx: &mut TestAppContext) {
         let w = editor(cx, DOC);
         w.update(cx, |e, _, _| {
-            e.caret = 0;
+            e.view.caret = 0;
             assert_eq!(e.outline_view().current, None);
-            e.caret = e.buffer.text().find("text").unwrap();
+            e.view.caret = e.buffer.text().find("text").unwrap();
             assert_eq!(e.outline_view().current, Some(0));
-            e.caret = e.buffer.text().find("Three").unwrap();
+            e.view.caret = e.buffer.text().find("Three").unwrap();
             assert_eq!(e.outline_view().current, Some(2));
             // Inside a collapsed section: the heading that is shown.
             let one = row_id(e, "One");
             e.set_outline_expanded(one, Some(false));
             assert_eq!(e.outline_view().current, Some(0));
-            e.caret = e.buffer.len_bytes();
+            e.view.caret = e.buffer.len_bytes();
             assert_eq!(e.outline_view().current, Some(1));
         })
         .unwrap();
@@ -424,20 +424,20 @@ mod tests {
             // An edit before it, after the panel was drawn.
             e.replace_range(0..0, "new\n\n", true);
             assert!(e.go_to_heading(four));
-            assert_eq!(e.caret, e.buffer.text().find("# Four").unwrap());
-            assert_eq!(e.anchor, e.caret);
-            assert!(e.reveal_top && e.follow_caret);
+            assert_eq!(e.view.caret, e.buffer.text().find("# Four").unwrap());
+            assert_eq!(e.view.anchor, e.view.caret);
+            assert!(e.view.reveal_top && e.view.follow_caret);
             // Another caret move before the view is drawn only brings the
             // caret into view.
             e.move_to(0, false, false);
-            assert!(!e.reveal_top);
+            assert!(!e.view.reveal_top);
             assert!(e.go_to_heading(four));
             // A heading that is gone goes nowhere.
             let at = e.buffer.text().find("# Four").unwrap();
             e.replace_range(at..at + 2, "", true);
-            let caret = e.caret;
+            let caret = e.view.caret;
             assert!(!e.go_to_heading(four));
-            assert_eq!(e.caret, caret);
+            assert_eq!(e.view.caret, caret);
         })
         .unwrap();
     }

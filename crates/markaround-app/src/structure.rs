@@ -143,7 +143,7 @@ fn eol_of(text: &str, doc: &'static str) -> &'static str {
 impl Editor {
     /// The cell selection, while it still fits the grid table it names.
     pub(crate) fn cell_selection(&mut self) -> Option<(GridTable, CellSel)> {
-        let s = self.cell_sel.clone()?;
+        let s = self.view.cell_sel.clone()?;
         let g = self
             .grid_table_at(s.span_start)
             .filter(|g| g.span.start == s.span_start && g.lines.start == s.lines_start)?;
@@ -286,7 +286,7 @@ impl Editor {
         let new = match t.structural_edit(&edit, eol, drop_overflow) {
             Ok(new) => new,
             Err(EditError::DropsOverflow(n)) => {
-                self.pending_table = Some(PendingStructural {
+                self.view.pending_table = Some(PendingStructural {
                     span,
                     revision: self.buffer.revision(),
                     edit,
@@ -315,7 +315,7 @@ impl Editor {
     /// Apply the held Structural Table Edit, dropping its Overflow Cells:
     /// the user confirmed. Refused if the text changed since it was planned.
     pub(crate) fn confirm_structural(&mut self) -> bool {
-        let Some(p) = self.pending_table.take() else {
+        let Some(p) = self.view.pending_table.take() else {
             return false;
         };
         if p.revision != self.buffer.revision() {
@@ -328,7 +328,7 @@ impl Editor {
     }
 
     pub(crate) fn cancel_structural(&mut self) {
-        self.pending_table = None;
+        self.view.pending_table = None;
     }
 
     /// Run a table command, asking first (a gpui-kit dialog) when it would
@@ -346,7 +346,8 @@ impl Editor {
 
     /// The held edit, while the text is still what it was planned on.
     fn pending_current(&self) -> Option<&PendingStructural> {
-        self.pending_table
+        self.view
+            .pending_table
             .as_ref()
             .filter(|p| p.revision == self.buffer.revision())
     }
@@ -360,7 +361,7 @@ impl Editor {
         // The dialog layer lives in gpui-kit's Root, which every app window
         // has; without it, say why nothing happened.
         if window.root::<gpui_kit::base::Root>().flatten().is_none() {
-            self.pending_table = None;
+            self.view.pending_table = None;
             self.status.set(crate::notice::Notice::error(format!(
                 "Not changed: the edit would drop {n} hidden Overflow Cell{}.",
                 if n == 1 { "" } else { "s" }
@@ -387,7 +388,7 @@ impl Editor {
     fn open_drop_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.view_id();
         let Some(n) = self.pending_current().map(|p| p.dropped) else {
-            self.pending_table = None;
+            self.view.pending_table = None;
             return;
         };
         if window.has_active_dialog(cx) {
@@ -410,7 +411,7 @@ impl Editor {
                         e.make_resident(view).then(|| {
                             e.confirm_structural();
                             cx.notify();
-                            e.focus.clone()
+                            e.view.focus.clone()
                         })
                     });
                     if let Ok(Some(focus)) = focus {
@@ -423,7 +424,7 @@ impl Editor {
                         e.make_resident(view).then(|| {
                             e.cancel_structural();
                             cx.notify();
-                            e.focus.clone()
+                            e.view.focus.clone()
                         })
                     });
                     if let Ok(Some(focus)) = focus {
@@ -447,7 +448,7 @@ impl Editor {
             None => {
                 let end = span_start + t.row_line(row).map_or(0, |l| l.end);
                 self.move_to(end, false, false);
-                self.live.cell_hint = Some((self.caret, col));
+                self.view.cell_hint = Some((self.view.caret, col));
             }
         }
     }
@@ -462,8 +463,8 @@ impl Editor {
         let Some(g) = self.grid_table_at(span_start) else {
             return;
         };
-        self.anchor = self.caret;
-        self.cell_sel = Some(CellSel {
+        self.view.anchor = self.view.caret;
+        self.view.cell_sel = Some(CellSel {
             span_start,
             lines_start: g.lines.start,
             anchor: (rows.start, cols.start),
@@ -486,7 +487,7 @@ impl Editor {
             return true; // nothing to clear
         }
         self.place_in_cell(base, s.head);
-        self.cell_sel = Some(CellSel {
+        self.view.cell_sel = Some(CellSel {
             lines_start: g.lines.start,
             ..s
         });
@@ -542,8 +543,8 @@ impl Editor {
             let text = cur.model.table.cell_range(cur.row, cur.col);
             let text = text.map(|r| cur.span.start + r.start..cur.span.start + r.end);
             let inside = match (key, &text) {
-                ("left", Some(r)) => self.caret > r.start,
-                ("right", Some(r)) => self.caret < r.end,
+                ("left", Some(r)) => self.view.caret > r.start,
+                ("right", Some(r)) => self.view.caret < r.end,
                 _ => false,
             };
             if inside {
@@ -566,7 +567,7 @@ impl Editor {
         let span_start = cur.span.start;
         let lines_start = cur.lines.start;
         self.place_in_cell(span_start, to);
-        self.cell_sel = (anchor != to).then_some(CellSel {
+        self.view.cell_sel = (anchor != to).then_some(CellSel {
             span_start,
             lines_start,
             anchor,
@@ -659,7 +660,7 @@ impl Editor {
         let eol = self.buffer.line_ending().as_str();
         let n = self.buffer.len_lines();
         let blank = |e: &Self, l: usize| e.buffer.line_text(l).trim().is_empty();
-        let line = self.buffer.line_of(self.caret);
+        let line = self.buffer.line_of(self.view.caret);
         // (what to replace, the blank lines it needs before, and after).
         let (range, before, after) = if blank(self, line) {
             let r = self.buffer.line_start(line)..self.buffer.line_end(line);
@@ -670,8 +671,8 @@ impl Editor {
             (r, before, after)
         } else {
             let end = self
-                .block_around(self.caret)
-                .map_or(self.caret, |(r, _)| r.end.max(self.caret));
+                .block_around(self.view.caret)
+                .map_or(self.view.caret, |(r, _)| r.end.max(self.view.caret));
             let last = self
                 .buffer
                 .line_of(end.saturating_sub(1).max(self.buffer.line_start(line)));
@@ -710,7 +711,9 @@ mod tests {
 
     /// The table's rows, as their cells' text.
     fn grid(e: &mut Editor) -> Vec<Vec<String>> {
-        let g = e.grid_table_at(e.caret).expect("a grid table at the caret");
+        let g = e
+            .grid_table_at(e.view.caret)
+            .expect("a grid table at the caret");
         let t = &g.model.table;
         (0..t.rows())
             .map(|r| (0..t.cols()).map(|c| t.cell(r, c).unwrap()).collect())
@@ -827,7 +830,7 @@ mod tests {
             assert!(!e.extend_cells("left"));
             assert!(e.extend_cells("right"));
             assert!(e.extend_cells("down"));
-            let s = e.cell_sel.clone().unwrap();
+            let s = e.view.cell_sel.clone().unwrap();
             assert_eq!((s.rows(), s.cols()), (1..3, 0..2));
             // The table stays a grid; Delete clears the four cells.
             assert!(e.line_view(4).table.is_some());
@@ -838,18 +841,18 @@ mod tests {
                 .text()
                 .starts_with("para\r\n\r\n| a | b |\r\n|---|:-:|\r\n"));
             assert!(e.buffer.text().ends_with("|\r\n\r\nend\r\n"));
-            assert!(e.cell_sel.is_some(), "the cells stay selected");
+            assert!(e.view.cell_sel.is_some(), "the cells stay selected");
             e.undo();
             assert_eq!(e.buffer.text(), DOC, "one undo step");
             // A plain arrow drops the selection; back on the anchor, too.
             after(e, "| 1");
             e.extend_cells("up");
-            assert!(e.cell_sel.is_some());
+            assert!(e.view.cell_sel.is_some());
             e.extend_cells("down");
-            assert!(e.cell_sel.is_none());
+            assert!(e.view.cell_sel.is_none());
             e.extend_cells("up");
-            e.move_to(e.caret, false, false);
-            assert!(e.cell_sel.is_none());
+            e.move_to(e.view.caret, false, false);
+            assert!(e.view.cell_sel.is_none());
         })
         .unwrap();
     }
@@ -863,22 +866,26 @@ mod tests {
             e.move_to(b, false, false);
             e.move_to(b + 1, true, false);
             assert!(e.extend_cells("right"), "handled: no cell to the right");
-            assert_eq!((e.anchor, e.caret), (b, b + 1), "the text stays selected");
-            assert!(e.cell_sel.is_none());
+            assert_eq!(
+                (e.view.anchor, e.view.caret),
+                (b, b + 1),
+                "the text stays selected"
+            );
+            assert!(e.view.cell_sel.is_none());
             // A block of cells at the edge stays as it is.
             after(e, "| 3");
             assert!(e.extend_cells("right"));
-            let caret = e.caret;
+            let caret = e.view.caret;
             assert!(e.extend_cells("down"), "the last row");
-            let s = e.cell_sel.clone().unwrap();
+            let s = e.view.cell_sel.clone().unwrap();
             assert_eq!((s.anchor, s.head), ((2, 0), (2, 1)));
-            assert_eq!(e.caret, caret);
+            assert_eq!(e.view.caret, caret);
             // The header row: nothing above it.
             let a = e.buffer.text().find("| a").unwrap() + 2;
             e.move_to(a, false, false);
-            let caret = e.caret;
+            let caret = e.view.caret;
             assert!(e.extend_cells("up"));
-            assert_eq!((e.caret, e.anchor), (caret, caret));
+            assert_eq!((e.view.caret, e.view.anchor), (caret, caret));
         })
         .unwrap();
     }
@@ -915,26 +922,29 @@ mod tests {
         w.update(cx, |e, _, _| {
             after(e, "| a");
             assert_eq!(e.table_command(C::InsertRowBelow), Outcome::Confirm(1));
-            e.table_hover = Some(0);
-            e.chrome_hover = Some((0, crate::canvas::Chrome::AddRow));
+            e.view.table_hover = Some(0);
+            e.view.chrome_hover = Some((0, crate::canvas::Chrome::AddRow));
             e.insert("x", true);
-            assert!(e.pending_table.is_none(), "an edit drops the held edit");
-            assert_eq!((e.table_hover, e.chrome_hover), (None, None));
+            assert!(
+                e.view.pending_table.is_none(),
+                "an edit drops the held edit"
+            );
+            assert_eq!((e.view.table_hover, e.view.chrome_hover), (None, None));
             after(e, "| 1");
             e.extend_cells("right");
             assert_eq!(e.table_command(C::AppendColumn), Outcome::Confirm(1));
-            e.table_hover = Some(0);
-            e.grip_drag = Some(super::GripDrag {
+            e.view.table_hover = Some(0);
+            e.view.grip_drag = Some(super::GripDrag {
                 lines_start: 0,
                 axis: super::Axis::Row,
                 from: 1,
                 to: 1,
             });
             e.toggle_view_mode();
-            assert!(e.cell_sel.is_none());
-            assert!(e.pending_table.is_none());
-            assert!(e.grip_drag.is_none());
-            assert!(e.table_hover.is_none());
+            assert!(e.view.cell_sel.is_none());
+            assert!(e.view.pending_table.is_none());
+            assert!(e.view.grip_drag.is_none());
+            assert!(e.view.table_hover.is_none());
         })
         .unwrap();
     }
@@ -948,7 +958,7 @@ mod tests {
             assert_eq!(e.table_command(C::DeleteTable), Outcome::Done);
             assert_eq!(e.buffer.text(), "| b |\n|---|\n");
             // In the cell's text, not on its leading pipe.
-            assert_eq!(e.caret, 2);
+            assert_eq!(e.view.caret, 2);
             assert_eq!(cell(e), Some((0, 0)));
         })
         .unwrap();
@@ -1035,7 +1045,7 @@ mod tests {
             vcx.update(|window, cx| {
                 e.update(cx, |e, cx| {
                     after(e, "| a");
-                    window.focus(&e.focus, cx);
+                    window.focus(&e.view.focus, cx);
                     e.run_table_command(C::InsertRowBelow, window, cx);
                 });
             });
@@ -1050,10 +1060,10 @@ mod tests {
         assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
         e.read_with(&vcx, |e, _| {
             assert_eq!(e.buffer.text(), doc);
-            assert!(e.pending_table.is_none());
+            assert!(e.view.pending_table.is_none());
         });
         // Cancelling gives the Editor the keyboard back.
-        let focus = e.read_with(&vcx, |e, _| e.focus.clone());
+        let focus = e.read_with(&vcx, |e, _| e.view.focus.clone());
         assert!(vcx.update(|window, _| focus.is_focused(window)));
         // An edit before the dialog opens: nothing is asked, nothing held.
         vcx.update(|window, cx| {
@@ -1066,7 +1076,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
         e.update(&mut vcx, |e, _| {
-            assert!(e.pending_table.is_none());
+            assert!(e.view.pending_table.is_none());
             e.undo();
             assert_eq!(e.buffer.text(), doc);
         });
@@ -1074,7 +1084,7 @@ mod tests {
         vcx.update(|window, cx| {
             e.update(cx, |e, cx| {
                 after(e, "| a");
-                window.focus(&e.focus, cx);
+                window.focus(&e.view.focus, cx);
                 e.run_table_command(C::InsertRowBelow, window, cx);
                 e.run_table_command(C::InsertRowBelow, window, cx);
             });
@@ -1124,7 +1134,7 @@ mod tests {
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         let (first, other) = vcx.update(|window, cx| {
             e.update(cx, |e, cx| {
-                window.focus(&e.focus, cx);
+                window.focus(&e.view.focus, cx);
                 let first = e.view_id();
                 let other = e.add_view(window, cx);
                 e.with_view(other, |e| {
@@ -1145,20 +1155,22 @@ mod tests {
             );
             assert_eq!(e.view_id(), other, "the view that asked");
             // Drags in progress stop when another view becomes resident.
-            e.grip_drag = Some(super::GripDrag {
+            e.view.grip_drag = Some(super::GripDrag {
                 lines_start: 0,
                 axis: super::Axis::Row,
                 from: 0,
                 to: 1,
             });
-            e.drag_cell = Some(super::DragCell {
+            e.view.drag_cell = Some(super::DragCell {
                 lines_start: 0,
                 span_start: 0,
                 cell: (0, 0),
                 offset: 0,
             });
             assert!(e.make_resident(first));
-            let left = e.with_view(other, |e| (e.grip_drag.is_none(), e.drag_cell.is_none()));
+            let left = e.with_view(other, |e| {
+                (e.view.grip_drag.is_none(), e.view.drag_cell.is_none())
+            });
             assert_eq!(left, Some((true, true)));
         });
     }

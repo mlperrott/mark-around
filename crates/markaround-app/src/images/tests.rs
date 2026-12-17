@@ -102,7 +102,7 @@ fn a_block_image_takes_its_scaled_height_and_keeps_the_text(cx: &mut TestAppCont
     let text = "# Title\n\n![wide](wide.png)\n\n![small](sm%61ll.png)\n\n[![v](<pic.svg>)](https://e.com)\n\ntext ![inline](small.png) here\n";
     let (w, mut vcx) = open(cx, &s, "doc.md", text, None);
     w.update(&mut vcx, |e, _, _| {
-        let (col_w, scale) = e.images.metrics;
+        let (col_w, scale) = e.view.metrics;
         let line_h = |e: &mut Editor, l| e.geometry().height(l);
         // Scaled down to the column, aspect ratio kept.
         let Look::Pixels(_, size) = look(e, 2) else {
@@ -193,7 +193,7 @@ fn a_broken_image_shows_an_error_chip(cx: &mut TestAppContext) {
         for l in [0, 2, 4] {
             assert_eq!(e.geometry().height(l), LINE_H + CHIP_H + 2.0 * GAP);
         }
-        assert!(e.layout.as_ref().unwrap().remote_buttons.is_empty());
+        assert!(e.view.layout.as_ref().unwrap().remote_buttons.is_empty());
     })
     .unwrap();
 }
@@ -208,7 +208,7 @@ fn nothing_is_fetched_before_consent(cx: &mut TestAppContext) {
         assert!(matches!(look(e, 2), Look::Blocked));
         assert!(e.remote_banner(cx).is_some());
         // Its placeholder is a button.
-        assert_eq!(e.layout.as_ref().unwrap().remote_buttons.len(), 1);
+        assert_eq!(e.view.layout.as_ref().unwrap().remote_buttons.len(), 1);
     })
     .unwrap();
     // Editing, scrolling and painting again fetch nothing either.
@@ -222,7 +222,7 @@ fn nothing_is_fetched_before_consent(cx: &mut TestAppContext) {
     assert!(!s.consent_path().exists(), "nothing written");
     // A click on the placeholder loads it, once.
     w.update(&mut vcx, |e, _, cx| {
-        let b = e.layout.as_ref().unwrap().remote_buttons[0];
+        let b = e.view.layout.as_ref().unwrap().remote_buttons[0];
         assert!(e.remote_button_at(b.center()));
         e.allow_remote(None, cx);
     })
@@ -232,7 +232,7 @@ fn nothing_is_fetched_before_consent(cx: &mut TestAppContext) {
     w.update(&mut vcx, |e, _, cx| {
         assert!(matches!(look(e, 2), Look::Pixels(..)));
         assert!(e.remote_banner(cx).is_none());
-        assert!(e.layout.as_ref().unwrap().remote_buttons.is_empty());
+        assert!(e.view.layout.as_ref().unwrap().remote_buttons.is_empty());
     })
     .unwrap();
 }
@@ -250,15 +250,15 @@ fn consent_drops_every_views_layout(cx: &mut TestAppContext) {
         settle(w, &mut vcx);
         w.update(&mut vcx, |e, _, cx| {
             // The other view as painted.
-            let painted = e.layout.take();
+            let painted = e.view.layout.take();
             assert!(painted.is_some());
-            e.with_view(other, |e| e.layout = painted);
+            e.with_view(other, |e| e.view.layout = painted);
             if allow {
                 e.allow_remote(None, cx);
             } else {
                 e.block_remote(cx);
             }
-            assert_eq!(e.with_view(other, |e| e.layout.is_none()), Some(true));
+            assert_eq!(e.with_view(other, |e| e.view.layout.is_none()), Some(true));
         })
         .unwrap();
     }
@@ -336,7 +336,7 @@ fn blocking_again_takes_back_the_answers(cx: &mut TestAppContext) {
     settle(w, &mut vcx);
     assert!(!blocked(w, &mut vcx));
     // The action, as the Command Palette dispatches it.
-    w.update(&mut vcx, |e, window, cx| window.focus(&e.focus, cx))
+    w.update(&mut vcx, |e, window, cx| window.focus(&e.view.focus, cx))
         .unwrap();
     vcx.dispatch_action(super::BlockRemoteImages);
     settle(w, &mut vcx);

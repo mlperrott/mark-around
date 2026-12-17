@@ -95,7 +95,7 @@ impl Editor {
             return Outcome::Refused;
         }
         self.end_composition();
-        if !plain && self.live.mode == ViewMode::Live {
+        if !plain && self.view.mode == ViewMode::Live {
             if let Some(done) = self.paste_in_table(text) {
                 return done;
             }
@@ -175,7 +175,7 @@ impl Editor {
     /// HTML is read, which costs a trip to the platform clipboard.
     pub(crate) fn wants_html(&mut self, text: &str) -> bool {
         if self.locked()
-            || self.live.mode != ViewMode::Live
+            || self.view.mode != ViewMode::Live
             || self.cell_cursor().is_some()
             || self.cell_selection().is_some()
         {
@@ -230,8 +230,8 @@ impl Editor {
             let Some(end) = self.insert_as_block(sel, &md.markdown) else {
                 return Outcome::Refused;
             };
-            self.caret = end;
-            self.anchor = end;
+            self.view.caret = end;
+            self.view.anchor = end;
             // Blocks ending in a table leave the caret after its last
             // pipe: after the last cell's text, as `paste_as_table` leaves
             // it, so typing is a Cell Edit.
@@ -434,7 +434,7 @@ impl Editor {
         }
         let sel = self.sel();
         let range = if sel.is_empty() {
-            let (r, kind) = self.block_around(self.caret)?;
+            let (r, kind) = self.block_around(self.view.caret)?;
             if kind != BlockKind::Paragraph {
                 return None;
             }
@@ -460,7 +460,7 @@ impl Editor {
             return true;
         }
         let key = (range, self.buffer.revision());
-        if let Some((k, ok)) = &self.format_cache.convertible {
+        if let Some((k, ok)) = &self.view.format_cache.convertible {
             if *k == key {
                 return *ok;
             }
@@ -469,7 +469,7 @@ impl Editor {
             .buffer
             .slice(key.0.clone())
             .is_some_and(|t| tabular::detect(&t, Mode::Convert).is_some());
-        self.format_cache.convertible = Some((key, ok));
+        self.view.format_cache.convertible = Some((key, ok));
         ok
     }
 
@@ -571,7 +571,9 @@ mod tests {
 
     /// The grid table at the caret, as its cells' text.
     fn grid(e: &mut Editor) -> Vec<Vec<String>> {
-        let g = e.grid_table_at(e.caret).expect("a grid table at the caret");
+        let g = e
+            .grid_table_at(e.view.caret)
+            .expect("a grid table at the caret");
         let t = &g.model.table;
         (0..t.rows())
             .map(|r| (0..t.cols()).map(|c| t.cell(r, c).unwrap()).collect())
@@ -663,7 +665,7 @@ mod tests {
             let w = editor(cx, doc);
             w.update(cx, |e, _, _| {
                 after(e, at);
-                let p = e.caret;
+                let p = e.view.caret;
                 assert_eq!(e.paste_text(text, false), Outcome::Done);
                 let mut want = doc.to_string();
                 want.insert_str(p, text);
@@ -700,7 +702,7 @@ mod tests {
                 "para\r\n\r\n| a | b | c |\r\n|---|---|:-:|\r\n| 1 | x | y |\r\n| 4 | z\\| | w |\r\n\r\nend\r\n"
             );
             assert_eq!(cell(e), Some((2, 2)), "the caret in the last filled cell");
-            let s = e.cell_sel.clone().expect("the filled block is selected");
+            let s = e.view.cell_sel.clone().expect("the filled block is selected");
             assert_eq!((s.rows(), s.cols()), (1..3, 1..3));
             e.undo();
             assert_eq!(e.buffer.text(), DOC, "one undo step");
@@ -816,7 +818,7 @@ mod tests {
             let (s, t) = (DOC.find("| a").unwrap(), DOC.find("\r\n\r\nend").unwrap());
             // (Set directly: a caret moved to a grid table's first byte
             // goes into its first cell.)
-            (e.anchor, e.caret) = (s, t);
+            (e.view.anchor, e.view.caret) = (s, t);
             assert_eq!(e.paste_text("x\ty\n", false), Outcome::Done);
             assert!(
                 e.buffer.text().contains("| x   | y   |"),
@@ -925,7 +927,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(w.into(), cx);
         w.update(cx, |e, window, cx| {
             e.move_to(e.buffer.len_bytes(), false, false);
-            window.focus(&e.focus, cx);
+            window.focus(&e.view.focus, cx);
             cx.write_to_clipboard(ClipboardItem::new_string("a\tb\n".into()));
         })
         .unwrap();
@@ -987,7 +989,7 @@ mod tests {
                 assert_eq!(e.buffer.text(), want, "{doc:?}");
                 // The caret ends the pasted blocks.
                 let end = want.find("text").unwrap() + 4;
-                assert_eq!((e.anchor, e.caret), (end, end), "{doc:?}");
+                assert_eq!((e.view.anchor, e.view.caret), (end, end), "{doc:?}");
                 e.undo();
                 assert_eq!(e.buffer.text(), doc, "one undo step");
                 assert!(!e.buffer.is_dirty());
@@ -1021,7 +1023,7 @@ mod tests {
         let w = editor(cx, "one two\n");
         w.update(cx, |e, _, _| {
             after(e, "one ");
-            e.move_to(e.caret + 3, true, false);
+            e.move_to(e.view.caret + 3, true, false);
             let html = "<span style=\"font-weight:700\">big</span> <a href=\"https://x.org\">x</a>";
             assert_eq!(e.paste_html(html, "big x"), Outcome::Done);
             assert_eq!(e.buffer.text(), "one **big** [x](https://x.org)\n");
@@ -1177,7 +1179,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(w.into(), cx);
         w.update(cx, |e, window, cx| {
             e.move_to(e.buffer.len_bytes(), false, false);
-            window.focus(&e.focus, cx);
+            window.focus(&e.view.focus, cx);
             cx.write_to_clipboard(ClipboardItem::new_string("Title\nSome bold text".into()));
         })
         .unwrap();
@@ -1206,7 +1208,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(w.into(), cx);
         w.update(cx, |e, window, cx| {
             e.move_to(e.buffer.len_bytes(), false, false);
-            window.focus(&e.focus, cx);
+            window.focus(&e.view.focus, cx);
         })
         .unwrap();
         assert!(cx.update(|_, cx| cx.read_from_clipboard()).is_none());
@@ -1252,7 +1254,7 @@ mod tests {
             e
         });
         let cx = &mut VisualTestContext::from_window(w.into(), cx);
-        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+        w.update(cx, |e, window, cx| window.focus(&e.view.focus, cx))
             .unwrap();
         let item = |files: Vec<std::path::PathBuf>| ClipboardItem {
             entries: vec![
@@ -1298,7 +1300,7 @@ mod tests {
         // Not read while the Insert tab is hidden; read on showing it.
         assert!(!sync(cx, doc.find('b').unwrap()));
         assert!(w
-            .update(cx, |e, _, _| e.format_cache.convertible.is_none())
+            .update(cx, |e, _, _| e.view.format_cache.convertible.is_none())
             .unwrap());
         ribbon.update(cx, |r, cx| r.show_tab(crate::ribbon::RibbonTab::Insert, cx));
         assert!(ribbon.read_with(cx, |r, _| r.convertible()));
@@ -1307,7 +1309,7 @@ mod tests {
         // Moving inside the paragraph reads it once: the cache is keyed
         // by the text it reads, not the caret.
         let key = |cx: &mut TestAppContext| {
-            w.update(cx, |e, _, _| e.format_cache.convertible.clone())
+            w.update(cx, |e, _, _| e.view.format_cache.convertible.clone())
                 .unwrap()
         };
         let before = key(cx);
@@ -1315,7 +1317,7 @@ mod tests {
         assert_eq!(key(cx), before);
         // The Action converts it, as one undo step.
         let cx = &mut VisualTestContext::from_window(w.into(), cx);
-        w.update(cx, |e, window, cx| window.focus(&e.focus, cx))
+        w.update(cx, |e, window, cx| window.focus(&e.view.focus, cx))
             .unwrap();
         cx.update(|window, cx| {
             window.dispatch_action(Box::new(crate::ribbon::CsvToTable), cx);
@@ -1452,7 +1454,7 @@ mod tests {
                 e
             });
             let mut vcx = VisualTestContext::from_window(w.into(), cx);
-            w.update(&mut vcx, |e, window, cx| window.focus(&e.focus, cx))
+            w.update(&mut vcx, |e, window, cx| window.focus(&e.view.focus, cx))
                 .unwrap();
             (w, vcx)
         }
@@ -1538,9 +1540,9 @@ mod tests {
             vcx.write_to_clipboard(item(png(), None));
             w.update(&mut vcx, |e, win, cx| {
                 e.replace_and_mark_text_in_range(None, "n", None, win, cx);
-                assert!(e.marked.is_some());
+                assert!(e.view.marked.is_some());
                 e.paste(false, win, cx);
-                assert!(e.marked.is_none(), "ended before the image is written");
+                assert!(e.view.marked.is_none(), "ended before the image is written");
             })
             .unwrap();
             vcx.run_until_parked();

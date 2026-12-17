@@ -459,7 +459,7 @@ impl Editor {
                     let was = self.external.take();
                     if was == Some(External::Deleted)
                         && self.read_only.is_none()
-                        && self.marked.is_none()
+                        && self.view.marked.is_none()
                         && self.buffer.save_bytes() == bytes
                     {
                         // Briefly gone and back unchanged: clean again.
@@ -472,7 +472,7 @@ impl Editor {
                     let access = self.follow_access();
                     return was.is_some() || access;
                 }
-                if self.buffer.is_dirty() || self.marked.is_some() {
+                if self.buffer.is_dirty() || self.view.marked.is_some() {
                     self.external = Some(External::Changed(hash));
                 } else {
                     self.apply_disk(&bytes);
@@ -494,7 +494,9 @@ impl Editor {
         let now = crate::file_read_only(path);
         match (self.read_only.as_deref(), now) {
             (None, Some(why))
-                if !self.buffer.is_dirty() && self.marked.is_none() && self.external.is_none() =>
+                if !self.buffer.is_dirty()
+                    && self.view.marked.is_none()
+                    && self.external.is_none() =>
             {
                 self.read_only = Some(why);
                 self.source_mode_in_every_view();
@@ -567,11 +569,12 @@ impl Editor {
         match replaced {
             Some(change) => {
                 if let TextChange::Span(r) = &change {
-                    (self.caret, self.anchor) = (r.carry(self.caret), r.carry(self.anchor));
+                    (self.view.caret, self.view.anchor) =
+                        (r.carry(self.view.caret), r.carry(self.view.anchor));
                 }
-                self.live.follow(&self.buffer, change);
-                self.caret = self.clamp_caret(self.caret);
-                self.anchor = self.clamp_caret(self.anchor);
+                self.text_changed(change);
+                self.view.caret = self.clamp_caret(self.view.caret);
+                self.view.anchor = self.clamp_caret(self.view.anchor);
             }
             None => {
                 // Read-only before or after: start over from the bytes.
@@ -588,8 +591,9 @@ impl Editor {
                 self.buffer = buffer;
                 self.read_only = read_only;
                 self.live.reset();
-                self.caret = self.clamp_caret(self.caret);
-                self.anchor = self.clamp_caret(self.anchor);
+                self.view.cell_hint = None;
+                self.view.caret = self.clamp_caret(self.view.caret);
+                self.view.anchor = self.clamp_caret(self.view.anchor);
             }
         }
         // Changed and made read-only at once: as `Editor::open` would show
@@ -811,7 +815,7 @@ impl Editor {
         };
         // The button goes with the banner: the keyboard goes back to the
         // Document of the view that drew it.
-        let focus = self.focus.clone();
+        let focus = self.view.focus.clone();
         let button = |id: &'static str, label: &'static str, act: fn(&mut Self)| {
             let focus = focus.clone();
             Button::new(id)
@@ -1242,7 +1246,7 @@ mod tests {
             assert_eq!(e.buffer.text(), "# New title\n\nbody\n");
             assert!(!e.buffer.is_dirty());
             assert_eq!(e.external, None);
-            assert_eq!(e.caret, 14, "the caret stays in \"body\"");
+            assert_eq!(e.view.caret, 14, "the caret stays in \"body\"");
             assert!(!e.check_disk(), "an unchanged file is not re-read");
             e.undo();
             assert_eq!(e.buffer.text(), "# Title\n\nbody\n");
@@ -1374,12 +1378,12 @@ mod tests {
         let d = open(cx, b"# Title\n\n| a | b |\n|---|---|\n");
         with(cx, &d, |e, window, cx| {
             let other = e.add_view(window, cx);
-            assert_eq!(e.with_view(other, |e| e.live.mode), Some(ViewMode::Live));
+            assert_eq!(e.with_view(other, |e| e.view.mode), Some(ViewMode::Live));
             fs::write(&d.path, b"\xFFbad").unwrap();
             e.check_disk();
             assert!(e.read_only.is_some());
-            assert_eq!(e.live.mode, ViewMode::Source);
-            let theirs = e.with_view(other, |e| (e.live.mode, e.layout.is_none()));
+            assert_eq!(e.view.mode, ViewMode::Source);
+            let theirs = e.with_view(other, |e| (e.view.mode, e.view.layout.is_none()));
             assert_eq!(theirs, Some((ViewMode::Source, true)));
             assert!(!e.any_view_rendered());
         });
@@ -1410,8 +1414,8 @@ mod tests {
             e.move_to(4, false, false);
             fs::write(&d.path, b"a\r").unwrap();
             e.check_disk();
-            assert!(e.buffer.is_caret_boundary(e.caret));
-            assert!(e.caret <= e.buffer.len_bytes());
+            assert!(e.buffer.is_caret_boundary(e.view.caret));
+            assert!(e.view.caret <= e.buffer.len_bytes());
         });
     }
 
@@ -1419,10 +1423,14 @@ mod tests {
     fn a_reload_settles_the_caret_into_a_table_cell(cx: &mut TestAppContext) {
         let d = open(cx, b"x\n");
         with(cx, &d, |e, _, _| {
-            assert_eq!(e.caret, 0);
+            assert_eq!(e.view.caret, 0);
             fs::write(&d.path, b"| a | b |\n|---|---|\n").unwrap();
             assert!(e.check_disk());
-            assert_eq!((e.anchor, e.caret), (2, 2), "off the leading pipe");
+            assert_eq!(
+                (e.view.anchor, e.view.caret),
+                (2, 2),
+                "off the leading pipe"
+            );
         });
     }
 
@@ -1730,8 +1738,8 @@ mod tests {
             assert!(e.check_disk());
             assert_eq!(e.buffer.text(), "b\n");
             assert_eq!(e.read_only.as_deref(), ro);
-            assert_eq!(e.live.mode, ViewMode::Source);
-            assert_eq!(e.with_view(other, |e| e.live.mode), Some(ViewMode::Source));
+            assert_eq!(e.view.mode, ViewMode::Source);
+            assert_eq!(e.with_view(other, |e| e.view.mode), Some(ViewMode::Source));
         });
         set_ro(&d.path, false);
         // Unsaved changes: the banner, then Reload takes the file's text.
@@ -1747,7 +1755,7 @@ mod tests {
             assert_eq!(e.buffer.text(), "theirs\n");
             assert!(!e.buffer.is_dirty());
             assert_eq!(e.read_only.as_deref(), ro);
-            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.view.mode, ViewMode::Source);
         });
         set_ro(&d.path, false);
     }
@@ -1766,14 +1774,14 @@ mod tests {
             set_ro(&d.path, true);
             assert!(e.check_disk());
             assert_eq!(e.read_only.as_deref(), Some(crate::FILE_READ_ONLY));
-            assert_eq!(e.live.mode, ViewMode::Source);
-            assert_eq!(e.with_view(other, |e| e.live.mode), Some(ViewMode::Source));
+            assert_eq!(e.view.mode, ViewMode::Source);
+            assert_eq!(e.with_view(other, |e| e.view.mode), Some(ViewMode::Source));
             assert!(!e.check_disk(), "seen once");
             set_ro(&d.path, false);
             assert!(e.check_disk());
             assert_eq!(e.read_only, None);
-            assert_eq!(e.live.mode, ViewMode::Live);
-            assert_eq!(e.with_view(other, |e| e.live.mode), Some(ViewMode::Live));
+            assert_eq!(e.view.mode, ViewMode::Live);
+            assert_eq!(e.with_view(other, |e| e.view.mode), Some(ViewMode::Live));
             // Unsaved changes: editable, but not saved over a read-only file.
             type_at_end(e, "b");
             set_ro(&d.path, true);
@@ -1793,7 +1801,7 @@ mod tests {
             assert!(e.check_disk());
             assert_eq!(e.buffer.text(), "new\n");
             assert_eq!(e.read_only, None);
-            assert_eq!(e.live.mode, ViewMode::Live);
+            assert_eq!(e.view.mode, ViewMode::Live);
         })
         .unwrap();
     }
@@ -1813,7 +1821,7 @@ mod tests {
                 e.read_only.as_deref(),
                 Some("File is read-only: opened read-only.")
             );
-            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.view.mode, ViewMode::Source);
             assert!(e.try_save(cx).is_err());
         })
         .unwrap();
@@ -1884,7 +1892,7 @@ mod tests {
                 e.read_only.as_deref(),
                 Some("Not UTF-8 text: opened read-only.")
             );
-            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.view.mode, ViewMode::Source);
             assert_eq!(e.buffer.text(), "H\u{2400}i\u{2400}\n\u{2400}");
             e.insert("X", true);
             assert!(e.try_save(cx).is_err());
