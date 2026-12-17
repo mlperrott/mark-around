@@ -102,19 +102,20 @@ jobs:
             echo "built=false" >> "$GITHUB_OUTPUT"
           fi
         shell: bash
+      # The steps below need it, and still run when the size gate fails.
       - name: Headless display and software Vulkan
+        id: display
         if: ${{ !cancelled() && steps.built.outputs.built == 'true' }}
         run: sudo apt-get install -y xvfb xdotool mesa-vulkan-drivers
       # Process start to a mapped window, software rendering: a trend, not a
       # gate (the 250 ms budget is measured on reference hardware).
       - name: Startup smoke
-        # Still runs when the size gate fails, if the binary was built.
-        if: ${{ !cancelled() && steps.built.outputs.built == 'true' }}
+        if: ${{ !cancelled() && steps.display.outcome == 'success' }}
         continue-on-error: true
         run: scripts/startup-time 5
       # Idle memory with every grammar built, against the committed
       # baseline: a hard gate, like size.yml's budget-memory job.
       - name: Idle memory
-        if: ${{ !cancelled() && steps.built.outputs.built == 'true' }}
+        if: ${{ !cancelled() && steps.display.outcome == 'success' }}
         run: scripts/budget-memory target/dist/markaround-app
         shell: bash
