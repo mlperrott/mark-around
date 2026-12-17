@@ -1,7 +1,10 @@
-//! The shapes under and over the text: fades, chips, images, Diagrams, and
-//! table and block backgrounds.
+//! The shapes under and over the text that its lines share: fades, carets,
+//! chips, images and Diagrams.
 
 use super::*;
+
+/// How strongly the veil over an out-of-date Diagram covers it.
+const STALE_ALPHA: f32 = 0.55;
 
 /// An alert's colour.
 pub(super) fn alert_color(kind: Alert) -> Rgba {
@@ -66,6 +69,29 @@ pub(super) fn cut_fade(right: Pixels, top: Pixels, h: Pixels, bg: Rgba) -> Paint
     )
 }
 
+/// The caret at `at`, in a row `h` tall.
+pub(super) fn caret_quad(at: Point<Pixels>, h: Pixels) -> PaintQuad {
+    fill(Bounds::new(at, size(px(2.0), h)), pal().caret)
+}
+
+/// Where dragged files would go: at `at`, in a row `h` tall.
+pub(super) fn drop_caret_quad(at: Point<Pixels>, h: Pixels) -> PaintQuad {
+    let at = point(at.x - px(1.0), at.y);
+    fill(Bounds::new(at, size(px(3.0), h)), pal().drop_caret)
+}
+
+/// The line under an IME composition, from `left` to `right` in a row that
+/// ends at `bottom`: never too short to see.
+pub(super) fn underline(left: Pixels, right: Pixels, bottom: Pixels) -> PaintQuad {
+    fill(
+        Bounds::from_corners(
+            point(left, bottom - px(3.0)),
+            point(right.max(left + px(1.0)), bottom - px(2.0)),
+        ),
+        pal().text,
+    )
+}
+
 /// Padding on each side of a chip's text.
 const CHIP_PAD: f32 = 10.0;
 
@@ -102,7 +128,6 @@ pub(super) fn chip_fade(b: Bounds<Pixels>, cut: Pixels, bg: Rgba) -> Option<Pain
 /// its source can't be drawn, in `at`, the block's background there. The
 /// block's text starts at `left`. `tint` covers a picture that holds a match
 /// or is selected.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_diagram(
     e: &mut Editor,
     d: &crate::diagrams::DiagramLook,
@@ -110,10 +135,7 @@ pub(super) fn paint_diagram(
     left: Pixels,
     tint: Option<Hsla>,
     window: &Window,
-    quads: &mut Vec<PaintQuad>,
-    lines: &mut Vec<TextRow>,
-    over: &mut Vec<PaintQuad>,
-    images: &mut Vec<(Bounds<Pixels>, std::sync::Arc<RenderImage>)>,
+    layers: &mut Layers,
 ) {
     use crate::diagrams::{ERROR_H, PAD};
     if d.picture.is_some() {
@@ -122,23 +144,27 @@ pub(super) fn paint_diagram(
             point(left + px(d.x), at.top() + px(PAD)),
             size(px(w), px(h)),
         );
-        images.extend(e.diagram_pixels(d).map(|image| (place, image)));
+        layers
+            .images
+            .extend(e.diagram_pixels(d).map(|image| (place, image)));
         if d.stale {
             let veil: Hsla = pal().code_block_bg.into();
-            over.push(fill(place, veil.opacity(STALE_ALPHA)));
+            layers.over.push(fill(place, veil.opacity(STALE_ALPHA)));
         }
-        over.extend(tint.map(|t| fill(place, t)));
+        layers.over.extend(tint.map(|t| fill(place, t)));
     }
     if let Some(why) = &d.error {
         let top = at.top() + px(d.picture_h());
         let strip = Bounds::from_corners(point(at.left(), top), at.bottom_right());
-        quads.push(fill(strip, pal().error_chip_bg));
+        layers.quads.push(fill(strip, pal().error_chip_bg));
         let shaped = shape_small(why, pal().error, window);
         let cut = (at.right() - px(COPY_PAD)).max(at.left());
         if left + shaped.width > cut {
-            over.push(cut_fade(cut, top, px(ERROR_H), pal().error_chip_bg));
+            layers
+                .over
+                .push(cut_fade(cut, top, px(ERROR_H), pal().error_chip_bg));
         }
-        lines.push((
+        layers.lines.push((
             point(left, top),
             px(ERROR_H),
             shaped,
@@ -150,16 +176,12 @@ pub(super) fn paint_diagram(
 /// Draw block image `b` with its top left at `at`: its pixels, a
 /// placeholder its size, or a chip. Returns the bounds of a blocked remote
 /// image's placeholder, which loads it when clicked.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn block_image(
     e: &mut Editor,
     b: &crate::images::BlockImage,
     at: Point<Pixels>,
     window: &Window,
-    quads: &mut Vec<PaintQuad>,
-    lines: &mut Vec<TextRow>,
-    over: &mut Vec<PaintQuad>,
-    images: &mut Vec<(Bounds<Pixels>, std::sync::Arc<RenderImage>)>,
+    layers: &mut Layers,
 ) -> Option<Bounds<Pixels>> {
     use crate::images::{label, Look, CHIP_H};
     let look = e.image_look(&b.src, true);
@@ -171,8 +193,10 @@ pub(super) fn block_image(
     let mut chip = |text: &str, color: Rgba, bg: Rgba| {
         let sl = shape_colored(text, color, window);
         let (r, cut) = chip_bounds(at, sl.width, px(col_w));
-        over.extend(cut.and_then(|cut| chip_fade(r, cut, bg)));
-        lines.push((
+        layers
+            .over
+            .extend(cut.and_then(|cut| chip_fade(r, cut, bg)));
+        layers.lines.push((
             point(at.x + px(CHIP_PAD), at.y),
             px(CHIP_H),
             sl,
@@ -181,15 +205,15 @@ pub(super) fn block_image(
         r
     };
     match look {
-        Look::Pixels(image, _) => images.push((r, image)),
-        Look::Sized(_) | Look::Loading => quads.push(fill(r, pal().code_block_bg)),
+        Look::Pixels(image, _) => layers.images.push((r, image)),
+        Look::Sized(_) | Look::Loading => layers.quads.push(fill(r, pal().code_block_bg)),
         Look::Failed(why) => {
             let r = chip(
                 &format!("{} \u{2014} image {why}", label(b)),
                 pal().error,
                 pal().error_chip_bg,
             );
-            quads.push(quad(
+            layers.quads.push(quad(
                 r,
                 px(4.),
                 pal().error_chip_bg,
@@ -204,7 +228,7 @@ pub(super) fn block_image(
                 pal().link,
                 pal().surface,
             );
-            quads.push(quad(
+            layers.quads.push(quad(
                 r,
                 px(4.),
                 pal().surface,
@@ -216,123 +240,6 @@ pub(super) fn block_image(
         }
     }
     None
-}
-
-/// The grid of one table row whose top is at `top`, from `left` to `right`:
-/// stripes, borders and the header rule. Its `cells` are placed from `left`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn table_quads(
-    t: &TableRow,
-    cells: &[PaintedCell],
-    left: Pixels,
-    right: Pixels,
-    top: Pixels,
-    h: Pixels,
-    under: &mut Vec<PaintQuad>,
-    quads: &mut Vec<PaintQuad>,
-) {
-    let row = |y0: Pixels, y1: Pixels, color: Rgba| {
-        fill(
-            Bounds::from_corners(point(left, y0), point(right, y1)),
-            color,
-        )
-    };
-    if t.kind == RowKind::Delimiter {
-        quads.push(row(top, top + h, pal().table_grid));
-        return;
-    }
-    let striped = match t.kind {
-        RowKind::Body(i) => i % 2 == 1,
-        _ => true,
-    };
-    if striped {
-        under.push(row(top, top + h, pal().table_stripe));
-    }
-    if t.kind == RowKind::Header {
-        quads.push(row(top, top + px(1.), pal().table_grid));
-    } else {
-        quads.push(row(top + h - px(1.), top + h, pal().table_grid));
-    }
-    let mut rule = |x: Pixels| {
-        quads.push(fill(
-            Bounds::new(point(left + x, top), size(px(1.), h)),
-            pal().table_grid,
-        ))
-    };
-    for c in cells {
-        rule(c.x);
-    }
-    if let Some(c) = cells.last() {
-        rule(c.x + c.w - px(1.));
-    }
-}
-
-/// Quote bars, a rule, and task checkboxes for one line whose text is drawn
-/// at `origin`, `h` tall in rows `row_h` tall; the text column runs from
-/// `left` to `right`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn block_quads(
-    view: &LineView,
-    rows: &Rows,
-    left: Pixels,
-    right: Pixels,
-    origin: Point<Pixels>,
-    h: Pixels,
-    row_h: Pixels,
-    quads: &mut Vec<PaintQuad>,
-    checks: &mut Vec<Path>,
-) {
-    for (i, kind) in view.quotes.iter().enumerate() {
-        let x = left + px(QUOTE_STEP * i as f32);
-        quads.push(fill(
-            Bounds::new(point(x, origin.y), size(px(QUOTE_BAR_W), h)),
-            kind.map_or(pal().quote_bar, alert_color),
-        ));
-    }
-    if view.rule && right > origin.x {
-        let y = origin.y + h / 2. - px(1.);
-        quads.push(fill(
-            Bounds::from_corners(point(origin.x, y), point(right, y + px(2.))),
-            pal().rule,
-        ));
-    }
-    for t in &view.tasks {
-        let ((r, x0), (_, x1)) = (rows.position(t.disp.start), rows.position(t.disp.end));
-        let side = px(CHECKBOX);
-        let y = origin.y + row_h * r as f32;
-        let at = point(origin.x + (x0 + x1 - side) / 2., y + (row_h - side) / 2.);
-        let b = Bounds::new(at, size(side, side));
-        quads.push(if t.checked {
-            quad(
-                b,
-                px(3.),
-                pal().link,
-                px(0.),
-                pal().link,
-                BorderStyle::Solid,
-            )
-        } else {
-            quad(
-                b,
-                px(3.),
-                pal().background,
-                px(1.),
-                pal().checkbox_border,
-                BorderStyle::Solid,
-            )
-        });
-        if t.checked {
-            let mut p = PathBuilder::stroke(px(1.8));
-            let s = f32::from(side);
-            let pt = |fx: f32, fy: f32| point(at.x + px(s * fx), at.y + px(s * fy));
-            p.move_to(pt(0.25, 0.52));
-            p.line_to(pt(0.43, 0.70));
-            p.line_to(pt(0.76, 0.32));
-            if let Ok(path) = p.build() {
-                checks.push(path);
-            }
-        }
-    }
 }
 
 /// Whether a tint drawn as `q` can be seen in `view`: it has an area, and
