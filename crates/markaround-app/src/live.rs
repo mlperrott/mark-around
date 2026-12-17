@@ -19,7 +19,7 @@ use markaround_search::index::is_markdown;
 use markaround_syntax::decorate::{decorate, Decorations, FencedCode};
 use markaround_syntax::{BlockIndex, BlockKind};
 use markaround_text::{Buffer, Replaced, TextChange};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -222,9 +222,9 @@ pub(crate) struct LiveState {
     pending: Pending,
     /// Decorations by block start; cleared on every edit.
     decos: HashMap<usize, Decorations>,
-    /// Blocks found to hold no fenced code, by start, so Source Mode need
-    /// not decorate them; cleared on every edit.
-    unfenced: HashSet<usize>,
+    /// Whether a block holds a fence, by its start, so Source Mode
+    /// decorates only those that do; cleared on every edit.
+    fenced: HashMap<usize, bool>,
     /// Fenced code blocks' syntax highlights (`highlight.rs`).
     pub(crate) code: crate::highlight::CodeHighlights,
     /// Lines of their own height (headings), from the block index.
@@ -346,11 +346,11 @@ fn may_hold_diagram(kind: BlockKind) -> bool {
 
 /// `b` is Front Matter or may hold fenced code: a cheap look, since
 /// decorating a block reads all of it, and one list may be a whole 5 MB
-/// Document. `unfenced` remembers the blocks that hold none.
+/// Document. `fenced` remembers what each list or quote was found to hold.
 fn may_hold_fence(
     b: &markaround_syntax::Block,
     buffer: &Buffer,
-    unfenced: &mut HashSet<usize>,
+    fenced: &mut HashMap<usize, bool>,
 ) -> bool {
     match b.kind {
         BlockKind::FrontMatter(_) => true,
@@ -360,16 +360,11 @@ fn may_hold_fence(
             .find(|c| !matches!(c, b' ' | b'\t'))
             .is_some_and(|c| matches!(c, b'`' | b'~')),
         BlockKind::BlockQuote | BlockKind::Alert | BlockKind::List | BlockKind::Footnote => {
-            if unfenced.contains(&b.range.start) {
-                return false;
-            }
-            let fenced = buffer
-                .slice(b.range.clone())
-                .is_some_and(|t| t.contains("```") || t.contains("~~~"));
-            if !fenced {
-                unfenced.insert(b.range.start);
-            }
-            fenced
+            *fenced.entry(b.range.start).or_insert_with(|| {
+                buffer
+                    .slice(b.range.clone())
+                    .is_some_and(|t| t.contains("```") || t.contains("~~~"))
+            })
         }
         _ => false,
     }
@@ -391,7 +386,7 @@ impl LiveState {
             blocks: BlockIndex::default(),
             pending: Pending::Full,
             decos: HashMap::new(),
-            unfenced: HashSet::new(),
+            fenced: HashMap::new(),
             code: Default::default(),
             sized: vec![],
             tables: vec![],
@@ -451,7 +446,7 @@ impl LiveState {
             _ => Pending::Full,
         };
         self.decos.clear();
-        self.unfenced.clear();
+        self.fenced.clear();
         self.code.edited();
         self.cell_hint = None;
         self.fresh = false;
@@ -487,7 +482,7 @@ impl LiveState {
         self.outline_changes = markaround_syntax::outline::Changes::All;
         self.mermaid = None;
         self.decos.clear();
-        self.unfenced.clear();
+        self.fenced.clear();
         self.code.edited();
         self.cell_hint = None;
         self.fresh = false;
@@ -1188,7 +1183,7 @@ impl Editor {
             let mut v = LineView::source(&text);
             let mut ranges = vec![];
             for b in on_line {
-                if may_hold_fence(b, &self.buffer, &mut self.live.unfenced) {
+                if may_hold_fence(b, &self.buffer, &mut self.live.fenced) {
                     ranges.push(b.range.clone());
                 }
             }
@@ -1515,6 +1510,10 @@ mod tests {
             let code = doc.find("```").unwrap();
             let quote = doc.find("> ```").unwrap();
             assert_eq!(starts, [code, quote]);
+            // Found by the Greptile review: a block with a fence was
+            // searched again for each of its lines.
+            let list = doc.find("- x").unwrap();
+            assert_eq!(e.live.fenced, [(quote, true), (list, false)].into());
             // A fence typed into the list makes it one to look at.
             let x = doc.find("x `c`").unwrap();
             assert!(e.replace_range(x..x + 5, "```rust\n  let c;", true));
