@@ -125,13 +125,6 @@ impl Editor {
         Some(self.buffer.grapheme_floor(self.line_offset(line, buf)))
     }
 
-    /// The grip or `+` button at window position `p`: (its table's first
-    /// line, the table's first byte, which one).
-    ///
-    /// Chrome is laid out for every table, shown or not, so a click that
-    /// beats the hover repaint still lands: any point on it is near its
-    /// table, so the pointer is over the table. None of it covers another
-    /// block's text (see `prepaint`), so it takes no click meant for that.
     /// A blocked remote image's placeholder is at `p`.
     pub(crate) fn remote_button_at(&self, p: Point<Pixels>) -> bool {
         self.view
@@ -140,6 +133,13 @@ impl Editor {
             .is_some_and(|l| l.remote_buttons.iter().any(|b| b.contains(&p)))
     }
 
+    /// The grip or `+` button at window position `p`: (its table's first
+    /// line, the table's first byte, which one).
+    ///
+    /// Chrome is laid out for every table, shown or not, so a click that
+    /// beats the hover repaint still lands: any point on it is near its
+    /// table, so the pointer is over the table. None of it covers another
+    /// block's text (see `prepaint`), so it takes no click meant for that.
     pub(crate) fn chrome_at(&self, p: Point<Pixels>) -> Option<(usize, usize, Chrome)> {
         let l = self.view.layout.as_ref()?;
         l.tables.iter().find_map(|b| {

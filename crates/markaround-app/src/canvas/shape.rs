@@ -5,7 +5,7 @@ use super::*;
 /// The proportional font for Live Preview prose. On Linux GPUI maps the
 /// system UI font to IBM Plex Sans, which is rarely installed, and the
 /// fallback may have no bold or italic faces; so name a common family.
-pub(super) fn prose_family(window: &Window) -> SharedString {
+fn prose_family(window: &Window) -> SharedString {
     static FAMILY: std::sync::OnceLock<SharedString> = std::sync::OnceLock::new();
     FAMILY
         .get_or_init(|| {
@@ -62,7 +62,7 @@ pub(super) struct PaintedCell {
 
 impl PaintedCell {
     /// `cell`'s text wrapped to fit a column `w` wide at `x`.
-    pub(super) fn new(
+    fn new(
         view: &LineView,
         cell: &CellView,
         header: bool,
@@ -187,7 +187,7 @@ pub(super) fn cells_rows(cells: &[PaintedCell]) -> usize {
 
 /// Shape a line view: fonts, weights and colours from its runs, at its
 /// heading's size.
-pub(crate) fn shape(view: &LineView, window: &Window) -> ShapedLine {
+pub(super) fn shape(view: &LineView, window: &Window) -> ShapedLine {
     let size = px(FONT_SIZE * heading_scale(view.heading));
     shape_runs(&view.display, &view.runs, view.prose, size, window)
 }
@@ -259,12 +259,7 @@ fn row_key(e: &mut Editor, line: usize, t: &TableRow) -> u64 {
 }
 
 /// One table row's cell widths, measured once per `row_key`.
-pub(super) fn row_widths(
-    e: &mut Editor,
-    line: usize,
-    t: &TableRow,
-    window: &Window,
-) -> Rc<Vec<(f32, f32)>> {
+fn row_widths(e: &mut Editor, line: usize, t: &TableRow, window: &Window) -> Rc<Vec<(f32, f32)>> {
     let key = row_key(e, line, t);
     if let Some(w) = e.live.row_widths.get(&key) {
         return w.clone();
@@ -346,7 +341,7 @@ pub(super) fn lay_out_cells(
 /// text holds it, else in the caret's cell when the caret is on the row.
 /// None off a grid row. For IME placement, which can't wait for the next
 /// paint.
-pub(crate) fn cell_point(
+pub(super) fn cell_point(
     e: &mut Editor,
     line: usize,
     offset: usize,
@@ -382,7 +377,7 @@ pub(super) fn cell_holding(t: &TableRow, d: usize, caret_col: Option<usize>) -> 
 /// `PaintedLine::table_index_for_x`, but shaped and measured now, for a
 /// row that is not painted (Page Down to a row off screen). None off a
 /// grid row and on the delimiter row.
-pub(crate) fn cell_index_for_x(
+pub(super) fn cell_index_for_x(
     e: &mut Editor,
     line: usize,
     row: usize,
@@ -568,4 +563,35 @@ pub(super) fn with_tab_stops(layout: &LineLayout, tabs: &[usize], stop: Pixels) 
         runs,
         len: layout.len,
     }
+}
+
+/// `text` in one colour, in the prose font, at the size of a code block's
+/// language badge and copy button.
+pub(super) fn shape_small(text: &str, color: Rgba, window: &Window) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font(prose_family(window)),
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.to_string().into(), px(FONT_SIZE - 2.0), &[run], None)
+}
+
+/// `text` in one colour, in the prose font, at chip size.
+pub(super) fn shape_colored(text: &str, color: Rgba, window: &Window) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font(prose_family(window)),
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.to_string().into(), px(FONT_SIZE - 1.0), &[run], None)
 }

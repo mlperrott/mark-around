@@ -59,7 +59,7 @@ impl Scrollbar {
 pub(crate) struct ScrollDrag {
     pub view: crate::views::ViewId,
     from_y: Pixels,
-    pub(super) scroll_y: Pixels,
+    scroll_y: Pixels,
 }
 
 /// Where a view's scroll position is held between frames: the top of the

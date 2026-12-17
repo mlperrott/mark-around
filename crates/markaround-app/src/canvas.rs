@@ -32,7 +32,6 @@ use paint::*;
 use scroll::*;
 pub(crate) use scroll::{ScrollAnchor, ScrollDrag};
 use shape::*;
-pub(crate) use shape::{cell_index_for_x, cell_point, shape};
 use table::*;
 pub(crate) use table::{Chrome, TableBarDrag, TableScrolls};
 
@@ -1425,6 +1424,7 @@ impl Element for EditorCanvas {
     }
 }
 
+/// The lines painted at `scroll_y` in a view `view_h` tall: `first..last`.
 fn painted_range(g: &Geometry, scroll_y: Pixels, view_h: Pixels, n_lines: usize) -> (usize, usize) {
     let pad = px(PAD);
     let first = g.line_at(f32::from(scroll_y - pad), n_lines);

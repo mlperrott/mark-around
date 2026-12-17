@@ -53,7 +53,7 @@ pub(crate) struct TableBox {
 #[derive(Debug, Default)]
 pub(crate) struct TableScrolls {
     /// The text `at` is in.
-    pub(super) revision: u64,
+    revision: u64,
     pub(super) at: Vec<(usize, Pixels)>,
 }
 
@@ -65,7 +65,7 @@ pub(crate) struct TableBarDrag {
     pub view: crate::views::ViewId,
     pub(super) span_start: usize,
     from_x: Pixels,
-    pub(super) scroll_x: Pixels,
+    scroll_x: Pixels,
     per_px: f32,
 }
 
@@ -80,7 +80,7 @@ const GRIP_MIN_W: f32 = 14.0;
 
 impl TableBox {
     /// The table's row count (its lines, less the delimiter row).
-    pub(super) fn row_count(&self) -> usize {
+    fn row_count(&self) -> usize {
         self.lines.len() - 1
     }
 

@@ -218,37 +218,6 @@ pub(super) fn block_image(
     None
 }
 
-/// `text` in one colour, in the prose font, at the size of a code block's
-/// language badge and copy button.
-pub(super) fn shape_small(text: &str, color: Rgba, window: &Window) -> ShapedLine {
-    let run = TextRun {
-        len: text.len(),
-        font: font(prose_family(window)),
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_line(text.to_string().into(), px(FONT_SIZE - 2.0), &[run], None)
-}
-
-/// `text` in one colour, in the prose font, at chip size.
-fn shape_colored(text: &str, color: Rgba, window: &Window) -> ShapedLine {
-    let run = TextRun {
-        len: text.len(),
-        font: font(prose_family(window)),
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_line(text.to_string().into(), px(FONT_SIZE - 1.0), &[run], None)
-}
-
 /// The grid of one table row whose top is at `top`, from `left` to `right`:
 /// stripes, borders and the header rule. Its `cells` are placed from `left`.
 #[allow(clippy::too_many_arguments)]
@@ -366,7 +335,6 @@ pub(super) fn block_quads(
     }
 }
 
-/// The lines painted at `scroll_y` in a view `view_h` tall: `first..last`.
 /// Whether a tint drawn as `q` can be seen in `view`: it has an area, and
 /// some of it is inside. Rows of a wrapped line below the view, or text
 /// whose syntax is hidden, are on painted lines but show no tint, and must
