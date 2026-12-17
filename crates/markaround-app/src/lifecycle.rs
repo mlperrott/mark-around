@@ -689,10 +689,14 @@ impl Editor {
     /// a journal keyed by its canonical path (which exists only now).
     pub(crate) fn adopt_path(&mut self, path: &Path) {
         if let Some(j) = &mut self.journal {
-            // Gone before another takes its place, maybe of the same file.
-            j.clear_now();
+            j.clear();
         }
-        self.journal = Some(journal_at(&canonical_path(path)));
+        // The same file's journal is kept: another would wait for this one,
+        // and saving must not hang with the journal's disk.
+        let at = Journal::new(&journal_dir(), &canonical_path(path));
+        if self.journal.as_ref().map(JournalWriter::path) != Some(at.path()) {
+            self.journal = Some(JournalWriter::new(at));
+        }
         self.path = Some(path.to_path_buf());
         // The file exists now: its canonical path may differ.
         self.images.forget_canon();
@@ -782,7 +786,7 @@ impl Editor {
                     Some("Don't Save") => {
                         // The user discarded the work: no recovery for it.
                         if let Some(j) = &mut e.journal {
-                            j.clear_now();
+                            j.clear();
                         }
                         cx.emit(CloseEvent::Closed);
                     }
@@ -1483,6 +1487,8 @@ mod tests {
         assert!(journal.exists());
         cx.simulate_prompt_answer("Don't Save");
         cx.run_until_parked();
+        // Removed in the background, and before the file is opened again.
+        super::journal_at(&super::canonical_path(&d.path));
         assert!(!journal.exists());
         assert_eq!(fs::read(&d.path).unwrap(), b"x");
         assert_eq!(*log.borrow(), [CloseEvent::Closed]);
@@ -1618,6 +1624,7 @@ mod tests {
             assert_eq!(e.status.text(), Some("Recovered unsaved changes."));
             e.save(cx);
             assert_eq!(fs::read(&path).unwrap(), b"UNSAVED");
+            assert_eq!(e.journal.as_ref().unwrap().settled().path(), journal);
             assert!(!journal.exists());
         })
         .unwrap();

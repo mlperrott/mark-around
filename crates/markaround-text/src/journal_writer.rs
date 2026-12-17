@@ -213,16 +213,10 @@ impl JournalWriter {
     }
 
     /// There is no unsaved work any more: remove the journal. Returns at
-    /// once.
+    /// once, also when the disk hangs.
     pub fn clear(&mut self) {
+        lock(&self.shared.state).failure = None; // nothing left to protect
         self.ask(Job::Clear);
-    }
-
-    /// `clear`, and wait until it is gone: before the Document closes or
-    /// takes another journal.
-    pub fn clear_now(&mut self) {
-        self.clear();
-        self.shared.finish();
     }
 
     /// The journal itself, once everything asked for is done.
@@ -355,8 +349,11 @@ mod tests {
         let mut w = writer(d.path(), SLOW);
         w.write(0, text("a"));
         begun(&w);
-        w.clear_now();
-        assert!(!w.path().exists());
+        // Save and Don't Save go on even if the write under way never ends.
+        let t = Instant::now();
+        w.clear();
+        assert!(t.elapsed() < SLOW, "{:?}", t.elapsed());
+        assert!(!w.settled().path().exists());
         w.write(0, text("b"));
         begun(&w);
         w.clear();
