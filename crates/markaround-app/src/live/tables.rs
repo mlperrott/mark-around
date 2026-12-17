@@ -3,9 +3,6 @@
 use super::*;
 use crate::tables::{CellView, TableModel, TableRow};
 
-/// Height of a rendered table's delimiter row: a rule under the header.
-pub(super) const TABLE_RULE_H: f32 = 2.0;
-
 /// A top-level table block.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct TableSpan {

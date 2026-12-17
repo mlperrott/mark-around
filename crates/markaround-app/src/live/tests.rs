@@ -316,7 +316,7 @@ fn tables_render_away_from_the_caret(cx: &mut TestAppContext) {
         assert!(rendered(e));
         assert_eq!(e.line_view(2).table.unwrap().kind, RowKind::Header);
         assert_eq!(e.line_view(3).table.unwrap().kind, RowKind::Delimiter);
-        assert_eq!(e.geometry().height(3), super::TABLE_RULE_H);
+        assert_eq!(e.geometry().height(3), super::geometry::TABLE_RULE_H);
         // Cell text maps back to the text, inline syntax hidden; a
         // missing cell is empty; the Overflow Cell `z` is not drawn.
         assert_eq!(cells(e, 2).unwrap(), ["a", "b"]);
@@ -1021,7 +1021,7 @@ fn each_view_keeps_its_own_geometry(cx: &mut TestAppContext) {
         assert!(!std::rc::Rc::ptr_eq(&a1, &b1));
         assert_eq!(
             b1.height(3),
-            super::TABLE_RULE_H,
+            super::geometry::TABLE_RULE_H,
             "a grid in the other view"
         );
         assert_eq!(a1.height(3), LINE_H, "raw text in this one");

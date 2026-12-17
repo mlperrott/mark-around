@@ -92,7 +92,7 @@ pub(crate) struct LiveState {
     generation: u64,
     /// Block images (`images.rs`), by line.
     images: Vec<BlockImage>,
-    /// The Diagrams (`diagrams.rs`), in order, nested ones too.
+    /// The Diagrams (`crate::diagrams`), in order, nested ones too.
     pub(crate) diagrams: Vec<DiagramBlock>,
     /// The top-level blocks looked at for them, in order.
     diagram_spans: Vec<DiagramSpan>,
@@ -136,6 +136,32 @@ fn moved(
         Some(span.start - removed + inserted..span.end - removed + inserted)
     } else {
         None
+    }
+}
+
+/// `b` is Front Matter or may hold fenced code: a cheap look, since
+/// decorating a block reads all of it, and one list may be a whole 5 MB
+/// Document. `fenced` remembers what each list or quote was found to hold.
+fn may_hold_fence(
+    b: &markaround_syntax::Block,
+    buffer: &Buffer,
+    fenced: &mut HashMap<usize, bool>,
+) -> bool {
+    match b.kind {
+        BlockKind::FrontMatter(_) => true,
+        // Indented code has no fence to open it.
+        BlockKind::CodeBlock => buffer
+            .bytes_from(b.range.start)
+            .find(|c| !matches!(c, b' ' | b'\t'))
+            .is_some_and(|c| matches!(c, b'`' | b'~')),
+        BlockKind::BlockQuote | BlockKind::Alert | BlockKind::List | BlockKind::Footnote => {
+            *fenced.entry(b.range.start).or_insert_with(|| {
+                buffer
+                    .slice(b.range.clone())
+                    .is_some_and(|t| t.contains("```") || t.contains("~~~"))
+            })
+        }
+        _ => false,
     }
 }
 

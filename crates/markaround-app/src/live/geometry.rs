@@ -5,6 +5,9 @@ use super::*;
 use crate::diagrams::DiagramLook;
 use crate::geometry::{Geometry, LineBox};
 
+/// Height of a rendered table's delimiter row: a rule under the header.
+pub(super) const TABLE_RULE_H: f32 = 2.0;
+
 /// What a view's geometry is built from: it is built again when any of
 /// this changes. Not the text itself: typing in a line changes no key, and
 /// painting measures the line again (`Geometry::set_rows`).

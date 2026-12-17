@@ -6,7 +6,7 @@ use super::*;
 pub(super) struct DiagramSpan {
     /// From the start of its first line.
     pub(super) span: Range<usize>,
-    pub(super) line: usize,
+    line: usize,
     /// How many of the Document's Diagrams are in it.
     diagrams: usize,
 }
@@ -21,32 +21,6 @@ fn may_hold_diagram(kind: BlockKind) -> bool {
             | BlockKind::List
             | BlockKind::Footnote
     )
-}
-
-/// `b` is Front Matter or may hold fenced code: a cheap look, since
-/// decorating a block reads all of it, and one list may be a whole 5 MB
-/// Document. `fenced` remembers what each list or quote was found to hold.
-pub(super) fn may_hold_fence(
-    b: &markaround_syntax::Block,
-    buffer: &Buffer,
-    fenced: &mut HashMap<usize, bool>,
-) -> bool {
-    match b.kind {
-        BlockKind::FrontMatter(_) => true,
-        // Indented code has no fence to open it.
-        BlockKind::CodeBlock => buffer
-            .bytes_from(b.range.start)
-            .find(|c| !matches!(c, b' ' | b'\t'))
-            .is_some_and(|c| matches!(c, b'`' | b'~')),
-        BlockKind::BlockQuote | BlockKind::Alert | BlockKind::List | BlockKind::Footnote => {
-            *fenced.entry(b.range.start).or_insert_with(|| {
-                buffer
-                    .slice(b.range.clone())
-                    .is_some_and(|t| t.contains("```") || t.contains("~~~"))
-            })
-        }
-        _ => false,
-    }
 }
 
 impl Editor {
