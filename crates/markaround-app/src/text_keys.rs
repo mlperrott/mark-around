@@ -316,8 +316,9 @@ mod tests {
             ("ctrl-left", None),
             ("cmd-home", None),
             ("backspace", None),
-            // Cmd+Alt+arrows insert table rows and columns (`ribbon.rs`),
-            // and Cmd+Alt+Shift+Backspace deletes the table.
+            // Cmd+Alt+arrows insert table rows and columns
+            // (`ribbon/actions.rs`), and Cmd+Alt+Shift+Backspace deletes
+            // the table.
             ("cmd-alt-left", None),
             ("cmd-alt-up", None),
             ("cmd-alt-shift-backspace", None),
