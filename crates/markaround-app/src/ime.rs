@@ -10,6 +10,7 @@
 
 use crate::{Editor, PAD};
 use gpui_kit::*;
+use markaround_text::Reverted;
 use std::ops::Range;
 
 impl Editor {
@@ -38,10 +39,10 @@ impl Editor {
     /// where it began.
     fn cancel_composition(&mut self) {
         self.marked = None;
-        self.live.reset();
-        if let Some(start) = self.buffer.cancel_open_group() {
-            self.caret = start;
-            self.anchor = start;
+        if let Some(Reverted { caret, change }) = self.buffer.cancel_open_group() {
+            self.live.follow(&self.buffer, change);
+            self.caret = caret;
+            self.anchor = caret;
         }
         // Where the Cell Edit's patch began may be outside the cell.
         self.settle_in_cell();

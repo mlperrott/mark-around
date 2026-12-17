@@ -192,13 +192,54 @@ struct Format {
     line_ending: LineEnding,
 }
 
-/// The one text change a reload made, for callers that track edits.
+/// One replaced span: the `removed` text that started at `start` is now
+/// `inserted_len` bytes there, and the text around it is as it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replaced {
     pub start: usize,
     pub removed: String,
     pub inserted_len: usize,
 }
+
+impl Replaced {
+    /// Where an offset of the text before is in the text after: one inside
+    /// what was replaced goes to the end of what replaced it.
+    pub fn carry(&self, offset: usize) -> usize {
+        let old_end = self.start + self.removed.len();
+        let new_end = self.start + self.inserted_len;
+        if offset <= self.start {
+            offset
+        } else if offset >= old_end {
+            offset - old_end + new_end
+        } else {
+            new_end
+        }
+    }
+}
+
+/// What an operation did to the text, however many edits it made, for
+/// callers that keep something read from the text in step with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextChange {
+    /// Nothing, as when only the file format changed.
+    None,
+    /// One span, which holds every edit made.
+    Span(Replaced),
+    /// Edits too far apart to be worth calling one span (`SPREAD`).
+    Scattered,
+}
+
+/// An undo, a redo or a cancelled group, done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reverted {
+    /// Where the caret goes.
+    pub caret: usize,
+    pub change: TextChange,
+}
+
+/// How much text several edits may leave untouched between them and still
+/// be reported as one span.
+const SPREAD: usize = 64 * 1024;
 
 /// A byte range that is out of bounds, inverted, or not on a char boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,16 +337,54 @@ impl Buffer {
 
     /// Replace a byte range, recording it in the open undo group. Both ends
     /// must be in bounds and on char boundaries, otherwise nothing changes.
-    pub fn replace(&mut self, range: Range<usize>, with: &str) -> Result<(), RangeError> {
+    pub fn replace(&mut self, range: Range<usize>, with: &str) -> Result<Replaced, RangeError> {
         self.check_range(&range)?;
         let removed = self.raw_replace(range.clone(), with);
         self.redo.clear();
         self.open_group.push(Edit {
             start: range.start,
-            removed,
+            removed: removed.clone(),
             inserted: with.to_string(),
         });
-        Ok(())
+        Ok(Replaced {
+            start: range.start,
+            removed,
+            inserted_len: with.len(),
+        })
+    }
+
+    /// What making `splices`, in order, will do to the text as it is now:
+    /// asked before they are made, while the text they remove is there.
+    fn change_of(&self, splices: &[Splice]) -> TextChange {
+        // Bytes `start..old_end` of the text now become `start..new_end`.
+        let mut span: Option<(usize, usize, usize)> = None;
+        let mut removed = 0usize;
+        for &(at, len, with) in splices {
+            removed = removed.saturating_add(len);
+            let end = at + len;
+            let (start, old_end, new_end) = span.unwrap_or((at, end, end));
+            // Text past `new_end` is still the old text past `old_end`.
+            let to = new_end.max(end);
+            span = Some((
+                start.min(at),
+                old_end + (to - new_end),
+                to - len + with.len(),
+            ));
+        }
+        let Some((start, old_end, new_end)) = span else {
+            return TextChange::None;
+        };
+        if old_end - start > removed.saturating_add(SPREAD) {
+            return TextChange::Scattered;
+        }
+        match self.slice(start..old_end) {
+            Some(removed) => TextChange::Span(Replaced {
+                start,
+                removed,
+                inserted_len: new_end - start,
+            }),
+            None => TextChange::Scattered,
+        }
     }
 
     /// Replace several byte ranges as one undo step of their own, closing
@@ -314,7 +393,10 @@ impl Buffer {
     /// neighbours but not share another empty range's position); each end
     /// in bounds and on a char boundary. Otherwise nothing changes. Other
     /// views follow it as one change (`map_offsets`).
-    pub fn replace_all(&mut self, edits: &[(Range<usize>, &str)]) -> Result<(), RangeError> {
+    pub fn replace_all(
+        &mut self,
+        edits: &[(Range<usize>, &str)],
+    ) -> Result<TextChange, RangeError> {
         // Many ranges are checked against one copy of the text, which the
         // one-pass splice then reads too, not looked up in the rope each.
         let text = (edits.len() >= batch_from()).then(|| self.rope.to_string());
@@ -337,7 +419,7 @@ impl Buffer {
             }
         }
         if edits.is_empty() {
-            return Ok(());
+            return Ok(TextChange::None);
         }
         self.commit_group();
         let mut log = Vec::with_capacity(edits.len());
@@ -347,6 +429,7 @@ impl Buffer {
             .rev()
             .map(|(r, with)| (r.start, r.len(), *with))
             .collect();
+        let change = self.change_of(&splices);
         let removed = self.splice_all(&splices, &mut log, true, text);
         for ((r, with), removed) in edits.iter().rev().zip(removed) {
             self.open_group.push(Edit {
@@ -358,7 +441,7 @@ impl Buffer {
         self.log_change(log);
         self.redo.clear();
         self.commit_group();
-        Ok(())
+        Ok(change)
     }
 
     fn raw_replace(&mut self, range: Range<usize>, with: &str) -> String {
@@ -604,17 +687,33 @@ impl Buffer {
     }
 
     /// Revert and drop the edits made since the last `commit_group`, as if
-    /// they never happened (a cancelled IME composition). Returns the offset
-    /// where the first of them started, or `None` if there were none. The
+    /// they never happened (a cancelled IME composition). The caret goes
+    /// where the first of them started; `None` if there were none. The
     /// redo history those edits cleared is not restored.
-    pub fn cancel_open_group(&mut self) -> Option<usize> {
+    pub fn cancel_open_group(&mut self) -> Option<Reverted> {
         let edits = std::mem::take(&mut self.open_group);
-        let mut log = Vec::with_capacity(edits.len());
-        for e in edits.iter().rev() {
-            self.splice(e.start..e.start + e.inserted.len(), &e.removed, &mut log);
-        }
+        let caret = edits.first()?.start;
+        let change = self.revert(&edits);
+        Some(Reverted { caret, change })
+    }
+
+    /// Take `edits`, the latest made, back out of the text.
+    fn revert(&mut self, edits: &[Edit]) -> TextChange {
+        let splices: Vec<Splice> = edits
+            .iter()
+            .rev()
+            .map(|e| (e.start, e.inserted.len(), e.removed.as_str()))
+            .collect();
+        self.make(&splices)
+    }
+
+    /// Make `splices` in order, as one change.
+    fn make(&mut self, splices: &[Splice]) -> TextChange {
+        let change = self.change_of(splices);
+        let mut log = Vec::with_capacity(splices.len());
+        self.splice_all(splices, &mut log, false, None);
         self.log_change(log);
-        edits.first().map(|e| e.start)
+        change
     }
 
     /// Record that the current content is what is on disk.
@@ -640,7 +739,7 @@ impl Buffer {
     /// undoable step). Only the span that differs is replaced, so undo
     /// history before it stays valid and callers can treat it as one edit.
     /// Bytes that are not UTF-8 text are refused and nothing changes.
-    pub fn reload(&mut self, bytes: &[u8]) -> Result<Option<Replaced>, OpenError> {
+    pub fn reload(&mut self, bytes: &[u8]) -> Result<TextChange, OpenError> {
         let (bom, text) = split_bom(bytes)?;
         let new_format = Format {
             bom,
@@ -675,14 +774,14 @@ impl Buffer {
         let (start, old_end, new_end) = (pre, a.len() - suf, b.len() - suf);
         let changed = start != old_end || start != new_end;
         let format = (self.format() != new_format).then(|| (self.format(), new_format));
-        let mut replaced = None;
+        let mut change = TextChange::None;
         if changed || format.is_some() {
             let mut edits = vec![];
             if changed {
                 // In bounds and on char boundaries, by construction above.
                 let inserted = text.get(start..new_end).unwrap_or_default().to_string();
                 let removed = self.raw_replace(start..old_end, &inserted);
-                replaced = Some(Replaced {
+                change = TextChange::Span(Replaced {
                     start,
                     removed: removed.clone(),
                     inserted_len: inserted.len(),
@@ -700,7 +799,7 @@ impl Buffer {
             self.undo.push(Group { id, edits, format });
         }
         self.saved_id = self.current_id();
-        Ok(replaced)
+        Ok(change)
     }
 
     /// Record that the content differs from disk (e.g. recovered from a journal).
@@ -714,48 +813,41 @@ impl Buffer {
         self.current_id() != self.saved_id
     }
 
-    /// Undo one group. Returns the byte offset to place the caret at, on
-    /// a caret boundary (an edit may end between a `\r` and a `\n`).
-    pub fn undo(&mut self) -> Option<usize> {
+    /// Undo one group. The caret given is on a caret boundary (an edit may
+    /// end between a `\r` and a `\n`).
+    pub fn undo(&mut self) -> Option<Reverted> {
         self.commit_group();
         let group = self.undo.pop()?;
         let caret = group.edits.first().map_or(0, |e| e.start + e.removed.len());
-        let mut log = Vec::with_capacity(group.edits.len());
-        let splices: Vec<Splice> = group
-            .edits
-            .iter()
-            .rev()
-            .map(|e| (e.start, e.inserted.len(), e.removed.as_str()))
-            .collect();
-        self.splice_all(&splices, &mut log, false, None);
-        self.log_change(log);
+        let change = self.revert(&group.edits);
         if let Some((before, _)) = group.format {
             self.set_format(before);
         }
         self.redo.push(group);
-        Some(self.caret_floor(caret))
+        let caret = self.caret_floor(caret);
+        Some(Reverted { caret, change })
     }
 
-    pub fn redo(&mut self) -> Option<usize> {
+    /// Make the last group undone again. The caret is as `undo` gives it.
+    pub fn redo(&mut self) -> Option<Reverted> {
         if self.redo.is_empty() {
             return None; // keep the open typing group intact
         }
         self.commit_group();
         let group = self.redo.pop()?;
         let caret = group.edits.last().map_or(0, |e| e.start + e.inserted.len());
-        let mut log = Vec::with_capacity(group.edits.len());
         let splices: Vec<Splice> = group
             .edits
             .iter()
             .map(|e| (e.start, e.removed.len(), e.inserted.as_str()))
             .collect();
-        self.splice_all(&splices, &mut log, false, None);
-        self.log_change(log);
+        let change = self.make(&splices);
         if let Some((_, after)) = group.format {
             self.set_format(after);
         }
         self.undo.push(group);
-        Some(self.caret_floor(caret))
+        let caret = self.caret_floor(caret);
+        Some(Reverted { caret, change })
     }
 
     pub fn len_lines(&self) -> usize {
@@ -1375,7 +1467,9 @@ mod tests {
         };
         let refs: Vec<(Range<usize>, &str)> =
             edits.iter().map(|(r, w)| (r.clone(), w.as_str())).collect();
-        step(&mut b, &mut |b| b.replace_all(&refs).unwrap());
+        step(&mut b, &mut |b| {
+            b.replace_all(&refs).unwrap();
+        });
         // A typing group: typing, overtyping and deleting, forward and
         // back, its own text too.
         step(&mut b, &mut |b| {
@@ -1532,6 +1626,50 @@ mod tests {
             }
         }
 
+        /// Whatever an operation did, the change it reports turns the text
+        /// before into the text after.
+        #[test]
+        fn reported_changes_are_what_happened(
+            src in "(é|a|\r\n|\n)*",
+            ops in proptest::collection::vec(
+                (0..7u8, any::<prop::sample::Index>(), 0..4usize, "(é|b|\r\n)*"),
+                0..24,
+            ),
+        ) {
+            let mut b = Buffer::open(src.as_bytes()).unwrap();
+            for (op, i, n, text) in ops {
+                let before = b.text();
+                let bounds: Vec<usize> =
+                    (0..=before.len()).filter(|&o| before.is_char_boundary(o)).collect();
+                let k = i.index(bounds.len());
+                let (s, e) = (bounds[k], bounds[(k + n).min(bounds.len() - 1)]);
+                let back = |r: Option<Reverted>| r.map_or(TextChange::None, |r| r.change);
+                let change = match op {
+                    0 => back(b.undo()),
+                    1 => back(b.redo()),
+                    2 => back(b.cancel_open_group()),
+                    3 => {
+                        b.commit_group();
+                        TextChange::None
+                    }
+                    4 if e < before.len() => b
+                        .replace_all(&[(s..e, &text), (before.len()..before.len(), "z")])
+                        .unwrap(),
+                    _ => TextChange::Span(b.replace(s..e, &text).unwrap()),
+                };
+                let after = b.text();
+                match change {
+                    TextChange::None => prop_assert_eq!(before, after),
+                    TextChange::Span(r) => {
+                        let mut t = after.clone();
+                        t.replace_range(r.start..r.start + r.inserted_len, &r.removed);
+                        prop_assert_eq!(t, before);
+                    }
+                    TextChange::Scattered => prop_assert!(false, "a short text"),
+                }
+            }
+        }
+
         /// A reload yields the disk bytes exactly, clean; undo gives back the
         /// previous bytes (Dirty) and redo the disk bytes again (clean).
         #[test]
@@ -1553,18 +1691,18 @@ mod tests {
             let r = b.reload(&new).unwrap();
             prop_assert_eq!(b.save_bytes(), new.clone());
             prop_assert!(!b.is_dirty());
-            if let Some(r) = r {
+            if let TextChange::Span(r) = r {
                 // The reported edit turns the edited text into the new text.
                 let mut t = b.text();
                 t.replace_range(r.start..r.start + r.inserted_len, &r.removed);
                 prop_assert_eq!(with_bom(edited.starts_with(BOM), &t), edited.clone());
             }
             if edited != new {
-                let c = b.undo().unwrap();
+                let c = b.undo().unwrap().caret;
                 prop_assert!(b.is_caret_boundary(c), "undo caret {}", c);
                 prop_assert_eq!(b.save_bytes(), edited);
                 prop_assert!(b.is_dirty());
-                let c = b.redo().unwrap();
+                let c = b.redo().unwrap().caret;
                 prop_assert!(b.is_caret_boundary(c), "redo caret {}", c);
                 prop_assert_eq!(b.save_bytes(), new);
                 prop_assert!(!b.is_dirty());
@@ -1578,15 +1716,45 @@ mod tests {
         let r = b.reload("one\r\ntwo è\r\nthree".as_bytes()).unwrap();
         assert_eq!(
             r,
-            Some(Replaced {
+            TextChange::Span(Replaced {
                 start: 9,
                 removed: "é".into(),
                 inserted_len: 2
             })
         );
-        assert_eq!(b.reload("one\r\ntwo è\r\nthree".as_bytes()).unwrap(), None);
-        assert_eq!(b.undo(), Some(11));
+        assert_eq!(
+            b.reload("one\r\ntwo è\r\nthree".as_bytes()).unwrap(),
+            TextChange::None
+        );
+        assert_eq!(b.undo().unwrap().caret, 11);
         assert_eq!(b.text(), "one\r\ntwo é\r\nthree");
+    }
+
+    /// Edits close together are one span, a run of typing included; ones
+    /// far apart are not, or Undo of a Replace All of two words would copy
+    /// and read all the text between them.
+    #[test]
+    fn only_edits_close_together_are_one_span() {
+        let text = format!("a{}b", "-".repeat(SPREAD));
+        let mut b = Buffer::open(text.as_bytes()).unwrap();
+        let end = text.len();
+        let far = b.replace_all(&[(0..1, "x"), (end - 1..end, "y")]).unwrap();
+        // Two bytes removed, `SPREAD` left between them.
+        assert!(matches!(far, TextChange::Span(_)));
+        let far = b.replace_all(&[(0..0, "x"), (end..end, "y")]).unwrap();
+        assert_eq!(far, TextChange::Scattered);
+        assert_eq!(b.undo().unwrap().change, TextChange::Scattered);
+        for (i, c) in ["o", "n", "e"].into_iter().enumerate() {
+            b.replace(i..i, c).unwrap();
+        }
+        assert_eq!(
+            b.undo().unwrap().change,
+            TextChange::Span(Replaced {
+                start: 0,
+                removed: "one".into(),
+                inserted_len: 0
+            })
+        );
     }
 
     #[test]
@@ -1594,9 +1762,9 @@ mod tests {
         for (old, new) in [("a\r\n", "a\n"), ("a\n", "a\r\n"), ("a\r\nb", "a\r\r\nb")] {
             let mut b = Buffer::open(old.as_bytes()).unwrap();
             b.reload(new.as_bytes()).unwrap();
-            let c = b.undo().unwrap();
+            let c = b.undo().unwrap().caret;
             assert!(b.is_caret_boundary(c), "{old:?} -> {new:?}: undo at {c}");
-            let c = b.redo().unwrap();
+            let c = b.redo().unwrap().caret;
             assert!(b.is_caret_boundary(c), "{old:?} -> {new:?}: redo at {c}");
         }
     }
@@ -1650,9 +1818,9 @@ mod tests {
         b.replace(0..1, "J").unwrap();
         b.commit_group();
         assert_eq!(b.text(), "Jello ab");
-        assert_eq!(b.undo(), Some(1));
+        assert_eq!(b.undo().unwrap().caret, 1);
         assert_eq!(b.text(), "hello ab");
-        assert_eq!(b.undo(), Some(5));
+        assert_eq!(b.undo().unwrap().caret, 5);
         assert_eq!(b.text(), "hello");
         assert_eq!(b.undo(), None);
         b.redo();
@@ -1716,9 +1884,9 @@ mod tests {
         let mut b = Buffer::open(b"a\rx\nb").unwrap();
         b.replace_all(&[(2..3, "")]).unwrap();
         assert_eq!(b.text(), "a\r\nb");
-        let c = b.undo().unwrap();
+        let c = b.undo().unwrap().caret;
         assert!(b.is_caret_boundary(c));
-        let c = b.redo().unwrap();
+        let c = b.redo().unwrap().caret;
         assert!(b.is_caret_boundary(c), "{c}");
         assert_eq!(c, 1);
     }
@@ -1765,7 +1933,17 @@ mod tests {
         b.replace(5..5, "k").unwrap();
         b.replace(5..6, "ka").unwrap();
         assert!(b.is_dirty());
-        assert_eq!(b.cancel_open_group(), Some(5));
+        assert_eq!(
+            b.cancel_open_group(),
+            Some(Reverted {
+                caret: 5,
+                change: TextChange::Span(Replaced {
+                    start: 5,
+                    removed: "ka".into(),
+                    inserted_len: 0
+                })
+            })
+        );
         assert_eq!(b.text(), "hello");
         assert!(!b.is_dirty());
         assert_eq!(b.undo(), None);

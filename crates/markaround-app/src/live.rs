@@ -18,7 +18,7 @@ use gpui_kit::{Context, Window};
 use markaround_search::index::is_markdown;
 use markaround_syntax::decorate::{decorate, Decorations, FencedCode};
 use markaround_syntax::{BlockIndex, BlockKind};
-use markaround_text::Buffer;
+use markaround_text::{Buffer, Replaced, TextChange};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -458,16 +458,20 @@ impl LiveState {
             || (self.mode == ViewMode::Source && (self.fences == Some(true) || self.front_matter))
     }
 
-    /// Record a replacement of `removed` at `start` by `inserted_len`
-    /// bytes, now in `buffer`, so the block index can be patched rather
-    /// than rebuilt.
-    pub(crate) fn note_edit(
-        &mut self,
-        buffer: &Buffer,
-        start: usize,
-        removed: String,
-        inserted_len: usize,
-    ) {
+    /// The text of `buffer` just changed by `change`: every change to an
+    /// open Document's text is told here, once, so that what is read from
+    /// the text is patched where it can be rather than read again.
+    pub(crate) fn follow(&mut self, buffer: &Buffer, change: TextChange) {
+        let Replaced {
+            start,
+            removed,
+            inserted_len,
+        } = match change {
+            TextChange::None => return,
+            TextChange::Span(r) => r,
+            TextChange::Scattered => return self.reset(),
+        };
+        self.lens.edited(buffer, start, &removed, inserted_len);
         if removed.contains(['`', '~']) {
             // It may have unmade the last fence.
             self.fences = None;
@@ -526,8 +530,9 @@ impl LiveState {
         self.images.get(i).filter(|b| b.line == line)
     }
 
-    /// The text changed in a way not described by one edit (undo, redo, a
-    /// cancelled composition, a mode switch).
+    /// Read everything again: the Buffer is another one, its edits are too
+    /// far apart to patch, or what is drawn from the text changed (a mode
+    /// switch).
     pub(crate) fn reset(&mut self) {
         self.lens.invalidate();
         self.pending = Pending::Full;
@@ -2124,6 +2129,182 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    /// Undoing a run of typing, or edits made together, patches the block
+    /// index as typing does: nothing is parsed from scratch.
+    #[gpui_kit::test]
+    fn undo_and_redo_are_patched(cx: &mut TestAppContext) {
+        use super::Pending;
+        let w = editor(cx, "# One\n\npara\n\n| a |\n|---|\n| 1 |\n\nend\n");
+        w.update(cx, |e, _, _| {
+            let patched = |e: &mut Editor, what: &str| {
+                assert!(matches!(e.live.pending, Pending::One(..)), "{what}");
+                e.refresh_live();
+            };
+            e.refresh_live();
+            let at = e.buffer.text().find("para").unwrap();
+            e.move_to(at, false, false);
+            for c in ["o", "n", "e"] {
+                e.insert(c, false);
+                e.refresh_live();
+            }
+            // The step alone: the caret's move reads the index at once.
+            let done = e.buffer.undo().unwrap();
+            assert_eq!(e.buffer.text().find("para"), Some(at), "one step");
+            e.live.follow(&e.buffer, done.change);
+            patched(e, "undo of a run of typing");
+            let done = e.buffer.redo().unwrap();
+            e.live.follow(&e.buffer, done.change);
+            patched(e, "redo of it");
+            let change = e.buffer.replace_all(&[(2..5, "Two"), (at..at + 3, "")]);
+            e.live.follow(&e.buffer, change.unwrap());
+            patched(e, "two edits together");
+        })
+        .unwrap();
+    }
+
+    /// After any run of edits, undos, redos, reloads and cancelled edits,
+    /// what was patched is what a newly opened Document would show.
+    #[gpui_kit::test]
+    fn patched_state_matches_a_new_document(cx: &mut TestAppContext) {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        const DOC: &str = "# One\n\npara `c`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
+            ```rust\nfn x() {}\n```\n\nSet\n===\n\n![i](i.png)\n\n\
+            ```mermaid\nflowchart TD\n  A --> B\n```\n\n- [ ] t\n  - u\n\nend\n";
+        const PIECES: &[&str] = &[
+            "x",
+            "\n",
+            "\n\n",
+            "\r\n",
+            "\r",
+            "é",
+            "|",
+            "`",
+            "```",
+            "~~~\n",
+            "# ",
+            "---\n",
+            "===\n",
+            "![i](j.png)",
+            "- ",
+            "> ",
+            "mermaid",
+            "| c |\n|---|\n",
+            "",
+        ];
+        let state = |e: &mut Editor| {
+            let end = e.buffer.len_bytes();
+            e.move_to(end, false, false);
+            let lines: Vec<_> = (0..e.buffer.len_lines())
+                .map(|l| (e.line_view(l), e.geometry().height(l)))
+                .collect();
+            let outline: Vec<_> = (e.outline().headings().iter())
+                .map(|h| (h.range.clone(), h.level, h.title.clone()))
+                .collect();
+            (
+                lines,
+                outline,
+                e.live.blocks.blocks().to_vec(),
+                e.live.tables.clone(),
+                e.live.images.iter().map(|i| i.line).collect::<Vec<_>>(),
+                e.live
+                    .diagrams
+                    .iter()
+                    .map(|d| d.lines.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let op = (
+            0..9u8,
+            any::<prop::sample::Index>(),
+            0..12usize,
+            proptest::collection::vec(prop::sample::select(PIECES), 1..4),
+        );
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(48);
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases,
+                failure_persistence: None,
+                ..Config::default()
+            },
+            proptest::test_runner::TestRng::deterministic_rng(Default::default()),
+        );
+        let w = editor(cx, "");
+        let new = editor(cx, "");
+        let cx = std::cell::RefCell::new(cx);
+        runner
+            .run(
+                &(proptest::collection::vec(op, 1..12), any::<bool>()),
+                |(ops, source)| {
+                    let cx = &mut **cx.borrow_mut();
+                    let open = |e: &mut Editor, text: &str| {
+                        e.buffer = Buffer::open(text.as_bytes()).unwrap();
+                        e.live = super::LiveState::new(if source {
+                            ViewMode::Source
+                        } else {
+                            ViewMode::Live
+                        });
+                        e.outline = Default::default();
+                        (e.caret, e.anchor) = (0, 0);
+                    };
+                    w.update(cx, |e, _, _| open(e, DOC)).unwrap();
+                    for (op, at, n, typed) in ops {
+                        let (got, text) = w
+                            .update(cx, |e, _, _| {
+                                let len = e.buffer.len_bytes();
+                                let at = e.buffer.caret_floor(at.index(len + 1));
+                                let end = e.buffer.caret_floor(at + n);
+                                match op {
+                                    0 | 1 => e.undo(),
+                                    2 => e.redo(),
+                                    3 => {
+                                        let disk = typed.concat() + &e.buffer.text();
+                                        assert!(e.apply_disk(disk.as_bytes()));
+                                    }
+                                    4 => {
+                                        let edits = [(at..end, typed[0]), (len..len, "z")];
+                                        if end < len {
+                                            assert!(e.replace_in_place(&edits));
+                                        }
+                                    }
+                                    5 => {
+                                        let done = e.edit_together(|e| {
+                                            for t in &typed {
+                                                e.replace_raw(at..at, t, false);
+                                            }
+                                            false
+                                        });
+                                        assert!(!done);
+                                    }
+                                    _ => {
+                                        e.move_to(at, false, false);
+                                        e.replace_raw(at..end, typed[0], true);
+                                        for t in typed.iter().skip(1) {
+                                            e.replace_raw(e.caret..e.caret, t, false);
+                                            e.refresh_live();
+                                        }
+                                    }
+                                }
+                                (state(e), e.buffer.text())
+                            })
+                            .unwrap();
+                        let want = new
+                            .update(cx, |e, _, _| {
+                                open(e, &text);
+                                state(e)
+                            })
+                            .unwrap();
+                        prop_assert_eq!(got, want, "after {} in {:?}", op, text);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
     }
 
     /// The `[ ]` / `[x]` of the task on line `n`, as `toggle_task` takes it.

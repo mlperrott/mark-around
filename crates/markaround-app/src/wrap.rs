@@ -487,7 +487,7 @@ impl LineLens {
         self.revision
     }
 
-    /// Everything must be read again (undo, a reload, a new Buffer).
+    /// Everything must be read again (a new Buffer, edits far apart).
     pub(crate) fn invalidate(&mut self) {
         self.stale = true;
     }

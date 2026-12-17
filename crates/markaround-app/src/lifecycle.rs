@@ -9,7 +9,7 @@
 use crate::{journal_dir, Editor};
 use gpui_kit::*;
 use markaround_text::journal::{content_hash, Journal};
-use markaround_text::Replaced;
+use markaround_text::TextChange;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -534,7 +534,7 @@ impl Editor {
 
     /// Make the Document match `bytes` from its file and mark it clean.
     /// Returns false, changing nothing, if that would lose unsaved work.
-    fn apply_disk(&mut self, bytes: &[u8]) -> bool {
+    pub(crate) fn apply_disk(&mut self, bytes: &[u8]) -> bool {
         self.end_composition();
         let replaced = if self.read_only.is_some() {
             None // never edited, so there is no history to keep
@@ -553,8 +553,14 @@ impl Editor {
         };
         let was_writable = replaced.is_some();
         match replaced {
-            Some(Some(r)) => self.follow_replace(r),
-            Some(None) => {}
+            Some(change) => {
+                if let TextChange::Span(r) = &change {
+                    (self.caret, self.anchor) = (r.carry(self.caret), r.carry(self.anchor));
+                }
+                self.live.follow(&self.buffer, change);
+                self.caret = self.clamp_caret(self.caret);
+                self.anchor = self.clamp_caret(self.anchor);
+            }
             None => {
                 // Read-only before or after: start over from the bytes.
                 let (buffer, not_text) = crate::open_text(bytes);
@@ -592,30 +598,6 @@ impl Editor {
         self.images.forget_canon();
         self.after_edit();
         true
-    }
-
-    /// Carry the caret, selection and block index across a reload's edit.
-    fn follow_replace(&mut self, r: Replaced) {
-        let old_end = r.start + r.removed.len();
-        let new_end = r.start + r.inserted_len;
-        let map = |o: usize| {
-            if o <= r.start {
-                o
-            } else if o >= old_end {
-                o - old_end + new_end
-            } else {
-                new_end
-            }
-        };
-        self.caret = map(self.caret);
-        self.anchor = map(self.anchor);
-        self.live
-            .lens
-            .edited(&self.buffer, r.start, &r.removed, r.inserted_len);
-        self.live
-            .note_edit(&self.buffer, r.start, r.removed, r.inserted_len);
-        self.caret = self.clamp_caret(self.caret);
-        self.anchor = self.clamp_caret(self.anchor);
     }
 
     fn clamp_caret(&self, o: usize) -> usize {

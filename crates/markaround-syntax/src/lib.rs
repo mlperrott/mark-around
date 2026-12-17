@@ -418,6 +418,11 @@ impl BlockIndex {
         {
             return false;
         }
+        // Right after a CR, an edit without a line break can still make or
+        // unmake one: it may part the CR from its LF, or join them.
+        if start > 0 && slice(start - 1..start).as_deref() == Some("\r") {
+            return false;
+        }
         let delta = new_len as isize - old_len as isize;
         let shift = |o: usize| (o as isize + delta) as usize;
         // Re-parse just the containing leaf block and splice it back; the
@@ -815,6 +820,28 @@ mod tests {
                 BlockKind::Heading(2)
             ]
         );
+    }
+
+    /// The fast path says no line moved, so an edit that parts a CRLF, or
+    /// joins one, is not for it though it holds no line break.
+    #[test]
+    fn parting_or_joining_a_crlf_is_not_the_fast_path() {
+        for (old, new, start, removed, len) in [
+            ("a\r\nb\n\n# h\n", "a\rx\nb\n\n# h\n", 2, "", 1),
+            ("a\rx\nb\n\n# h\n", "a\r\nb\n\n# h\n", 2, "x", 0),
+        ] {
+            let mut index = BlockIndex::parse(old);
+            let fast = index.reparse_with(
+                |r| new.get(r).map(str::to_owned),
+                || new.to_owned(),
+                new.len(),
+                start,
+                removed,
+                len,
+            );
+            assert!(!fast, "{new:?}");
+            assert_eq!(index.blocks(), BlockIndex::parse(new).blocks());
+        }
     }
 
     #[test]
