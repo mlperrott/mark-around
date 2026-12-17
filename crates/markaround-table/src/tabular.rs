@@ -387,40 +387,45 @@ pub fn cell_block(text: &str) -> Option<Grid> {
     Some(g)
 }
 
-/// Write `field` for a delimited row: quoted (with quotes doubled) when it
-/// holds the delimiter, a quote or a line break, or when `edge_ws` and it
-/// starts or ends with whitespace.
-fn quote(field: &str, delim: char, edge_ws: bool) -> String {
-    let special = field.contains([delim, '"', '\n', '\r']);
-    if special || (edge_ws && field.trim() != field) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
+/// Writes the text the tests read back.
+#[cfg(test)]
+mod writer {
+    /// Write `field` for a delimited row: quoted (with quotes doubled) when it
+    /// holds the delimiter, a quote or a line break, or when `edge_ws` and it
+    /// starts or ends with whitespace.
+    fn quote(field: &str, delim: char, edge_ws: bool) -> String {
+        let special = field.contains([delim, '"', '\n', '\r']);
+        if special || (edge_ws && field.trim() != field) {
+            format!("\"{}\"", field.replace('"', "\"\""))
+        } else {
+            field.to_string()
+        }
     }
-}
 
-fn write(grid: &[Vec<String>], delim: char, edge_ws: bool) -> String {
-    let mut out = String::new();
-    for r in grid {
-        let fields: Vec<String> = r.iter().map(|f| quote(f, delim, edge_ws)).collect();
-        out.push_str(&fields.join(&delim.to_string()));
-        out.push('\n');
+    fn write(grid: &[Vec<String>], delim: char, edge_ws: bool) -> String {
+        let mut out = String::new();
+        for r in grid {
+            let fields: Vec<String> = r.iter().map(|f| quote(f, delim, edge_ws)).collect();
+            out.push_str(&fields.join(&delim.to_string()));
+            out.push('\n');
+        }
+        out
     }
-    out
-}
 
-/// The grid as TSV, as a spreadsheet copies it (a line break after each row).
-pub fn to_tsv(grid: &[Vec<String>]) -> String {
-    write(grid, '\t', false)
-}
+    /// The grid as TSV, as a spreadsheet copies it (a line break after each row).
+    pub(super) fn to_tsv(grid: &[Vec<String>]) -> String {
+        write(grid, '\t', false)
+    }
 
-/// The grid as CSV (RFC 4180, with `\n` line breaks).
-pub fn to_csv(grid: &[Vec<String>]) -> String {
-    write(grid, ',', true)
+    /// The grid as CSV (RFC 4180, with `\n` line breaks).
+    pub(super) fn to_csv(grid: &[Vec<String>]) -> String {
+        write(grid, ',', true)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::writer::{to_csv, to_tsv};
     use super::*;
 
     fn g(rows: &[&[&str]]) -> Grid {
@@ -610,6 +615,7 @@ mod tests {
 
 #[cfg(test)]
 mod props {
+    use super::writer::{to_csv, to_tsv};
     use super::*;
     use proptest::prelude::*;
 

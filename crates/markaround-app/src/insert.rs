@@ -24,20 +24,27 @@ pub(crate) const LANGUAGES: &[&str] = &[
     "cpp",
     "csharp",
     "css",
+    "diff",
+    "dockerfile",
     "go",
     "html",
     "java",
     "javascript",
     "json",
     "kotlin",
+    "lua",
+    "make",
     "markdown",
+    "php",
     "python",
     "ruby",
     "rust",
     "sql",
     "swift",
     "toml",
+    "tsx",
     "typescript",
+    "xml",
     "yaml",
 ];
 
@@ -656,19 +663,10 @@ pub(crate) fn language_choices() -> impl Iterator<Item = (&'static str, &'static
 #[allow(clippy::string_slice)]
 mod tests {
     use super::{destination, fence_for, info_string, next_footnote, quote_prefix};
+    use crate::test_support::editor;
     use crate::Editor;
-    use gpui_kit::{TestAppContext, WindowHandle};
+    use gpui_kit::TestAppContext;
     use markaround_text::Buffer;
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
-    }
 
     /// Run `f` on `src` with the selection at `sel`, and check what it
     /// gives, what is selected after, that it only inserted (every byte
@@ -703,6 +701,20 @@ mod tests {
             assert!(!e.buffer.is_dirty());
         })
         .unwrap();
+    }
+
+    /// Every language MarkAround highlights can be chosen; Diagrams have
+    /// their own button.
+    #[test]
+    fn every_highlighted_language_is_offered() {
+        use markaround_highlight::Lang;
+        let offered: Vec<_> = super::LANGUAGES
+            .iter()
+            .filter_map(|l| Lang::from_info(l))
+            .collect();
+        for lang in Lang::ALL {
+            assert_eq!(offered.contains(&lang), lang != Lang::Mermaid, "{lang:?}");
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@
 //! replace row is not shown. A read-only Document refuses Replace with its
 //! read-only message.
 
+use crate::cancel::CancelOnDrop;
 use crate::find::{FindMarks, Replaced};
 use crate::notice::Announced;
 use crate::views::ViewId;
@@ -38,7 +39,7 @@ use gpui_kit::*;
 use markaround_search::find::{self, MAX_MATCHES};
 use markaround_search::fulltext::{Query, QueryError, QueryOptions};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -136,18 +137,6 @@ enum State {
     Invalid(String),
 }
 
-/// A search in flight; dropping it cancels it.
-struct Running {
-    cancel: Arc<AtomicBool>,
-    _task: Task<()>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
 pub(crate) struct FindBar {
     query: Entity<InputState>,
     replacement: Entity<InputState>,
@@ -160,7 +149,7 @@ pub(crate) struct FindBar {
     watch: Option<Subscription>,
     /// The text revision the matches shown were searched in (or are being).
     searched: Option<u64>,
-    running: Option<Running>,
+    running: Option<CancelOnDrop>,
     state: State,
     /// The query last built, for Replace.
     built: Option<(String, QueryOptions, Arc<Query>)>,
@@ -446,10 +435,7 @@ impl FindBar {
             let Some(result) = job.await else { return };
             let _ = bar.update(cx, |bar, cx| bar.found(revision, options, result, cx));
         });
-        self.running = Some(Running {
-            cancel,
-            _task: task,
-        });
+        self.running = Some(CancelOnDrop::new(cancel, task));
     }
 
     /// A search is in: show its matches, unless the text changed since

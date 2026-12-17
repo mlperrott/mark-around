@@ -1,6 +1,6 @@
-//! MarkAround app shell (v0.1 step): Documents in tabs, with typing,
-//! caret, selection, undo/redo, clipboard, explicit save, the crash-recovery
-//! journal and external-change handling.
+//! The MarkAround app: the Editor (a Document with its caret, selection,
+//! undo, journal and views), key bindings and startup. Each other part of
+//! the app is a module of its own.
 // A shipped Windows build is a GUI app: no console window opens with it.
 // Debug builds keep the console for their diagnostics, and test builds
 // (`cargo test --release` included) for the harness's output.
@@ -33,6 +33,7 @@ mod agents;
 mod app_menu;
 mod appearance;
 mod attach;
+mod cancel;
 mod canvas;
 mod cells;
 mod cli_install;
@@ -50,11 +51,14 @@ mod lists;
 mod live;
 mod notice;
 mod paste;
+mod paths;
 mod preview;
 mod settings;
 mod structure;
 mod tab_order;
 mod tables;
+#[cfg(test)]
+mod test_support;
 mod text_keys;
 mod views;
 mod wrap;
@@ -218,28 +222,7 @@ fn journal_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("markaround-test-{}", std::process::id()));
     }
-    state_dir().join("journal")
-}
-
-/// MarkAround's state directory: the journal, and settings such as the
-/// remote image answers. `%LOCALAPPDATA%` on Windows, `~/Library/Application
-/// Support` on macOS, else `$XDG_STATE_HOME` (or `~/.local/state`); an
-/// empty variable counts as unset. The temporary directory, which the OS
-/// may clear, only when none of these is known.
-pub(crate) fn state_dir() -> PathBuf {
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let base = if cfg!(target_os = "windows") {
-        env("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        env("HOME").map(|h| h.join("Library/Application Support"))
-    } else {
-        env("XDG_STATE_HOME").or_else(|| env("HOME").map(|h| h.join(".local/state")))
-    };
-    base.unwrap_or_else(std::env::temp_dir).join("markaround")
+    paths::state_dir().join("journal")
 }
 
 /// A file's bytes as a Buffer, or, for bytes that are not editable text
@@ -1354,28 +1337,6 @@ impl Editor {
     }
 }
 
-/// Lexically absolute and normalized (`.` and `..` folded), without
-/// resolving symlinks: how the user named a path.
-fn lexical(p: &std::path::Path) -> PathBuf {
-    use std::path::Component;
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(p)
-    };
-    let mut out = PathBuf::new();
-    for c in abs.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Split command-line paths into Folder windows (each with the files
 /// inside it) and the remaining files. The same Folder named twice opens
 /// once; a file goes to the deepest Folder holding it, whether it is inside
@@ -1387,7 +1348,7 @@ fn route(args: Vec<PathBuf>) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<PathBuf>) {
     for d in dir_args {
         let root = lifecycle::canonical_path(&d);
         if !dirs.iter().any(|(_, r, _, _)| *r == root) {
-            let lex = lexical(&d);
+            let lex = lifecycle::lexical(&d);
             dirs.push((d, root, lex, vec![]));
         }
     }
@@ -1395,7 +1356,7 @@ fn route(args: Vec<PathBuf>) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<PathBuf>) {
     let mut order: Vec<usize> = (0..dirs.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(dirs[i].1.components().count()));
     files.retain(|f| {
-        let (canon, lex) = (lifecycle::canonical_path(f), lexical(f));
+        let (canon, lex) = (lifecycle::canonical_path(f), lifecycle::lexical(f));
         let home = order.iter().copied().find(|&i| {
             let (_, root, dlex, _) = &dirs[i];
             canon.starts_with(root) || lex.starts_with(dlex)

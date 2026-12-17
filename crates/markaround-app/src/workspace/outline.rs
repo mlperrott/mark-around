@@ -381,7 +381,7 @@ fn row_of(rows: &[Row], id: u64, hint: usize) -> Option<usize> {
 mod tests {
     use super::Workspace;
     use crate::Editor;
-    use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
     const SHORTCUT: &str = if cfg!(target_os = "macos") {
         "cmd-alt-shift-g"
@@ -404,16 +404,7 @@ mod tests {
         std::fs::write(&p, text).unwrap();
         crate::ribbon::init_for_tests(cx);
         cx.update(crate::bind_all_keys);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(None, vec![p], window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let mut cx = VisualTestContext::from_window(w.into(), cx);
-        cx.run_until_parked();
+        let (ws, mut cx) = crate::test_support::open_workspace(cx, None, vec![p]);
         let editor = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
         let focus = editor.read_with(&cx, |e, _| e.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
@@ -640,16 +631,7 @@ mod tests {
         let folder = d.path().to_path_buf();
         crate::ribbon::init_for_tests(cx);
         cx.update(crate::bind_all_keys);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(Some(folder), vec![], window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let mut cx = VisualTestContext::from_window(w.into(), cx);
-        cx.run_until_parked();
+        let (ws, mut cx) = crate::test_support::open_workspace(cx, Some(folder), vec![]);
         let focus = ws.read_with(&cx, |ws, _| ws.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
         cx.simulate_keystrokes(SHORTCUT);

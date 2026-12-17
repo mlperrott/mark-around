@@ -30,6 +30,7 @@
 //! Without a Folder there is nothing to search, and the overlay says so.
 
 use super::*;
+use crate::cancel::CancelOnDrop;
 use crate::overlay::{Entry, Kind, Overlay, Spot, Target};
 use markaround_search::fulltext::{
     self, FileHits, LineMatch, Query, QueryError, QueryOptions, Summary, MAX_RESULTS,
@@ -53,7 +54,7 @@ pub(super) struct FolderSearch {
     /// Editor's id, the heading its matches are listed under, and its text.
     untitled: Arc<Vec<(EntityId, String, OpenText)>>,
     /// The search in flight; dropping it cancels it.
-    running: Option<Running>,
+    running: Option<CancelOnDrop>,
     /// Matching lines listed so far, for the footer.
     lines: usize,
 }
@@ -78,18 +79,6 @@ impl OpenText {
 enum Found {
     File(FileHits),
     Untitled(EntityId, String, Vec<LineMatch>),
-}
-
-struct Running {
-    cancel: Arc<AtomicBool>,
-    _task: Task<()>,
-}
-
-impl Drop for Running {
-    /// Stop the walk too: dropping the task only drops its result.
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
 }
 
 impl Workspace {
@@ -264,10 +253,7 @@ impl Workspace {
                 let _ = this.update(cx, |ws, cx| ws.search_done(summary, first, cx));
             }
         });
-        self.search.running = Some(Running {
-            cancel,
-            _task: task,
-        });
+        self.search.running = Some(CancelOnDrop::new(cancel, task));
     }
 
     /// Files with matches came in: list them, the first replacing the
@@ -498,7 +484,7 @@ mod tests {
     use super::super::Workspace;
     use super::DEBOUNCE;
     use crate::overlay::{Kind, Spot};
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use markaround_search::fulltext::QueryOptions;
     use std::fs;
     use std::path::PathBuf;
@@ -516,17 +502,7 @@ mod tests {
     ) -> (Entity<Workspace>, VisualTestContext) {
         crate::ribbon::init_for_tests(cx);
         cx.update(crate::bind_all_keys);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(folder, paths, window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws = slot.borrow().clone().unwrap();
-        let vcx = VisualTestContext::from_window(w.into(), cx);
-        vcx.run_until_parked();
-        (ws, vcx)
+        crate::test_support::open_workspace(cx, folder, paths)
     }
 
     fn folder(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -932,9 +908,7 @@ mod tests {
         // Before the pause is over, the next keystroke comes.
         cx.simulate_input("h");
         cx.run_until_parked();
-        let first = ws.read_with(&cx, |ws, _| {
-            ws.search.running.as_ref().map(|r| r.cancel.clone())
-        });
+        let first = ws.read_with(&cx, |ws, _| ws.search.running.as_ref().map(|r| r.flag()));
         cx.simulate_input("a");
         cx.run_until_parked();
         assert!(
@@ -961,7 +935,7 @@ mod tests {
         cx.run_until_parked();
         let cancel = ws.read_with(&cx, |ws, _| {
             assert!(!ws.search.docs.is_empty());
-            ws.search.running.as_ref().map(|r| r.cancel.clone())
+            ws.search.running.as_ref().map(|r| r.flag())
         });
         cx.simulate_keystrokes(&format!("{M}-shift-p"));
         cx.run_until_parked();

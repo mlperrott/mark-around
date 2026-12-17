@@ -350,10 +350,8 @@ pub(crate) fn flatten(items: &[MenuItem]) -> Vec<(String, Box<dyn Action>, Optio
 mod tests {
     use super::{flatten, menus, MenuState};
     use crate::live::ViewMode;
-    use crate::workspace::Workspace;
-    use gpui_kit::{
-        AppContext as _, Entity, MenuItem, OsAction, TestAppContext, VisualTestContext,
-    };
+
+    use gpui_kit::{MenuItem, OsAction, TestAppContext};
     use std::collections::BTreeSet;
 
     fn all() -> Vec<(String, String, Option<OsAction>)> {
@@ -555,16 +553,7 @@ mod tests {
         std::fs::write(&p, "word\n").unwrap();
         crate::ribbon::init_for_tests(cx);
         cx.update(crate::bind_all_keys);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(None, vec![p], window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let mut cx = VisualTestContext::from_window(w.into(), cx);
-        cx.run_until_parked();
+        let (ws, mut cx) = crate::test_support::open_workspace(cx, None, vec![p]);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
         let focus = e.read_with(&cx, |e, _| e.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));

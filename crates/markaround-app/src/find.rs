@@ -385,8 +385,8 @@ fn table_edit<'w>(
         at = line.end;
     }
     out.push_str(table_text.get(at..).unwrap_or_default());
-    let edit =
-        smallest_edit(table_text, &out).map(|(r, new)| (start + r.start..start + r.end, new));
+    let edit = smallest_edit(table_text, &out)
+        .map(|(r, new)| (start + r.start..start + r.end, new.to_string()));
     TableDone {
         edit,
         replaced,
@@ -436,7 +436,7 @@ fn escaped_len(s: &str) -> usize {
 
 /// The smallest replacement turning `old` into `new`: their common start
 /// and end stay. `None` if they are the same.
-fn smallest_edit(old: &str, new: &str) -> Option<(Range<usize>, String)> {
+pub(crate) fn smallest_edit<'a>(old: &str, new: &'a str) -> Option<(Range<usize>, &'a str)> {
     if old == new {
         return None;
     }
@@ -458,7 +458,7 @@ fn smallest_edit(old: &str, new: &str) -> Option<(Range<usize>, String)> {
     }
     Some((
         pre..o.len() - suf,
-        new.get(pre..n.len() - suf).unwrap_or_default().to_string(),
+        new.get(pre..n.len() - suf).unwrap_or_default(),
     ))
 }
 
@@ -1266,8 +1266,8 @@ mod tests {
                     Some(patch.line.start + patch.inserted.end.saturating_sub(tail_escaped));
             }
         }
-        let edit =
-            smallest_edit(table_text, &out).map(|(r, new)| (start + r.start..start + r.end, new));
+        let edit = smallest_edit(table_text, &out)
+            .map(|(r, new)| (start + r.start..start + r.end, new.to_string()));
         TableDone {
             edit,
             replaced,

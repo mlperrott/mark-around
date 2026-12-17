@@ -284,20 +284,10 @@ impl EntityInputHandler for Editor {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::editor;
     use crate::Editor;
     use gpui_kit::{EntityInputHandler, TestAppContext, WindowHandle};
     use markaround_text::journal::Journal;
-    use markaround_text::Buffer;
-
-    fn editor(cx: &mut TestAppContext, text: &str) -> WindowHandle<Editor> {
-        let text = text.to_string();
-        cx.add_window(move |_, cx| {
-            let mut e = Editor::open(None, cx.focus_handle());
-            e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.reset();
-            e
-        })
-    }
 
     /// Run `f` on the editor with a window and context.
     fn with<R>(

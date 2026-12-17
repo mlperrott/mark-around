@@ -28,7 +28,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Decoded pixels kept in memory, at most. PRD 3 gives one Document 40 MB
+/// Decoded pixels kept in memory, at most. PRD 3 gives one Document 80 MB
 /// in all; images come on top of the text, and their pixels are what is
 /// evicted first.
 pub(crate) const MEM_CAP: usize = 16 * 1024 * 1024;

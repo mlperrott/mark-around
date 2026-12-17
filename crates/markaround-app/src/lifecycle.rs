@@ -209,7 +209,13 @@ impl EventEmitter<CloseEvent> for Editor {}
 /// the same key, so it is never open twice or journaled twice. A link to a
 /// file not created yet keys that file, as saving through it writes there.
 pub(crate) fn canonical_path(p: &Path) -> PathBuf {
-    resolve_links(p).unwrap_or_else(|_| join_folded(Path::new(""), &absolute(p)))
+    resolve_links(p).unwrap_or_else(|_| lexical(p))
+}
+
+/// Lexically absolute and normalized (`.` and `..` folded), without
+/// resolving symlinks: how the user named a path.
+pub(crate) fn lexical(p: &Path) -> PathBuf {
+    join_folded(Path::new(""), &absolute(p))
 }
 
 fn absolute(p: &Path) -> PathBuf {

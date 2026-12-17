@@ -927,14 +927,6 @@ impl Buffer {
         self.rope.char_to_byte(self.rope.byte_to_char(o))
     }
 
-    /// Offset on `line` at character column `col` (clamped to the line).
-    pub fn offset_at(&self, line: usize, col: usize) -> usize {
-        let line = line.min(self.len_lines() - 1);
-        let text = self.line_text(line);
-        let byte = text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
-        self.line_start(line) + byte
-    }
-
     /// Character column of `offset` within its line.
     pub fn column_of(&self, offset: usize) -> usize {
         let line = self.line_of(offset);
@@ -1080,12 +1072,6 @@ impl Buffer {
             self.rope.len_bytes()
         };
         self.line_start(line)..end
-    }
-
-    /// Insert a newline using the file's predominant line ending.
-    pub fn insert_newline(&mut self, at: usize) -> Result<(), RangeError> {
-        let nl = self.line_ending.as_str();
-        self.replace(at..at, nl)
     }
 }
 
@@ -1685,9 +1671,7 @@ mod tests {
         assert_eq!(b.line_end(0), 6);
         assert_eq!(b.next_char(6), 8); // CRLF is one step
         assert_eq!(b.prev_char(8), 6);
-        assert_eq!(b.offset_at(0, 2), 3);
         assert_eq!(b.column_of(3), 2);
-        assert_eq!(b.offset_at(2, 5), b.line_start(2));
         assert_eq!(b.next_char(b.len_bytes()), b.len_bytes());
     }
 
@@ -2030,7 +2014,5 @@ mod tests {
         let mut b = Buffer::open(src).unwrap();
         b.replace(7..7, "X").unwrap();
         assert_eq!(b.save_bytes(), b"\xEF\xBB\xBFone  \r\nXtwo\r\nthree");
-        b.insert_newline(0).unwrap();
-        assert!(b.text().starts_with("\r\n"));
     }
 }

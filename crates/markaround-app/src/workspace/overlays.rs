@@ -30,13 +30,14 @@
 //! back to the active Editor.
 
 use super::*;
+use crate::cancel::CancelOnDrop;
 use crate::overlay::{Entry, Kind, Overlay, OverlayEvent, Source, Target};
 use gpui_kit::component::kbd::Kbd;
 use markaround_search::fuzzy::Candidate;
 use markaround_search::index::{self, FolderIndex, IndexedFile};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 /// How many recently shown Documents get a boost.
@@ -95,17 +96,10 @@ impl Prepared {
     }
 }
 
+/// The Folder being read for the switcher.
 struct Reading {
     root: PathBuf,
-    cancel: Arc<AtomicBool>,
-    _task: Task<()>,
-}
-
-impl Drop for Reading {
-    /// Stop the walk too: dropping the task only drops its result.
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
+    _walk: CancelOnDrop,
 }
 
 impl Workspace {
@@ -337,8 +331,7 @@ impl Workspace {
         });
         self.index.reading = Some(Reading {
             root,
-            cancel,
-            _task: task,
+            _walk: CancelOnDrop::new(cancel, task),
         });
     }
 
@@ -663,7 +656,7 @@ fn index_hint(index: &FolderIndex) -> Option<SharedString> {
 mod tests {
     use super::super::Workspace;
     use crate::overlay::Kind;
-    use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -682,17 +675,7 @@ mod tests {
     ) -> (Entity<Workspace>, VisualTestContext) {
         crate::ribbon::init_for_tests(cx);
         cx.update(crate::bind_all_keys);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(folder, paths, window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws = slot.borrow().clone().unwrap();
-        let vcx = VisualTestContext::from_window(w.into(), cx);
-        vcx.run_until_parked();
-        (ws, vcx)
+        crate::test_support::open_workspace(cx, folder, paths)
     }
 
     fn folder(files: &[&str]) -> tempfile::TempDir {

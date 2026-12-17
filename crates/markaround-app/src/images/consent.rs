@@ -8,10 +8,10 @@
 //! are kept as they are, so an older build does not drop a newer one's
 //! entries.
 
+use crate::paths::{write_whole, Durability};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What an "always" answer covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub(crate) fn default_path() -> PathBuf {
         return std::env::temp_dir()
             .join(format!("markaround-test-consent-{}", std::process::id()));
     }
-    crate::state_dir().join("remote-images")
+    crate::paths::state_dir().join("remote-images")
 }
 
 #[derive(Debug, Default, Clone)]
@@ -163,20 +163,7 @@ impl ConsentStore {
             out.push_str(l);
             out.push('\n');
         }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // Written aside, then moved over: a crash never leaves half a file.
-        // The name is this write's own, so two never share one.
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
-        let r = std::fs::write(&tmp, out).and_then(|()| std::fs::rename(&tmp, path));
-        if r.is_err() {
-            // Best effort: what is left is only a stray temporary file.
-            std::fs::remove_file(&tmp).ok();
-        }
-        r
+        write_whole(path, out.as_bytes(), Durability::Synced)
     }
 }
 

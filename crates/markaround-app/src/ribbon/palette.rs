@@ -165,9 +165,9 @@ impl Ribbon {
 mod tests {
     use super::super::{Ribbon, RibbonTab};
     use crate::live::ViewMode;
-    use crate::workspace::Workspace;
+
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, Entity, Role, TestAppContext, VisualTestContext};
+    use gpui_kit::{Role, TestAppContext};
 
     /// Every Ribbon tab. The match stops compiling when a tab is added, so
     /// the parity test below cannot miss one.
@@ -215,16 +215,7 @@ mod tests {
         checked: &mut std::collections::BTreeSet<String>,
     ) {
         let loose = folder.is_none();
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(folder, vec![path], window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let mut vcx = VisualTestContext::from_window(w.into(), cx);
-        vcx.run_until_parked();
+        let (ws, mut vcx) = crate::test_support::open_workspace(cx, folder, vec![path]);
         let (ribbon, editor) = ws.read_with(&vcx, |ws, _| {
             (ws.ribbon().clone(), ws.active_editor().cloned().unwrap())
         });

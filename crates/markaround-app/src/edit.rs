@@ -196,7 +196,7 @@ pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 10] {
 #[cfg(test)]
 mod tests {
     use crate::workspace::Workspace;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
     const M: &str = if cfg!(target_os = "macos") {
         "cmd"
@@ -210,17 +210,7 @@ mod tests {
     ) -> (Entity<Workspace>, VisualTestContext) {
         crate::ribbon::init_for_tests(cx);
         cx.update(crate::bind_all_keys);
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let keep = slot.clone();
-        let w = cx.add_window(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(None, vec![path], window, cx));
-            *keep.borrow_mut() = Some(ws.clone());
-            gpui_kit::base::Root::new(ws, window, cx)
-        });
-        let ws: Entity<Workspace> = slot.borrow().clone().unwrap();
-        let vcx = VisualTestContext::from_window(w.into(), cx);
-        vcx.run_until_parked();
-        (ws, vcx)
+        crate::test_support::open_workspace(cx, None, vec![path])
     }
 
     /// Each Action does what its key did: the key and the Action dispatched
