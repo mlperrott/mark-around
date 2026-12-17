@@ -6,9 +6,9 @@
 //! Heights are kept in a Fenwick tree (a sum tree over lines), so finding
 //! a line's top, or the line at a y, is O(log n), and so is changing one
 //! line's row count once it has been shaped. Lines not shaped yet carry an
-//! estimate (`LiveState::estimate`); painting measures the visible ones and
-//! corrects them here. Lines past the end of the tree are one row of
-//! `line_h`.
+//! estimate (`Editor::estimate` in `live/geometry.rs`); painting measures
+//! the visible ones and corrects them here. Lines past the end of the tree
+//! are one row of `line_h`.
 
 /// One line's box.
 #[derive(Debug, Clone, Copy, PartialEq)]
