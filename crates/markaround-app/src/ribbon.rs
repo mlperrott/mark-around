@@ -127,6 +127,13 @@ pub(crate) const DEFAULT_TABLE: (usize, usize) = (3, 3);
 /// The Ribbon's height in Compact mode: one row.
 const RIBBON_H: f32 = 34.0;
 
+/// In Source Mode, the formatting at the caret in a block larger than this
+/// is read from the lines around it only, so that typing in a list that is
+/// a whole 5 MB Document does not parse all of it at every key.
+const LARGE_BLOCK: usize = 256 * 1024;
+/// How many lines, at most, on each side.
+const NEAR_LINES: usize = 64;
+
 assets::icon_assets!(
     RibbonIcons,
     [
@@ -740,6 +747,22 @@ impl Editor {
         Some((b.range.clone(), b.kind))
     }
 
+    /// The run of non-blank lines around `p`, up to `NEAR_LINES` each way.
+    fn lines_near(&self, p: usize) -> std::ops::Range<usize> {
+        let line = self.buffer.line_of(p);
+        let blank = |l: usize| self.buffer.line_text(l).trim().is_empty();
+        let first = (line.saturating_sub(NEAR_LINES)..line)
+            .rev()
+            .take_while(|&l| !blank(l))
+            .last()
+            .unwrap_or(line);
+        let last = (line + 1..self.buffer.len_lines().min(line + 1 + NEAR_LINES))
+            .take_while(|&l| !blank(l))
+            .last()
+            .unwrap_or(line);
+        self.buffer.line_start(first)..self.buffer.line_end(last)
+    }
+
     /// The formatting at `sel` (Document offsets), as `format_flags` gives
     /// it for the selection.
     pub(crate) fn format_flags_at(&mut self, sel: std::ops::Range<usize>) -> F {
@@ -754,8 +777,14 @@ impl Editor {
             _ => {}
         }
         // An indented code block's range begins after its indent.
-        let from = self.buffer.line_start(self.buffer.line_of(range.start));
+        let mut from = self.buffer.line_start(self.buffer.line_of(range.start));
+        let mut range = range;
         let mode = self.live.mode;
+        if mode == ViewMode::Source && range.len() > LARGE_BLOCK {
+            let near = self.lines_near(sel.start);
+            from = from.max(near.start);
+            range.end = range.end.min(near.end);
+        }
         let cached = self
             .format_cache
             .block
@@ -2575,6 +2604,25 @@ mod tests {
             (e.anchor, e.caret) = (b, b + 1);
             e.run_command(Command::Bold);
             assert_eq!(e.buffer.text(), doc, "code takes no formatting");
+        })
+        .unwrap();
+    }
+
+    /// Found by the Neon review: in Source Mode each key parsed the whole
+    /// block at the caret, which may be a 5 MB list.
+    #[gpui_kit::test]
+    fn a_large_block_is_read_only_near_the_caret_in_source_mode(cx: &mut TestAppContext) {
+        let doc = "- some **bold** text\n".repeat(super::LARGE_BLOCK / 20);
+        let w = editor(cx, &doc);
+        w.update(cx, |e, _, _| {
+            e.set_view_mode(ViewMode::Source);
+            for p in [0, doc.len() / 2, doc.len() - 1] {
+                let line = e.buffer.line_start(e.buffer.line_of(p));
+                let flags = e.format_flags_at(line + 9..line + 9);
+                assert_eq!(flags, F::BOLD | F::BULLETED_LIST);
+                let (_, read) = e.format_cache.block.as_ref().unwrap();
+                assert!(read.range().len() <= 21 * (2 * super::NEAR_LINES + 1));
+            }
         })
         .unwrap();
     }

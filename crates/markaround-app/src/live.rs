@@ -19,7 +19,7 @@ use markaround_search::index::is_markdown;
 use markaround_syntax::decorate::{decorate, Decorations, FencedCode};
 use markaround_syntax::{BlockIndex, BlockKind};
 use markaround_text::{Buffer, Replaced, TextChange};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -222,6 +222,9 @@ pub(crate) struct LiveState {
     pending: Pending,
     /// Decorations by block start; cleared on every edit.
     decos: HashMap<usize, Decorations>,
+    /// Blocks found to hold no fenced code, by start, so Source Mode need
+    /// not decorate them; cleared on every edit.
+    unfenced: HashSet<usize>,
     /// Fenced code blocks' syntax highlights (`highlight.rs`).
     pub(crate) code: crate::highlight::CodeHighlights,
     /// Lines of their own height (headings), from the block index.
@@ -341,6 +344,37 @@ fn may_hold_diagram(kind: BlockKind) -> bool {
     )
 }
 
+/// `b` is Front Matter or may hold fenced code: a cheap look, since
+/// decorating a block reads all of it, and one list may be a whole 5 MB
+/// Document. `unfenced` remembers the blocks that hold none.
+fn may_hold_fence(
+    b: &markaround_syntax::Block,
+    buffer: &Buffer,
+    unfenced: &mut HashSet<usize>,
+) -> bool {
+    match b.kind {
+        BlockKind::FrontMatter(_) => true,
+        // Indented code has no fence to open it.
+        BlockKind::CodeBlock => buffer
+            .bytes_from(b.range.start)
+            .find(|c| !matches!(c, b' ' | b'\t'))
+            .is_some_and(|c| matches!(c, b'`' | b'~')),
+        BlockKind::BlockQuote | BlockKind::Alert | BlockKind::List | BlockKind::Footnote => {
+            if unfenced.contains(&b.range.start) {
+                return false;
+            }
+            let fenced = buffer
+                .slice(b.range.clone())
+                .is_some_and(|t| t.contains("```") || t.contains("~~~"));
+            if !fenced {
+                unfenced.insert(b.range.start);
+            }
+            fenced
+        }
+        _ => false,
+    }
+}
+
 /// Rows a line of `len` bytes is estimated to wrap to.
 fn estimate_rows(len: u32, em: f32, size: f32, wrap: f32) -> u32 {
     if wrap <= 0.0 || len <= 1 {
@@ -357,6 +391,7 @@ impl LiveState {
             blocks: BlockIndex::default(),
             pending: Pending::Full,
             decos: HashMap::new(),
+            unfenced: HashSet::new(),
             code: Default::default(),
             sized: vec![],
             tables: vec![],
@@ -416,6 +451,7 @@ impl LiveState {
             _ => Pending::Full,
         };
         self.decos.clear();
+        self.unfenced.clear();
         self.code.edited();
         self.cell_hint = None;
         self.fresh = false;
@@ -451,6 +487,7 @@ impl LiveState {
         self.outline_changes = markaround_syntax::outline::Changes::All;
         self.mermaid = None;
         self.decos.clear();
+        self.unfenced.clear();
         self.code.edited();
         self.cell_hint = None;
         self.fresh = false;
@@ -1149,20 +1186,12 @@ impl Editor {
             // Raw text, with the code of fenced blocks highlighted: only
             // blocks that may hold one are decorated.
             let mut v = LineView::source(&text);
-            let ranges: Vec<_> = on_line
-                .filter(|b| {
-                    matches!(
-                        b.kind,
-                        BlockKind::CodeBlock
-                            | BlockKind::FrontMatter(_)
-                            | BlockKind::BlockQuote
-                            | BlockKind::Alert
-                            | BlockKind::List
-                            | BlockKind::Footnote
-                    )
-                })
-                .map(|b| b.range.clone())
-                .collect();
+            let mut ranges = vec![];
+            for b in on_line {
+                if may_hold_fence(b, &self.buffer, &mut self.live.unfenced) {
+                    ranges.push(b.range.clone());
+                }
+            }
             if ranges.is_empty() {
                 return v;
             }
@@ -1472,7 +1501,8 @@ mod tests {
     /// decorates only blocks that can hold it.
     #[gpui_kit::test]
     fn source_mode_decorates_only_blocks_that_may_hold_code(cx: &mut TestAppContext) {
-        let doc = "# Title\n\nProse.\n\n```rust\nlet a;\n```\n\n> ```rust\n> let b;\n> ```\n\n| a |\n|---|\n| b |\n";
+        let doc = "# Title\n\nProse.\n\n```rust\nlet a;\n```\n\n> ```rust\n> let b;\n> ```\n\n| a |\n|---|\n| b |\n\n\
+                   - x `c`\n\npara\n\n    indented\n";
         let w = editor(cx, doc);
         w.update(cx, |e, _, _| {
             e.set_view_mode(ViewMode::Source);
@@ -1485,6 +1515,12 @@ mod tests {
             let code = doc.find("```").unwrap();
             let quote = doc.find("> ```").unwrap();
             assert_eq!(starts, [code, quote]);
+            // A fence typed into the list makes it one to look at.
+            let x = doc.find("x `c`").unwrap();
+            assert!(e.replace_range(x..x + 5, "```rust\n  let c;", true));
+            let line = e.buffer.line_of(x);
+            e.line_view(line);
+            assert!(e.live.decos.contains_key(&(x - 2)));
             assert!(!e.live.blocks().blocks().is_empty());
         })
         .unwrap();
@@ -1611,6 +1647,56 @@ mod tests {
             assert_a11y_fresh(e);
         })
         .unwrap();
+    }
+
+    /// What a key typed in the middle of a 5 MB Document costs, with what a
+    /// frame then reads. `cargo test --release -p markaround-app -- --ignored
+    /// --nocapture typing_times`
+    #[gpui_kit::test]
+    #[ignore = "a timing"]
+    fn typing_times(cx: &mut TestAppContext) {
+        let n = 50_000;
+        let line = "some words to fill the line out to a hundred bytes or so, as prose would ";
+        let docs = [
+            ("paragraphs", format!("{line}\n\n").repeat(n)),
+            ("one list", format!("- {line}\n").repeat(n)),
+            ("one quote", format!("> {line}\n").repeat(n)),
+            ("one paragraph", format!("{line}\n").repeat(n)),
+            ("indented code", format!("    {line}\n").repeat(n)),
+        ];
+        for (name, doc) in docs {
+            let w = editor(cx, &doc);
+            for mode in [ViewMode::Source, ViewMode::Live] {
+                w.update(cx, |e, _, _| {
+                    e.set_view_mode(mode);
+                    let mid = e.buffer.line_start(e.buffer.len_lines() / 2) + 20;
+                    e.move_to(mid, false, false);
+                    let mut took = [(); 3].map(|()| vec![]);
+                    for _ in 0..7 {
+                        let t = std::time::Instant::now();
+                        e.insert("x", false);
+                        e.refresh_live();
+                        took[0].push(t.elapsed());
+                        let t = std::time::Instant::now();
+                        let l = e.buffer.line_of(e.caret);
+                        e.geometry();
+                        for l in l - 20..l + 20 {
+                            e.line_view(l);
+                        }
+                        took[1].push(t.elapsed());
+                        let t = std::time::Instant::now();
+                        e.format_flags();
+                        took[2].push(t.elapsed());
+                    }
+                    let [edit, draw, ribbon] = took.map(|mut t| {
+                        t.sort();
+                        t[3]
+                    });
+                    println!("{name} {} bytes {} lines {} blocks, {mode:?}: edit {edit:.1?}, lines {draw:.1?}, Ribbon {ribbon:.1?}", e.buffer.len_bytes(), e.buffer.len_lines(), e.live.blocks.blocks().len());
+                })
+                .unwrap();
+            }
+        }
     }
 
     #[gpui_kit::test]
