@@ -205,12 +205,12 @@ impl Replaced {
     /// Where an offset of the text before is in the text after: one inside
     /// what was replaced goes to the end of what replaced it.
     pub fn carry(&self, offset: usize) -> usize {
-        let old_end = self.start + self.removed.len();
-        let new_end = self.start + self.inserted_len;
+        let old_end = self.start.saturating_add(self.removed.len());
+        let new_end = self.start.saturating_add(self.inserted_len);
         if offset <= self.start {
             offset
         } else if offset >= old_end {
-            offset - old_end + new_end
+            (offset - old_end).saturating_add(new_end)
         } else {
             new_end
         }
@@ -225,8 +225,9 @@ pub enum TextChange {
     None,
     /// One span, which holds every edit made.
     Span(Replaced),
-    /// Edits too far apart to be worth calling one span (`SPREAD`).
-    Scattered,
+    /// Edits too far apart, or over too much of the text, to be worth
+    /// following as one span: reading the text again costs no more.
+    Wide,
 }
 
 /// An undo, a redo or a cancelled group, done.
@@ -238,7 +239,8 @@ pub struct Reverted {
 }
 
 /// How much text several edits may leave untouched between them and still
-/// be reported as one span.
+/// be reported as one span. A span no longer than this is always reported,
+/// a longer one only while it is at most half of the text.
 const SPREAD: usize = 64 * 1024;
 
 /// A byte range that is out of bounds, inverted, or not on a char boundary.
@@ -374,16 +376,23 @@ impl Buffer {
         let Some((start, old_end, new_end)) = span else {
             return TextChange::None;
         };
-        if old_end - start > removed.saturating_add(SPREAD) {
-            return TextChange::Scattered;
+        let (old_span, new_span) = (old_end - start, new_end - start);
+        let old_len = self.len_bytes();
+        let new_len = old_len - old_span + new_span;
+        let most = |span: usize, len: usize| span > SPREAD && span > len / 2;
+        if old_span > removed.saturating_add(SPREAD)
+            || most(old_span, old_len)
+            || most(new_span, new_len)
+        {
+            return TextChange::Wide;
         }
         match self.slice(start..old_end) {
             Some(removed) => TextChange::Span(Replaced {
                 start,
                 removed,
-                inserted_len: new_end - start,
+                inserted_len: new_span,
             }),
-            None => TextChange::Scattered,
+            None => TextChange::Wide,
         }
     }
 
@@ -1665,7 +1674,7 @@ mod tests {
                         t.replace_range(r.start..r.start + r.inserted_len, &r.removed);
                         prop_assert_eq!(t, before);
                     }
-                    TextChange::Scattered => prop_assert!(false, "a short text"),
+                    TextChange::Wide => prop_assert!(false, "a short text"),
                 }
             }
         }
@@ -1736,14 +1745,15 @@ mod tests {
     #[test]
     fn only_edits_close_together_are_one_span() {
         let text = format!("a{}b", "-".repeat(SPREAD));
-        let mut b = Buffer::open(text.as_bytes()).unwrap();
         let end = text.len();
+        // In a long text, so that the span is not most of it.
+        let mut b = Buffer::open(text.repeat(3).as_bytes()).unwrap();
         let far = b.replace_all(&[(0..1, "x"), (end - 1..end, "y")]).unwrap();
         // Two bytes removed, `SPREAD` left between them.
         assert!(matches!(far, TextChange::Span(_)));
         let far = b.replace_all(&[(0..0, "x"), (end..end, "y")]).unwrap();
-        assert_eq!(far, TextChange::Scattered);
-        assert_eq!(b.undo().unwrap().change, TextChange::Scattered);
+        assert_eq!(far, TextChange::Wide);
+        assert_eq!(b.undo().unwrap().change, TextChange::Wide);
         for (i, c) in ["o", "n", "e"].into_iter().enumerate() {
             b.replace(i..i, c).unwrap();
         }
@@ -1755,6 +1765,32 @@ mod tests {
                 inserted_len: 0
             })
         );
+    }
+
+    /// Undo and redo of an edit to most of a long text copy none of it to
+    /// report it.
+    #[test]
+    fn an_edit_to_most_of_a_long_text_is_wide() {
+        let long = "x\n".repeat(SPREAD);
+        let mut b = Buffer::open(b"a\n").unwrap();
+        b.replace(2..2, &long).unwrap();
+        assert_eq!(b.undo().unwrap().change, TextChange::Wide);
+        assert_eq!(b.redo().unwrap().change, TextChange::Wide);
+        // Every line but its line break: little is untouched, yet it is
+        // the whole text.
+        let edits: Vec<_> = (0..SPREAD).map(|i| (2 * i + 2..2 * i + 3, "yz")).collect();
+        assert_eq!(b.replace_all(&edits), Ok(TextChange::Wide));
+    }
+
+    #[test]
+    fn carried_offsets_do_not_overflow() {
+        let r = Replaced {
+            start: 2,
+            removed: "ab".into(),
+            inserted_len: 5,
+        };
+        assert_eq!([0, 2, 3, 4, 9].map(|o| r.carry(o)), [0, 2, 7, 7, 12]);
+        assert_eq!(r.carry(usize::MAX), usize::MAX);
     }
 
     #[test]

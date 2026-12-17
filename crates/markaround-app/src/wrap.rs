@@ -462,8 +462,8 @@ pub(crate) fn hang_at(text: &str) -> usize {
 #[derive(Debug, Default)]
 pub(crate) struct LineLens {
     lens: Vec<u32>,
-    /// Bumped whenever lines come or go (or all are read again), not when
-    /// one line's length changes: what the estimated geometry is keyed by.
+    /// Bumped whenever lines come or go, several change at once or all are
+    /// read again, not when one line's length changes: what the estimated geometry is keyed by.
     revision: u64,
     stale: bool,
 }
@@ -525,7 +525,9 @@ impl LineLens {
         }
         let fresh: Vec<u32> = buffer.line_lens(from..new_to).map(|n| n as u32).collect();
         self.lens.splice(from..old_to, fresh);
-        if n_old != n_new {
+        // Lines came or went, or several changed at once: some may be off
+        // screen, where only a new estimate corrects them.
+        if n_old != n_new || gone > 0 || added > 0 {
             self.revision += 1;
         }
     }
@@ -867,6 +869,19 @@ mod tests {
             lens.edited(&b, 1, "", 1);
             assert_ne!(lens.revision(&b), rev);
             assert_eq!(lens.kept(), full(&b).as_slice());
+        }
+
+        /// Several lines changed at once, though none came or went: those
+        /// off screen need a new estimate.
+        #[test]
+        fn changing_several_lines_moves_the_revision() {
+            let mut b = Buffer::open(b"one\ntwo\nend\n").unwrap();
+            let mut lens = LineLens::default();
+            let rev = lens.revision(&b);
+            let r = b.replace(0..7, "longer\nlonger").unwrap();
+            lens.edited(&b, r.start, &r.removed, r.inserted_len);
+            assert_eq!(lens.kept(), full(&b).as_slice());
+            assert_ne!(lens.revision(&b), rev);
         }
     }
 }

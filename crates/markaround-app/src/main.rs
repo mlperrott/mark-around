@@ -691,13 +691,12 @@ impl Editor {
     /// journal is written once. False if the Buffer refuses a range: then
     /// nothing changed.
     fn replace_in_place(&mut self, edits: &[(std::ops::Range<usize>, &str)]) -> bool {
-        if self.marked.take().is_some() {
-            self.buffer.commit_group();
-        }
         let before = self.buffer.revision();
+        // It closes the composition's undo group, once it accepts them all.
         let Ok(change) = self.buffer.replace_all(edits) else {
             return false;
         };
+        self.marked = None;
         // The other views' carets follow when they are next drawn
         // (`views.rs`).
         let mut o = [self.caret, self.anchor];

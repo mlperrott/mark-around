@@ -469,7 +469,7 @@ impl LiveState {
         } = match change {
             TextChange::None => return,
             TextChange::Span(r) => r,
-            TextChange::Scattered => return self.reset(),
+            TextChange::Wide => return self.reset(),
         };
         self.lens.edited(buffer, start, &removed, inserted_len);
         if removed.contains(['`', '~']) {

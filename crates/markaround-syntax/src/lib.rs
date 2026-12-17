@@ -408,14 +408,7 @@ impl BlockIndex {
             return false;
         };
         let global = |t: &str| t.contains(['`', '~', '$', '<']);
-        let Some(inserted) = start.checked_add(new_len).and_then(|e| slice(start..e)) else {
-            return false;
-        };
-        if removed.contains(['\n', '\r'])
-            || inserted.contains(['\n', '\r'])
-            || global(removed)
-            || global(&inserted)
-        {
+        if removed.contains(['\n', '\r']) || global(removed) {
             return false;
         }
         // Right after a CR, an edit without a line break can still make or
@@ -434,6 +427,13 @@ impl BlockIndex {
         else {
             return false;
         };
+        // Read only now: it may be long.
+        let Some(inserted) = start.checked_add(new_len).and_then(|e| slice(start..e)) else {
+            return false;
+        };
+        if inserted.contains(['\n', '\r']) || global(&inserted) {
+            return false;
+        }
         let b = &self.blocks[i];
         // A whole whitespace-only line lies between new-text offsets `a`
         // and `z`. Touching ranges, or only indentation between them, is
