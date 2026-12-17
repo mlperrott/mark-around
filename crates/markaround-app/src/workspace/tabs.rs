@@ -7,6 +7,10 @@
 
 use super::*;
 
+fn header(e: &Editor) -> (String, bool) {
+    (e.file_name(), e.buffer.is_dirty())
+}
+
 impl Workspace {
     /// Open `path` in a tab, or switch to the tab that already has it.
     pub(crate) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {

@@ -158,10 +158,6 @@ pub(crate) struct Workspace {
     outline: outline::OutlinePanel,
 }
 
-fn header(e: &Editor) -> (String, bool) {
-    (e.file_name(), e.buffer.is_dirty())
-}
-
 impl Workspace {
     /// A window with a tab per path. Without a Folder it always has a tab,
     /// untitled if need be; a Folder window may have none.
