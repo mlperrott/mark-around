@@ -196,7 +196,7 @@ impl Editor {
     /// math block.
     pub(crate) fn literal_at(&mut self, p: usize) -> bool {
         let block = matches!(
-            self.block_around(p).and_then(|b| b.1),
+            self.block_around(p).map(|b| b.1),
             Some(
                 BlockKind::CodeBlock
                     | BlockKind::FrontMatter(_)
@@ -351,7 +351,7 @@ impl Editor {
         }
         let literal = |e: &mut Self, p: usize| {
             matches!(
-                e.block_around(p).and_then(|b| b.1),
+                e.block_around(p).map(|b| b.1),
                 Some(
                     BlockKind::CodeBlock
                         | BlockKind::FrontMatter(_)
@@ -435,7 +435,7 @@ impl Editor {
         let sel = self.sel();
         let range = if sel.is_empty() {
             let (r, kind) = self.block_around(self.caret)?;
-            if !matches!(kind, None | Some(BlockKind::Paragraph)) {
+            if kind != BlockKind::Paragraph {
                 return None;
             }
             r

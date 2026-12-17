@@ -887,8 +887,8 @@ mod role_tests {
             std::hint::black_box(apply(Command::Indent, &doc, 0, caret, caret));
         }
         let old_tab = clock.elapsed() / m;
-        // The block index's upkeep after Enter's edit, which Live Preview
-        // pays, and Source Mode too once it keeps the index for lists.
+        // The block index's upkeep after Enter's edit, which every
+        // View Mode pays.
         let r = role(&idx, &lines, line).unwrap();
         let out = enter(&text, start, caret, caret, "\n", r).unwrap();
         let (range, with) = out.splice(&text, start).unwrap();

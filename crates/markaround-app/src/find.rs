@@ -695,7 +695,7 @@ impl Editor {
                     skipped: 0,
                 });
             }
-            let tables = e.tables_now(&text);
+            let tables = e.tables_now();
             // The matches were found in this very text: not checked again.
             let mut expander = find::Expander::new(query, with);
             let p = plan(&text, &matches, &tables, |m| expander.at(&text, m));
@@ -710,7 +710,7 @@ impl Editor {
 
     /// The top-level tables, as `tables_now` gives them, that may hold
     /// offset `at`. In Source Mode, where no tables are kept, `tables_now`
-    /// parses the whole Document; that is skipped when no line of the
+    /// reads every one of the Document's; that is skipped when no line of the
     /// paragraph-like run holding `at` (its line and the non-blank lines
     /// straight above it, where a table's header and delimiter row would
     /// be: a table's later rows need no pipe) has a `|`.
@@ -731,7 +731,7 @@ impl Editor {
                 }
                 line -= 1;
             }
-            // Ran out of lines to look at without an answer: parse.
+            // Ran out of lines to look at without an answer: read them.
             let unsure = !piped && line > 0 && {
                 let (a, z) = (self.buffer.line_start(line), self.buffer.line_end(line));
                 !text.get(a..z).unwrap_or_default().trim().is_empty()
@@ -740,7 +740,7 @@ impl Editor {
                 return vec![];
             }
         }
-        self.tables_now(text)
+        self.tables_now()
     }
 
     /// Make `p`'s edits as one undo step, as an Agent Edit is made.

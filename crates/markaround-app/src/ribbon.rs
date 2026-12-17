@@ -127,9 +127,12 @@ pub(crate) const DEFAULT_TABLE: (usize, usize) = (3, 3);
 /// The Ribbon's height in Compact mode: one row.
 const RIBBON_H: f32 = 34.0;
 
-/// Lines looked at on each side of the caret in Source Mode, which keeps no
-/// block index (see `Editor::format_flags`).
-const SOURCE_SCAN: usize = 64;
+/// In Source Mode, the formatting at the caret in a block larger than this
+/// is read from the lines around it only, so that typing in a list that is
+/// a whole 5 MB Document does not parse all of it at every key.
+const LARGE_BLOCK: usize = 256 * 1024;
+/// How many lines, at most, on each side.
+const NEAR_LINES: usize = 64;
 
 assets::icon_assets!(
     RibbonIcons,
@@ -699,50 +702,16 @@ impl Editor {
         f
     }
 
-    /// The top-level block holding `p` (Document range), and its kind when
-    /// the block index knows it.
+    /// The top-level block holding `p` (Document range), and its kind, from
+    /// the block index in every View Mode.
     ///
-    /// Live Preview reads the block index; a caret in the indentation
-    /// before a block, or just after the Document's last character, still
-    /// belongs to it. Here Source Mode does not read the block index, even
-    /// when it keeps one (for fences, Front Matter, the Outline, lists or
-    /// assistive technology): it takes the run of non-blank lines around
-    /// `p`, a bounded approximation (a fenced code block with blank lines
-    /// inside can fool it). Enter and Tab in lists read the index instead
-    /// (`Editor::list_index`). Front Matter is the exception: a blank
-    /// line inside it would fool the scan, so the whole of it is taken
-    /// from the index, which Source Mode keeps while the first line opens
-    /// Front Matter.
-    pub(crate) fn block_around(
-        &mut self,
-        p: usize,
-    ) -> Option<(std::ops::Range<usize>, Option<BlockKind>)> {
-        if self.live.mode == ViewMode::Source {
-            if let Some(fm) = self.source_front_matter(p) {
-                return Some(fm);
-            }
-            let line = self.buffer.line_of(p);
-            let last_line = self.buffer.len_lines().saturating_sub(1);
-            let blank = |l: usize| self.buffer.line_text(l).trim().is_empty();
-            if blank(line) {
-                return None;
-            }
-            let mut first = line;
-            while first > 0 && line - first < SOURCE_SCAN && !blank(first - 1) {
-                first -= 1;
-            }
-            let mut last = line;
-            while last < last_line && last - line < SOURCE_SCAN && !blank(last + 1) {
-                last += 1;
-            }
-            return Some((
-                self.buffer.line_start(first)..self.buffer.line_end(last),
-                None,
-            ));
-        }
+    /// A caret in the indentation before a block, or just after the
+    /// Document's last character, still belongs to it.
+    pub(crate) fn block_around(&mut self, p: usize) -> Option<(std::ops::Range<usize>, BlockKind)> {
         let line = self.buffer.line_of(p);
         let line_end = self.buffer.line_end(line);
-        let (idx, buffer) = self.block_index_with_text()?;
+        self.block_index();
+        let (idx, buffer) = (self.live.blocks(), &self.buffer);
         // Read only when the block index has no block at `p` itself.
         let indent_end = || {
             buffer.line_start(line)
@@ -775,29 +744,23 @@ impl Editor {
                     .flatten()
                     .filter(|b| b.range.start <= line_end.max(indent_end))
             })?;
-        Some((b.range.clone(), Some(b.kind)))
+        Some((b.range.clone(), b.kind))
     }
 
-    /// The Document's Front Matter, in Source Mode, if `p` is in it: up
-    /// to the end of its closing fence's line, as in Live Preview.
-    fn source_front_matter(
-        &mut self,
-        p: usize,
-    ) -> Option<(std::ops::Range<usize>, Option<BlockKind>)> {
-        self.refresh_live_index();
-        let b = self.live.blocks().blocks().first()?;
-        let BlockKind::FrontMatter(_) = b.kind else {
-            return None;
-        };
-        let r = b.range.clone();
-        // Its range takes the closing fence's line break: an offset just
-        // past that is on the next line.
-        let on_last_line = p == r.end
-            && !p
-                .checked_sub(1)
-                .and_then(|q| self.buffer.slice(q..p))
-                .is_some_and(|c| c == "\n" || c == "\r");
-        (p < r.end || on_last_line).then_some((r, Some(b.kind)))
+    /// The run of non-blank lines around `p`, up to `NEAR_LINES` each way.
+    fn lines_near(&self, p: usize) -> std::ops::Range<usize> {
+        let line = self.buffer.line_of(p);
+        let blank = |l: usize| self.buffer.line_text(l).trim().is_empty();
+        let first = (line.saturating_sub(NEAR_LINES)..line)
+            .rev()
+            .take_while(|&l| !blank(l))
+            .last()
+            .unwrap_or(line);
+        let last = (line + 1..self.buffer.len_lines().min(line + 1 + NEAR_LINES))
+            .take_while(|&l| !blank(l))
+            .last()
+            .unwrap_or(line);
+        self.buffer.line_start(first)..self.buffer.line_end(last)
     }
 
     /// The formatting at `sel` (Document offsets), as `format_flags` gives
@@ -809,13 +772,19 @@ impl Editor {
         // The block index already knows these blocks hold no formatting.
         match kind {
             // Front Matter is raw text, like code.
-            Some(BlockKind::CodeBlock | BlockKind::FrontMatter(_)) => return F::CODE_BLOCK,
-            Some(BlockKind::Rule | BlockKind::Html | BlockKind::MathBlock) => return F::NONE,
+            BlockKind::CodeBlock | BlockKind::FrontMatter(_) => return F::CODE_BLOCK,
+            BlockKind::Rule | BlockKind::Html | BlockKind::MathBlock => return F::NONE,
             _ => {}
         }
         // An indented code block's range begins after its indent.
-        let from = self.buffer.line_start(self.buffer.line_of(range.start));
+        let mut from = self.buffer.line_start(self.buffer.line_of(range.start));
+        let mut range = range;
         let mode = self.live.mode;
+        if mode == ViewMode::Source && range.len() > LARGE_BLOCK {
+            let near = self.lines_near(sel.start);
+            from = from.max(near.start);
+            range.end = range.end.min(near.end);
+        }
         let cached = self
             .format_cache
             .block
@@ -2498,7 +2467,7 @@ mod tests {
             assert_eq!(e.buffer.text(), "# Title\n\nsome bold text\n\n- [ ] task\n");
         })
         .unwrap();
-        // Source Mode reads the same state from the lines around the caret.
+        // Source Mode reads the same state.
         let p = t.find("task").unwrap();
         select(cx, w, p, p);
         assert_eq!(
@@ -2539,7 +2508,7 @@ mod tests {
                 assert!(e.format_flags().contains(F::BOLD), "{src:?}");
                 e.run_command(Command::Bold);
                 assert_eq!(e.buffer.text(), want);
-                // The same in Source Mode, from the lines around the caret.
+                // The same in Source Mode.
                 e.undo();
                 e.toggle_view_mode();
                 e.anchor = p;
@@ -2609,6 +2578,53 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    /// Source Mode guessed a block from the non-blank lines around the
+    /// caret: code after a blank line in a fence took formatting, and a
+    /// block over 64 lines from the caret was cut short.
+    #[gpui_kit::test]
+    fn source_mode_finds_the_same_blocks_as_live_preview(cx: &mut TestAppContext) {
+        let doc = format!(
+            "# T\npara\n\n```rust\na\n\nb\n```\n\n- x\n\n  y\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n{}",
+            "long\n".repeat(200)
+        );
+        let w = editor(cx, &doc);
+        w.update(cx, |e, _, _| {
+            let all = |e: &mut Editor| -> Vec<_> {
+                (0..=doc.len())
+                    .map(|p| (e.block_around(p), e.format_flags_at(p..p)))
+                    .collect()
+            };
+            e.set_view_mode(ViewMode::Live);
+            let live = all(e);
+            e.set_view_mode(ViewMode::Source);
+            assert_eq!(all(e), live);
+            let b = doc.find("b\n```").unwrap();
+            (e.anchor, e.caret) = (b, b + 1);
+            e.run_command(Command::Bold);
+            assert_eq!(e.buffer.text(), doc, "code takes no formatting");
+        })
+        .unwrap();
+    }
+
+    /// Found by the Neon review: in Source Mode each key parsed the whole
+    /// block at the caret, which may be a 5 MB list.
+    #[gpui_kit::test]
+    fn a_large_block_is_read_only_near_the_caret_in_source_mode(cx: &mut TestAppContext) {
+        let doc = "- some **bold** text\n".repeat(super::LARGE_BLOCK / 20);
+        let w = editor(cx, &doc);
+        w.update(cx, |e, _, _| {
+            e.set_view_mode(ViewMode::Source);
+            for p in [0, doc.len() / 2, doc.len() - 1] {
+                let line = e.buffer.line_start(e.buffer.line_of(p));
+                let flags = e.format_flags_at(line + 9..line + 9);
+                assert_eq!(flags, F::BOLD | F::BULLETED_LIST);
+                let (_, read) = e.format_cache.block.as_ref().unwrap();
+                assert!(read.range().len() <= 21 * (2 * super::NEAR_LINES + 1));
+            }
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

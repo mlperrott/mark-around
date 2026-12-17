@@ -222,6 +222,9 @@ pub(crate) struct LiveState {
     pending: Pending,
     /// Decorations by block start; cleared on every edit.
     decos: HashMap<usize, Decorations>,
+    /// Whether a block holds a fence, by its start, so Source Mode
+    /// decorates only those that do; cleared on every edit.
+    fenced: HashMap<usize, bool>,
     /// Fenced code blocks' syntax highlights (`highlight.rs`).
     pub(crate) code: crate::highlight::CodeHighlights,
     /// Lines of their own height (headings), from the block index.
@@ -271,35 +274,12 @@ pub(crate) struct LiveState {
     /// cell navigation; ignored once the caret is elsewhere, and dropped on
     /// every edit.
     pub(crate) cell_hint: Option<(usize, usize)>,
-    /// Keep the block index current in Source Mode too: assistive
-    /// technology is connected and reads block roles from it.
-    keep_index: bool,
-    /// Keep it for the Outline panel too, which is showing this Document.
-    pub(crate) outline_index: bool,
-    /// Keep it for Enter and Tab in lists and quotes, which read the
-    /// structure around the caret from it (PRD 4.3): set the first time
-    /// one of them meets a line that may be a list item or quote line.
-    list_index: bool,
-    /// The Document may hold a fenced code block (it has a run of three
-    /// backticks or tildes), so Source Mode keeps the index to highlight
-    /// its code. Edits keep it current around where they land; None: to
-    /// be looked at again, since the text changed wholesale or lost a
-    /// backtick or tilde.
-    fences: Option<bool>,
-    /// The first line opens Front Matter, so Source Mode keeps the index
-    /// to highlight it. Kept current by edits that touch that line, and
-    /// looked at again with `fences`.
-    front_matter: bool,
-    /// Whole-Document looks for a fence (for tests).
-    #[cfg(test)]
-    pub(crate) fence_scans: usize,
     /// The edits the Outline has not seen yet (`Editor::outline`).
     pub(crate) outline_changes: markaround_syntax::outline::Changes,
     fresh: bool,
     /// The last refresh built what rendered views draw from (sized lines,
-    /// tables, block images): some view of the Document is rendered. A
-    /// Source Mode view beside a Live Preview one keeps it all current
-    /// rather than dropping it, so the index is parsed once for both.
+    /// tables, block images): some view of the Document is rendered. The
+    /// block index itself is kept in every View Mode.
     drawing: bool,
 }
 
@@ -327,36 +307,6 @@ pub(crate) struct GeometryKey {
 /// Average character widths, in ems, for estimating rows.
 const PROSE_EM: f32 = 0.5;
 const MONO_EM: f32 = 0.6;
-
-/// The bytes hold a run of three backticks or tildes: a fence, maybe.
-fn has_fence(bytes: impl Iterator<Item = u8>) -> bool {
-    let mut run = (0u8, 0usize);
-    for b in bytes {
-        run = match b {
-            b'`' | b'~' if run.0 == b => (b, run.1 + 1),
-            b'`' | b'~' => (b, 1),
-            _ => (0, 0),
-        };
-        if run.1 == 3 {
-            return true;
-        }
-    }
-    false
-}
-
-/// How much of the first line `opens_front_matter` reads.
-const FIRST_LINE: usize = 256;
-
-/// The Document's first line opens Front Matter. Only so much of the line
-/// is read: a longer one that may still open it counts as opening it.
-fn opens_front_matter(buffer: &Buffer) -> bool {
-    let head: Vec<u8> = buffer.bytes_from(0).take(FIRST_LINE).collect();
-    let line = match head.iter().position(|&b| b == b'\n') {
-        Some(p) => head.get(..=p).unwrap_or_default(),
-        None => &head,
-    };
-    markaround_syntax::front_matter::opens(line)
-}
 
 /// A top-level block that may hold Diagrams, as last looked at.
 struct DiagramSpan {
@@ -394,6 +344,32 @@ fn may_hold_diagram(kind: BlockKind) -> bool {
     )
 }
 
+/// `b` is Front Matter or may hold fenced code: a cheap look, since
+/// decorating a block reads all of it, and one list may be a whole 5 MB
+/// Document. `fenced` remembers what each list or quote was found to hold.
+fn may_hold_fence(
+    b: &markaround_syntax::Block,
+    buffer: &Buffer,
+    fenced: &mut HashMap<usize, bool>,
+) -> bool {
+    match b.kind {
+        BlockKind::FrontMatter(_) => true,
+        // Indented code has no fence to open it.
+        BlockKind::CodeBlock => buffer
+            .bytes_from(b.range.start)
+            .find(|c| !matches!(c, b' ' | b'\t'))
+            .is_some_and(|c| matches!(c, b'`' | b'~')),
+        BlockKind::BlockQuote | BlockKind::Alert | BlockKind::List | BlockKind::Footnote => {
+            *fenced.entry(b.range.start).or_insert_with(|| {
+                buffer
+                    .slice(b.range.clone())
+                    .is_some_and(|t| t.contains("```") || t.contains("~~~"))
+            })
+        }
+        _ => false,
+    }
+}
+
 /// Rows a line of `len` bytes is estimated to wrap to.
 fn estimate_rows(len: u32, em: f32, size: f32, wrap: f32) -> u32 {
     if wrap <= 0.0 || len <= 1 {
@@ -410,6 +386,7 @@ impl LiveState {
             blocks: BlockIndex::default(),
             pending: Pending::Full,
             decos: HashMap::new(),
+            fenced: HashMap::new(),
             code: Default::default(),
             sized: vec![],
             tables: vec![],
@@ -430,13 +407,6 @@ impl LiveState {
             #[cfg(test)]
             rows_measured: 0,
             cell_hint: None,
-            keep_index: false,
-            outline_index: false,
-            list_index: false,
-            fences: None,
-            front_matter: false,
-            #[cfg(test)]
-            fence_scans: 0,
             outline_changes: Default::default(),
             fresh: false,
             drawing: false,
@@ -446,16 +416,6 @@ impl LiveState {
     /// The block index as last refreshed (`Editor::refresh_live`).
     pub(crate) fn blocks(&self) -> &BlockIndex {
         &self.blocks
-    }
-
-    /// The block index is kept in Source Mode: for assistive technology,
-    /// the Outline, lists and quotes, or the highlighting of fenced code
-    /// blocks, which a Document may have (`fences`).
-    fn wants_index(&self) -> bool {
-        self.keep_index
-            || self.outline_index
-            || self.list_index
-            || (self.mode == ViewMode::Source && (self.fences == Some(true) || self.front_matter))
     }
 
     /// The text of `buffer` just changed by `change`: every change to an
@@ -472,29 +432,12 @@ impl LiveState {
             TextChange::Wide => return self.reset(),
         };
         self.lens.edited(buffer, start, &removed, inserted_len);
-        if removed.contains(['`', '~']) {
-            // It may have unmade the last fence.
-            self.fences = None;
-        } else if self.fences == Some(false) {
-            // A fence it made has a backtick or tilde within two bytes of
-            // what it inserted (or of where it deleted).
-            let near = buffer
-                .bytes_from(start.saturating_sub(2))
-                .take(inserted_len + start.min(2) + 2);
-            if has_fence(near) {
-                self.fences = Some(true);
-            }
-        }
         if self.mermaid == Some(false) {
-            // As for a fence: the word may be made of both sides.
+            // The word may be made of both sides.
             let near = buffer
                 .bytes_from(start.saturating_sub(6))
                 .take(inserted_len + start.min(6) + 6);
             self.mermaid = Some(names_mermaid(near));
-        }
-        // It touched what `opens_front_matter` reads of the first line.
-        if start <= FIRST_LINE && buffer.bytes_from(0).take(start).all(|b| b != b'\n') {
-            self.front_matter = opens_front_matter(buffer);
         }
         self.outline_changes
             .edit(start, removed.len(), inserted_len);
@@ -503,6 +446,7 @@ impl LiveState {
             _ => Pending::Full,
         };
         self.decos.clear();
+        self.fenced.clear();
         self.code.edited();
         self.cell_hint = None;
         self.fresh = false;
@@ -530,16 +474,15 @@ impl LiveState {
         self.images.get(i).filter(|b| b.line == line)
     }
 
-    /// Read everything again: the Buffer is another one, its edits are too
-    /// far apart to patch, or what is drawn from the text changed (a mode
-    /// switch).
+    /// Read everything again: the Buffer is another one, or its edits are
+    /// too far apart to patch.
     pub(crate) fn reset(&mut self) {
         self.lens.invalidate();
         self.pending = Pending::Full;
         self.outline_changes = markaround_syntax::outline::Changes::All;
-        self.fences = None;
         self.mermaid = None;
         self.decos.clear();
+        self.fenced.clear();
         self.code.edited();
         self.cell_hint = None;
         self.fresh = false;
@@ -830,20 +773,8 @@ impl Editor {
         }
     }
 
-    /// Bring the block index up to date, in any View Mode. Source Mode
-    /// keeps one only while something needs it (`LiveState::wants_index`),
-    /// so there it may be empty.
-    pub(crate) fn refresh_live_index(&mut self) {
-        self.refresh_live();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn refresh_live_for_tests(&mut self) {
-        self.refresh_live();
-    }
-
-    /// Bring the block index, tables and line sizes up to date with the
-    /// buffer.
+    /// Bring the block index up to date with the buffer and, while some
+    /// view is rendered, the tables and line sizes too.
     fn refresh_live(&mut self) {
         if self.live.images_doc != self.path {
             // Saved under another name: relative images resolve again.
@@ -857,14 +788,36 @@ impl Editor {
         if self.live.fresh && self.live.drawing == drawing {
             return;
         }
-        if drawing && !self.live.drawing {
-            // Line sizes, tables and images were dropped or never built.
-            self.live.pending = Pending::Full;
-        }
+        // Line sizes, tables and images were dropped or never built: they
+        // are read from the index, which needs no new parse.
+        let started = drawing && !self.live.drawing;
         self.live.drawing = drawing;
         self.live.fresh = true;
+        let pending = std::mem::replace(&mut self.live.pending, Pending::Clean);
+        let buffer = &self.buffer;
+        let mut edit = None;
+        match pending {
+            Pending::Clean if drawing && !started => return,
+            Pending::Clean => {}
+            Pending::One(start, removed, len) => {
+                let same_lines = self.live.blocks.reparse_with(
+                    |r| buffer.slice(r),
+                    || buffer.text(),
+                    buffer.len_bytes(),
+                    start,
+                    &removed,
+                    len,
+                );
+                let one = (start, removed.len(), len);
+                if same_lines && drawing && !started {
+                    return self.move_drawn(one);
+                }
+                edit = (!started).then_some(one);
+            }
+            Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
+        }
         if !drawing {
-            // Nothing to draw from; parse from scratch on switching back.
+            // Only the index is kept.
             self.live.sized.clear();
             self.live.code_lines.clear();
             self.live.tables.clear();
@@ -873,97 +826,7 @@ impl Editor {
             self.live.diagram_spans.clear();
             self.live.geometry_key = None;
             self.live.generation += 1;
-            let l = &mut self.live;
-            if l.fences.is_none()
-                && l.mode == ViewMode::Source
-                && !l.keep_index
-                && !l.outline_index
-                && !l.list_index
-            {
-                // Whether Source Mode needs the index for fenced code.
-                l.fences = Some(has_fence(self.buffer.bytes_from(0)));
-                l.front_matter = opens_front_matter(&self.buffer);
-                #[cfg(test)]
-                {
-                    l.fence_scans += 1;
-                }
-            }
-            if !self.live.wants_index() {
-                self.live.pending = Pending::Full;
-                self.live.blocks = BlockIndex::default();
-                return;
-            }
-            // Only the block index, for assistive technology or the
-            // Outline.
-            let buffer = &self.buffer;
-            match std::mem::replace(&mut self.live.pending, Pending::Clean) {
-                Pending::Clean => {}
-                Pending::One(start, removed, len) => {
-                    self.live.blocks.reparse_with(
-                        |r| buffer.slice(r),
-                        || buffer.text(),
-                        buffer.len_bytes(),
-                        start,
-                        &removed,
-                        len,
-                    );
-                }
-                Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
-            }
             return;
-        }
-        let pending = std::mem::replace(&mut self.live.pending, Pending::Clean);
-        let buffer = &self.buffer;
-        let mut edit = None;
-        match pending {
-            Pending::Clean => return,
-            Pending::One(start, removed, len) => {
-                // The fast path changes no line breaks and no block kinds,
-                // so the line sizes still hold. Tables after the edit only
-                // move; one the edit touches is read again.
-                if self.live.blocks.reparse_with(
-                    |r| buffer.slice(r),
-                    || buffer.text(),
-                    buffer.len_bytes(),
-                    start,
-                    &removed,
-                    len,
-                ) {
-                    let end = start + removed.len();
-                    if self
-                        .live
-                        .tables
-                        .iter()
-                        .any(|t| t.span.start <= end && start <= t.span.end)
-                    {
-                        self.rebuild_tables();
-                    } else {
-                        for t in self.live.tables.iter_mut().filter(|t| t.span.start > end) {
-                            t.span = t.span.start - removed.len() + len
-                                ..t.span.end - removed.len() + len;
-                        }
-                    }
-                    // No line moved; the edited line may have become, or
-                    // stopped being, a block image.
-                    let line = self.buffer.line_of(start);
-                    self.live.images.retain(|b| b.line != line);
-                    if let Some(b) = self.find_block_image(line) {
-                        let i = self.live.images.partition_point(|x| x.line < line);
-                        self.live.images.insert(i, b);
-                    }
-                    // Only a paragraph or heading changed: Diagrams below it
-                    // are where they were, some bytes on.
-                    let edit = (start, removed.len(), len);
-                    for s in &mut self.live.diagram_spans {
-                        if let Some(span) = moved(&s.span, edit) {
-                            s.span = span;
-                        }
-                    }
-                    return;
-                }
-                edit = Some((start, removed.len(), len));
-            }
-            Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
         }
         let mut sized = vec![];
         let mut code_lines = vec![];
@@ -1024,6 +887,41 @@ impl Editor {
             .filter_map(|l| self.find_block_image(l))
             .collect();
         self.refresh_diagrams(edit);
+    }
+
+    /// Follow an edit (start, removed length, inserted length) that changed
+    /// no line breaks and no block kinds, so the line sizes still hold.
+    /// Tables after it only move; one it touches is read again.
+    fn move_drawn(&mut self, edit: (usize, usize, usize)) {
+        let (start, removed, len) = edit;
+        let end = start + removed;
+        if self
+            .live
+            .tables
+            .iter()
+            .any(|t| t.span.start <= end && start <= t.span.end)
+        {
+            self.rebuild_tables();
+        } else {
+            for t in self.live.tables.iter_mut().filter(|t| t.span.start > end) {
+                t.span = t.span.start - removed + len..t.span.end - removed + len;
+            }
+        }
+        // No line moved; the edited line may have become, or stopped being,
+        // a block image.
+        let line = self.buffer.line_of(start);
+        self.live.images.retain(|b| b.line != line);
+        if let Some(b) = self.find_block_image(line) {
+            let i = self.live.images.partition_point(|x| x.line < line);
+            self.live.images.insert(i, b);
+        }
+        // Only a paragraph or heading changed: Diagrams below it are where
+        // they were, some bytes on.
+        for s in &mut self.live.diagram_spans {
+            if let Some(span) = moved(&s.span, edit) {
+                s.span = span;
+            }
+        }
     }
 
     /// The Document may hold a Diagram: it says "mermaid" somewhere.
@@ -1145,36 +1043,30 @@ impl Editor {
         })
     }
 
-    /// The top-level tables as the text is now, each with its grid model
-    /// when it has one, in every View Mode (Find and Replace routes a match
-    /// in one through a Cell Edit, `find.rs`). Those kept for drawing when
-    /// some view is rendered; otherwise read from a fresh parse of `text`,
-    /// the Buffer's text now, which a Document with no `|` needs none of.
-    /// The top-level tables are kept current (some view draws them), so
-    /// `tables_now` reads them without parsing the Document.
+    /// The top-level tables are kept (some view draws them), so `tables_now`
+    /// need not read them.
     pub(crate) fn tables_kept(&mut self) -> bool {
         self.refresh_live();
         self.live.drawing
     }
 
-    pub(crate) fn tables_now(&mut self, text: &str) -> Vec<(Range<usize>, Option<Rc<TableModel>>)> {
+    /// The top-level tables as the text is now, each with its grid model
+    /// when it has one, in every View Mode (Find and Replace routes a match
+    /// in one through a Cell Edit, `find.rs`). Those kept for drawing when
+    /// some view is rendered; otherwise read where the block index says.
+    pub(crate) fn tables_now(&mut self) -> Vec<(Range<usize>, Option<Rc<TableModel>>)> {
         self.refresh_live();
-        let spans = if self.live.drawing {
-            self.live
-                .tables
-                .iter()
-                .map(|t| (t.span.clone(), t.model.clone()))
-                .collect()
-        } else if !text.as_bytes().contains(&b'|') {
-            vec![]
+        let read;
+        let tables = if self.live.drawing {
+            &self.live.tables
         } else {
-            let blocks = BlockIndex::parse(text);
-            read_tables(blocks.blocks(), &self.buffer, |_, _| None)
-                .into_iter()
-                .map(|t| (t.span, t.model))
-                .collect()
+            read = read_tables(self.live.blocks.blocks(), &self.buffer, |_, _| None);
+            &read
         };
-        spans
+        tables
+            .iter()
+            .map(|t| (t.span.clone(), t.model.clone()))
+            .collect()
     }
 
     /// Read every top-level table block again.
@@ -1289,20 +1181,12 @@ impl Editor {
             // Raw text, with the code of fenced blocks highlighted: only
             // blocks that may hold one are decorated.
             let mut v = LineView::source(&text);
-            let ranges: Vec<_> = on_line
-                .filter(|b| {
-                    matches!(
-                        b.kind,
-                        BlockKind::CodeBlock
-                            | BlockKind::FrontMatter(_)
-                            | BlockKind::BlockQuote
-                            | BlockKind::Alert
-                            | BlockKind::List
-                            | BlockKind::Footnote
-                    )
-                })
-                .map(|b| b.range.clone())
-                .collect();
+            let mut ranges = vec![];
+            for b in on_line {
+                if may_hold_fence(b, &self.buffer, &mut self.live.fenced) {
+                    ranges.push(b.range.clone());
+                }
+            }
             if ranges.is_empty() {
                 return v;
             }
@@ -1433,8 +1317,6 @@ impl Editor {
     /// The fenced code block holding `offset`, its fences included, in any
     /// View Mode.
     pub(crate) fn fenced_code_at(&mut self, offset: usize) -> Option<FencedCode> {
-        // The block index is current while any view is rendered, or kept
-        // in Source Mode for assistive technology or the Outline.
         self.refresh_live();
         let held = |d: &Decorations| {
             d.fences
@@ -1447,25 +1329,13 @@ impl Editor {
         // end (a closing fence at the end of a Document with no final line
         // break).
         let buffer = &self.buffer;
-        let around = |blocks: &BlockIndex| -> Vec<Range<usize>> {
-            let b = blocks.blocks();
-            let i = b.partition_point(|b| b.range.end < offset);
-            b[i..]
-                .iter()
-                .take_while(|b| buffer.line_start(buffer.line_of(b.range.start)) <= offset)
-                .map(|b| b.range.clone())
-                .collect()
-        };
-        if !self.live.drawing && !self.live.wants_index() {
-            // Source Mode with no block index: parse the Document once.
-            let text = self.buffer.text();
-            let index = BlockIndex::parse(&text);
-            return around(&index).into_iter().find_map(|r| {
-                let from = self.buffer.line_start(self.buffer.line_of(r.start));
-                text.get(from..r.end).and_then(|t| held(&decorate(t, from)))
-            });
-        }
-        let ranges = around(&self.live.blocks);
+        let b = self.live.blocks.blocks();
+        let i = b.partition_point(|b| b.range.end < offset);
+        let ranges: Vec<Range<usize>> = b[i..]
+            .iter()
+            .take_while(|b| buffer.line_start(buffer.line_of(b.range.start)) <= offset)
+            .map(|b| b.range.clone())
+            .collect();
         self.decorate_blocks(&ranges);
         ranges
             .iter()
@@ -1524,89 +1394,17 @@ impl Editor {
         }
     }
 
-    /// The block index, current with the buffer, in any View Mode: kept in
-    /// Source Mode too until [`drop_outline_index`](Self::drop_outline_index).
-    /// For the Outline panel.
-    pub(crate) fn outline_index(&mut self) -> &BlockIndex {
-        if !self.live.outline_index {
-            let had = self.live.wants_index();
-            self.live.outline_index = true;
-            if !had && !self.any_view_rendered() {
-                // The Source Mode index was dropped: build it again.
-                self.live.pending = Pending::Full;
-                self.live.fresh = false;
-            }
-        }
+    /// The block index, current with the buffer, in any View Mode.
+    pub(crate) fn block_index(&mut self) -> &BlockIndex {
         self.refresh_live();
         &self.live.blocks
-    }
-
-    /// The block index, current with the buffer, in any View Mode, for
-    /// Enter and Tab in lists and quotes: the same structure in Source
-    /// Mode as in Live Preview. Once asked for, Source Mode keeps it
-    /// current for this Document, edit by edit, as for the Outline.
-    pub(crate) fn list_index(&mut self) -> &BlockIndex {
-        if !self.live.list_index {
-            let had = self.live.wants_index();
-            self.live.list_index = true;
-            if !had && !self.any_view_rendered() {
-                // The Source Mode index was dropped: build it again.
-                self.live.pending = Pending::Full;
-                self.live.fresh = false;
-            }
-        }
-        self.refresh_live();
-        &self.live.blocks
-    }
-
-    /// The Outline panel no longer shows this Document.
-    pub(crate) fn drop_outline_index(&mut self) {
-        if self.live.outline_index {
-            self.live.outline_index = false;
-            self.live.fresh = false;
-        }
-    }
-
-    /// The block index, current with the buffer; `None` in Source Mode,
-    /// which keeps none.
-    pub(crate) fn block_index(&mut self) -> Option<&BlockIndex> {
-        if self.live.mode == ViewMode::Source {
-            return None;
-        }
-        self.refresh_live();
-        Some(&self.live.blocks)
-    }
-
-    /// The block index, as `block_index`, with the buffer it indexes.
-    pub(crate) fn block_index_with_text(
-        &mut self,
-    ) -> Option<(&BlockIndex, &markaround_text::Buffer)> {
-        self.block_index()?;
-        Some((&self.live.blocks, &self.buffer))
     }
 
     /// The window of the Document around the caret as assistive
-    /// technology sees it, from the block index in either View Mode: it is
-    /// kept in Source Mode too until
-    /// [`drop_a11y_index`](Self::drop_a11y_index).
+    /// technology sees it, from the block index.
     pub(crate) fn a11y_tree(&mut self) -> crate::a11y::DocumentTree {
-        if !self.live.keep_index {
-            let had = self.live.wants_index();
-            self.live.keep_index = true;
-            if !had && !self.any_view_rendered() {
-                // The Source Mode index was dropped: build it again.
-                self.live.pending = Pending::Full;
-                self.live.fresh = false;
-            }
-        }
         self.refresh_live();
         crate::a11y::DocumentTree::window(&self.buffer, &self.live.blocks, self.caret)
-    }
-
-    /// Assistive technology went away: Source Mode keeps no index again.
-    pub(crate) fn drop_a11y_index(&mut self) {
-        self.live.keep_index = false;
-        self.live.fresh = false;
     }
 
     /// Source Mode, or back to Live Preview from it (Cmd/Ctrl+E).
@@ -1673,29 +1471,12 @@ impl Editor {
         // lock.
         self.end_composition();
         self.buffer.commit_group();
-        let drawn_before = self.any_view_rendered();
         self.live.mode = mode;
-        if drawn_before && self.any_view_rendered() {
-            // Live Preview and Reading Mode draw from the same block index,
-            // decorations, tables and line sizes, which another view in a
-            // rendered mode keeps current too: nothing to parse again.
-            // Which tables show raw depends on the mode; the geometry
-            // checks that on every use.
-            self.live.cell_hint = None;
-        } else {
-            // Source Mode keeps the block index for assistive technology
-            // and the Outline: the rendered modes' one is as good, with
-            // the edits not yet applied.
-            let keep = (self.live.wants_index() && self.live.mode == ViewMode::Source)
-                .then(|| std::mem::replace(&mut self.live.pending, Pending::Clean));
-            // The text did not change: the Outline's edits stand.
-            let outline = std::mem::take(&mut self.live.outline_changes);
-            self.live.reset();
-            self.live.outline_changes = outline;
-            if let Some(pending) = keep {
-                self.live.pending = pending;
-            }
-        }
+        // Every View Mode reads the same block index and decorations:
+        // nothing to parse again. What only rendered views draw from is
+        // built or dropped by `refresh_live`; which tables show raw depends
+        // on the mode, and the geometry checks that on every use.
+        self.live.cell_hint = None;
         self.layout = None;
         self.format_cache = Default::default();
         self.drop_table_ui();
@@ -1715,10 +1496,12 @@ mod tests {
     /// decorates only blocks that can hold it.
     #[gpui_kit::test]
     fn source_mode_decorates_only_blocks_that_may_hold_code(cx: &mut TestAppContext) {
-        let doc = "# Title\n\nProse.\n\n```rust\nlet a;\n```\n\n> ```rust\n> let b;\n> ```\n\n| a |\n|---|\n| b |\n";
+        let doc = "# Title\n\nProse.\n\n```rust\nlet a;\n```\n\n> ```rust\n> let b;\n> ```\n\n| a |\n|---|\n| b |\n\n\
+                   - x `c`\n\npara\n\n    indented\n";
         let w = editor(cx, doc);
         w.update(cx, |e, _, _| {
             e.set_view_mode(ViewMode::Source);
+            e.live.decos.clear(); // Live Preview's, kept while they hold
             for l in 0..e.buffer.len_lines() {
                 e.line_view(l);
             }
@@ -1727,6 +1510,16 @@ mod tests {
             let code = doc.find("```").unwrap();
             let quote = doc.find("> ```").unwrap();
             assert_eq!(starts, [code, quote]);
+            // Found by the Greptile review: a block with a fence was
+            // searched again for each of its lines.
+            let list = doc.find("- x").unwrap();
+            assert_eq!(e.live.fenced, [(quote, true), (list, false)].into());
+            // A fence typed into the list makes it one to look at.
+            let x = doc.find("x `c`").unwrap();
+            assert!(e.replace_range(x..x + 5, "```rust\n  let c;", true));
+            let line = e.buffer.line_of(x);
+            e.line_view(line);
+            assert!(e.live.decos.contains_key(&(x - 2)));
             assert!(!e.live.blocks().blocks().is_empty());
         })
         .unwrap();
@@ -1813,8 +1606,7 @@ mod tests {
             assert_a11y_fresh(e);
             e.toggle_view_mode();
             assert_eq!(e.live.mode, ViewMode::Source);
-            // Source Mode keeps the index while assistive technology reads
-            // it, and still draws every line at one height.
+            // Source Mode still draws every line at one height.
             assert_a11y_fresh(e);
             e.move_to(3, false, false);
             e.insert("x", false);
@@ -1831,18 +1623,12 @@ mod tests {
             e.toggle_view_mode();
             assert_a11y_fresh(e);
             assert_consistent(e);
-            // Without assistive technology, Source Mode drops the index.
-            e.toggle_view_mode();
-            e.drop_a11y_index();
-            e.geometry();
-            assert!(e.live.blocks.blocks().is_empty());
-            assert_a11y_fresh(e);
         })
         .unwrap();
     }
 
     #[gpui_kit::test]
-    fn source_mode_keeps_a_current_a11y_index(cx: &mut TestAppContext) {
+    fn switching_to_source_mode_parses_nothing_again(cx: &mut TestAppContext) {
         // Found by the Neon review: switching to Source Mode with
         // assistive technology connected parsed the Document again.
         let w = editor(cx, DOC);
@@ -1860,6 +1646,56 @@ mod tests {
             assert_a11y_fresh(e);
         })
         .unwrap();
+    }
+
+    /// What a key typed in the middle of a 5 MB Document costs, with what a
+    /// frame then reads. `cargo test --release -p markaround-app -- --ignored
+    /// --nocapture typing_times`
+    #[gpui_kit::test]
+    #[ignore = "a timing"]
+    fn typing_times(cx: &mut TestAppContext) {
+        let n = 50_000;
+        let line = "some words to fill the line out to a hundred bytes or so, as prose would ";
+        let docs = [
+            ("paragraphs", format!("{line}\n\n").repeat(n)),
+            ("one list", format!("- {line}\n").repeat(n)),
+            ("one quote", format!("> {line}\n").repeat(n)),
+            ("one paragraph", format!("{line}\n").repeat(n)),
+            ("indented code", format!("    {line}\n").repeat(n)),
+        ];
+        for (name, doc) in docs {
+            let w = editor(cx, &doc);
+            for mode in [ViewMode::Source, ViewMode::Live] {
+                w.update(cx, |e, _, _| {
+                    e.set_view_mode(mode);
+                    let mid = e.buffer.line_start(e.buffer.len_lines() / 2) + 20;
+                    e.move_to(mid, false, false);
+                    let mut took = [(); 3].map(|()| vec![]);
+                    for _ in 0..7 {
+                        let t = std::time::Instant::now();
+                        e.insert("x", false);
+                        e.refresh_live();
+                        took[0].push(t.elapsed());
+                        let t = std::time::Instant::now();
+                        let l = e.buffer.line_of(e.caret);
+                        e.geometry();
+                        for l in l - 20..l + 20 {
+                            e.line_view(l);
+                        }
+                        took[1].push(t.elapsed());
+                        let t = std::time::Instant::now();
+                        e.format_flags();
+                        took[2].push(t.elapsed());
+                    }
+                    let [edit, draw, ribbon] = took.map(|mut t| {
+                        t.sort();
+                        t[3]
+                    });
+                    println!("{name} {} bytes {} lines {} blocks, {mode:?}: edit {edit:.1?}, lines {draw:.1?}, Ribbon {ribbon:.1?}", e.buffer.len_bytes(), e.buffer.len_lines(), e.live.blocks.blocks().len());
+                })
+                .unwrap();
+            }
+        }
     }
 
     #[gpui_kit::test]
@@ -2164,8 +2000,8 @@ mod tests {
         .unwrap();
     }
 
-    /// After any run of edits, undos, redos, reloads and cancelled edits,
-    /// what was patched is what a newly opened Document would show.
+    /// After any run of edits, undos, redos, reloads, cancelled edits and
+    /// View Mode switches, what was patched is what a newly opened Document would show.
     #[gpui_kit::test]
     fn patched_state_matches_a_new_document(cx: &mut TestAppContext) {
         use proptest::prelude::*;
@@ -2217,7 +2053,7 @@ mod tests {
             )
         };
         let op = (
-            0..9u8,
+            0..12u8,
             any::<prop::sample::Index>(),
             0..12usize,
             proptest::collection::vec(prop::sample::select(PIECES), 1..4),
@@ -2242,19 +2078,20 @@ mod tests {
                 &(proptest::collection::vec(op, 1..12), any::<bool>()),
                 |(ops, source)| {
                     let cx = &mut **cx.borrow_mut();
-                    let open = |e: &mut Editor, text: &str| {
+                    let open = |e: &mut Editor, text: &str, mode| {
                         e.buffer = Buffer::open(text.as_bytes()).unwrap();
-                        e.live = super::LiveState::new(if source {
-                            ViewMode::Source
-                        } else {
-                            ViewMode::Live
-                        });
+                        e.live = super::LiveState::new(mode);
                         e.outline = Default::default();
                         (e.caret, e.anchor) = (0, 0);
                     };
-                    w.update(cx, |e, _, _| open(e, DOC)).unwrap();
+                    let mode = if source {
+                        ViewMode::Source
+                    } else {
+                        ViewMode::Live
+                    };
+                    w.update(cx, |e, _, _| open(e, DOC, mode)).unwrap();
                     for (op, at, n, typed) in ops {
-                        let (got, text) = w
+                        let (got, text, mode) = w
                             .update(cx, |e, _, _| {
                                 let len = e.buffer.len_bytes();
                                 let at = e.buffer.caret_floor(at.index(len + 1));
@@ -2281,6 +2118,18 @@ mod tests {
                                         });
                                         assert!(!done);
                                     }
+                                    6 => e.toggle_view_mode(),
+                                    7 => {
+                                        // Switched with an edit not read yet.
+                                        e.replace_raw(at..end, typed[0], true);
+                                        e.toggle_view_mode();
+                                    }
+                                    8 => {
+                                        e.toggle_view_mode();
+                                        e.refresh_live();
+                                        e.replace_raw(at..end, typed[0], true);
+                                        e.toggle_view_mode();
+                                    }
                                     _ => {
                                         e.move_to(at, false, false);
                                         e.replace_raw(at..end, typed[0], true);
@@ -2290,12 +2139,12 @@ mod tests {
                                         }
                                     }
                                 }
-                                (state(e), e.buffer.text())
+                                (state(e), e.buffer.text(), e.live.mode)
                             })
                             .unwrap();
                         let want = new
                             .update(cx, |e, _, _| {
-                                open(e, &text);
+                                open(e, &text, mode);
                                 state(e)
                             })
                             .unwrap();
@@ -2621,11 +2470,12 @@ mod tests {
                 assert!(matches!(e.live.pending, super::Pending::Clean));
                 assert_consistent(e);
             });
-            // The Live Preview view closes: Source Mode keeps nothing.
+            // The Live Preview view closes: only the index is kept.
             assert!(e.remove_view(live));
             e.geometry();
             assert!(e.live.tables.is_empty());
-            assert!(e.live.blocks.blocks().is_empty());
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            assert_eq!(e.live.blocks.blocks().len(), 2);
         })
         .unwrap();
     }
@@ -2760,12 +2610,24 @@ mod tests {
                 assert_eq!(e.live.tables.len(), 1);
                 assert_consistent(e);
             }
-            // From Source Mode, which keeps nothing to draw from, it is
-            // all parsed again.
+            // Through Source Mode, which keeps only the index, with an edit
+            // there: its tables are read again, and nothing parsed.
             e.toggle_view_mode();
+            e.block_index();
+            assert!(e.live.tables.is_empty());
+            e.move_to(3, false, false);
+            e.insert("x", false);
+            assert!(matches!(e.live.pending, super::Pending::One(..)));
             e.toggle_view_mode();
-            assert!(matches!(e.live.pending, super::Pending::Full));
+            assert!(matches!(e.live.pending, super::Pending::One(..)));
             assert_consistent(e);
+            assert_eq!(e.live.tables.len(), 1);
+            e.toggle_view_mode();
+            e.block_index();
+            e.toggle_view_mode();
+            assert!(matches!(e.live.pending, super::Pending::Clean));
+            assert_consistent(e);
+            assert_eq!(e.live.tables.len(), 1);
         })
         .unwrap();
     }

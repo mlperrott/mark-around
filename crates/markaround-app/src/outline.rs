@@ -73,7 +73,7 @@ pub(crate) struct OutlineView {
 impl Editor {
     /// The Outline, current with the text.
     pub(crate) fn outline(&mut self) -> &Outline {
-        self.outline_index();
+        self.block_index();
         let revision = self.buffer.revision();
         let mut changes = std::mem::take(&mut self.live.outline_changes);
         let d = &mut self.outline;
@@ -477,27 +477,6 @@ mod tests {
                 assert_eq!(view.rows[10].title.as_ptr(), other);
             }
             assert!(best < budget, "{best:?} (budget {budget:?})");
-        })
-        .unwrap();
-    }
-
-    /// Source Mode keeps the block index only while the panel shows the
-    /// Document.
-    #[gpui_kit::test]
-    fn source_mode_keeps_the_index_only_for_the_panel(cx: &mut TestAppContext) {
-        let w = editor(cx, DOC);
-        w.update(cx, |e, _, _| {
-            e.set_view_mode(ViewMode::Source);
-            assert_eq!(titles(e).len(), 4);
-            assert!(e.block_index().is_none());
-            assert!(e.live.outline_index);
-            e.drop_outline_index();
-            e.refresh_live_for_tests();
-            assert!(e.live.blocks().blocks().is_empty());
-            // Shown again: built again, and right.
-            let end = e.buffer.len_bytes();
-            e.replace_range(end..end, "\n# Five\n", true);
-            assert_eq!(titles(e).len(), 5);
         })
         .unwrap();
     }

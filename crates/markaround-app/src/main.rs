@@ -1190,7 +1190,6 @@ impl Editor {
             self.a11y_runs = None;
             *self.a11y_ids.borrow_mut() = Default::default();
             self.a11y_cell = None;
-            self.drop_a11y_index();
         }
         let notice_focus = self
             .notice_focus
