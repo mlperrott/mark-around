@@ -48,7 +48,8 @@ jobs:
       - run: scripts/check --no-deny
         shell: bash
   deny:
-    if: github.event.action != 'labeled'
+    # As for test: the full-ci label's run replaces the one it cancels.
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

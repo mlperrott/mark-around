@@ -10,8 +10,8 @@ the open Documents (PRD 4.9), next to the app and on `PATH`: see
 
 Every platform starts the app with the opened files as arguments, or (macOS)
 sends them to the running app. A file inside a Folder already open in a
-window opens as a tab there; any other file opens as a Loose Document in its
-own window.
+window opens as a tab there; any other file opens as a Loose Document in
+the window used last, or in a new window if none is open.
 
 | Artifact | Built by | Signed with |
 |---|---|---|
