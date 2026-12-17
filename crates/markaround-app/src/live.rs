@@ -1,6 +1,6 @@
-//! Live Preview state: the View Mode, the block index kept current as the
-//! text changes (ADR-0003), decorations per visible block, and the line
-//! geometry that headings make uneven.
+//! What is read from a Document's text, for all its views: the block index
+//! kept current as the text changes (ADR-0003), decorations per visible
+//! block, tables and line sizes; and from them each view's line geometry.
 //!
 //! Reading Mode draws what Live Preview draws, with no syntax revealed
 //! anywhere: every line is drawn as if the caret were outside it, and
@@ -216,8 +216,9 @@ pub(crate) struct GridTable {
     pub model: Rc<TableModel>,
 }
 
+/// What is read from the Document's text, shared by its views; what belongs
+/// to one view is in `ViewState` (`views.rs`).
 pub(crate) struct LiveState {
-    pub mode: ViewMode,
     blocks: BlockIndex,
     pending: Pending,
     /// Decorations by block start; cleared on every edit.
@@ -231,12 +232,6 @@ pub(crate) struct LiveState {
     sized: Vec<(usize, f32)>,
     /// Top-level tables, in order.
     tables: Vec<TableSpan>,
-    /// What the resident view's geometry was built from; None when it
-    /// must be rebuilt. The geometry and its key are the resident view's
-    /// own (`views.rs`): panes of different widths or selections each keep
-    /// theirs.
-    pub(crate) geometry_key: Option<GeometryKey>,
-    pub(crate) geometry: Rc<Geometry>,
     /// Every line's length, for estimating the rows of lines not shaped.
     pub(crate) lens: crate::wrap::LineLens,
     /// The lines of top-level code blocks, which don't wrap.
@@ -269,11 +264,6 @@ pub(crate) struct LiveState {
     /// Table rows measured so far (for tests of the cache).
     #[cfg(test)]
     pub(crate) rows_measured: usize,
-    /// The column a caret at this offset is in, when the offset alone
-    /// can't say: a missing cell of a row without a closing pipe. Set by
-    /// cell navigation; ignored once the caret is elsewhere, and dropped on
-    /// every edit.
-    pub(crate) cell_hint: Option<(usize, usize)>,
     /// The edits the Outline has not seen yet (`Editor::outline`).
     pub(crate) outline_changes: markaround_syntax::outline::Changes,
     fresh: bool,
@@ -380,9 +370,8 @@ fn estimate_rows(len: u32, em: f32, size: f32, wrap: f32) -> u32 {
 }
 
 impl LiveState {
-    pub(crate) fn new(mode: ViewMode) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            mode,
             blocks: BlockIndex::default(),
             pending: Pending::Full,
             decos: HashMap::new(),
@@ -390,8 +379,6 @@ impl LiveState {
             code: Default::default(),
             sized: vec![],
             tables: vec![],
-            geometry_key: None,
-            geometry: Rc::new(Geometry::uniform(LINE_H)),
             lens: Default::default(),
             code_lines: vec![],
             generation: 0,
@@ -406,7 +393,6 @@ impl LiveState {
             row_widths: HashMap::new(),
             #[cfg(test)]
             rows_measured: 0,
-            cell_hint: None,
             outline_changes: Default::default(),
             fresh: false,
             drawing: false,
@@ -448,7 +434,6 @@ impl LiveState {
         self.decos.clear();
         self.fenced.clear();
         self.code.edited();
-        self.cell_hint = None;
         self.fresh = false;
     }
 
@@ -484,17 +469,25 @@ impl LiveState {
         self.decos.clear();
         self.fenced.clear();
         self.code.edited();
-        self.cell_hint = None;
         self.fresh = false;
     }
 }
 
 impl Editor {
+    /// The text just changed by `change`: every change to it, in every
+    /// View Mode, is told here once (`LiveState::follow`).
+    pub(crate) fn text_changed(&mut self, change: TextChange) {
+        if change != TextChange::None {
+            self.view.cell_hint = None;
+        }
+        self.live.follow(&self.buffer, change);
+    }
+
     /// The current geometry, borrowed: for tests.
     #[cfg(test)]
     pub(crate) fn geometry(&mut self) -> &Geometry {
         self.geometry_rc();
-        &self.live.geometry
+        &self.view.geometry
     }
 
     /// The current geometry, shared so a painted layout can keep the one
@@ -503,7 +496,7 @@ impl Editor {
     /// until then.
     pub(crate) fn geometry_rc(&mut self) -> Rc<Geometry> {
         self.refresh_live();
-        let rendered = self.live.mode.rendered();
+        let rendered = self.view.mode.rendered();
         let (raw, images, diagrams, generation) = if rendered {
             (
                 self.raw_tables(),
@@ -524,13 +517,13 @@ impl Editor {
             diagrams,
             generation,
             lines: self.live.lens.revision(&self.buffer),
-            wrap: self.column.width.to_bits(),
+            wrap: self.view.column.width.to_bits(),
         };
-        if self.live.geometry_key.as_ref() != Some(&key) {
-            self.live.geometry = Rc::new(self.estimate(&key));
-            self.live.geometry_key = Some(key);
+        if self.view.geometry_key.as_ref() != Some(&key) {
+            self.view.geometry = Rc::new(self.estimate(&key));
+            self.view.geometry_key = Some(key);
         }
-        self.live.geometry.clone()
+        self.view.geometry.clone()
     }
 
     /// A geometry for `key` with every line's rows estimated from its
@@ -629,7 +622,7 @@ impl Editor {
     /// Mode.
     pub(crate) fn block_images(&mut self) -> &[BlockImage] {
         self.refresh_live();
-        if !self.live.mode.rendered() {
+        if !self.view.mode.rendered() {
             return &[];
         }
         &self.live.images
@@ -639,7 +632,7 @@ impl Editor {
     /// Mode.
     pub(crate) fn diagrams(&mut self) -> &[DiagramBlock] {
         self.refresh_live();
-        if !self.live.mode.rendered() {
+        if !self.view.mode.rendered() {
             return &[];
         }
         &self.live.diagrams
@@ -648,7 +641,7 @@ impl Editor {
     /// The block image on `line`, if any, current with the buffer.
     pub(crate) fn block_image_at(&mut self, line: usize) -> Option<BlockImage> {
         self.refresh_live();
-        if !self.live.mode.rendered() {
+        if !self.view.mode.rendered() {
             return None;
         }
         self.live.block_image(line).cloned()
@@ -659,11 +652,11 @@ impl Editor {
     /// inside one cell. A caret alone leaves a table drawn as a grid, for
     /// Cell Edits.
     fn raw_tables(&self) -> Range<usize> {
-        if self.live.mode == ViewMode::Reading {
+        if self.view.mode == ViewMode::Reading {
             return 0..0;
         }
         let sel = self.sel();
-        let (lo, hi) = match &self.marked {
+        let (lo, hi) = match &self.view.marked {
             Some(m) => (sel.start.min(m.start), sel.end.max(m.end)),
             None => (sel.start, sel.end),
         };
@@ -696,7 +689,7 @@ impl Editor {
     /// The grid table holding byte `offset` (its span, ends included).
     /// None in Source Mode, or when the table is shown as raw text.
     pub(crate) fn grid_table_at(&mut self, offset: usize) -> Option<GridTable> {
-        if !self.live.mode.rendered() {
+        if !self.view.mode.rendered() {
             return None;
         }
         self.refresh_live();
@@ -715,7 +708,7 @@ impl Editor {
 
     /// `line` is in a table, grid or raw. False in Source Mode.
     pub(crate) fn in_table(&mut self, line: usize) -> bool {
-        if !self.live.mode.rendered() {
+        if !self.view.mode.rendered() {
             return false;
         }
         self.refresh_live();
@@ -728,7 +721,7 @@ impl Editor {
     /// which holds no cell: text put there would break the table. False in
     /// Source Mode, which keeps no tables.
     pub(crate) fn in_delimiter_row(&mut self, offset: usize) -> bool {
-        if !self.live.mode.rendered() {
+        if !self.view.mode.rendered() {
             return false;
         }
         self.refresh_live();
@@ -743,7 +736,7 @@ impl Editor {
     /// The span of the table, grid or raw, that byte `offset` is strictly
     /// inside (not at its first byte or its end). None in Source Mode.
     pub(crate) fn table_span_around(&mut self, offset: usize) -> Option<Range<usize>> {
-        if !self.live.mode.rendered() {
+        if !self.view.mode.rendered() {
             return None;
         }
         self.refresh_live();
@@ -763,7 +756,7 @@ impl Editor {
     ) -> Option<(usize, usize)> {
         let (row, col) = m.table.cell_at(caret.checked_sub(start)?)?;
         // A missing cell the offset can't name on its own.
-        match self.live.cell_hint {
+        match self.view.cell_hint {
             Some((at, c))
                 if at == caret && c < m.table.cols() && m.table.cell_extent(row, c).is_none() =>
             {
@@ -824,7 +817,7 @@ impl Editor {
             self.live.images.clear();
             self.live.diagrams.clear();
             self.live.diagram_spans.clear();
-            self.live.geometry_key = None;
+            self.view.geometry_key = None;
             self.live.generation += 1;
             return;
         }
@@ -1099,7 +1092,7 @@ impl Editor {
                 .filter(|(end, m)| *end == span.end && m.lines.len() == n)
                 .map(|(_, m)| m.clone())
         });
-        self.live.geometry_key = None;
+        self.view.geometry_key = None;
         self.live.generation += 1;
     }
 
@@ -1114,10 +1107,10 @@ impl Editor {
         }
         let m = t.model.as_ref()?;
         let tl = m.lines.get(line - t.lines.start)?;
-        let caret = self.caret;
+        let caret = self.view.caret;
         // Reading Mode reveals nothing, in tables too.
         let in_table =
-            t.span.start <= caret && caret <= t.span.end && self.live.mode != ViewMode::Reading;
+            t.span.start <= caret && caret <= t.span.end && self.view.mode != ViewMode::Reading;
         let caret_line = in_table.then(|| self.buffer.line_of(caret));
         // The caret's cell is drawn up to the caret, which may be in
         // whitespace just typed after its text, and up to the end of a
@@ -1126,7 +1119,7 @@ impl Editor {
         let reach = self
             .sel()
             .end
-            .max(self.marked.as_ref().map_or(0, |m| m.end))
+            .max(self.view.marked.as_ref().map_or(0, |m| m.end))
             .max(caret);
         let caret_cell = match self.cell_of(m, t.span.start, caret) {
             Some((row, col)) if in_table && caret_line == Some(line) => m
@@ -1170,7 +1163,7 @@ impl Editor {
     /// How `line` is drawn in the current View Mode.
     pub(crate) fn line_view(&mut self, line: usize) -> LineView {
         let text = self.buffer.line_text(line);
-        let source = self.live.mode == ViewMode::Source;
+        let source = self.view.mode == ViewMode::Source;
         self.refresh_live();
         let start = self.buffer.line_start(line);
         let end = start + text.len();
@@ -1201,11 +1194,11 @@ impl Editor {
             .iter()
             .filter_map(|r| self.live.decos.get(&r.start))
             .collect();
-        let cur = if self.live.mode == ViewMode::Reading {
+        let cur = if self.view.mode == ViewMode::Reading {
             NOWHERE
         } else {
             Cursor {
-                caret: self.caret,
+                caret: self.view.caret,
                 sel: self.sel(),
             }
         };
@@ -1299,7 +1292,7 @@ impl Editor {
 
     /// Where the link at `offset` points, in Live Preview or Reading Mode.
     pub(crate) fn link_at(&mut self, offset: usize) -> Option<String> {
-        if !self.live.mode.rendered() {
+        if !self.view.mode.rendered() {
             return None;
         }
         self.refresh_live();
@@ -1361,16 +1354,16 @@ impl Editor {
             _ => return false,
         };
         self.end_composition();
-        let (caret, anchor) = (self.caret, self.anchor);
+        let (caret, anchor) = (self.view.caret, self.view.anchor);
         let at = r.start + 1;
         if !self.replace_range(at..at + 1, new, true) {
             return false;
         }
         self.buffer.commit_group();
         // One byte for one byte: no offset moves.
-        self.caret = caret;
-        self.anchor = anchor;
-        self.follow_caret = false;
+        self.view.caret = caret;
+        self.view.anchor = anchor;
+        self.view.follow_caret = false;
         true
     }
 
@@ -1404,12 +1397,12 @@ impl Editor {
     /// technology sees it, from the block index.
     pub(crate) fn a11y_tree(&mut self) -> crate::a11y::DocumentTree {
         self.refresh_live();
-        crate::a11y::DocumentTree::window(&self.buffer, &self.live.blocks, self.caret)
+        crate::a11y::DocumentTree::window(&self.buffer, &self.live.blocks, self.view.caret)
     }
 
     /// Source Mode, or back to Live Preview from it (Cmd/Ctrl+E).
     pub(crate) fn toggle_view_mode(&mut self) {
-        self.set_view_mode(match self.live.mode {
+        self.set_view_mode(match self.view.mode {
             ViewMode::Source => ViewMode::Live,
             ViewMode::Live | ViewMode::Reading => ViewMode::Source,
         });
@@ -1417,7 +1410,7 @@ impl Editor {
 
     /// Reading Mode, or back to Live Preview from it (Cmd/Ctrl+Shift+E).
     pub(crate) fn toggle_reading_mode(&mut self) {
-        self.set_view_mode(match self.live.mode {
+        self.set_view_mode(match self.view.mode {
             ViewMode::Reading => ViewMode::Live,
             ViewMode::Live | ViewMode::Source => ViewMode::Reading,
         });
@@ -1425,33 +1418,33 @@ impl Editor {
 
     /// Focus mode on or off.
     pub(crate) fn toggle_focus_mode(&mut self) {
-        self.focus_mode = !self.focus_mode;
-        self.layout = None;
+        self.view.focus_mode = !self.view.focus_mode;
+        self.view.layout = None;
     }
 
     /// The lines Focus mode leaves bright: those of the block at the
     /// caret, or the caret's line alone between blocks. None while Focus
     /// mode is off.
     pub(crate) fn focus_lines(&mut self) -> Option<Range<usize>> {
-        if !self.focus_mode {
+        if !self.view.focus_mode {
             return None;
         }
         // Asked on every frame: found again only when the text, the caret
         // or the View Mode changed.
-        let key = (self.buffer.revision(), self.caret, self.live.mode);
-        if let Some((k, lit)) = &self.focus_cache {
+        let key = (self.buffer.revision(), self.view.caret, self.view.mode);
+        if let Some((k, lit)) = &self.view.focus_cache {
             if *k == key {
                 return lit.clone();
             }
         }
         let lit = self.find_focus_lines();
-        self.focus_cache = Some((key, lit.clone()));
+        self.view.focus_cache = Some((key, lit.clone()));
         lit
     }
 
     fn find_focus_lines(&mut self) -> Option<Range<usize>> {
-        let line = self.buffer.line_of(self.caret);
-        let Some((r, _)) = self.block_around(self.caret) else {
+        let line = self.buffer.line_of(self.view.caret);
+        let Some((r, _)) = self.block_around(self.view.caret) else {
             return Some(line..line + 1);
         };
         let first = self.buffer.line_of(r.start).min(line);
@@ -1464,23 +1457,23 @@ impl Editor {
     }
 
     pub(crate) fn set_view_mode(&mut self, mode: ViewMode) {
-        if self.live.mode == mode {
+        if self.view.mode == mode {
             return;
         }
         // A composition is the user's text: it is kept, then editing may
         // lock.
         self.end_composition();
         self.buffer.commit_group();
-        self.live.mode = mode;
+        self.view.mode = mode;
         // Every View Mode reads the same block index and decorations:
         // nothing to parse again. What only rendered views draw from is
         // built or dropped by `refresh_live`; which tables show raw depends
         // on the mode, and the geometry checks that on every use.
-        self.live.cell_hint = None;
-        self.layout = None;
-        self.format_cache = Default::default();
+        self.view.cell_hint = None;
+        self.view.layout = None;
+        self.view.format_cache = Default::default();
         self.drop_table_ui();
-        self.follow_caret = true;
+        self.view.follow_caret = true;
     }
 }
 
@@ -1581,7 +1574,7 @@ mod tests {
             e.undo();
             assert_consistent(e);
             e.toggle_view_mode();
-            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.view.mode, ViewMode::Source);
             assert_eq!(e.geometry().height(0), LINE_H);
             e.insert("#", true);
             e.toggle_view_mode();
@@ -1595,7 +1588,7 @@ mod tests {
         let tree = e.a11y_tree();
         let text = e.buffer.text();
         let index = markaround_syntax::BlockIndex::parse(&text);
-        let fresh = crate::a11y::DocumentTree::window(&e.buffer, &index, e.caret);
+        let fresh = crate::a11y::DocumentTree::window(&e.buffer, &index, e.view.caret);
         assert_eq!(tree, fresh, "{text:?}");
     }
 
@@ -1605,7 +1598,7 @@ mod tests {
         w.update(cx, |e, _, _| {
             assert_a11y_fresh(e);
             e.toggle_view_mode();
-            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.view.mode, ViewMode::Source);
             // Source Mode still draws every line at one height.
             assert_a11y_fresh(e);
             e.move_to(3, false, false);
@@ -1677,7 +1670,7 @@ mod tests {
                         e.refresh_live();
                         took[0].push(t.elapsed());
                         let t = std::time::Instant::now();
-                        let l = e.buffer.line_of(e.caret);
+                        let l = e.buffer.line_of(e.view.caret);
                         e.geometry();
                         for l in l - 20..l + 20 {
                             e.line_view(l);
@@ -1702,7 +1695,7 @@ mod tests {
     fn the_live_region_names_a_cell_when_the_caret_enters_it(cx: &mut TestAppContext) {
         let w = editor(cx, TABLE);
         w.update(cx, |e, _, _| {
-            assert_eq!(e.live.mode, ViewMode::Live);
+            assert_eq!(e.view.mode, ViewMode::Live);
             e.move_to(0, false, false);
             assert_eq!(e.a11y_cell(), None);
             let one = TABLE.find("| 1").unwrap() + 2;
@@ -1741,7 +1734,7 @@ mod tests {
         let w = editor(cx, &text);
         w.update(cx, |e, _, _| {
             let sel = |e: &Editor| {
-                let node = e.a11y_ids.borrow().1[0];
+                let node = e.view.a11y_ids.borrow().1[0];
                 let at = TextPosition {
                     node,
                     character_index: 1,
@@ -1752,17 +1745,17 @@ mod tests {
                 }
             };
             let sink = || crate::a11y::tests::TestSink::default();
-            e.a11y_snapshot().build(&mut sink(), &e.a11y_ids);
+            e.a11y_snapshot().build(&mut sink(), &e.view.a11y_ids);
             let old = sel(e);
             let far = e.buffer.line_start(1500);
             e.move_to(far, false, false);
             let _ = e.a11y_snapshot();
             assert!(!e.a11y_select(&old));
-            assert_eq!(e.caret, far);
+            assert_eq!(e.view.caret, far);
             // Once sent, the new window's runs can be named.
-            e.a11y_snapshot().build(&mut sink(), &e.a11y_ids);
+            e.a11y_snapshot().build(&mut sink(), &e.view.a11y_ids);
             assert!(e.a11y_select(&sel(e)));
-            assert_eq!(e.caret, e.buffer.line_start(768) + 1);
+            assert_eq!(e.view.caret, e.buffer.line_start(768) + 1);
         })
         .unwrap();
     }
@@ -1824,10 +1817,13 @@ mod tests {
                 assert!(rendered(e), "caret at {at}");
                 assert_eq!(cells(e, 4).unwrap(), ["1", ""]);
                 let x = e.cell_cursor().unwrap().extent().unwrap();
-                assert!(x.contains(&e.caret) || x.end == e.caret, "caret at {at}");
+                assert!(
+                    x.contains(&e.view.caret) || x.end == e.view.caret,
+                    "caret at {at}"
+                );
             }
             e.move_to(7, false, false);
-            assert_eq!(e.caret, a, "off the leading pipe");
+            assert_eq!(e.view.caret, a, "off the leading pipe");
             // A selection reaching into it from outside shows it raw.
             e.move_to(0, false, false);
             e.move_to(8, true, false);
@@ -1842,11 +1838,11 @@ mod tests {
             assert!(!rendered(e));
             // Nor does an IME composition in a cell; one past it does.
             e.move_to(a + 1, false, false);
-            e.marked = Some(a..a + 1);
+            e.view.marked = Some(a..a + 1);
             assert!(rendered(e));
-            e.marked = Some(a - 2..a + 1);
+            e.view.marked = Some(a - 2..a + 1);
             assert!(!rendered(e));
-            e.marked = None;
+            e.view.marked = None;
             assert!(rendered(e));
             // Source Mode draws it as text.
             e.toggle_view_mode();
@@ -1867,9 +1863,9 @@ mod tests {
             e.move_to(3, true, false);
             assert_eq!(cells(e, 0).unwrap(), ["a  ", "b"]);
             e.move_to(3, false, false);
-            e.marked = Some(3..5);
+            e.view.marked = Some(3..5);
             assert_eq!(cells(e, 0).unwrap(), ["a  ", "b"]);
-            e.marked = None;
+            e.view.marked = None;
         })
         .unwrap();
     }
@@ -1988,13 +1984,13 @@ mod tests {
             // The step alone: the caret's move reads the index at once.
             let done = e.buffer.undo().unwrap();
             assert_eq!(e.buffer.text().find("para"), Some(at), "one step");
-            e.live.follow(&e.buffer, done.change);
+            e.text_changed(done.change);
             patched(e, "undo of a run of typing");
             let done = e.buffer.redo().unwrap();
-            e.live.follow(&e.buffer, done.change);
+            e.text_changed(done.change);
             patched(e, "redo of it");
             let change = e.buffer.replace_all(&[(2..5, "Two"), (at..at + 3, "")]);
-            e.live.follow(&e.buffer, change.unwrap());
+            e.text_changed(change.unwrap());
             patched(e, "two edits together");
         })
         .unwrap();
@@ -2080,9 +2076,11 @@ mod tests {
                     let cx = &mut **cx.borrow_mut();
                     let open = |e: &mut Editor, text: &str, mode| {
                         e.buffer = Buffer::open(text.as_bytes()).unwrap();
-                        e.live = super::LiveState::new(mode);
+                        e.live = super::LiveState::new();
+                        e.view.mode = mode;
+                        e.view.geometry_key = None;
                         e.outline = Default::default();
-                        (e.caret, e.anchor) = (0, 0);
+                        (e.view.caret, e.view.anchor) = (0, 0);
                     };
                     let mode = if source {
                         ViewMode::Source
@@ -2134,12 +2132,12 @@ mod tests {
                                         e.move_to(at, false, false);
                                         e.replace_raw(at..end, typed[0], true);
                                         for t in typed.iter().skip(1) {
-                                            e.replace_raw(e.caret..e.caret, t, false);
+                                            e.replace_raw(e.view.caret..e.view.caret, t, false);
                                             e.refresh_live();
                                         }
                                     }
                                 }
-                                (state(e), e.buffer.text(), e.live.mode)
+                                (state(e), e.buffer.text(), e.view.mode)
                             })
                             .unwrap();
                         let want = new
@@ -2178,9 +2176,9 @@ mod tests {
         });
         w.update(cx, |e, _, _| {
             let r = task_range(e, 0);
-            let caret = e.caret;
+            let caret = e.view.caret;
             assert!(e.toggle_task(r.clone()));
-            assert_eq!(e.caret, caret, "the caret stays put");
+            assert_eq!(e.view.caret, caret, "the caret stays put");
             assert!(e.buffer.is_dirty());
             let saved = e.buffer.save_bytes();
             let want = "\u{feff}- [x]  todo é\r\n-   [X] done\r\n\r\nend  \r\n";
@@ -2298,7 +2296,7 @@ mod tests {
             let near = e.line_view(0);
             assert_ne!(away, near);
             e.toggle_reading_mode();
-            assert_eq!(e.live.mode, ViewMode::Reading);
+            assert_eq!(e.view.mode, ViewMode::Reading);
             e.move_to(2, false, false);
             assert_eq!(
                 e.line_view(0),
@@ -2316,12 +2314,12 @@ mod tests {
             assert_eq!(v.display, "| a | b |");
             // Back to Live Preview; Source Mode's toggle leaves either.
             e.toggle_reading_mode();
-            assert_eq!(e.live.mode, ViewMode::Live);
+            assert_eq!(e.view.mode, ViewMode::Live);
             e.toggle_reading_mode();
             e.toggle_view_mode();
-            assert_eq!(e.live.mode, ViewMode::Source);
+            assert_eq!(e.view.mode, ViewMode::Source);
             e.toggle_reading_mode();
-            assert_eq!(e.live.mode, ViewMode::Reading);
+            assert_eq!(e.view.mode, ViewMode::Reading);
         })
         .unwrap();
     }
@@ -2371,7 +2369,7 @@ mod tests {
         })
         .unwrap();
         let mut vcx = gpui_kit::VisualTestContext::from_window(w.into(), cx);
-        w.update(&mut vcx, |e, window, cx| window.focus(&e.focus, cx))
+        w.update(&mut vcx, |e, window, cx| window.focus(&e.view.focus, cx))
             .unwrap();
         let m = if cfg!(target_os = "macos") {
             "cmd"
@@ -2428,15 +2426,15 @@ mod tests {
             e.move_to(doc.find("second").unwrap(), false, false);
             assert_eq!(e.focus_lines(), Some(2..4));
             // A frame with nothing changed reads the cache.
-            let (key, _) = e.focus_cache.clone().unwrap();
-            e.focus_cache = Some((key, Some(0..1)));
+            let (key, _) = e.view.focus_cache.clone().unwrap();
+            e.view.focus_cache = Some((key, Some(0..1)));
             assert_eq!(e.focus_lines(), Some(0..1));
             // An edit, a caret move or a View Mode change finds them again.
             e.insert("x\n\n", true);
             assert_eq!(e.focus_lines(), Some(4..6));
             e.move_to(0, false, false);
             assert_eq!(e.focus_lines(), Some(0..1));
-            e.focus_cache = Some((e.focus_cache.clone().unwrap().0, Some(3..4)));
+            e.view.focus_cache = Some((e.view.focus_cache.clone().unwrap().0, Some(3..4)));
             e.toggle_reading_mode();
             assert_eq!(e.focus_lines(), Some(0..1));
         })
@@ -2532,11 +2530,11 @@ mod tests {
             });
             e.move_to(0, false, false);
             e.insert("zero ", true);
-            let sel = e.with_view(other, |e| (e.anchor, e.caret, e.selected_text()));
+            let sel = e.with_view(other, |e| (e.view.anchor, e.view.caret, e.selected_text()));
             assert_eq!(sel, Some((9, 12, "two".to_string())));
-            assert_eq!(e.caret, 5, "the resident view's own caret");
+            assert_eq!(e.view.caret, 5, "the resident view's own caret");
             e.undo();
-            let sel = e.with_view(other, |e| (e.anchor, e.caret));
+            let sel = e.with_view(other, |e| (e.view.anchor, e.view.caret));
             assert_eq!(sel, Some((4, 7)));
             // One Document: one undo history, one Dirty state.
             assert!(!e.buffer.is_dirty());
@@ -2561,7 +2559,7 @@ mod tests {
             for _ in 0..1000 {
                 e.insert("x", true);
             }
-            let sel = e.with_view(other, |e| (e.anchor, e.caret));
+            let sel = e.with_view(other, |e| (e.view.anchor, e.view.caret));
             assert_eq!(sel, Some((7, 7)));
         })
         .unwrap();
@@ -2589,7 +2587,7 @@ mod tests {
             e.insert("|---|---|\n", true);
             assert_eq!(e.buffer.text(), "| a | b |\n|---|---|\n\npara\n");
             let caret = e.with_view(other, |e| {
-                (e.caret, e.cell_cursor().map(|c| (c.row, c.col)))
+                (e.view.caret, e.cell_cursor().map(|c| (c.row, c.col)))
             });
             assert_eq!(caret, Some((3, Some((0, 0)))), "in the header's first cell");
         })

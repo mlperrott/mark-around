@@ -66,7 +66,7 @@ fn window_with(
     cx.update(crate::bind_all_keys);
     let (ws, mut vcx) = crate::test_support::open_workspace(cx, folder, paths);
     let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
-    let f = e.read_with(&vcx, |e, _| e.focus.clone());
+    let f = e.read_with(&vcx, |e, _| e.view.focus.clone());
     vcx.update(|window, cx| window.focus(&f, cx));
     vcx.run_until_parked();
     Win {
@@ -128,7 +128,7 @@ impl Win {
     fn editor_focused(&mut self) -> bool {
         let e = self.editor();
         self.cx
-            .update(|window, cx| e.read(cx).focus.is_focused(window))
+            .update(|window, cx| e.read(cx).view.focus.is_focused(window))
     }
 
     fn query_focused(&mut self) -> bool {

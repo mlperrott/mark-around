@@ -81,48 +81,15 @@ use lifecycle::{DiskStamp, External};
 struct Editor {
     path: Option<PathBuf>,
     buffer: Buffer,
-    /// Caret byte offset, and selection anchor (== caret when no selection).
-    caret: usize,
-    anchor: usize,
-    /// Preferred x, from the text column's left, for vertical movement.
-    goal_x: Option<Pixels>,
     /// Hash of the file's bytes as last read or saved; ties a journal to its base.
     base_hash: u64,
     /// A Notice in the status bar (`notice.rs`).
     status: notice::NoticeSlot,
-    /// The focus of this view's Notice's ×, made when first drawn. Owned
-    /// here, so it outlives the ×: the keyboard is sent back to the
-    /// Document when the Notice clears while the × has it.
-    notice_focus: Option<FocusHandle>,
     read_only: Option<String>,
     journal: Option<JournalWriter>,
     /// The Notice last shown because the journal could not be written.
     journal_failure: Option<String>,
     last_edit: Instant,
-    focus: FocusHandle,
-    scroll_y: Pixels,
-    follow_caret: bool,
-    dragging: bool,
-    /// For a double- or triple-click drag: the click count and the word or
-    /// line first selected, so the drag extends by whole units.
-    drag_unit: Option<(usize, std::ops::Range<usize>)>,
-    layout: Option<canvas::CanvasLayout>,
-    /// IME composition text (byte range), drawn underlined until committed.
-    marked: Option<std::ops::Range<usize>>,
-    /// The last line shaped off the painted layout (IME bounds queries,
-    /// which come in bursts; caret movement by rows), with its wrap width.
-    ime_line: Option<(
-        preview::LineView,
-        Option<Pixels>,
-        crate::appearance::Appearance,
-        wrap::Rows,
-    )>,
-    /// This view's text column, as last painted (`wrap::Column`).
-    column: wrap::Column,
-    /// Where this view's scroll position is held (`canvas::ScrollAnchor`).
-    scroll_anchor: Option<canvas::ScrollAnchor>,
-    /// How far this view's wide tables are scrolled sideways.
-    table_scrolls: canvas::TableScrolls,
     /// A scrollbar thumb being dragged, in any view of the Document.
     scrollbar_drag: Option<canvas::ScrollDrag>,
     /// The same for a wide table's scrollbar.
@@ -147,74 +114,25 @@ struct Editor {
     /// The file-watch timer; dropping it stops the loop.
     poll: Option<Task<()>>,
     subscriptions: Vec<Subscription>,
-    /// The Ribbon's flags and parsed block; dropped on edits.
-    format_cache: ribbon::FormatCache,
-    /// The window of the Document as AccessKit blocks and text runs, for
-    /// the (`Buffer::revision`, first line) it was built from; kept only
-    /// while assistive technology is connected.
-    a11y_runs: Option<((u64, usize), std::rc::Rc<a11y::DocumentTree>)>,
-    /// The runs' node ids as last sent, for selection requests.
-    a11y_ids: a11y::RunIds,
-    /// The grid table cell the live region last named: its table's first
-    /// line, row and column, and what it said.
-    a11y_cell: Option<((usize, usize, usize), String)>,
-    /// A rectangular block of selected table cells (`structure.rs`).
-    cell_sel: Option<structure::CellSel>,
-    /// A Structural Table Edit waiting for the user to confirm dropping
-    /// Overflow Cells.
-    pending_table: Option<structure::PendingStructural>,
-    /// The first line of the table under the pointer, whose grips and `+`
-    /// buttons are shown.
-    table_hover: Option<usize>,
-    /// The grip or `+` button under the pointer, for its hover colour.
-    chrome_hover: Option<(usize, canvas::Chrome)>,
-    /// The fenced code block under the pointer, by its start, whose copy
-    /// button shows; and whether the pointer is on the button.
-    code_hover: Option<(usize, canvas::CodeHit)>,
     /// The fenced code block whose code was just copied, by its start, and
     /// the timer that clears it: its button says "Copied" for a moment.
     code_copied: Option<(usize, Task<()>)>,
-    /// A row or column grip being dragged.
-    grip_drag: Option<structure::GripDrag>,
-    /// Where a mouse drag that may select cells started.
-    drag_cell: Option<structure::DragCell>,
-    /// Focus mode: everything but the block at the caret is dimmed.
-    focus_mode: bool,
-    /// The lines Focus mode last lit, by the (revision, caret, View Mode)
-    /// they were found for: painting asks every frame.
-    focus_cache: Option<(live::FocusKey, Option<std::ops::Range<usize>>)>,
     /// Several edits are being made as one (`Editor::edit_together`):
     /// the journal waits until they all are.
     journal_held: bool,
-    /// What the live region says for the app rather than the Document
-    /// ("KeyTips on"), and the caret it was said at: moving the caret
-    /// hands the region back to the table cell.
-    a11y_notice: Option<(usize, String)>,
-    /// Where image files dragged over this view's canvas would be inserted
-    /// (`attach.rs`), for the drop caret; dropped on any edit.
-    drop_hint: Option<usize>,
     /// Drops and pastes of image files still being copied (`attach.rs`):
     /// while any are, the tab is not a pristine one to replace.
     images_pending: usize,
-    /// The resident view (`views.rs`): the one these per-view fields
-    /// belong to now, and the focused one when any view of this Document
-    /// has focus.
-    view: views::ViewId,
+    /// The resident view (`views.rs`): the focused one when any view of this
+    /// Document has focus.
+    view: views::ViewState,
     /// The other views of this Document, each in a pane of its own.
-    parked: Vec<views::ViewSlot>,
-    /// Makes the resident view resident again when it gets focus.
-    view_focus_sub: Option<Subscription>,
-    /// With `follow_caret`: scroll the caret's line to the top of the
-    /// view, not just into it (a heading chosen in the Outline).
-    reveal_top: bool,
+    parked: Vec<views::Parked>,
     /// The Outline panel's view of this Document (`outline.rs`).
     outline: outline::DocOutline,
     /// Where the latest Agent Edits landed, tinted in every view while
     /// they fade (`agent_edit.rs`).
     agent_tints: agent_edit::AgentTints,
-    /// This view's Find Bar matches, highlighted while it is open
-    /// (`find.rs`).
-    find: Option<find::FindMarks>,
 }
 
 fn journal_dir() -> PathBuf {
@@ -385,31 +303,15 @@ impl Editor {
         let mut e = Self {
             path,
             buffer,
-            caret: 0,
-            anchor: 0,
-            goal_x: None,
             base_hash,
             status,
             read_only,
             journal,
             journal_failure: None,
             last_edit: Instant::now(),
-            // The Document is a tab stop: Tab from the controls before it
-            // (`tab_order.rs`) reaches it. In it, Tab is a tab (`InsertTab`).
-            focus: focus.tab_stop(true),
-            scroll_y: px(0.),
-            follow_caret: false,
-            dragging: false,
-            drag_unit: None,
-            layout: None,
-            marked: None,
-            ime_line: None,
-            column: Default::default(),
-            scroll_anchor: None,
-            table_scrolls: Default::default(),
             scrollbar_drag: None,
             table_bar_drag: None,
-            live: live::LiveState::new(mode),
+            live: live::LiveState::new(),
             images: Default::default(),
             disk,
             external: None,
@@ -418,34 +320,17 @@ impl Editor {
             checking: false,
             poll: None,
             subscriptions: vec![],
-            format_cache: Default::default(),
-            cell_sel: None,
-            pending_table: None,
-            table_hover: None,
-            chrome_hover: None,
-            code_hover: None,
             code_copied: None,
             diagram_store: None,
             diagram_menu: None,
-            grip_drag: None,
-            drag_cell: None,
-            focus_mode: false,
-            focus_cache: None,
             journal_held: false,
-            a11y_runs: None,
-            a11y_ids: Default::default(),
-            a11y_cell: None,
-            notice_focus: None,
-            a11y_notice: None,
-            drop_hint: None,
             images_pending: 0,
-            view: views::next_view_id(),
+            // The Document is a tab stop: Tab from the controls before it
+            // (`tab_order.rs`) reaches it. In it, Tab is a tab (`InsertTab`).
+            view: views::ViewState::new(mode, focus.tab_stop(true)),
             parked: vec![],
-            view_focus_sub: None,
-            reveal_top: false,
             outline: Default::default(),
             agent_tints: Default::default(),
-            find: None,
         };
         // A Document opening on a table: the caret goes into its first cell.
         e.settle_in_cell();
@@ -456,12 +341,15 @@ impl Editor {
     /// or the window moved.
     fn a11y_snapshot(&mut self) -> a11y::Snapshot {
         let revision = self.buffer.revision();
-        let key = (revision, a11y::window_lines(&self.buffer, self.caret).0);
-        let tree = match &self.a11y_runs {
+        let key = (
+            revision,
+            a11y::window_lines(&self.buffer, self.view.caret).0,
+        );
+        let tree = match &self.view.a11y_runs {
             Some((k, tree)) if *k == key => tree.clone(),
             _ => {
                 let tree = std::rc::Rc::new(self.a11y_tree());
-                self.a11y_runs = Some((key, tree.clone()));
+                self.view.a11y_runs = Some((key, tree.clone()));
                 tree
             }
         };
@@ -469,13 +357,13 @@ impl Editor {
             pictures: self.diagram_names(),
             revision,
             tree,
-            anchor: self.anchor,
-            caret: self.caret,
+            anchor: self.view.anchor,
+            caret: self.view.caret,
             read_only: self.locked(),
-            cell: match &self.a11y_notice {
-                Some((at, said)) if *at == self.caret => Some(said.clone()),
+            cell: match &self.view.a11y_notice {
+                Some((at, said)) if *at == self.view.caret => Some(said.clone()),
                 _ => {
-                    self.a11y_notice = None;
+                    self.view.a11y_notice = None;
                     self.a11y_cell()
                 }
             },
@@ -486,21 +374,21 @@ impl Editor {
     /// Preview). It changes only when the caret moves to another cell, so
     /// moving or typing inside a cell announces nothing.
     fn a11y_cell(&mut self) -> Option<String> {
-        let caret = self.caret;
+        let caret = self.view.caret;
         let at = self.grid_table_at(caret).and_then(|g| {
             let (row, col) = self.cell_of(&g.model, g.span.start, caret)?;
             Some((g, row, col))
         });
         let Some((g, row, col)) = at else {
-            self.a11y_cell = None;
+            self.view.a11y_cell = None;
             return None;
         };
         let key = (g.lines.start, row, col);
-        match &self.a11y_cell {
+        match &self.view.a11y_cell {
             Some((k, said)) if *k == key => Some(said.clone()),
             _ => {
                 let said = a11y::cell_announcement(&g.model.table, row, col);
-                self.a11y_cell = Some((key, said.clone()));
+                self.view.a11y_cell = Some((key, said.clone()));
                 Some(said)
             }
         }
@@ -519,16 +407,16 @@ impl Editor {
         if !self.make_resident(view) {
             return false;
         }
-        window.focus(&self.focus, cx);
+        window.focus(&self.view.focus, cx);
         self.a11y_select(sel)
     }
 
     /// Select what assistive technology asked for (a screen reader moving
     /// the caret). Refused unless it names positions in the current text.
     fn a11y_select(&mut self, sel: &accesskit::TextSelection) -> bool {
-        let ids = self.a11y_ids.clone();
+        let ids = self.view.a11y_ids.clone();
         let ids = ids.borrow();
-        let (Some((key, runs)), (built, ids)) = (&self.a11y_runs, &*ids) else {
+        let (Some((key, runs)), (built, ids)) = (&self.view.a11y_runs, &*ids) else {
             return false;
         };
         // The ids name the runs of the window they were sent with: another
@@ -549,7 +437,8 @@ impl Editor {
     }
 
     fn page_lines(&self) -> isize {
-        self.layout
+        self.view
+            .layout
             .as_ref()
             .map_or(PAGE_LINES, |l| l.page_lines as isize)
     }
@@ -558,11 +447,11 @@ impl Editor {
     /// Reading Mode. Selection, copy and saving still work, and in Reading
     /// Mode so do Undo, Redo and Agent Edits (`agent_edit.rs`).
     fn locked(&self) -> bool {
-        self.read_only.is_some() || self.live.mode == live::ViewMode::Reading
+        self.read_only.is_some() || self.view.mode == live::ViewMode::Reading
     }
 
     fn sel(&self) -> std::ops::Range<usize> {
-        self.caret.min(self.anchor)..self.caret.max(self.anchor)
+        self.view.caret.min(self.view.anchor)..self.view.caret.max(self.view.anchor)
     }
 
     fn selected_text(&self) -> String {
@@ -572,15 +461,15 @@ impl Editor {
     fn after_edit(&mut self) {
         // The painted layout and any drag anchored to old offsets no longer
         // match the text.
-        self.layout = None;
-        self.format_cache = Default::default();
-        self.dragging = false;
-        self.drag_unit = None;
-        self.drop_hint = None;
+        self.view.layout = None;
+        self.view.format_cache = Default::default();
+        self.view.dragging = false;
+        self.view.drag_unit = None;
+        self.view.drop_hint = None;
         self.drop_table_ui();
         // Uncommitted IME preedit is not the user's text yet: don't journal
         // it.
-        if self.marked.is_none() && !self.journal_held {
+        if self.view.marked.is_none() && !self.journal_held {
             self.sync_journal();
         }
         self.last_edit = Instant::now();
@@ -589,14 +478,14 @@ impl Editor {
     /// Drop the table and code block UI state that names lines, offsets or
     /// a revision of the text: on every edit, reload and View Mode change.
     fn drop_table_ui(&mut self) {
-        self.cell_sel = None;
-        self.grip_drag = None;
+        self.view.cell_sel = None;
+        self.view.grip_drag = None;
         self.table_bar_drag = None;
-        self.drag_cell = None;
-        self.pending_table = None;
-        self.table_hover = None;
-        self.chrome_hover = None;
-        self.code_hover = None;
+        self.view.drag_cell = None;
+        self.view.pending_table = None;
+        self.view.table_hover = None;
+        self.view.chrome_hover = None;
+        self.view.code_hover = None;
         self.code_copied = None;
     }
 
@@ -646,7 +535,7 @@ impl Editor {
     /// End any IME composition, keeping its text as typed: it becomes its
     /// own undo step and is journaled.
     fn end_composition(&mut self) {
-        if self.marked.take().is_some() {
+        if self.view.marked.take().is_some() {
             self.buffer.commit_group();
             self.sync_journal();
         }
@@ -687,7 +576,7 @@ impl Editor {
     /// a pause in typing (never inside an IME composition, nor between
     /// edits made together).
     fn group_boundary(&mut self, boundary: bool) {
-        if self.marked.is_none()
+        if self.view.marked.is_none()
             && !self.journal_held
             && (boundary || self.last_edit.elapsed() > GROUP_PAUSE)
         {
@@ -712,13 +601,13 @@ impl Editor {
         }
         self.group_boundary(boundary);
         let replaced = self.buffer.replace(r.clone(), text).ok()?;
-        self.live.follow(&self.buffer, TextChange::Span(replaced));
-        self.caret = r.start + text.len();
-        self.anchor = self.caret;
-        self.goal_x = None;
-        self.follow_caret = true;
+        self.text_changed(TextChange::Span(replaced));
+        self.view.caret = r.start + text.len();
+        self.view.anchor = self.view.caret;
+        self.view.goal_x = None;
+        self.view.follow_caret = true;
         self.after_edit();
-        Some(r.start..self.caret)
+        Some(r.start..self.view.caret)
     }
 
     /// Replace every one of `edits` (sorted, disjoint ranges of the text as
@@ -732,14 +621,14 @@ impl Editor {
         let Ok(change) = self.buffer.replace_all(edits) else {
             return false;
         };
-        self.marked = None;
+        self.view.marked = None;
         // The other views' carets follow when they are next drawn
         // (`views.rs`).
-        let mut o = [self.caret, self.anchor];
+        let mut o = [self.view.caret, self.view.anchor];
         self.buffer.map_offsets(before, &mut o);
-        [self.caret, self.anchor] = o;
-        self.live.follow(&self.buffer, change);
-        self.goal_x = None;
+        [self.view.caret, self.view.anchor] = o;
+        self.text_changed(change);
+        self.view.goal_x = None;
         self.after_edit();
         // A lone caret stays in a cell, off a pipe an edit added.
         self.settle_in_cell();
@@ -756,21 +645,21 @@ impl Editor {
         // Moving the caret ends the current typing run and any composition.
         self.end_composition();
         self.buffer.commit_group();
-        self.follow_caret = true;
+        self.view.follow_caret = true;
         // Any other move only brings the caret into view.
-        self.reveal_top = false;
-        self.caret = to;
-        self.live.cell_hint = None;
-        self.cell_sel = None;
+        self.view.reveal_top = false;
+        self.view.caret = to;
+        self.view.cell_hint = None;
+        self.view.cell_sel = None;
         // A grip drag reorders the table it started in, which the caret
         // was in; once the caret leaves, there is nothing to drop.
-        self.grip_drag = None;
+        self.view.grip_drag = None;
         if !extend {
-            self.anchor = to;
+            self.view.anchor = to;
             self.settle_in_cell();
         }
         if !keep_goal {
-            self.goal_x = None;
+            self.view.goal_x = None;
         }
     }
 
@@ -783,9 +672,9 @@ impl Editor {
             return;
         }
         let to = if right {
-            self.buffer.next_word_end(self.caret)
+            self.buffer.next_word_end(self.view.caret)
         } else {
-            self.buffer.prev_word_start(self.caret)
+            self.buffer.prev_word_start(self.view.caret)
         };
         self.move_to(to, extend, false);
     }
@@ -798,7 +687,7 @@ impl Editor {
     /// else. `r` must be on caret boundaries.
     pub(crate) fn select_range(&mut self, r: std::ops::Range<usize>) {
         self.move_to(r.end, true, false);
-        self.anchor = r.start;
+        self.view.anchor = r.start;
     }
 
     /// Move the caret `dir` rows down (up if negative), as drawn: a
@@ -807,12 +696,12 @@ impl Editor {
     /// end of the Document.
     fn vertical(&mut self, dir: isize, extend: bool, window: &Window) {
         let n = self.buffer.len_lines();
-        let mut line = self.buffer.line_of(self.caret);
-        let (mut row, x) = self.point_at(line, self.caret, window);
-        let goal = *self.goal_x.get_or_insert(x);
+        let mut line = self.buffer.line_of(self.view.caret);
+        let (mut row, x) = self.point_at(line, self.view.caret, window);
+        let goal = *self.view.goal_x.get_or_insert(x);
         // Reading Mode never shows a drawn Diagram's source, so its lines
         // are stepped over; in Live Preview the caret there reveals them.
-        let reading = self.live.mode == live::ViewMode::Reading;
+        let reading = self.view.mode == live::ViewMode::Reading;
         // `line`'s row count, asked once per line (a page is many steps).
         let mut rows = None;
         for _ in 0..dir.unsigned_abs() {
@@ -822,7 +711,7 @@ impl Editor {
                 } else if line > 0 {
                     line -= 1;
                     if reading {
-                        line = self.live.geometry.shown_line(line);
+                        line = self.view.geometry.shown_line(line);
                     }
                     row = self.row_count(line, goal, window) - 1;
                 } else {
@@ -832,7 +721,7 @@ impl Editor {
             } else if row + 1 < *rows.get_or_insert_with(|| self.row_count(line, goal, window)) {
                 row += 1;
             } else if let Some(next) =
-                (line + 1..n).find(|&l| !(reading && self.live.geometry.hidden(l)))
+                (line + 1..n).find(|&l| !(reading && self.view.geometry.hidden(l)))
             {
                 line = next;
                 row = 0;
@@ -871,7 +760,7 @@ impl Editor {
     /// An undo or redo, if there was one, is made: catch up with it.
     fn follow_step(&mut self, done: Option<Reverted>) {
         if let Some(Reverted { caret, change }) = done {
-            self.live.follow(&self.buffer, change);
+            self.text_changed(change);
             self.move_to(caret, false, false);
             self.after_edit();
         }
@@ -1046,7 +935,7 @@ impl Editor {
                 let to = if !self.sel().is_empty() && !shift {
                     self.sel().start
                 } else {
-                    self.buffer.prev_grapheme(self.caret)
+                    self.buffer.prev_grapheme(self.view.caret)
                 };
                 self.move_to(to, shift, false);
             }
@@ -1054,7 +943,7 @@ impl Editor {
                 let to = if !self.sel().is_empty() && !shift {
                     self.sel().end
                 } else {
-                    self.buffer.next_grapheme(self.caret)
+                    self.buffer.next_grapheme(self.view.caret)
                 };
                 self.move_to(to, shift, false);
             }
@@ -1138,7 +1027,7 @@ impl Editor {
         }
         let name = self.file_name();
         let status_path = self.status_path();
-        let view = self.view;
+        let view = self.view.id;
         let canvas = canvas::EditorCanvas::new(cx.entity(), view);
         // The document node for assistive technology (`a11y.rs`). Focus
         // stays on the Editor element; this node claims it.
@@ -1164,9 +1053,9 @@ impl Editor {
             }));
         if window.is_a11y_active() {
             let snapshot = self.a11y_snapshot();
-            let ids = self.a11y_ids.clone();
+            let ids = self.view.a11y_ids.clone();
             let me = cx.entity().downgrade();
-            let focus = self.focus.clone();
+            let focus = self.view.focus.clone();
             document = document
                 // Focus lives on the Editor element, which holds this node.
                 .on_a11y_action(AccessibleAction::Focus, move |_, window, cx| {
@@ -1185,24 +1074,25 @@ impl Editor {
                         }
                     },
                 );
-        } else if self.a11y_runs.is_some() {
+        } else if self.view.a11y_runs.is_some() {
             // Assistive technology went away: don't keep a copy of the text.
-            self.a11y_runs = None;
-            *self.a11y_ids.borrow_mut() = Default::default();
-            self.a11y_cell = None;
+            self.view.a11y_runs = None;
+            *self.view.a11y_ids.borrow_mut() = Default::default();
+            self.view.a11y_cell = None;
         }
         let notice_focus = self
+            .view
             .notice_focus
             .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
             .clone();
         if self.status.get().is_none() && notice_focus.is_focused(window) {
             // The Notice cleared (its time was up, the file was reloaded or
             // saved) while its × had the keyboard: it goes to the Document.
-            window.focus(&self.focus, cx);
+            window.focus(&self.view.focus, cx);
         }
         // An informational Notice counts down while it is drawn, and not
         // while a view's × has the keyboard.
-        let held = std::iter::once(&self.notice_focus)
+        let held = std::iter::once(&self.view.notice_focus)
             .chain(self.parked.iter().map(|s| s.notice_focus()))
             .flatten()
             .any(|f| f.is_focused(window));
@@ -1212,7 +1102,7 @@ impl Editor {
             .role(Role::Group)
             .aria_label("Editor")
             .key_context("Editor")
-            .track_focus(&self.focus)
+            .track_focus(&self.view.focus)
             .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
             .on_action(cx.listener(|this, _: &InsertTab, _, cx| {
                 // A table cell's next cell, a list line's Indent, or a tab.
@@ -1301,8 +1191,8 @@ impl Editor {
     ) -> impl IntoElement {
         use gpui_kit::prelude::FluentBuilder as _;
         let (line, col) = (
-            self.buffer.line_of(self.caret) + 1,
-            self.buffer.column_of(self.caret) + 1,
+            self.buffer.line_of(self.view.caret) + 1,
+            self.buffer.column_of(self.view.caret) + 1,
         );
         let lines = self.buffer.len_lines();
         let ending = match self.buffer.line_ending() {
@@ -1340,7 +1230,7 @@ impl Editor {
                     .child(format!("{name}{dirty}")),
             )
             .child(format!("Ln {line}, Col {col}"))
-            .child(self.live.mode.label())
+            .child(self.view.mode.label())
             .child(if lines == 1 {
                 "1 line".to_string()
             } else {
@@ -1350,7 +1240,7 @@ impl Editor {
         div()
             .id("status-bar")
             .debug_selector({
-                let view = self.view;
+                let view = self.view.id;
                 move || format!("status-bar-{view:?}")
             })
             .role(Role::Group)
@@ -1380,7 +1270,7 @@ impl Editor {
             )
             .children(self.status.get().map(|n| {
                 // The × goes, so the keyboard goes back to the Document.
-                let (me, focus) = (cx.entity().downgrade(), self.focus.clone());
+                let (me, focus) = (cx.entity().downgrade(), self.view.focus.clone());
                 notice::row("status", n, notice_focus, move |_, window, cx| {
                     window.focus(&focus, cx);
                     let _ = me.update(cx, |e, cx| {

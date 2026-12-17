@@ -280,13 +280,13 @@ mod tests {
         w.update(cx, |e, _, cx| {
             // "three" selected, caret at its end.
             e.select_range(8..13);
-            e.follow_caret = false;
+            e.view.follow_caret = false;
             e.apply_agent_edit(&[rep("one", "ONE ONE"), rep("four", "4")], cx)
                 .unwrap();
             assert_eq!(e.buffer.text(), "ONE ONE two three 4\n");
             assert_eq!(e.selected_text(), "three");
-            assert_eq!((e.anchor, e.caret), (12, 17));
-            assert!(!e.follow_caret, "the view does not scroll to the edit");
+            assert_eq!((e.view.anchor, e.view.caret), (12, 17));
+            assert!(!e.view.follow_caret, "the view does not scroll to the edit");
         })
         .unwrap();
     }
@@ -298,9 +298,9 @@ mod tests {
         w.update(cx, |e, win, cx| {
             e.move_to(2, false, false);
             e.replace_and_mark_text_in_range(None, "n", None, win, cx);
-            assert!(e.marked.is_some());
+            assert!(e.view.marked.is_some());
             e.apply_agent_edit(&[rep("a", "A")], cx).unwrap();
-            assert!(e.marked.is_none());
+            assert!(e.view.marked.is_none());
             assert_eq!(e.buffer.text(), "Abn\n");
             e.undo();
             assert_eq!(e.buffer.text(), "abn\n", "the composition is its own step");
@@ -331,8 +331,8 @@ mod tests {
             assert_eq!(r.replaced, 400);
             let now = e.buffer.text().len() - 4;
             assert_eq!(e.view_id(), first);
-            assert_eq!(e.caret, now);
-            let theirs = e.with_view(other, |e| e.caret).unwrap();
+            assert_eq!(e.view.caret, now);
+            let theirs = e.with_view(other, |e| e.view.caret).unwrap();
             assert_eq!(theirs, now + 1, "past CHANGE_LOG pieces, still followed");
             // Both views see the tint.
             let t = Instant::now();
@@ -349,7 +349,7 @@ mod tests {
     fn reading_mode_takes_agent_edits_and_undoes_them(cx: &mut TestAppContext) {
         let w = editor(cx, "# Title\n\ntext\n");
         w.update(cx, |e, _, cx| {
-            e.live.mode = ViewMode::Reading;
+            e.view.mode = ViewMode::Reading;
             e.insert("typed", false);
             assert_eq!(e.buffer.text(), "# Title\n\ntext\n", "typing is locked");
             e.apply_agent_edit(&[rep("text", "new text")], cx).unwrap();

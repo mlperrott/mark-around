@@ -168,7 +168,7 @@ impl Workspace {
         self.index.reading = None;
         if self.overlay.take().is_some() {
             match self.active_editor() {
-                Some(e) => e.read(cx).focus.clone().focus(window, cx),
+                Some(e) => e.read(cx).view.focus.clone().focus(window, cx),
                 None => self.focus.focus(window, cx),
             }
             cx.notify();
@@ -205,7 +205,7 @@ impl Workspace {
                 // Workspace command can't run inside this update.
                 let to = self
                     .active_editor()
-                    .map_or(self.focus.clone(), |e| e.read(cx).focus.clone());
+                    .map_or(self.focus.clone(), |e| e.read(cx).view.focus.clone());
                 window.defer(cx, move |window, cx| {
                     to.dispatch_action(&*action, window, cx)
                 });
@@ -508,7 +508,7 @@ impl Workspace {
             .is_some_and(|e| e.update(cx, |e, _| e.can_convert_to_table()));
         let target = editor
             .as_ref()
-            .map_or(self.focus.clone(), |e| e.read(cx).focus.clone());
+            .map_or(self.focus.clone(), |e| e.read(cx).view.focus.clone());
         let ribbon = self
             .ribbon
             .read(cx)
@@ -531,7 +531,7 @@ impl Workspace {
             .is_some_and(|e| e.update(cx, |e, _| e.caret_in_fenced_code()));
         let on_diagram = editor
             .as_ref()
-            .is_some_and(|e| e.update(cx, |e, _| e.diagram_at(e.caret).is_some()));
+            .is_some_and(|e| e.update(cx, |e, _| e.diagram_at(e.view.caret).is_some()));
         let edit = crate::edit::edit_commands()
             .into_iter()
             .map(move |(label, action)| {
@@ -727,7 +727,7 @@ mod tests {
         let e = ws
             .read_with(cx, |ws, _| ws.active_editor().cloned())
             .unwrap();
-        cx.update(|window, cx| e.read(cx).focus.is_focused(window))
+        cx.update(|window, cx| e.read(cx).view.focus.is_focused(window))
     }
 
     fn canonical(p: &Path) -> PathBuf {
@@ -1121,7 +1121,10 @@ mod tests {
         type_query(&mut cx, "select all");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert_eq!(e.read_with(&cx, |e, _| (e.anchor, e.caret)), (0, 5));
+        assert_eq!(
+            e.read_with(&cx, |e, _| (e.view.anchor, e.view.caret)),
+            (0, 5)
+        );
     }
 
     /// Block Remote Images is on only while something allows them, and

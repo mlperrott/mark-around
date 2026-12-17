@@ -239,7 +239,7 @@ mod tests {
             cx: &mut VisualTestContext,
         ) -> gpui_kit::FocusHandle {
             let e = ws.read_with(cx, |ws, _| ws.active_editor().cloned().unwrap());
-            let focus = e.read_with(cx, |e, _| e.focus.clone());
+            let focus = e.read_with(cx, |e, _| e.view.focus.clone());
             cx.update(|window, cx| window.focus(&focus, cx));
             cx.run_until_parked();
             focus

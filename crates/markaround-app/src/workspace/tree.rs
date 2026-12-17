@@ -310,7 +310,7 @@ mod tests {
         let mut w = folder_window(cx, d, vec![a]);
         let editor =
             w.ws.read_with(&w.cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = editor.read_with(&w.cx, |e, _| e.focus.clone());
+        let focus = editor.read_with(&w.cx, |e, _| e.view.focus.clone());
         w.cx.update(|window, cx| window.focus(&focus, cx));
         w.cx.run_until_parked();
         w
@@ -418,7 +418,7 @@ mod tests {
         assert!(!w.tree_has_keyboard());
         let editor =
             w.ws.read_with(&w.cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = editor.read_with(&w.cx, |e, _| e.focus.clone());
+        let focus = editor.read_with(&w.cx, |e, _| e.view.focus.clone());
         assert!(w.cx.update(|window, _| focus.is_focused(window)));
         w.keys(SHORTCUT);
         assert!(!w.ws.read_with(&w.cx, |ws, _| ws.tree.hidden));

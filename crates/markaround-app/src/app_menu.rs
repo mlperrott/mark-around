@@ -555,7 +555,7 @@ mod tests {
         cx.update(crate::bind_all_keys);
         let (ws, mut cx) = crate::test_support::open_workspace(cx, None, vec![p]);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        let focus = e.read_with(&cx, |e, _| e.view.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
         e.update(&mut cx, |e, _| e.move_to(2, false, false));
         let menu = |name: &str| {
@@ -572,7 +572,10 @@ mod tests {
             cx.run_until_parked();
         }
         assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "**word**\n");
-        assert_eq!(e.read_with(&cx, |e, _| (e.anchor, e.caret)), (0, 9));
+        assert_eq!(
+            e.read_with(&cx, |e, _| (e.view.anchor, e.view.caret)),
+            (0, 9)
+        );
         // Choosing a View Mode twice keeps it, and the menu checks it.
         for (name, mode) in [
             ("Reading Mode", ViewMode::Reading),
@@ -583,7 +586,7 @@ mod tests {
                 let a = menu(name);
                 cx.update(|window, cx| window.dispatch_action(a, cx));
                 cx.run_until_parked();
-                assert_eq!(e.read_with(&cx, |e, _| e.live.mode), mode, "{name}");
+                assert_eq!(e.read_with(&cx, |e, _| e.view.mode), mode, "{name}");
             }
             let state = ws.read_with(&cx, |ws, cx| ws.menu_state(cx));
             assert_eq!(state.mode, Some(mode));

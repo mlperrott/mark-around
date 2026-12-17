@@ -83,13 +83,13 @@ pub(crate) fn on_actions<E: InteractiveElement>(
     let el = on::<Cut, _>(el, view, cx, |e, _, cx| e.cut(cx));
     let el = on::<Copy, _>(el, view, cx, |e, _, cx| e.copy(cx));
     let el = on::<CopyCodeBlock, _>(el, view, cx, |e, _, cx| {
-        e.copy_code_block(e.caret, cx);
+        e.copy_code_block(e.view.caret, cx);
     });
     let el = on::<CopyDiagramPng, _>(el, view, cx, |e, _, cx| {
-        e.copy_diagram(e.caret, crate::diagrams::CopyAs::Png, cx);
+        e.copy_diagram(e.view.caret, crate::diagrams::CopyAs::Png, cx);
     });
     let el = on::<CopyDiagramSvg, _>(el, view, cx, |e, _, cx| {
-        e.copy_diagram(e.caret, crate::diagrams::CopyAs::Svg, cx);
+        e.copy_diagram(e.view.caret, crate::diagrams::CopyAs::Svg, cx);
     });
     on::<SelectAll, _>(el, view, cx, |e, _, _| e.select_all())
 }
@@ -142,12 +142,12 @@ impl Editor {
             .ok();
         });
         self.code_copied = Some((block, timer));
-        self.a11y_notice = Some((self.caret, said.to_string()));
+        self.view.a11y_notice = Some((self.view.caret, said.to_string()));
     }
 
     /// The caret is in a fenced code block, for Copy Code Block.
     pub(crate) fn caret_in_fenced_code(&mut self) -> bool {
-        self.fenced_code_at(self.caret).is_some()
+        self.fenced_code_at(self.view.caret).is_some()
     }
 
     /// Select the whole Document, as any other selection is made: the
@@ -222,7 +222,7 @@ mod tests {
         std::fs::write(&p, "one two\r\n").unwrap();
         let (ws, mut cx) = window(cx, p.clone());
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        let focus = e.read_with(&cx, |e, _| e.view.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
         let text = |cx: &mut VisualTestContext| e.read_with(cx, |e, _| e.buffer.text());
         let run = |cx: &mut VisualTestContext, a: Box<dyn gpui_kit::Action>| {
@@ -232,10 +232,16 @@ mod tests {
         };
         // Select All, by key and by Action.
         cx.simulate_keystrokes(&format!("{M}-a"));
-        assert_eq!(e.read_with(&cx, |e, _| (e.anchor, e.caret)), (0, 9));
+        assert_eq!(
+            e.read_with(&cx, |e, _| (e.view.anchor, e.view.caret)),
+            (0, 9)
+        );
         e.update(&mut cx, |e, _| e.move_to(0, false, false));
         run(&mut cx, Box::new(super::SelectAll));
-        assert_eq!(e.read_with(&cx, |e, _| (e.anchor, e.caret)), (0, 9));
+        assert_eq!(
+            e.read_with(&cx, |e, _| (e.view.anchor, e.view.caret)),
+            (0, 9)
+        );
         // Copy, by key and by Action.
         e.update(&mut cx, |e, _| e.select_range(0..3));
         cx.simulate_keystrokes(&format!("{M}-c"));
@@ -296,7 +302,7 @@ mod tests {
         std::fs::write(&p, doc).unwrap();
         let (ws, mut cx) = window(cx, p);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        let focus = e.read_with(&cx, |e, _| e.view.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
         let run = |cx: &mut VisualTestContext| {
             let f = focus.clone();
@@ -323,7 +329,7 @@ mod tests {
         std::fs::write(&p, "one two\n").unwrap();
         let (ws, mut cx) = window(cx, p);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        let focus = e.read_with(&cx, |e, _| e.view.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
         e.update(&mut cx, |e, _| e.select_range(0..4));
         cx.simulate_keystrokes(&format!("{M}-x"));
@@ -342,7 +348,7 @@ mod tests {
         std::fs::write(&p, "| a | b |\n|---|---|\n| c | d |\n\nab").unwrap();
         let (ws, mut cx) = window(cx, p);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        let focus = e.read_with(&cx, |e, _| e.view.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
         let end = e.update(&mut cx, |e, _| {
             let end = e.buffer.len_bytes();
@@ -351,7 +357,7 @@ mod tests {
         });
         cx.simulate_input("cd");
         e.update(&mut cx, |e, _| {
-            e.cell_sel = Some(crate::structure::CellSel {
+            e.view.cell_sel = Some(crate::structure::CellSel {
                 span_start: 0,
                 lines_start: 0,
                 anchor: (0, 0),
@@ -360,8 +366,8 @@ mod tests {
         });
         cx.simulate_keystrokes(&format!("{M}-a"));
         e.read_with(&cx, |e, _| {
-            assert_eq!((e.anchor, e.caret), (0, end + 2));
-            assert!(e.cell_sel.is_none());
+            assert_eq!((e.view.anchor, e.view.caret), (0, end + 2));
+            assert!(e.view.cell_sel.is_none());
         });
         cx.simulate_input("x");
         assert_eq!(e.read_with(&cx, |e, _| e.buffer.text()), "x");
@@ -379,7 +385,7 @@ mod tests {
         std::fs::write(&p, "word\n").unwrap();
         let (ws, mut cx) = window(cx, p);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        let focus = e.read_with(&cx, |e, _| e.view.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
         let ours = || -> [Box<dyn gpui_kit::Action>; 7] {
             [
@@ -448,7 +454,7 @@ mod tests {
         std::fs::write(&p, "text\n").unwrap();
         let (ws, mut cx) = window(cx, p);
         let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
-        let focus = e.read_with(&cx, |e, _| e.focus.clone());
+        let focus = e.read_with(&cx, |e, _| e.view.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
         e.update(&mut cx, |e, _| {
             e.set_view_mode(crate::live::ViewMode::Reading);

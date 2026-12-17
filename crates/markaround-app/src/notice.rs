@@ -314,13 +314,17 @@ mod tests {
 
     impl Win {
         fn focus_document(&mut self) {
-            let focus = self.editor.read_with(&self.vcx, |e, _| e.focus.clone());
+            let focus = self
+                .editor
+                .read_with(&self.vcx, |e, _| e.view.focus.clone());
             self.vcx.update(|window, cx| window.focus(&focus, cx));
             self.vcx.run_until_parked();
         }
 
         fn document_focused(&mut self) -> bool {
-            let focus = self.editor.read_with(&self.vcx, |e, _| e.focus.clone());
+            let focus = self
+                .editor
+                .read_with(&self.vcx, |e, _| e.view.focus.clone());
             self.vcx.update(|window, _| focus.is_focused(window))
         }
 

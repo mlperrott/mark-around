@@ -627,7 +627,7 @@ impl Editor {
 
     /// The caret or selection is in `b`, so its source shows.
     fn reveals(&self, b: &DiagramBlock) -> bool {
-        if self.live.mode == ViewMode::Reading {
+        if self.view.mode == ViewMode::Reading {
             return false;
         }
         // As its fences do (`FencedCode::holds`).
@@ -636,12 +636,12 @@ impl Editor {
             .buffer
             .line_end(b.lines.end.saturating_sub(1).max(b.lines.start));
         let sel = self.sel();
-        (start <= self.caret && self.caret <= end) || (sel.start < end && sel.end > start)
+        (start <= self.view.caret && self.view.caret <= end) || (sel.start < end && sel.end > start)
     }
 
     /// The width a picture in `b` has.
     fn room(&self, b: &DiagramBlock) -> f32 {
-        self.column.width
+        self.view.column.width
             - crate::canvas::QUOTE_STEP * b.quotes as f32
             - COLUMN_W * b.columns as f32
             - crate::canvas::CODE_INSET
@@ -703,12 +703,12 @@ impl Editor {
             return;
         };
         self.diagrams();
-        let scale = self.images.metrics.1;
+        let scale = self.view.metrics.1;
         for (i, b) in self.live.diagrams.iter().enumerate() {
             if b.lines.start < lines.end && lines.start < b.lines.end {
                 let room = self.room(b);
                 store.want(
-                    (me, self.view, i),
+                    (me, self.view.id, i),
                     &b.key.now(),
                     self.reveals(b),
                     b.last.as_ref(),
@@ -720,7 +720,7 @@ impl Editor {
 
     /// The pixels to draw `look`'s picture with, if they are ready.
     pub(crate) fn diagram_pixels(&self, look: &DiagramLook) -> Option<Arc<RenderImage>> {
-        let width = device_width(look.size.0, self.images.metrics.1);
+        let width = device_width(look.size.0, self.view.metrics.1);
         self.diagram_store
             .as_ref()?
             .pixels(look.picture.as_ref()?, width)
@@ -847,14 +847,14 @@ impl Editor {
         });
         let sub = cx.subscribe_in(&menu, window, |e, _, _: &DismissEvent, window, cx| {
             e.diagram_menu = None;
-            window.focus(&e.focus, cx);
+            window.focus(&e.view.focus, cx);
             cx.notify();
         });
         menu.focus_handle(cx).focus(window, cx);
         self.diagram_menu = Some(DiagramMenu {
             menu,
             at,
-            view: self.view,
+            view: self.view.id,
             _dismiss: sub,
         });
     }
@@ -873,7 +873,7 @@ impl Editor {
     /// is, its name and its source.
     pub(crate) fn diagram_names(&mut self) -> Vec<(Range<usize>, String, String)> {
         // Only the lines the tree holds: each has its source copied.
-        let (first, last) = crate::a11y::window_lines(&self.buffer, self.caret);
+        let (first, last) = crate::a11y::window_lines(&self.buffer, self.view.caret);
         let looks = self.diagram_looks();
         looks
             .iter()
@@ -929,7 +929,7 @@ mod tests {
         let w = cx.add_window(move |_, cx| {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
-            e.live.mode = mode;
+            e.view.mode = mode;
             e.live.reset();
             e
         });
@@ -994,8 +994,8 @@ mod tests {
             e.move_to(0, false, false);
             assert!(e.diagram_looks()[0].hidden);
             e.move_to(text.find("flow").unwrap(), true, false);
-            e.caret = 0;
-            e.anchor = text.find("flow").unwrap();
+            e.view.caret = 0;
+            e.view.anchor = text.find("flow").unwrap();
             assert!(!e.diagram_looks()[0].hidden);
             assert_eq!(e.buffer.text(), text, "drawing changes no Text");
             assert!(!e.buffer.is_dirty());
@@ -1010,7 +1010,7 @@ mod tests {
         with(w, &mut vcx, |e| {
             e.move_to(text.find("A[").unwrap(), false, false);
             assert!(e.diagram_looks()[0].hidden);
-            e.live.mode = ViewMode::Source;
+            e.view.mode = ViewMode::Source;
             assert!(e.diagram_looks().is_empty());
             assert!((0..8).all(|l| !e.geometry_rc().hidden(l)));
         });
@@ -1168,7 +1168,7 @@ mod tests {
         let mut step = |dir: isize| {
             w.update(&mut vcx, |e, window, _| {
                 e.vertical(dir, false, window);
-                e.buffer.line_of(e.caret)
+                e.buffer.line_of(e.view.caret)
             })
             .unwrap()
         };
@@ -1332,7 +1332,7 @@ mod tests {
         let (w, mut vcx) = editor(cx, &text, ViewMode::Live);
         let at = with(w, &mut vcx, |e| {
             let y = e.geometry_rc().y_of(2) + LINE_H + PAD + 10.0;
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             point(l.text_left + px(20.), l.bounds.top() + px(crate::PAD + y))
         });
         vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
@@ -1345,7 +1345,7 @@ mod tests {
         );
         vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
         with(w, &mut vcx, |e| {
-            assert_eq!(e.caret, text.find("flowchart").unwrap());
+            assert_eq!(e.view.caret, text.find("flowchart").unwrap());
             assert!(e.sel().is_empty());
             assert!(!e.diagram_looks()[0].hidden);
         });
@@ -1359,12 +1359,12 @@ mod tests {
         w.update(&mut vcx, |e, window, _| {
             e.move_to(text.find("\n```").unwrap(), false, false);
             e.vertical(1, false, window);
-            assert_eq!(e.buffer.line_of(e.caret), 2);
+            assert_eq!(e.buffer.line_of(e.view.caret), 2);
             assert!(!e.diagram_looks()[0].hidden);
             e.move_to(text.find("\nend").unwrap(), false, false);
             assert!(e.diagram_looks()[0].hidden);
             e.vertical(-1, false, window);
-            assert_eq!(e.buffer.line_of(e.caret), 5);
+            assert_eq!(e.buffer.line_of(e.view.caret), 5);
             assert!(!e.diagram_looks()[0].hidden);
         })
         .unwrap();
@@ -1449,7 +1449,7 @@ mod tests {
         let bg = Appearance::Light.palette().code_block_bg;
         assert_eq!(f32::from(img.get_pixel(0, 0)[0]) / 255.0, bg.r);
         with(w, &mut vcx, |e| {
-            assert_eq!((e.caret, e.buffer.is_dirty()), (0, false));
+            assert_eq!((e.view.caret, e.buffer.is_dirty()), (0, false));
         });
     }
 
@@ -1461,19 +1461,19 @@ mod tests {
         let (w, mut vcx) = editor(cx, &doc(FLOW), ViewMode::Live);
         let header = with(w, &mut vcx, |e| {
             let y = e.geometry_rc().y_of(2) + LINE_H / 2.0;
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             point(l.text_left + px(60.), l.bounds.top() + px(crate::PAD + y))
         });
         vcx.simulate_mouse_move(header, None, Modifiers::none());
         settle(w, &mut vcx);
         let button = with(w, &mut vcx, |e| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             l.code_boxes.iter().find_map(|b| b.menu).unwrap().center()
         });
         vcx.simulate_click(button, Modifiers::none());
         vcx.run_until_parked();
         let focused = |vcx: &mut VisualTestContext| {
-            w.update(vcx, |e, window, _| e.focus.is_focused(window))
+            w.update(vcx, |e, window, _| e.view.focus.is_focused(window))
                 .unwrap()
         };
         assert!(with(w, &mut vcx, |e| e.diagram_menu.is_some()));
@@ -1503,14 +1503,14 @@ mod tests {
             let l = e.diagram_looks().remove(0);
             assert!(l.hidden);
             let y = px(e.geometry_rc().y_of(l.lines.start));
-            let view = e.layout.as_ref().unwrap().bounds.size.height;
-            assert!(e.scroll_y <= y + px(crate::PAD));
+            let view = e.view.layout.as_ref().unwrap().bounds.size.height;
+            assert!(e.view.scroll_y <= y + px(crate::PAD));
             // All of it, not only its header row.
             let end = y + px(e.geometry_rc().height(l.lines.start) + crate::PAD);
             assert!(
-                end <= e.scroll_y + view,
+                end <= e.view.scroll_y + view,
                 "{end:?} {:?} {view:?}",
-                e.scroll_y
+                e.view.scroll_y
             );
         });
     }
@@ -1527,7 +1527,7 @@ mod tests {
                 let text = e.buffer.text();
                 assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
                 assert!(
-                    text[e.caret..].starts_with(&source[..5]),
+                    text[e.view.caret..].starts_with(&source[..5]),
                     "{name}: {text:?}"
                 );
             });

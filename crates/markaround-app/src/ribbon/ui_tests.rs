@@ -34,7 +34,7 @@ fn open(cx: &mut TestAppContext, text: &str, folder: bool) -> (tempfile::TempDir
     let (ribbon, editor) = ws.read_with(&vcx, |ws, _| {
         (ws.ribbon().clone(), ws.active_editor().cloned().unwrap())
     });
-    let focus = editor.read_with(&vcx, |e, _| e.focus.clone());
+    let focus = editor.read_with(&vcx, |e, _| e.view.focus.clone());
     vcx.update(|window, cx| window.focus(&focus, cx));
     vcx.run_until_parked();
     (
@@ -107,7 +107,9 @@ impl Win {
 
     /// The keyboard is in the Document.
     fn in_document(&mut self) -> bool {
-        let focus = self.editor.read_with(&self.vcx, |e, _| e.focus.clone());
+        let focus = self
+            .editor
+            .read_with(&self.vcx, |e, _| e.view.focus.clone());
         self.vcx.update(|window, _| focus.is_focused(window))
     }
 
@@ -156,7 +158,7 @@ fn the_shortcut_shows_keytips_and_a_command_key_runs_its_action(cx: &mut TestApp
     // the live region still says it.
     let (caret, notice) = w
         .editor
-        .read_with(&w.vcx, |e, _| (e.caret, e.a11y_notice.clone()));
+        .read_with(&w.vcx, |e, _| (e.view.caret, e.view.a11y_notice.clone()));
     assert_eq!(caret, 4);
     assert_eq!(notice, Some((caret, "KeyTips off".to_string())));
     // The keyboard is back in the Document.
@@ -269,7 +271,8 @@ fn a_lone_alt_shows_keytips_but_not_alt_with_a_key_or_a_click(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn no_keytips_while_an_ime_composes(cx: &mut TestAppContext) {
     let (_d, mut w) = window(cx, "word\n");
-    w.editor.update(&mut w.vcx, |e, _| e.marked = Some(0..1));
+    w.editor
+        .update(&mut w.vcx, |e, _| e.view.marked = Some(0..1));
     w.keys(shortcut());
     if !cfg!(target_os = "macos") {
         w.lone_alt();
@@ -737,7 +740,10 @@ fn a_click_that_closes_the_overlay_only_closes_it(cx: &mut TestAppContext) {
         let elsewhere = cx.focus_handle();
         w.ribbon.update(cx, |r, _| r.prev_focus = Some(elsewhere));
     });
-    let caret = |w: &mut Win| w.editor.read_with(&w.vcx, |e, _| (e.anchor, e.caret));
+    let caret = |w: &mut Win| {
+        w.editor
+            .read_with(&w.vcx, |e, _| (e.view.anchor, e.view.caret))
+    };
     let tab = w.vcx.debug_bounds("ribbon-tab-Home").unwrap();
     let doc = gpui_kit::point(tab.center().x, tab.center().y + gpui_kit::px(300.));
     w.vcx.simulate_click(doc, Modifiers::none());

@@ -3,9 +3,9 @@
 //! while the Document itself (its Buffer, undo history, Dirty state, journal
 //! and block index) stays one per file.
 //!
-//! The Editor holds the state of one view, the resident one, in its own
-//! fields, so every editing path works on it unchanged. The other views wait
-//! as `ViewSlot`s and are swapped in for as long as they are drawn or get a
+//! The Editor holds the `ViewState` of one view, the resident one, as
+//! `Editor::view`, which every editing path works on. The other views wait
+//! as `Parked` ones and are swapped in for as long as they are drawn or get a
 //! pointer event (`with_view`). The resident view is the one with keyboard
 //! focus: focusing a view, or clicking in it, makes it resident
 //! (`make_resident`), so keys, Actions, IME and the Ribbon always act on the
@@ -16,9 +16,14 @@
 //! (`Buffer::map_offsets`) when it is swapped in, and everything else it
 //! kept that names offsets or lines of the old text is dropped then.
 
+use crate::geometry::Geometry;
 use crate::live::ViewMode;
-use crate::Editor;
-use gpui_kit::{Context, FocusHandle, Pixels, Subscription, Window};
+use crate::{
+    a11y, appearance, canvas, find, live, preview, ribbon, structure, wrap, Editor, LINE_H,
+};
+use gpui_kit::{px, Context, FocusHandle, Pixels, Subscription, Window};
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A view of a Document: unique within the process, never reused.
@@ -30,87 +35,182 @@ pub(crate) fn next_view_id() -> ViewId {
     NEXT_VIEW.fetch_add(1, Ordering::Relaxed)
 }
 
-/// A view that is not resident: the Editor fields that belong to one view.
-pub(crate) struct ViewSlot {
-    id: ViewId,
-    /// The Buffer's revision when this view was parked.
-    revision: u64,
-    focus_sub: Option<Subscription>,
-    mode: ViewMode,
-    cell_hint: Option<(usize, usize)>,
-    /// This view's line geometry and what it was built for (`live.rs`).
-    geometry: std::rc::Rc<crate::geometry::Geometry>,
-    geometry_key: Option<crate::live::GeometryKey>,
-    column: crate::wrap::Column,
-    scroll_anchor: Option<crate::canvas::ScrollAnchor>,
-    table_scrolls: crate::canvas::TableScrolls,
-    /// This view's text column width and display scale.
-    metrics: (f32, f32),
-    caret: usize,
-    anchor: usize,
-    goal_x: Option<Pixels>,
-    focus: FocusHandle,
-    scroll_y: Pixels,
-    follow_caret: bool,
-    dragging: bool,
-    drag_unit: Option<(usize, std::ops::Range<usize>)>,
-    layout: Option<crate::canvas::CanvasLayout>,
-    marked: Option<std::ops::Range<usize>>,
-    ime_line: Option<(
-        crate::preview::LineView,
+/// Everything that belongs to one view of a Document: the Editor holds the
+/// resident view's, and each parked view keeps its own.
+pub(crate) struct ViewState {
+    pub(crate) id: ViewId,
+    /// Makes this view resident again when it gets focus.
+    pub(crate) focus_sub: Option<Subscription>,
+    pub(crate) mode: ViewMode,
+    /// Caret byte offset, and selection anchor (== caret when no selection).
+    pub(crate) caret: usize,
+    pub(crate) anchor: usize,
+    /// Preferred x, from the text column's left, for vertical movement.
+    pub(crate) goal_x: Option<Pixels>,
+    pub(crate) focus: FocusHandle,
+    /// The focus of this view's Notice's ×, made when first drawn. Owned
+    /// here, so it outlives the ×: the keyboard is sent back to the
+    /// Document when the Notice clears while the × has it.
+    pub(crate) notice_focus: Option<FocusHandle>,
+    pub(crate) scroll_y: Pixels,
+    pub(crate) follow_caret: bool,
+    /// With `follow_caret`: scroll the caret's line to the top of the
+    /// view, not just into it (a heading chosen in the Outline).
+    pub(crate) reveal_top: bool,
+    /// Where this view's scroll position is held (`canvas::ScrollAnchor`).
+    pub(crate) scroll_anchor: Option<canvas::ScrollAnchor>,
+    /// This view's text column, as last painted (`wrap::Column`).
+    pub(crate) column: wrap::Column,
+    /// How far this view's wide tables are scrolled sideways.
+    pub(crate) table_scrolls: canvas::TableScrolls,
+    pub(crate) dragging: bool,
+    /// For a double- or triple-click drag: the click count and the word or
+    /// line first selected, so the drag extends by whole units.
+    pub(crate) drag_unit: Option<(usize, Range<usize>)>,
+    pub(crate) layout: Option<canvas::CanvasLayout>,
+    /// IME composition text (byte range), drawn underlined until committed.
+    pub(crate) marked: Option<Range<usize>>,
+    /// The last line shaped off the painted layout (IME bounds queries,
+    /// which come in bursts; caret movement by rows), with its wrap width.
+    pub(crate) ime_line: Option<(
+        preview::LineView,
         Option<Pixels>,
-        crate::appearance::Appearance,
-        crate::wrap::Rows,
+        appearance::Appearance,
+        wrap::Rows,
     )>,
-    format_cache: crate::ribbon::FormatCache,
-    a11y_runs: Option<((u64, usize), std::rc::Rc<crate::a11y::DocumentTree>)>,
-    a11y_ids: crate::a11y::RunIds,
-    a11y_cell: Option<((usize, usize, usize), String)>,
-    cell_sel: Option<crate::structure::CellSel>,
-    pending_table: Option<crate::structure::PendingStructural>,
-    table_hover: Option<usize>,
-    chrome_hover: Option<(usize, crate::canvas::Chrome)>,
-    code_hover: Option<(usize, crate::canvas::CodeHit)>,
-    grip_drag: Option<crate::structure::GripDrag>,
-    drag_cell: Option<crate::structure::DragCell>,
-    focus_mode: bool,
-    focus_cache: Option<(crate::live::FocusKey, Option<std::ops::Range<usize>>)>,
-    a11y_notice: Option<(usize, String)>,
-    drop_hint: Option<usize>,
-    reveal_top: bool,
-    notice_focus: Option<FocusHandle>,
-    find: Option<crate::find::FindMarks>,
+    /// The Ribbon's flags and parsed block; dropped on edits.
+    pub(crate) format_cache: ribbon::FormatCache,
+    /// The window of the Document as AccessKit blocks and text runs, for
+    /// the (`Buffer::revision`, first line) it was built from; kept only
+    /// while assistive technology is connected.
+    pub(crate) a11y_runs: Option<((u64, usize), Rc<a11y::DocumentTree>)>,
+    /// The runs' node ids as last sent, for selection requests.
+    pub(crate) a11y_ids: a11y::RunIds,
+    /// The grid table cell the live region last named: its table's first
+    /// line, row and column, and what it said.
+    pub(crate) a11y_cell: Option<((usize, usize, usize), String)>,
+    /// What the live region says for the app rather than the Document
+    /// ("KeyTips on"), and the caret it was said at: moving the caret
+    /// hands the region back to the table cell.
+    pub(crate) a11y_notice: Option<(usize, String)>,
+    /// A rectangular block of selected table cells (`structure.rs`).
+    pub(crate) cell_sel: Option<structure::CellSel>,
+    /// A Structural Table Edit waiting for the user to confirm dropping
+    /// Overflow Cells.
+    pub(crate) pending_table: Option<structure::PendingStructural>,
+    /// The first line of the table under the pointer, whose grips and `+`
+    /// buttons are shown.
+    pub(crate) table_hover: Option<usize>,
+    /// The grip or `+` button under the pointer, for its hover colour.
+    pub(crate) chrome_hover: Option<(usize, canvas::Chrome)>,
+    /// The fenced code block under the pointer, by its start, whose copy
+    /// button shows; and whether the pointer is on the button.
+    pub(crate) code_hover: Option<(usize, canvas::CodeHit)>,
+    /// A row or column grip being dragged.
+    pub(crate) grip_drag: Option<structure::GripDrag>,
+    /// Where a mouse drag that may select cells started.
+    pub(crate) drag_cell: Option<structure::DragCell>,
+    /// Where image files dragged over this view's canvas would be inserted
+    /// (`attach.rs`), for the drop caret; dropped on any edit.
+    pub(crate) drop_hint: Option<usize>,
+    /// Focus mode: everything but the block at the caret is dimmed.
+    pub(crate) focus_mode: bool,
+    /// The lines Focus mode last lit, by the (revision, caret, View Mode)
+    /// they were found for: painting asks every frame.
+    pub(crate) focus_cache: Option<(live::FocusKey, Option<Range<usize>>)>,
+    /// This view's Find Bar matches, highlighted while it is open
+    /// (`find.rs`).
+    pub(crate) find: Option<find::FindMarks>,
+    /// The column a caret at this offset is in, when the offset alone
+    /// can't say: a missing cell of a row without a closing pipe. Set by
+    /// cell navigation; ignored once the caret is elsewhere, and dropped on
+    /// every edit.
+    pub(crate) cell_hint: Option<(usize, usize)>,
+    /// What `geometry` was built from; None when it must be rebuilt.
+    pub(crate) geometry_key: Option<live::GeometryKey>,
+    /// This view's line geometry: panes of different widths or selections
+    /// each keep theirs.
+    pub(crate) geometry: Rc<Geometry>,
+    /// This view's text column width and display scale, as last painted.
+    pub(crate) metrics: (f32, f32),
 }
 
-impl ViewSlot {
-    /// The focus of this view's Notice's ×, once drawn.
-    pub(crate) fn notice_focus(&self) -> &Option<FocusHandle> {
-        &self.notice_focus
+impl ViewState {
+    /// A view at the start of its Document.
+    pub(crate) fn new(mode: ViewMode, focus: FocusHandle) -> Self {
+        Self {
+            id: next_view_id(),
+            focus_sub: None,
+            mode,
+            caret: 0,
+            anchor: 0,
+            goal_x: None,
+            focus,
+            notice_focus: None,
+            scroll_y: px(0.),
+            follow_caret: false,
+            reveal_top: false,
+            scroll_anchor: None,
+            column: Default::default(),
+            table_scrolls: Default::default(),
+            dragging: false,
+            drag_unit: None,
+            layout: None,
+            marked: None,
+            ime_line: None,
+            format_cache: Default::default(),
+            a11y_runs: None,
+            a11y_ids: Default::default(),
+            a11y_cell: None,
+            a11y_notice: None,
+            cell_sel: None,
+            pending_table: None,
+            table_hover: None,
+            chrome_hover: None,
+            code_hover: None,
+            grip_drag: None,
+            drag_cell: None,
+            drop_hint: None,
+            focus_mode: false,
+            focus_cache: None,
+            find: None,
+            cell_hint: None,
+            geometry_key: None,
+            geometry: Rc::new(Geometry::uniform(LINE_H)),
+            metrics: (600.0, 1.0),
+        }
     }
 }
 
-/// Swap every per-view field between the Editor and a slot.
-macro_rules! swap_view_fields {
-    ($e:expr, $s:expr, [$($f:ident),* $(,)?]) => {
-        $( std::mem::swap(&mut $e.$f, &mut $s.$f); )*
-    };
+/// A view that is not resident.
+pub(crate) struct Parked {
+    /// The Buffer's revision when it was parked.
+    revision: u64,
+    state: ViewState,
+}
+
+impl Parked {
+    /// The focus of this view's Notice's ×, once drawn.
+    pub(crate) fn notice_focus(&self) -> &Option<FocusHandle> {
+        &self.state.notice_focus
+    }
 }
 
 impl Editor {
     /// The resident view.
     pub(crate) fn view_id(&self) -> ViewId {
-        self.view
+        self.view.id
     }
 
     /// View `id`'s anchor and caret in the current text, without making
     /// it resident (an Agent asking where the user is must not move
     /// anything). `None` if this Document has no such view.
     pub(crate) fn view_selection(&self, id: ViewId) -> Option<(usize, usize)> {
-        if id == self.view {
-            return Some((self.anchor, self.caret));
+        if id == self.view.id {
+            return Some((self.view.anchor, self.view.caret));
         }
-        let s = self.parked.iter().find(|s| s.id == id)?;
-        let mut o = [s.anchor, s.caret];
+        let s = self.parked.iter().find(|s| s.state.id == id)?;
+        let mut o = [s.state.anchor, s.state.caret];
         if self.buffer.map_offsets(s.revision, &mut o) {
             Some((o[0], o[1]))
         } else {
@@ -121,7 +221,9 @@ impl Editor {
 
     /// Parked view `id` shows Find Bar matches (`find.rs`).
     pub(crate) fn parked_find(&self, id: ViewId) -> bool {
-        self.parked.iter().any(|s| s.id == id && s.find.is_some())
+        self.parked
+            .iter()
+            .any(|s| s.state.id == id && s.state.find.is_some())
     }
 
     /// How many views show this Document.
@@ -131,33 +233,33 @@ impl Editor {
 
     /// Some view draws the Document rendered, from the block index.
     pub(crate) fn any_view_rendered(&self) -> bool {
-        self.live.mode.rendered() || self.parked.iter().any(|s| s.mode.rendered())
+        self.view.mode.rendered() || self.parked.iter().any(|s| s.state.mode.rendered())
     }
 
     /// Some view holds a Structural Table Edit while "Drop hidden cells?"
     /// asks about it; any edit before the answer would drop it unseen.
     pub(crate) fn any_view_asks_about_a_table(&self) -> bool {
         let r = self.buffer.revision();
-        std::iter::once(&self.pending_table)
-            .chain(self.parked.iter().map(|s| &s.pending_table))
+        std::iter::once(&self.view.pending_table)
+            .chain(self.parked.iter().map(|s| &s.state.pending_table))
             .any(|p| p.as_ref().is_some_and(|p| p.current_at(r)))
     }
 
     /// Drop every view's painted layout: something the whole Document
     /// draws with changed (remote image consent, the Folder), not its text.
     pub(crate) fn drop_layouts(&mut self) {
-        self.layout = None;
+        self.view.layout = None;
         for s in &mut self.parked {
-            s.layout = None;
+            s.state.layout = None;
         }
     }
 
     /// Every view to Source Mode, its painted layout dropped: the
     /// Document became read-only, Not UTF-8 text, which is only shown raw.
     pub(crate) fn source_mode_in_every_view(&mut self) {
-        self.live.mode = ViewMode::Source;
+        self.view.mode = ViewMode::Source;
         for s in &mut self.parked {
-            s.mode = ViewMode::Source;
+            s.state.mode = ViewMode::Source;
         }
         self.drop_layouts();
     }
@@ -166,64 +268,15 @@ impl Editor {
     /// `set_view_mode` does: the Document is writable again, and Source
     /// Mode was forced on it while it was read-only.
     pub(crate) fn live_mode_in_every_source_view(&mut self) {
-        if self.live.mode == ViewMode::Source {
+        if self.view.mode == ViewMode::Source {
             self.set_view_mode(ViewMode::Live);
         }
         for s in &mut self.parked {
-            if s.mode == ViewMode::Source {
-                s.mode = ViewMode::Live;
-                s.layout = None;
+            if s.state.mode == ViewMode::Source {
+                s.state.mode = ViewMode::Live;
+                s.state.layout = None;
             }
         }
-    }
-
-    /// Exchange the resident view's fields with `s`'s.
-    fn exchange(&mut self, s: &mut ViewSlot) {
-        swap_view_fields!(
-            self,
-            s,
-            [
-                caret,
-                anchor,
-                goal_x,
-                column,
-                scroll_anchor,
-                table_scrolls,
-                focus,
-                scroll_y,
-                follow_caret,
-                dragging,
-                drag_unit,
-                layout,
-                marked,
-                ime_line,
-                format_cache,
-                a11y_runs,
-                a11y_ids,
-                a11y_cell,
-                cell_sel,
-                pending_table,
-                table_hover,
-                chrome_hover,
-                code_hover,
-                grip_drag,
-                drag_cell,
-                focus_mode,
-                focus_cache,
-                a11y_notice,
-                drop_hint,
-                reveal_top,
-                notice_focus,
-                find,
-            ]
-        );
-        std::mem::swap(&mut self.view, &mut s.id);
-        std::mem::swap(&mut self.view_focus_sub, &mut s.focus_sub);
-        std::mem::swap(&mut self.live.mode, &mut s.mode);
-        std::mem::swap(&mut self.live.cell_hint, &mut s.cell_hint);
-        std::mem::swap(&mut self.live.geometry, &mut s.geometry);
-        std::mem::swap(&mut self.live.geometry_key, &mut s.geometry_key);
-        std::mem::swap(&mut self.images.metrics, &mut s.metrics);
     }
 
     /// Make parked view `i` resident and park the resident view in its
@@ -234,7 +287,7 @@ impl Editor {
         let mut parked = std::mem::take(&mut self.parked);
         if let Some(s) = parked.get_mut(i) {
             let since = s.revision;
-            self.exchange(s);
+            std::mem::swap(&mut self.view, &mut s.state);
             s.revision = self.buffer.revision();
             self.parked = parked;
             self.rebase(since);
@@ -250,26 +303,26 @@ impl Editor {
         if since == self.buffer.revision() {
             return;
         }
-        let mut o = [self.caret, self.anchor];
+        let mut o = [self.view.caret, self.view.anchor];
         if self.buffer.map_offsets(since, &mut o) {
-            [self.caret, self.anchor] = o;
+            [self.view.caret, self.view.anchor] = o;
         } else {
             // The changes are no longer known (too many, or the Buffer was
             // replaced): the clamped caret is only near where it was, and
             // a selection from it would name text the user never chose.
-            [self.caret, self.anchor] = [o[0], o[0]];
+            [self.view.caret, self.view.anchor] = [o[0], o[0]];
         }
-        self.goal_x = None;
-        self.marked = None;
-        self.ime_line = None;
-        self.layout = None;
-        self.format_cache = Default::default();
-        self.dragging = false;
-        self.drag_unit = None;
+        self.view.goal_x = None;
+        self.view.marked = None;
+        self.view.ime_line = None;
+        self.view.layout = None;
+        self.view.format_cache = Default::default();
+        self.view.dragging = false;
+        self.view.drag_unit = None;
         self.drop_table_ui();
-        self.live.cell_hint = None;
-        self.a11y_notice = None;
-        self.drop_hint = None;
+        self.view.cell_hint = None;
+        self.view.a11y_notice = None;
+        self.view.drop_hint = None;
         // The text may have moved a lone caret onto a grid table's delimiter
         // row or a pipe, where typing would break the table.
         self.settle_in_cell();
@@ -278,7 +331,7 @@ impl Editor {
     /// Run `f` on view `id`, resident for the call only. None if this
     /// Document has no such view.
     pub(crate) fn with_view<R>(&mut self, id: ViewId, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
-        let known = id == self.view || self.parked.iter().any(|s| s.id == id);
+        let known = id == self.view.id || self.parked.iter().any(|s| s.state.id == id);
         known.then(|| self.in_view(id, f))
     }
 
@@ -288,13 +341,13 @@ impl Editor {
     /// an earlier frame uses `with_view`, so a view closed since does not
     /// act on another.
     pub(crate) fn in_view<R>(&mut self, id: ViewId, f: impl FnOnce(&mut Self) -> R) -> R {
-        let Some(i) = self.parked.iter().position(|s| s.id == id) else {
+        let Some(i) = self.parked.iter().position(|s| s.state.id == id) else {
             return f(self);
         };
-        let resident = self.view;
+        let resident = self.view.id;
         self.bring_in(i);
         let r = f(self);
-        if let Some(j) = self.parked.iter().position(|s| s.id == resident) {
+        if let Some(j) = self.parked.iter().position(|s| s.state.id == resident) {
             self.bring_in(j);
         }
         r
@@ -304,18 +357,18 @@ impl Editor {
     /// focus. The view it replaces keeps its IME composition as typed.
     /// False if this Document has no such view.
     pub(crate) fn make_resident(&mut self, id: ViewId) -> bool {
-        if id == self.view {
+        if id == self.view.id {
             return true;
         }
-        let Some(i) = self.parked.iter().position(|s| s.id == id) else {
+        let Some(i) = self.parked.iter().position(|s| s.state.id == id) else {
             return false;
         };
         // The view it replaces stops any drag: its mouse-up may never come.
         self.end_composition();
-        self.dragging = false;
-        self.drag_unit = None;
-        self.grip_drag = None;
-        self.drag_cell = None;
+        self.view.dragging = false;
+        self.view.drag_unit = None;
+        self.view.grip_drag = None;
+        self.view.drag_cell = None;
         self.bring_in(i);
         true
     }
@@ -324,51 +377,24 @@ impl Editor {
     /// one is: same caret, selection, scroll position and View Mode. It
     /// becomes resident when it gets focus.
     pub(crate) fn add_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> ViewId {
-        let id = next_view_id();
         // A tab stop, as the first view's is (`Editor::open`).
         let focus = cx.focus_handle().tab_stop(true);
-        let focus_sub = Some(Self::follow_focus(id, &focus, window, cx));
-        self.parked.push(ViewSlot {
-            id,
+        let from = &self.view;
+        let mut state = ViewState {
+            geometry: from.geometry.clone(),
+            column: from.column,
+            metrics: from.metrics,
+            caret: from.caret,
+            anchor: from.anchor,
+            scroll_y: from.scroll_y,
+            focus_mode: from.focus_mode,
+            ..ViewState::new(from.mode, focus)
+        };
+        let id = state.id;
+        state.focus_sub = Some(Self::follow_focus(id, &state.focus, window, cx));
+        self.parked.push(Parked {
             revision: self.buffer.revision(),
-            focus_sub,
-            mode: self.live.mode,
-            cell_hint: None,
-            geometry: self.live.geometry.clone(),
-            geometry_key: None,
-            column: self.column,
-            scroll_anchor: None,
-            table_scrolls: Default::default(),
-            metrics: self.images.metrics,
-            caret: self.caret,
-            anchor: self.anchor,
-            goal_x: None,
-            focus,
-            scroll_y: self.scroll_y,
-            follow_caret: false,
-            dragging: false,
-            drag_unit: None,
-            layout: None,
-            marked: None,
-            ime_line: None,
-            format_cache: Default::default(),
-            a11y_runs: None,
-            a11y_ids: Default::default(),
-            a11y_cell: None,
-            cell_sel: None,
-            pending_table: None,
-            table_hover: None,
-            chrome_hover: None,
-            code_hover: None,
-            grip_drag: None,
-            drag_cell: None,
-            focus_mode: self.focus_mode,
-            focus_cache: None,
-            a11y_notice: None,
-            drop_hint: None,
-            reveal_top: false,
-            notice_focus: None,
-            find: None,
+            state,
         });
         id
     }
@@ -379,12 +405,12 @@ impl Editor {
         if self.parked.is_empty() {
             return false;
         }
-        if id == self.view {
-            let other = self.parked[0].id;
+        if id == self.view.id {
+            let other = self.parked[0].state.id;
             self.make_resident(other);
         }
         let before = self.parked.len();
-        self.parked.retain(|s| s.id != id);
+        self.parked.retain(|s| s.state.id != id);
         self.table_bar_drag = self.table_bar_drag.filter(|d| d.view != id);
         self.parked.len() != before
     }
@@ -392,8 +418,8 @@ impl Editor {
     /// Make the resident view's focus handle make it resident again when
     /// it gets focus by any path (Tab, assistive technology).
     pub(crate) fn follow_resident_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.focus.clone();
-        self.view_focus_sub = Some(Self::follow_focus(self.view, &focus, window, cx));
+        let focus = self.view.focus.clone();
+        self.view.focus_sub = Some(Self::follow_focus(self.view.id, &focus, window, cx));
     }
 
     fn follow_focus(
@@ -403,7 +429,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Subscription {
         cx.on_focus(focus, window, move |e, _, cx| {
-            if e.view != id && e.make_resident(id) {
+            if e.view.id != id && e.make_resident(id) {
                 cx.notify();
             }
         })
@@ -411,12 +437,12 @@ impl Editor {
 
     /// The focus handle of view `id`.
     pub(crate) fn focus_of(&self, id: ViewId) -> Option<FocusHandle> {
-        if id == self.view {
-            return Some(self.focus.clone());
+        if id == self.view.id {
+            return Some(self.view.focus.clone());
         }
         self.parked
             .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.focus.clone())
+            .find(|s| s.state.id == id)
+            .map(|s| s.state.focus.clone())
     }
 }

@@ -592,13 +592,13 @@ impl ScrollAnchor {
     /// line is held. None if the edits since are no longer known.
     fn held(&self, e: &Editor, edited: bool) -> Option<(usize, f32)> {
         let b = &e.buffer;
-        let shown = |o: usize| e.live.geometry.shown_line(b.line_of(o));
+        let shown = |o: usize| e.view.geometry.shown_line(b.line_of(o));
         if let Some((offset, dy)) = self.caret.filter(|_| edited) {
             // Then it is still where the line starts.
             let after = b
                 .edits_since(self.revision)
                 .is_some_and(|mut edits| edits.all(|(start, _, _)| start >= offset));
-            if after && e.caret >= offset {
+            if after && e.view.caret >= offset {
                 return Some((shown(offset), dy));
             }
         }
@@ -732,7 +732,7 @@ fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Vec<f32> {
         h.finish()
     };
     if let Some(w) = e.live.col_widths.get(&key) {
-        return fit(w, e.column.width);
+        return fit(w, e.view.column.width);
     }
     // Not `row.cells`: the row asking may be the delimiter row.
     let mut w = vec![(MIN_CELL_W, MIN_CELL_W); row.cols];
@@ -745,7 +745,7 @@ fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Vec<f32> {
             *slot = (slot.0.max(x.0), slot.1.max(x.1));
         }
     }
-    let fitted = fit(&w, e.column.width);
+    let fitted = fit(&w, e.view.column.width);
     e.live.keep_widths(key, w);
     fitted
 }
@@ -1129,13 +1129,13 @@ impl Element for EditorCanvas {
                 // A file drag that left the window, or was dropped elsewhere,
                 // sends this Editor nothing more.
                 if !cx.has_active_drag() {
-                    e.drop_hint = None;
+                    e.view.drop_hint = None;
                 }
                 let column =
-                    Column::for_canvas(f32::from(bounds.size.width), e.live.mode.rendered());
-                e.column = column;
+                    Column::for_canvas(f32::from(bounds.size.width), e.view.mode.rendered());
+                e.view.column = column;
                 // Block image heights depend on the column and the display.
-                e.images.metrics = (column.width, window.scale_factor());
+                e.view.metrics = (column.width, window.scale_factor());
                 let text_left = bounds.left() + px(column.left);
                 let col_right = text_left + px(column.width);
                 // Where lines that don't wrap (other than code) are cut off:
@@ -1143,9 +1143,9 @@ impl Element for EditorCanvas {
                 let cut_right = bounds.right() - px(SCROLLBAR_HIT);
                 // The last frame's layout holds the geometry it was painted
                 // with: let it go, so measuring changes this one in place.
-                let painted_at = e.layout.take().map(|l| l.scroll_y);
+                let painted_at = e.view.layout.take().map(|l| l.scroll_y);
                 drop(e.geometry_rc());
-                let scroll_before = e.scroll_y;
+                let scroll_before = e.view.scroll_y;
                 let n_lines = e.buffer.len_lines();
                 let view_h = bounds.size.height;
                 let mut frame = Frame::new();
@@ -1154,11 +1154,11 @@ impl Element for EditorCanvas {
                 // and lines above it changing height (re-wrapped, measured);
                 // while typing, the caret's line does.
                 let mut keep = None;
-                if let Some(a) = e.scroll_anchor.take() {
-                    let edited = e.follow_caret && a.revision != e.buffer.revision();
+                if let Some(a) = e.view.scroll_anchor.take() {
+                    let edited = e.view.follow_caret && a.revision != e.buffer.revision();
                     if let Some((line, dy)) = a.held(e, edited) {
-                        let top = e.live.geometry.y_of(line);
-                        e.scroll_y = px(top + dy) + (e.scroll_y - a.scroll_y);
+                        let top = e.view.geometry.y_of(line);
+                        e.view.scroll_y = px(top + dy) + (e.view.scroll_y - a.scroll_y);
                         keep = Some(line);
                     }
                 }
@@ -1166,30 +1166,30 @@ impl Element for EditorCanvas {
                 // measured: by the estimates, the held line may seem to
                 // need a scroll offset past either end.
                 if keep.is_none() {
-                    e.scroll_y = e.scroll_y.clamp(px(0.), e.max_scroll(view_h));
+                    e.view.scroll_y = e.view.scroll_y.clamp(px(0.), e.max_scroll(view_h));
                 }
                 // A request to scroll to the top dropped before it was met
                 // (`follow_caret` cleared) must not apply to a later one.
-                if !e.follow_caret {
-                    e.reveal_top = false;
+                if !e.view.follow_caret {
+                    e.view.reveal_top = false;
                 }
                 let mut scrolled_x = false;
                 // Wait for a real viewport before consuming the request.
-                if e.follow_caret && view_h > px(0.) {
+                if e.view.follow_caret && view_h > px(0.) {
                     // Where the caret is on screen depends on the lines
                     // between it and the held one, which an edit put back
                     // to estimates: measure what is in view first, or the
                     // view would jump by how far off they are.
                     // Not for a jump to the top of the view, wherever it is.
-                    if keep.is_some() && !e.reveal_top {
+                    if keep.is_some() && !e.view.reveal_top {
                         e.measure_in_view(keep, view_h, window, &mut frame);
                     }
                     // In a Diagram drawn in Reading Mode, its header row.
-                    let line = e.buffer.line_of(e.caret);
-                    let caret_line = e.live.geometry.shown_line(line);
+                    let line = e.buffer.line_of(e.view.caret);
+                    let caret_line = e.view.geometry.shown_line(line);
                     e.measure(caret_line, window, &mut frame);
                     let row = e.caret_row(caret_line, &frame);
-                    let g = &e.live.geometry;
+                    let g = &e.view.geometry;
                     let row_h = px(g.row_h(caret_line));
                     let line_top = px(g.y_of(caret_line) + PAD);
                     let caret_top = line_top + row_h * row as f32;
@@ -1201,16 +1201,16 @@ impl Element for EditorCanvas {
                     } else {
                         px(g.height(caret_line)).min(view_h - margin * 2.)
                     };
-                    if std::mem::take(&mut e.reveal_top) {
+                    if std::mem::take(&mut e.view.reveal_top) {
                         // A jump to a heading (the Outline): its line at the top.
-                        e.scroll_y = line_top - margin;
-                    } else if caret_top - margin < e.scroll_y {
-                        e.scroll_y = caret_top - margin;
-                    } else if caret_top + caret_h + margin > e.scroll_y + view_h {
-                        e.scroll_y = caret_top + caret_h + margin - view_h;
+                        e.view.scroll_y = line_top - margin;
+                    } else if caret_top - margin < e.view.scroll_y {
+                        e.view.scroll_y = caret_top - margin;
+                    } else if caret_top + caret_h + margin > e.view.scroll_y + view_h {
+                        e.view.scroll_y = caret_top + caret_h + margin - view_h;
                     }
-                    e.scroll_y = e.scroll_y.clamp(px(0.), e.max_scroll(view_h));
-                    e.follow_caret = false;
+                    e.view.scroll_y = e.view.scroll_y.clamp(px(0.), e.max_scroll(view_h));
+                    e.view.follow_caret = false;
                     // Measuring what is around it must not move it.
                     keep = Some(caret_line);
                     // Nor sideways, in a wide table.
@@ -1218,30 +1218,30 @@ impl Element for EditorCanvas {
                 }
                 e.measure_in_view(keep, view_h, window, &mut frame);
                 // Keep the IME candidate window next to the text when it moves.
-                if e.marked.is_some() && (scrolled_x || e.scroll_y != scroll_before) {
+                if e.view.marked.is_some() && (scrolled_x || e.view.scroll_y != scroll_before) {
                     window.invalidate_character_coordinates();
                 }
-                let geometry = e.live.geometry.clone();
+                let geometry = e.view.geometry.clone();
                 let g = &*geometry;
                 let max_scroll = (px(g.y_of(n_lines) + 2.0 * PAD) - view_h).max(px(0.));
-                let focused = e.focus.is_focused(window) && active;
+                let focused = e.view.focus.is_focused(window) && active;
                 // Reading Mode has no caret to type at, nor table chrome.
-                let reading = e.live.mode == crate::live::ViewMode::Reading;
+                let reading = e.view.mode == crate::live::ViewMode::Reading;
                 let show_caret = focused && !reading;
                 // Focus mode: the lines outside the caret's block are dimmed.
                 let lit = e.focus_lines();
                 let mut dim: Vec<Bounds<Pixels>> = vec![];
-                let scroll_y = e.scroll_y;
+                let scroll_y = e.view.scroll_y;
                 if painted_at.is_some_and(|y| y != scroll_y) {
                     // Scrolled by the keyboard, the scrollbar or the caret:
                     // the block under the pointer moved with the text; the
                     // next mouse move finds it again.
-                    e.code_hover = None;
+                    e.view.code_hover = None;
                 }
 
                 let (first, last) = painted_range(g, scroll_y, view_h, n_lines);
-                let caret_line = g.shown_line(e.buffer.line_of(e.caret));
-                e.scroll_anchor = Some(ScrollAnchor {
+                let caret_line = g.shown_line(e.buffer.line_of(e.view.caret));
+                e.view.scroll_anchor = Some(ScrollAnchor {
                     caret: e.line_in_view(caret_line, view_h).then(|| {
                         (
                             e.buffer.line_start(caret_line),
@@ -1288,7 +1288,7 @@ impl Element for EditorCanvas {
                     })
                     .collect();
                 let mut tint_shown = false;
-                let marked = e.marked.clone();
+                let marked = e.view.marked.clone();
                 // The caret's cell, when it is in a table drawn as a grid.
                 let cell_cursor = e.cell_cursor().map(|c| (c.line_of_row(c.row), c.col));
                 let cell_sel = e.cell_selection().map(|(_, s)| s);
@@ -1313,7 +1313,7 @@ impl Element for EditorCanvas {
                 let mut content: Vec<Bounds<Pixels>> = vec![];
                 let mut caret = None;
                 let mut drop_caret = None;
-                let drop_hint = e.drop_hint;
+                let drop_hint = e.view.drop_hint;
                 for line in first..last {
                     if g.hidden(line) {
                         continue;
@@ -1341,7 +1341,7 @@ impl Element for EditorCanvas {
                         // of it, from as far as it is scrolled.
                         let (total, max_x, scroll_x) = e.table_extent(t, window);
                         let left = text_left;
-                        let right = (left + total - scroll_x).min(left + px(e.column.width));
+                        let right = (left + total - scroll_x).min(left + px(e.view.column.width));
                         for c in &mut cells {
                             c.x -= scroll_x;
                         }
@@ -1493,7 +1493,7 @@ impl Element for EditorCanvas {
                                 }
                             }
                             // Out of what shows of the table, no caret.
-                            let (row, x) = c.position(d(e.caret));
+                            let (row, x) = c.position(d(e.view.caret));
                             let x = left + x;
                             if show_caret && left <= x && x <= right {
                                 let y = top + px(LINE_H) * row as f32;
@@ -1672,9 +1672,9 @@ impl Element for EditorCanvas {
                     if let Some(c) = cut {
                         clip_right(&mut quads[marks_from..], c);
                     }
-                    if show_caret && e.caret >= start && e.caret <= end {
+                    if show_caret && e.view.caret >= start && e.view.caret <= end {
                         caret = Some(fill(
-                            Bounds::new(at(e.caret), size(px(2.0), row_h)),
+                            Bounds::new(at(e.view.caret), size(px(2.0), row_h)),
                             pal().caret,
                         ));
                     }
@@ -1818,7 +1818,7 @@ impl Element for EditorCanvas {
                 for b in &code_boxes {
                     let Some(r) = b.button else { continue };
                     let copied = e.code_copied.as_ref().is_some_and(|c| c.0 == b.block.start);
-                    let hover = e.code_hover.filter(|h| h.0 == b.block.start);
+                    let hover = e.view.code_hover.filter(|h| h.0 == b.block.start);
                     if hover.is_none() && !copied {
                         continue;
                     }
@@ -1848,6 +1848,7 @@ impl Element for EditorCanvas {
                 // holding the caret, and where a dragged grip would drop.
                 for b in &mut boxes {
                     let dragged = e
+                        .view
                         .grip_drag
                         .as_ref()
                         .filter(|g| g.lines_start == b.lines.start);
@@ -1877,13 +1878,14 @@ impl Element for EditorCanvas {
                         matches!(ch, Chrome::RowGrip(_) | Chrome::AddCol)
                             || !content.iter().any(|c| c.intersects(&r.dilate(px(2.))))
                     });
-                    b.shown =
-                        b.caret_in || e.table_hover == Some(b.lines.start) || dragged.is_some();
+                    b.shown = b.caret_in
+                        || e.view.table_hover == Some(b.lines.start)
+                        || dragged.is_some();
                     if !b.shown {
                         continue;
                     }
                     for &(ch, r) in &b.chrome {
-                        let hot = e.chrome_hover == Some((b.lines.start, ch))
+                        let hot = e.view.chrome_hover == Some((b.lines.start, ch))
                             || dragged.is_some_and(|g| match (g.axis, ch) {
                                 (crate::structure::Axis::Row, Chrome::RowGrip(i))
                                 | (crate::structure::Axis::Col, Chrome::ColGrip(i)) => i == g.from,
@@ -2027,8 +2029,8 @@ impl Element for EditorCanvas {
         let view = self.view;
         let focus = self.editor.update(cx, |e, _| {
             e.in_view(view, |e| {
-                e.layout = Some(layout);
-                e.focus.clone()
+                e.view.layout = Some(layout);
+                e.view.focus.clone()
             })
         });
         window.handle_input(
@@ -2122,7 +2124,7 @@ impl Element for EditorCanvas {
                     if !e.make_resident(view) {
                         return;
                     }
-                    window.focus(&e.focus, cx);
+                    window.focus(&e.view.focus, cx);
                     if e.scrollbar_down(view, ev.position) || e.table_bar_down(view, ev.position) {
                         cx.notify();
                         return;
@@ -2148,7 +2150,7 @@ impl Element for EditorCanvas {
                     }
                     // In Reading Mode a click follows a link (PRD 4.3);
                     // checkboxes and table chrome are locked.
-                    if plain && e.live.mode == crate::live::ViewMode::Reading {
+                    if plain && e.view.mode == crate::live::ViewMode::Reading {
                         let dest = e.char_at_point(ev.position).and_then(|o| e.link_at(o));
                         if let Some(dest) = dest {
                             e.follow_link(&dest, window, cx);
@@ -2188,18 +2190,18 @@ impl Element for EditorCanvas {
                     }
                     // A click on a Diagram reveals its source, which moves
                     // what is under the pointer: no drag selects from there.
-                    e.dragging = e.live.mode == crate::live::ViewMode::Reading
+                    e.view.dragging = e.view.mode == crate::live::ViewMode::Reading
                         || !e.on_hidden_diagram(ev.position);
                     e.click(ev.position, ev.click_count, ev.modifiers.shift);
                     // A drag from a cell to another selects cells, to
                     // edit; while locked, it selects text to copy.
-                    e.drag_cell = if plain && editable {
+                    e.view.drag_cell = if plain && editable {
                         e.table_cell_at(ev.position).map(|(ls, ss, r, c)| {
                             crate::structure::DragCell {
                                 lines_start: ls,
                                 span_start: ss,
                                 cell: (r, c),
-                                offset: e.caret,
+                                offset: e.view.caret,
                             }
                         })
                     } else {
@@ -2220,17 +2222,19 @@ impl Element for EditorCanvas {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         e.scrollbar_drag = None;
                         e.table_bar_drag = None;
-                        e.dragging = false;
-                        e.drag_unit = None;
-                        e.drag_cell = None;
-                        e.grip_drag = None;
+                        e.view.dragging = false;
+                        e.view.drag_unit = None;
+                        e.view.drag_cell = None;
+                        e.view.grip_drag = None;
                         let hover = e.table_hover_at(ev.position);
                         let chrome = e.chrome_at(ev.position).map(|(ls, _, c)| (ls, c));
                         let code = e.code_hover_at(ev.position);
-                        if (hover, chrome, code) != (e.table_hover, e.chrome_hover, e.code_hover) {
-                            e.table_hover = hover;
-                            e.chrome_hover = chrome;
-                            e.code_hover = code;
+                        if (hover, chrome, code)
+                            != (e.view.table_hover, e.view.chrome_hover, e.view.code_hover)
+                        {
+                            e.view.table_hover = hover;
+                            e.view.chrome_hover = chrome;
+                            e.view.code_hover = code;
                             cx.notify();
                         }
                     } else if e.scrollbar_drag.is_some_and(|d| d.view == view) {
@@ -2241,11 +2245,11 @@ impl Element for EditorCanvas {
                         if e.drag_table_bar(ev.position) {
                             cx.notify();
                         }
-                    } else if e.grip_drag.is_some() {
+                    } else if e.view.grip_drag.is_some() {
                         if e.drag_grip(ev.position) {
                             cx.notify();
                         }
-                    } else if e.dragging {
+                    } else if e.view.dragging {
                         e.drag_to(ev.position);
                         cx.notify();
                     }
@@ -2260,10 +2264,10 @@ impl Element for EditorCanvas {
                         if e.scrollbar_drag.take().is_some() || e.table_bar_drag.take().is_some() {
                             cx.notify();
                         }
-                        e.dragging = false;
-                        e.drag_unit = None;
-                        e.drag_cell = None;
-                        if let Some(g) = e.grip_drag.take() {
+                        e.view.dragging = false;
+                        e.view.drag_unit = None;
+                        e.view.drag_cell = None;
+                        if let Some(g) = e.view.grip_drag.take() {
                             e.drop_grip(g, window, cx);
                             cx.notify();
                         }
@@ -2288,20 +2292,20 @@ impl Element for EditorCanvas {
                         if (ev.modifiers.shift || dx.abs() > d.y.abs())
                             && e.wheel_table(ev.position, dx)
                         {
-                            e.table_hover = None;
-                            e.chrome_hover = None;
+                            e.view.table_hover = None;
+                            e.view.chrome_hover = None;
                             cx.notify();
                             return;
                         }
-                        let max = e.layout.as_ref().map_or(px(0.), |l| l.max_scroll);
-                        let next = (e.scroll_y - d.y).clamp(px(0.), max);
-                        if next != e.scroll_y {
-                            e.scroll_y = next;
+                        let max = e.view.layout.as_ref().map_or(px(0.), |l| l.max_scroll);
+                        let next = (e.view.scroll_y - d.y).clamp(px(0.), max);
+                        if next != e.view.scroll_y {
+                            e.view.scroll_y = next;
                             // The table under the pointer moved with the text;
                             // the next mouse move finds it again.
-                            e.table_hover = None;
-                            e.chrome_hover = None;
-                            e.code_hover = None;
+                            e.view.table_hover = None;
+                            e.view.chrome_hover = None;
+                            e.view.code_hover = None;
                             cx.notify();
                         }
                     })
@@ -2408,7 +2412,7 @@ fn block_image(
 ) -> Option<Bounds<Pixels>> {
     use crate::images::{label, Look, CHIP_H};
     let look = e.image_look(&b.src, true);
-    let (col_w, scale) = e.images.metrics;
+    let (col_w, scale) = e.view.metrics;
     let (w, h) = look.fit(col_w, scale);
     let r = Bounds::new(at, size(px(w), px(h)));
     // A chip's text in its own colour on `bg`, no wider than the column:
@@ -2640,12 +2644,12 @@ impl Editor {
         if view.table.is_some() {
             return None;
         }
-        if self.live.mode.rendered()
+        if self.view.mode.rendered()
             && (view.code_block || self.in_table(line) || self.block_image_at(line).is_some())
         {
             return None;
         }
-        Some((px(self.column.width) - indent(view)).max(px(1.)))
+        Some((px(self.view.column.width) - indent(view)).max(px(1.)))
     }
 
     /// Line `line`, whose view is `view`, shaped and cut into rows.
@@ -2676,13 +2680,13 @@ impl Editor {
     /// Shape `line` for this frame (once) and set its row count in the
     /// geometry: for a table row drawn as a grid, its tallest cell's.
     fn measure(&mut self, line: usize, window: &Window, frame: &mut Frame) {
-        if frame.contains_key(&line) || self.live.geometry.hidden(line) {
+        if frame.contains_key(&line) || self.view.geometry.hidden(line) {
             return;
         }
         let shaped = self.shape_line(line, window);
         let n = cells_rows(&shaped.2).max(shaped.1.count()).max(1);
-        if self.live.geometry.rows(line) != n {
-            Rc::make_mut(&mut self.live.geometry).set_rows(line, n);
+        if self.view.geometry.rows(line) != n {
+            Rc::make_mut(&mut self.view.geometry).set_rows(line, n);
         }
         frame.insert(line, shaped);
     }
@@ -2691,7 +2695,7 @@ impl Editor {
     /// sideways (0 when it fits the text column), and how far it is.
     fn table_extent(&mut self, t: &TableRow, window: &Window) -> (Pixels, Pixels, Pixels) {
         let total: f32 = table_columns(self, t, window).iter().sum();
-        let max = px((total - self.column.width).max(0.));
+        let max = px((total - self.view.column.width).max(0.));
         let at = if max > px(0.) {
             self.scrolled_to(self.buffer.line_start(t.lines.start))
                 .min(max)
@@ -2711,14 +2715,14 @@ impl Editor {
     /// was when drawn: several events can come between two paints.
     fn scrolled_to(&mut self, start: usize) -> Pixels {
         self.carry_table_scrolls();
-        let at = self.table_scrolls.at.iter().find(|s| s.0 == start);
+        let at = self.view.table_scrolls.at.iter().find(|s| s.0 == start);
         at.map_or(px(0.), |s| s.1)
     }
 
     /// Bring `table_scrolls` up to date with the text.
     fn carry_table_scrolls(&mut self) {
         let now = self.buffer.revision();
-        let s = &mut self.table_scrolls;
+        let s = &mut self.view.table_scrolls;
         if s.revision == now {
             return;
         }
@@ -2749,7 +2753,7 @@ impl Editor {
     /// Scroll the table starting at byte `start` sideways to `x`.
     fn scroll_table_to(&mut self, start: usize, x: Pixels) {
         self.carry_table_scrolls();
-        let at = &mut self.table_scrolls.at;
+        let at = &mut self.view.table_scrolls.at;
         at.retain(|s| s.0 != start);
         if x > px(0.) {
             at.push((start, x));
@@ -2769,7 +2773,7 @@ impl Editor {
         if max <= px(0.) {
             return false;
         }
-        let w = px(self.column.width);
+        let w = px(self.view.column.width);
         let margin = px(TABLE_MARGIN).min(w / 4.);
         let to = was.max(x + margin - w).min(x - margin).clamp(px(0.), max);
         if to == was {
@@ -2784,7 +2788,7 @@ impl Editor {
     fn caret_in_cells(&mut self, line: usize, frame: &Frame) -> Option<(usize, Pixels)> {
         let (view, _, cells) = frame.get(&line)?;
         let t = view.table.as_ref()?;
-        let d = view.disp_of(self.caret.checked_sub(self.buffer.line_start(line))?);
+        let d = view.disp_of(self.view.caret.checked_sub(self.buffer.line_start(line))?);
         let col = self
             .cell_cursor()
             .filter(|c| c.line_of_row(c.row) == line)
@@ -2817,7 +2821,7 @@ impl Editor {
 
     /// A wide table's scrollbar, or the table itself, is at `p`.
     fn wide_table_at(&self, p: Point<Pixels>, bar_only: bool) -> Option<&TableBox> {
-        let l = self.layout.as_ref()?;
+        let l = self.view.layout.as_ref()?;
         l.tables.iter().find(|b| {
             b.bar.is_some_and(|bar| {
                 let over = b.left <= p.x && p.x < b.right && b.top <= p.y && p.y < b.bottom;
@@ -2868,6 +2872,7 @@ impl Editor {
             return false;
         };
         let found = self
+            .view
             .layout
             .as_ref()
             .and_then(|l| l.tables.iter().find(|b| b.span_start == d.span_start))
@@ -2883,15 +2888,15 @@ impl Editor {
 
     /// The furthest a view `view_h` tall scrolls.
     fn max_scroll(&self, view_h: Pixels) -> Pixels {
-        let end = self.live.geometry.y_of(self.buffer.len_lines());
+        let end = self.view.geometry.y_of(self.buffer.len_lines());
         (px(end + 2.0 * PAD) - view_h).max(px(0.))
     }
 
     /// Some of `line` is in a view `view_h` tall.
     fn line_in_view(&self, line: usize, view_h: Pixels) -> bool {
-        let g = &self.live.geometry;
-        px(g.y_of(line) + PAD) < self.scroll_y + view_h
-            && px(g.y_of(line) + g.height(line) + PAD) > self.scroll_y
+        let g = &self.view.geometry;
+        px(g.y_of(line) + PAD) < self.view.scroll_y + view_h
+            && px(g.y_of(line) + g.height(line) + PAD) > self.view.scroll_y
     }
 
     /// Measure the lines in a view `view_h` tall, holding `keep` (or the
@@ -2913,18 +2918,19 @@ impl Editor {
         let n_lines = self.buffer.len_lines();
         let keep = keep.filter(|&l| l < n_lines && self.line_in_view(l, view_h));
         let keep = keep.unwrap_or_else(|| {
-            self.scroll_y = self.scroll_y.clamp(px(0.), self.max_scroll(view_h));
-            let y = f32::from(self.scroll_y - px(PAD));
-            self.live.geometry.line_at(y, n_lines)
+            self.view.scroll_y = self.view.scroll_y.clamp(px(0.), self.max_scroll(view_h));
+            let y = f32::from(self.view.scroll_y - px(PAD));
+            self.view.geometry.line_at(y, n_lines)
         });
         // From the offset as it came, which may be past an end until the
         // lines are measured: each pass clamps afresh.
-        let at = px(self.live.geometry.y_of(keep)) - self.scroll_y;
+        let at = px(self.view.geometry.y_of(keep)) - self.view.scroll_y;
         loop {
             let before = frame.len();
-            self.scroll_y =
-                (px(self.live.geometry.y_of(keep)) - at).clamp(px(0.), self.max_scroll(view_h));
-            let (first, last) = painted_range(&self.live.geometry, self.scroll_y, view_h, n_lines);
+            self.view.scroll_y =
+                (px(self.view.geometry.y_of(keep)) - at).clamp(px(0.), self.max_scroll(view_h));
+            let (first, last) =
+                painted_range(&self.view.geometry, self.view.scroll_y, view_h, n_lines);
             for l in first..last {
                 self.measure(l, window, frame);
             }
@@ -2943,7 +2949,7 @@ impl Editor {
         let Some((view, rows, _)) = frame.get(&line).filter(|f| f.1.count() > 0) else {
             return 0;
         };
-        let col = self.caret.saturating_sub(self.buffer.line_start(line));
+        let col = self.view.caret.saturating_sub(self.buffer.line_start(line));
         rows.row_of(view.disp_of(col))
     }
 
@@ -2965,7 +2971,7 @@ impl Editor {
             return r.clone();
         }
         let rows = self.rows_for(line, view, window);
-        self.ime_line = Some((
+        self.view.ime_line = Some((
             view.clone(),
             wrap,
             crate::appearance::appearance(),
@@ -2980,6 +2986,7 @@ impl Editor {
     fn kept_rows(&self, line: usize, view: &LineView, wrap: Option<Pixels>) -> Option<&Rows> {
         let now = crate::appearance::appearance();
         let painted = self
+            .view
             .layout
             .as_ref()
             .filter(|l| l.appearance == now)
@@ -2987,7 +2994,8 @@ impl Editor {
             .filter(|pl| pl.view.table.is_none() && pl.view == *view && pl.wrap == wrap)
             .map(|pl| &pl.rows);
         painted.or_else(|| {
-            self.ime_line
+            self.view
+                .ime_line
                 .as_ref()
                 .filter(|(v, w, a, _)| v == view && *w == wrap && *a == now)
                 .map(|(_, _, _, r)| r)
@@ -3058,7 +3066,7 @@ impl Editor {
     /// space it broke at, so the caret stays on it. A line's first row
     /// starts at the line's start, hidden syntax and all.
     pub(crate) fn row_edge(&mut self, end: bool, window: &Window) -> usize {
-        let line = self.buffer.line_of(self.caret);
+        let line = self.buffer.line_of(self.view.caret);
         if self.line_view(line).table.is_some() {
             return if end {
                 self.buffer.line_end(line)
@@ -3067,7 +3075,7 @@ impl Editor {
             };
         }
         let (view, rows) = self.visual_line(line, window);
-        let col = self.caret - self.buffer.line_start(line);
+        let col = self.view.caret - self.buffer.line_start(line);
         let row = rows.row_of(view.disp_of(col));
         if row == 0 && !end {
             // The line's true start: in Live Preview, before any hidden
@@ -3099,6 +3107,7 @@ impl Editor {
     /// the scrollbar.
     fn scrollbar_down(&mut self, view: crate::views::ViewId, p: Point<Pixels>) -> bool {
         let Some((sb, max, view_h)) = self
+            .view
             .layout
             .as_ref()
             .and_then(|l| Some((l.scrollbar?, l.max_scroll, l.bounds.size.height)))
@@ -3112,23 +3121,23 @@ impl Editor {
             self.scrollbar_drag = Some(ScrollDrag {
                 view,
                 from_y: p.y,
-                scroll_y: self.scroll_y,
+                scroll_y: self.view.scroll_y,
             });
         } else {
             let page = (view_h - px(LINE_H)).max(px(LINE_H));
             let to = if p.y < sb.thumb.top() {
-                self.scroll_y - page
+                self.view.scroll_y - page
             } else {
-                self.scroll_y + page
+                self.view.scroll_y + page
             };
-            self.scroll_y = to.clamp(px(0.), max);
+            self.view.scroll_y = to.clamp(px(0.), max);
         }
         true
     }
 
     /// Follow a dragged scrollbar thumb to `p`. True if the view scrolled.
     fn drag_scrollbar(&mut self, p: Point<Pixels>) -> bool {
-        let (Some(d), Some(l)) = (self.scrollbar_drag, self.layout.as_ref()) else {
+        let (Some(d), Some(l)) = (self.scrollbar_drag, self.view.layout.as_ref()) else {
             return false;
         };
         let Some(sb) = l.scrollbar else {
@@ -3136,10 +3145,10 @@ impl Editor {
         };
         let to =
             (d.scroll_y + sb.scroll_for(p.y - d.from_y, l.max_scroll)).clamp(px(0.), l.max_scroll);
-        if to == self.scroll_y {
+        if to == self.view.scroll_y {
             return false;
         }
-        self.scroll_y = to;
+        self.view.scroll_y = to;
         true
     }
 
@@ -3148,7 +3157,7 @@ impl Editor {
     /// text).
     fn painted_line_at(&mut self, p: Point<Pixels>) -> Option<(&PaintedLine, usize)> {
         let (top, scroll_y, g) = {
-            let l = self.layout.as_ref()?;
+            let l = self.view.layout.as_ref()?;
             (l.bounds.top(), l.scroll_y, l.geometry.clone())
         };
         let y = f32::from(p.y - top - px(PAD) + scroll_y);
@@ -3157,7 +3166,7 @@ impl Editor {
             return None;
         }
         let line = g.line_at(y, n_lines);
-        let l = self.layout.as_ref()?;
+        let l = self.view.layout.as_ref()?;
         let pl = l.lines.iter().find(|pl| pl.line == line)?;
         let rows = pl.row_count();
         let into = y - g.y_of(line);
@@ -3170,7 +3179,7 @@ impl Editor {
 
     /// The `[ ]` of the task checkbox drawn at window position `p`.
     fn task_at_point(&mut self, p: Point<Pixels>) -> Option<std::ops::Range<usize>> {
-        let left = self.layout.as_ref()?.text_left;
+        let left = self.view.layout.as_ref()?.text_left;
         let (pl, row) = self.painted_line_at(p)?;
         let x = p.x - left - pl.indent;
         let t = pl.view.tasks.iter().find(|t| {
@@ -3188,7 +3197,7 @@ impl Editor {
     /// `offset_at_point`, which places a caret between characters, this
     /// finds the character itself, for following a link.
     fn char_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
-        let left = self.layout.as_ref()?.text_left;
+        let left = self.view.layout.as_ref()?.text_left;
         let (pl, row) = self.painted_line_at(p)?;
         let x = p.x - left - pl.indent;
         if x < px(0.) {
@@ -3206,7 +3215,7 @@ impl Editor {
 
     /// The column of the table cell painted at window position `p`.
     fn table_col_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
-        let left = self.layout.as_ref()?.text_left;
+        let left = self.view.layout.as_ref()?.text_left;
         let (pl, _) = self.painted_line_at(p)?;
         let x = pl.table_x(p.x - left);
         pl.view.table.as_ref()?;
@@ -3218,7 +3227,7 @@ impl Editor {
     /// Always returns a valid char boundary within the current buffer.
     pub(crate) fn offset_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
         let (top, left, scroll_y) = {
-            let l = self.layout.as_ref()?;
+            let l = self.view.layout.as_ref()?;
             (l.bounds.top(), l.text_left, l.scroll_y)
         };
         let n_lines = self.buffer.len_lines();
@@ -3226,7 +3235,7 @@ impl Editor {
         if y < 0.0 {
             return Some(0);
         }
-        let l = self.layout.as_ref()?;
+        let l = self.view.layout.as_ref()?;
         let g = &l.geometry;
         let line = g.line_at(y, n_lines);
         if y >= g.y_of(n_lines) {
@@ -3274,13 +3283,14 @@ impl Editor {
     /// block's text (see `prepaint`), so it takes no click meant for that.
     /// A blocked remote image's placeholder is at `p`.
     pub(crate) fn remote_button_at(&self, p: Point<Pixels>) -> bool {
-        self.layout
+        self.view
+            .layout
             .as_ref()
             .is_some_and(|l| l.remote_buttons.iter().any(|b| b.contains(&p)))
     }
 
     pub(crate) fn chrome_at(&self, p: Point<Pixels>) -> Option<(usize, usize, Chrome)> {
-        let l = self.layout.as_ref()?;
+        let l = self.view.layout.as_ref()?;
         l.tables.iter().find_map(|b| {
             b.chrome
                 .iter()
@@ -3292,7 +3302,7 @@ impl Editor {
     /// The fenced code block painted at window position `p`, by its start,
     /// and what of it is there.
     pub(crate) fn code_hover_at(&self, p: Point<Pixels>) -> Option<(usize, CodeHit)> {
-        let l = self.layout.as_ref()?;
+        let l = self.view.layout.as_ref()?;
         let b = l.code_boxes.iter().find(|b| b.contains(p))?;
         let on = |r: Option<Bounds<Pixels>>| r.is_some_and(|r| r.contains(&p));
         let hit = if on(b.button) {
@@ -3307,14 +3317,15 @@ impl Editor {
 
     /// `p` is on a Diagram whose source is hidden.
     fn on_hidden_diagram(&self, p: Point<Pixels>) -> bool {
-        self.layout
+        self.view
+            .layout
             .as_ref()
             .is_some_and(|l| l.hidden_diagram(p).is_some())
     }
 
     /// The first line of the grid table at or near window position `p`.
     fn table_hover_at(&self, p: Point<Pixels>) -> Option<usize> {
-        let l = self.layout.as_ref()?;
+        let l = self.view.layout.as_ref()?;
         let m = px(CHROME_MARGIN);
         l.tables
             .iter()
@@ -3327,7 +3338,7 @@ impl Editor {
     /// The grid cell painted at `p`: (its table's first line, the table's
     /// first byte, row, column).
     pub(crate) fn table_cell_at(&self, p: Point<Pixels>) -> Option<(usize, usize, usize, usize)> {
-        let l = self.layout.as_ref()?;
+        let l = self.view.layout.as_ref()?;
         l.tables.iter().find_map(|b| {
             let (r, c) = b.cell_at(p)?;
             Some((b.lines.start, b.span_start, r, c))
@@ -3362,12 +3373,12 @@ impl Editor {
             Chrome::RowGrip(r) => {
                 self.place_in_cell(span_start, (r, 0));
                 self.select_cells(span_start, r..r + 1, 0..cols);
-                self.grip_drag = Some(grip(Axis::Row, r));
+                self.view.grip_drag = Some(grip(Axis::Row, r));
             }
             Chrome::ColGrip(c) => {
                 self.place_in_cell(span_start, (0, c));
                 self.select_cells(span_start, 0..rows, c..c + 1);
-                self.grip_drag = Some(grip(Axis::Col, c));
+                self.view.grip_drag = Some(grip(Axis::Col, c));
             }
             Chrome::AddRow => {
                 self.place_in_cell(span_start, (rows - 1, 0));
@@ -3382,17 +3393,18 @@ impl Editor {
 
     /// Follow a dragged grip to `p`. True when its drop place changed.
     fn drag_grip(&mut self, p: Point<Pixels>) -> bool {
-        let Some(g) = self.grip_drag.clone() else {
+        let Some(g) = self.view.grip_drag.clone() else {
             return false;
         };
         let to = self
+            .view
             .layout
             .as_ref()
             .and_then(|l| l.tables.iter().find(|b| b.lines.start == g.lines_start))
             .and_then(|b| b.drop_at(g.axis, p));
         match to {
             Some(to) if to != g.to => {
-                self.grip_drag = Some(crate::structure::GripDrag { to, ..g });
+                self.view.grip_drag = Some(crate::structure::GripDrag { to, ..g });
                 true
             }
             _ => false,
@@ -3434,20 +3446,20 @@ impl Editor {
         let Some(o) = self.offset_at_point(p) else {
             return;
         };
-        self.drag_unit = None;
+        self.view.drag_unit = None;
         let Some(r) = self.unit_at(count, o) else {
             self.move_to(o, extend, false);
             // A click in a missing cell: its offset alone can't name it.
-            if !extend && self.caret == o {
+            if !extend && self.view.caret == o {
                 if let Some(col) = self.table_col_at_point(p) {
-                    self.live.cell_hint = Some((o, col));
+                    self.view.cell_hint = Some((o, col));
                 }
             }
             return;
         };
         self.move_to(r.start, false, false);
         self.move_to(r.end, true, false);
-        self.drag_unit = Some((count, r));
+        self.view.drag_unit = Some((count, r));
     }
 
     /// The word (count 2) or line (count 3) at `o`.
@@ -3462,13 +3474,13 @@ impl Editor {
     /// Extend the selection to the pointer while dragging.
     pub(crate) fn drag_to(&mut self, p: Point<Pixels>) {
         // From one cell to another: a block of cells, not text.
-        if let Some(d) = self.drag_cell.clone() {
+        if let Some(d) = self.view.drag_cell.clone() {
             match self.table_cell_at(p) {
                 Some((l, _, r, c)) if l == d.lines_start && (r, c) != d.cell => {
-                    if self.cell_sel.as_ref().map(|s| s.head) != Some((r, c)) {
+                    if self.view.cell_sel.as_ref().map(|s| s.head) != Some((r, c)) {
                         // The caret follows the head, as with Shift+arrows.
                         self.place_in_cell(d.span_start, (r, c));
-                        self.cell_sel = Some(crate::structure::CellSel {
+                        self.view.cell_sel = Some(crate::structure::CellSel {
                             span_start: d.span_start,
                             lines_start: d.lines_start,
                             anchor: d.cell,
@@ -3480,19 +3492,19 @@ impl Editor {
                 // Back in the cell it started in: select text from where
                 // the press was.
                 Some((l, ..)) if l == d.lines_start => {
-                    if self.cell_sel.take().is_some() {
+                    if self.view.cell_sel.take().is_some() {
                         self.move_to(d.offset, false, false);
                     }
                 }
                 // Off the table, the block stays as it is.
-                _ if self.cell_sel.is_some() => return,
+                _ if self.view.cell_sel.is_some() => return,
                 _ => {}
             }
         }
         let Some(o) = self.offset_at_point(p) else {
             return;
         };
-        match self.drag_unit.clone() {
+        match self.view.drag_unit.clone() {
             // Union of the first unit and the unit under the pointer, with
             // the caret on the side the pointer is.
             Some((count, first)) => {
@@ -3594,7 +3606,7 @@ mod tests {
     /// The window point at `dx` past the text start of cell `col` on
     /// `line` (or of the text area, for a line without cells), mid-line.
     fn at(e: &Editor, line: usize, col: Option<usize>, dx: f32) -> Point<Pixels> {
-        let l = e.layout.as_ref().expect("painted");
+        let l = e.view.layout.as_ref().expect("painted");
         let pl = l.lines.iter().find(|pl| pl.line == line).expect("line");
         let x = col.map_or(px(0.), |c| pl.cells[c].row_x(0));
         let g = &l.geometry;
@@ -3629,7 +3641,7 @@ mod tests {
             // The caret's row, which scrolling keeps in view, is the text's.
             assert_eq!(g.row_h(0), LINE_H);
             assert_eq!(g.row_h(2), g.height(2));
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             let (bounds, scroll_y, left) = (l.bounds, l.scroll_y, l.text_left);
             let at = |y: f32| point(left + px(4.0), bounds.top() + px(PAD + y) - scroll_y);
             // A click on the text row hits it; on the image, no text.
@@ -3682,15 +3694,15 @@ mod tests {
             e.buffer = Buffer::open(text.as_bytes()).unwrap();
             e.live.reset();
             e.move_to(e.buffer.len_bytes(), false, false);
-            e.follow_caret = false;
+            e.view.follow_caret = false;
             // The delimiter row (line 3) is the first line on screen.
-            e.scroll_y = px(PAD + 3. * crate::LINE_H + 0.5);
+            e.view.scroll_y = px(PAD + 3. * crate::LINE_H + 0.5);
             e
         });
         let vcx = VisualTestContext::from_window(w.into(), cx);
         vcx.run_until_parked();
         w.update(cx, |e, _, _| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             assert_eq!(l.lines.first().map(|pl| pl.line), Some(3));
             let row = l.lines.iter().find(|pl| pl.line == 4).unwrap();
             assert_eq!(row.cells.len(), 2);
@@ -3707,6 +3719,7 @@ mod tests {
         let (w, mut vcx) = painted(cx, &doc);
         w.update(&mut vcx, |e, window, _| {
             assert!(e
+                .view
                 .layout
                 .as_ref()
                 .unwrap()
@@ -3737,7 +3750,7 @@ mod tests {
             // grid for Cell Edits.
             let p = at(e, 4, Some(0), 8.4);
             e.click(p, 1, false);
-            assert_eq!(e.caret, DOC.find("1 |").unwrap() + 1);
+            assert_eq!(e.view.caret, DOC.find("1 |").unwrap() + 1);
             assert!(e.line_view(2).table.is_some());
             // A selection across cells turns it to raw text, and the
             // current geometry changes with it. Until the next paint,
@@ -3751,7 +3764,7 @@ mod tests {
         // Painted again, the same point is on the raw line instead.
         vcx.run_until_parked();
         w.update(&mut vcx, |e, _, _| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             assert!(l.lines.iter().all(|pl| pl.cells.is_empty()));
         })
         .unwrap();
@@ -3768,6 +3781,7 @@ mod tests {
         vcx.run_until_parked();
         w.update(&mut vcx, |e, window, _| {
             let pl = e
+                .view
                 .layout
                 .as_ref()
                 .unwrap()
@@ -3783,6 +3797,7 @@ mod tests {
             let b = DOC.find("2 |").unwrap();
             assert_eq!(super::cell_point(e, 4, b, window), Some((0, two)));
             let l = e
+                .view
                 .layout
                 .as_ref()
                 .unwrap()
@@ -3891,9 +3906,9 @@ mod tests {
         vcx.simulate_mouse_move(over, None, Modifiers::none());
         vcx.run_until_parked();
         w.update(vcx, |e, _, _| {
-            assert_eq!(e.table_hover, Some(2), "the pointer is over the table");
-            assert!(e.layout.as_ref().unwrap().tables[0].shown);
-            let l = e.layout.as_ref().unwrap();
+            assert_eq!(e.view.table_hover, Some(2), "the pointer is over the table");
+            assert!(e.view.layout.as_ref().unwrap().tables[0].shown);
+            let l = e.view.layout.as_ref().unwrap();
             let b = l.tables.iter().find(|b| b.lines.start == 2).unwrap();
             b.chrome
                 .iter()
@@ -3911,7 +3926,7 @@ mod tests {
         let (w, mut vcx) = painted(cx, GRID);
         // Nothing shows until the pointer comes near.
         w.update(&mut vcx, |e, _, _| {
-            let b = &e.layout.as_ref().unwrap().tables[0];
+            let b = &e.view.layout.as_ref().unwrap().tables[0];
             assert!(!b.shown);
             // Yet laid out: a click that beats the hover repaint lands.
             assert!(!b.chrome.is_empty());
@@ -3919,7 +3934,7 @@ mod tests {
         .unwrap();
         let grip = chrome(w, &mut vcx, Chrome::RowGrip(1));
         w.update(&mut vcx, |e, _, _| {
-            let b = &e.layout.as_ref().unwrap().tables[0];
+            let b = &e.view.layout.as_ref().unwrap().tables[0];
             let kinds: Vec<_> = b.chrome.iter().map(|c| c.0).collect();
             assert_eq!(
                 kinds,
@@ -3938,7 +3953,7 @@ mod tests {
         // A click on a row grip selects the row.
         vcx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
         w.update(&mut vcx, |e, _, _| {
-            let s = e.cell_sel.clone().expect("the row is selected");
+            let s = e.view.cell_sel.clone().expect("the row is selected");
             assert_eq!((s.rows(), s.cols()), (1..2, 0..2));
         })
         .unwrap();
@@ -3956,7 +3971,11 @@ mod tests {
                 [["h", "i"], ["3", "4"], ["5", "6"], ["1", "2"]]
             );
             assert!(text.starts_with("para\n\n|") && text.ends_with("|\n\nend\n"));
-            let s = e.cell_sel.clone().expect("the moved row stays selected");
+            let s = e
+                .view
+                .cell_sel
+                .clone()
+                .expect("the moved row stays selected");
             assert_eq!(s.rows(), 3..4);
             e.undo();
             assert_eq!(e.buffer.text(), GRID);
@@ -4039,7 +4058,7 @@ mod tests {
         vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
         vcx.run_until_parked();
         w.update(&mut vcx, |e, _, _| {
-            let s = e.cell_sel.clone().expect("a block of cells");
+            let s = e.view.cell_sel.clone().expect("a block of cells");
             assert_eq!((s.rows(), s.cols()), (1..3, 0..2));
             // Still a grid: no text selection reaches out of a cell.
             assert!(e.sel().is_empty());
@@ -4070,7 +4089,7 @@ mod tests {
         vcx.simulate_mouse_move(back, MouseButton::Left, Modifiers::none());
         vcx.simulate_mouse_up(back, MouseButton::Left, Modifiers::none());
         w.update(&mut vcx, |e, _, _| {
-            assert!(e.cell_sel.is_none());
+            assert!(e.view.cell_sel.is_none());
             assert_eq!(e.selected_text(), "1");
         })
         .unwrap();
@@ -4082,7 +4101,7 @@ mod tests {
         vcx.simulate_mouse_move(back, MouseButton::Left, Modifiers::none());
         vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
         w.update(&mut vcx, |e, _, _| {
-            let s = e.cell_sel.clone().expect("a block of cells");
+            let s = e.view.cell_sel.clone().expect("a block of cells");
             assert_eq!((s.anchor, s.head), ((1, 0), (2, 1)));
             assert_eq!(e.cell_cursor().map(|c| (c.row, c.col)), Some((2, 1)));
         })
@@ -4090,7 +4109,7 @@ mod tests {
         vcx.simulate_mouse_move(back, MouseButton::Left, Modifiers::none());
         vcx.simulate_mouse_up(back, MouseButton::Left, Modifiers::none());
         w.update(&mut vcx, |e, _, _| {
-            assert!(e.cell_sel.is_none());
+            assert!(e.view.cell_sel.is_none());
             assert_eq!(e.selected_text(), "1");
         })
         .unwrap();
@@ -4105,7 +4124,7 @@ mod tests {
         ch: super::Chrome,
     ) -> gpui_kit::Bounds<Pixels> {
         w.update(vcx, |e, _, _| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             let b = l.tables.iter().find(|b| b.lines.start == line).unwrap();
             b.chrome.iter().find(|(c, _)| *c == ch).unwrap().1
         })
@@ -4121,14 +4140,14 @@ mod tests {
         w.update(&mut vcx, |e, _, _| {
             assert!(e.line_view(1).table.is_some());
             assert!(e.line_view(4).table.is_none());
-            assert_eq!(e.layout.as_ref().unwrap().tables[0].lines, 1..4);
+            assert_eq!(e.view.layout.as_ref().unwrap().tables[0].lines, 1..4);
         })
         .unwrap();
         // Where the `+` under the table and the first column's grip would
         // be, over the task's text and the heading's: they are left out.
         let (add, grip) = w
             .update(&mut vcx, |e, _, _| {
-                let b = &e.layout.as_ref().unwrap().tables[0];
+                let b = &e.view.layout.as_ref().unwrap().tables[0];
                 let kinds: Vec<_> = b.chrome.iter().map(|c| c.0).collect();
                 assert_eq!(kinds, [Chrome::RowGrip(1), Chrome::AddCol]);
                 let (x0, x1) = b.cols[0];
@@ -4150,7 +4169,11 @@ mod tests {
         vcx.simulate_click(add, Modifiers::none());
         w.update(&mut vcx, |e, _, _| {
             assert_eq!(e.buffer.text(), doc, "no row appended");
-            assert_eq!(e.buffer.line_of(e.caret), 4, "the caret is in the task");
+            assert_eq!(
+                e.buffer.line_of(e.view.caret),
+                4,
+                "the caret is in the task"
+            );
             // Off the task, so its checkbox is drawn.
             e.move_to(e.buffer.len_bytes(), false, false);
         })
@@ -4177,8 +4200,12 @@ mod tests {
         vcx.simulate_mouse_move(grip, None, Modifiers::none());
         vcx.simulate_click(grip, Modifiers::none());
         w.update(&mut vcx, |e, _, _| {
-            assert!(e.cell_sel.is_none(), "no column selected");
-            assert_eq!(e.buffer.line_of(e.caret), 0, "the caret is in the heading");
+            assert!(e.view.cell_sel.is_none(), "no column selected");
+            assert_eq!(
+                e.buffer.line_of(e.view.caret),
+                0,
+                "the caret is in the heading"
+            );
             assert_eq!(e.buffer.text(), doc);
         })
         .unwrap();
@@ -4190,7 +4217,7 @@ mod tests {
         let (w, mut vcx) = painted(cx, GRID);
         let add = chrome_rect(w, &mut vcx, 2, Chrome::AddRow).center();
         w.update(&mut vcx, |e, _, _| {
-            assert!(!e.layout.as_ref().unwrap().tables[0].shown);
+            assert!(!e.view.layout.as_ref().unwrap().tables[0].shown);
         })
         .unwrap();
         // Over the blank line after the table: no text there to yield to.
@@ -4248,7 +4275,7 @@ mod tests {
         vcx.run_until_parked();
         let selected = w
             .update(&mut vcx, |e, _, _| {
-                assert!(e.cell_sel.is_none(), "no block of cells");
+                assert!(e.view.cell_sel.is_none(), "no block of cells");
                 assert!(e.line_view(4).table.is_some(), "still a grid");
                 e.selected_text()
             })
@@ -4269,7 +4296,7 @@ mod tests {
         .unwrap();
         vcx.simulate_keystrokes("shift-down shift-right");
         w.update(&mut vcx, |e, _, _| {
-            assert!(e.cell_sel.is_none());
+            assert!(e.view.cell_sel.is_none());
             assert_eq!(e.selected_text(), "1 | 2 |\n| 3");
         })
         .unwrap();
@@ -4296,7 +4323,7 @@ mod tests {
         .unwrap();
         redraw(w, &mut vcx);
         w.update(&mut vcx, |e, _, _| {
-            let t = &e.layout.as_ref().unwrap().tables[0];
+            let t = &e.view.layout.as_ref().unwrap().tables[0];
             assert!(t.chrome.is_empty());
         })
         .unwrap();
@@ -4320,13 +4347,13 @@ mod tests {
     }
 
     fn line_of(e: &Editor, line: usize) -> &super::PaintedLine {
-        let l = e.layout.as_ref().expect("painted");
+        let l = e.view.layout.as_ref().expect("painted");
         l.lines.iter().find(|pl| pl.line == line).expect("line")
     }
 
     /// The window point just right of x `x` on row `row` of `line`.
     fn on_row(e: &Editor, line: usize, row: usize, x: Pixels) -> Point<Pixels> {
-        let l = e.layout.as_ref().expect("painted");
+        let l = e.view.layout.as_ref().expect("painted");
         let y = l.geometry.y_of(line) + crate::LINE_H * (row as f32 + 0.5);
         point(
             l.text_left + x + px(1.),
@@ -4339,15 +4366,15 @@ mod tests {
         let (w, mut vcx) = painted(cx, WRAPS);
         redraw(w, &mut vcx);
         w.update(&mut vcx, |e, window, _| {
-            let width = e.column.width;
-            let t = &e.layout.as_ref().unwrap().tables[0];
+            let width = e.view.column.width;
+            let t = &e.view.layout.as_ref().unwrap().tables[0];
             assert!(f32::from(t.right - t.left) <= width + 0.5);
             assert!(t.bar.is_none(), "it fits");
             let pl = line_of(e, 4);
             let n = pl.cells[1].rows.count();
             assert!(n > 1, "the long cell wraps");
             assert_eq!(pl.row_count(), n);
-            let g = &e.layout.as_ref().unwrap().geometry;
+            let g = &e.view.layout.as_ref().unwrap().geometry;
             assert_eq!(g.height(4), crate::LINE_H * n as f32);
             assert_eq!(g.height(2), crate::LINE_H);
             // Each row of the middle column is centred by itself.
@@ -4384,13 +4411,13 @@ mod tests {
         cx.update(crate::bind_editor_keys);
         let (w, mut vcx) = painted(cx, WRAPS);
         let place = |e: &mut Editor, window: &gpui_kit::Window| {
-            let line = e.buffer.line_of(e.caret);
+            let line = e.buffer.line_of(e.view.caret);
             let col = e.cell_cursor().map(|c| c.col);
-            (line, e.point_at(line, e.caret, window).0, col)
+            (line, e.point_at(line, e.view.caret, window).0, col)
         };
         let n = w
             .update(&mut vcx, |e, window, cx| {
-                window.focus(&e.focus, cx);
+                window.focus(&e.view.focus, cx);
                 let header = WRAPS.find("text").unwrap();
                 e.move_to(header, false, false);
                 e.cell_rows(4, 1, window)
@@ -4461,7 +4488,7 @@ mod tests {
         let (w, mut vcx) = painted(cx, &doc);
         redraw(w, &mut vcx);
         let table = |e: &Editor| {
-            let t = &e.layout.as_ref().unwrap().tables[0];
+            let t = &e.view.layout.as_ref().unwrap().tables[0];
             (t.scroll_x, t.max_x, t.bar.is_some())
         };
         w.update(&mut vcx, |e, _, cx| {
@@ -4478,8 +4505,8 @@ mod tests {
         w.update(&mut vcx, |e, window, cx| {
             let (x, max, _) = table(e);
             assert!(x > max - px(60.) && x <= max, "{x} of {max}");
-            let (_, at) = super::cell_point(e, 4, e.caret, window).unwrap();
-            assert!(at > px(0.) && at < px(e.column.width), "{at}");
+            let (_, at) = super::cell_point(e, 4, e.view.caret, window).unwrap();
+            assert!(at > px(0.) && at < px(e.view.column.width), "{at}");
             // A click goes by what shows.
             let p = on_row(e, 4, 0, at - px(3.));
             assert!(e.offset_at_point(p).unwrap() > doc.rfind("unbreak").unwrap());
@@ -4509,7 +4536,7 @@ mod tests {
         let (w, mut vcx) = painted(cx, &doc);
         redraw(w, &mut vcx);
         let state = |e: &Editor| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             (l.tables[0].scroll_x, l.scroll_y)
         };
         let over = w
@@ -4535,7 +4562,7 @@ mod tests {
         // Drag the thumb to the end, the pointer leaving the bar.
         let (thumb, room, max) = w
             .update(&mut vcx, |e, _, _| {
-                let t = &e.layout.as_ref().unwrap().tables[0];
+                let t = &e.view.layout.as_ref().unwrap().tables[0];
                 let bar = t.bar.unwrap();
                 let room = t.right - t.left - bar.thumb.size.width;
                 (bar.thumb.center(), room, t.max_x)
@@ -4554,14 +4581,14 @@ mod tests {
         w.update(&mut vcx, |e, _, _| {
             assert_eq!(state(e).0, max);
             assert!(e.table_bar_drag.is_none());
-            assert_eq!(e.caret, doc.len(), "the press was the bar's");
+            assert_eq!(e.view.caret, doc.len(), "the press was the bar's");
             assert!(e.sel().is_empty());
         })
         .unwrap();
         // A press left of the thumb goes back a page.
         let track = w
             .update(&mut vcx, |e, _, _| {
-                let t = &e.layout.as_ref().unwrap().tables[0];
+                let t = &e.view.layout.as_ref().unwrap().tables[0];
                 point(t.left + px(3.), t.bar.unwrap().thumb.center().y)
             })
             .unwrap();
@@ -4588,7 +4615,7 @@ mod tests {
         .unwrap();
         redraw(w, &mut vcx);
         w.update(&mut vcx, |e, _, _| {
-            let width = px(e.column.width);
+            let width = px(e.view.column.width);
             let shown: Vec<usize> = {
                 let cells = &line_of(e, 4).cells;
                 let shows = |c: &super::PaintedCell| c.x + c.w > px(0.) && c.x < width;
@@ -4606,10 +4633,10 @@ mod tests {
                 e.move_to(o, false, false);
                 assert_eq!(e.cell_cursor().unwrap().col, col);
                 // A dragged column drops there too.
-                let t = &e.layout.as_ref().unwrap().tables[0];
+                let t = &e.view.layout.as_ref().unwrap().tables[0];
                 assert_eq!(t.drop_at(crate::structure::Axis::Col, p), Some(col));
             }
-            let t = &e.layout.as_ref().unwrap().tables[0];
+            let t = &e.view.layout.as_ref().unwrap().tables[0];
             let grips = t
                 .chrome
                 .iter()
@@ -4633,7 +4660,7 @@ mod tests {
             e.scroll_table_to(a, px(50.));
             e.replace_raw(a..b, "", true);
             assert_eq!(e.scrolled_to(a), px(20.));
-            assert_eq!(e.table_scrolls.at.len(), 1);
+            assert_eq!(e.view.table_scrolls.at.len(), 1);
             // Nor does it pass to a table that was not scrolled.
             e.undo();
             e.scroll_table_to(b, px(0.));
@@ -4641,7 +4668,7 @@ mod tests {
             for over in ["", "x"] {
                 e.replace_raw(a..b, over, true);
                 assert!(
-                    e.scrolled_to(a) == px(0.) && e.table_scrolls.at.is_empty(),
+                    e.scrolled_to(a) == px(0.) && e.view.table_scrolls.at.is_empty(),
                     "{over:?}"
                 );
                 e.undo();
@@ -4690,10 +4717,10 @@ mod tests {
         vcx.run_until_parked();
         w.update(vcx, |e, _, _| {
             assert_eq!(
-                e.code_hover,
+                e.view.code_hover,
                 Some((CODE.find("```").unwrap(), super::CodeHit::Block))
             );
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             assert_eq!(l.code_boxes.len(), 1);
             l.code_boxes[0]
                 .button
@@ -4714,7 +4741,7 @@ mod tests {
                 assert_eq!(head.display, "");
                 assert_eq!(head.fence.unwrap().badge.as_deref(), Some("rust"));
                 assert_eq!(e.line_view(4).display, "");
-                (e.buffer.revision(), e.caret)
+                (e.buffer.revision(), e.view.caret)
             })
             .unwrap();
         let button = copy_button(w, &mut vcx);
@@ -4725,7 +4752,7 @@ mod tests {
             "the code between the fences, line endings as in the file"
         );
         w.update(&mut vcx, |e, _, _| {
-            assert_eq!(e.caret, caret, "the caret stays");
+            assert_eq!(e.view.caret, caret, "the caret stays");
             assert_eq!(e.buffer.revision(), rev);
             assert_eq!(e.buffer.text(), CODE);
             assert!(!e.buffer.is_dirty());
@@ -4759,17 +4786,19 @@ mod tests {
             .unwrap();
         copy_button(w, &mut vcx);
         // Scrolled as the keyboard or scrollbar scrolls: no hover.
-        w.update(&mut vcx, |e, _, _| e.scroll_y = px(30.)).unwrap();
-        redraw(w, &mut vcx);
-        w.update(&mut vcx, |e, _, _| assert_eq!(e.code_hover, None))
+        w.update(&mut vcx, |e, _, _| e.view.scroll_y = px(30.))
             .unwrap();
-        w.update(&mut vcx, |e, _, _| e.scroll_y = px(0.)).unwrap();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| assert_eq!(e.view.code_hover, None))
+            .unwrap();
+        w.update(&mut vcx, |e, _, _| e.view.scroll_y = px(0.))
+            .unwrap();
         let button = copy_button(w, &mut vcx);
         vcx.simulate_click(button, Modifiers::none());
         w.update(&mut vcx, |e, _, _| {
-            assert!(e.code_hover.is_some() && e.code_copied.is_some());
+            assert!(e.view.code_hover.is_some() && e.code_copied.is_some());
             e.insert("x", true);
-            assert!(e.code_hover.is_none(), "an edit drops the hover");
+            assert!(e.view.code_hover.is_none(), "an edit drops the hover");
             assert!(e.code_copied.is_none(), "and the Copied label");
         })
         .unwrap();
@@ -4824,7 +4853,7 @@ mod tests {
                 assert!(!e.line_view(2).rule);
             }
             // Line heights never change: no line is a heading.
-            let g = &e.layout.as_ref().unwrap().geometry;
+            let g = &e.view.layout.as_ref().unwrap().geometry;
             assert!((0..3).all(|l| g.height(l) == g.height(4)));
             // Formatting treats it as code, and nothing changed a byte.
             assert_eq!(
@@ -4836,7 +4865,7 @@ mod tests {
         .unwrap();
         // In Reading Mode too.
         w.update(&mut vcx, |e, _, _| {
-            e.live.mode = crate::live::ViewMode::Reading;
+            e.view.mode = crate::live::ViewMode::Reading;
             assert_eq!(e.line_view(0).fence.unwrap().badge.as_deref(), Some("YAML"));
         })
         .unwrap();
@@ -4849,7 +4878,7 @@ mod tests {
         let doc = "- ```c\n\tx;\n  ```\n\nend\n";
         let (w, mut vcx) = painted(cx, doc);
         let copied = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
-            w.update(vcx, |e, _, cx| assert!(e.copy_code_block(e.caret, cx)))
+            w.update(vcx, |e, _, cx| assert!(e.copy_code_block(e.view.caret, cx)))
                 .unwrap();
             vcx.read_from_clipboard().and_then(|c| c.text())
         };
@@ -4888,7 +4917,7 @@ mod tests {
             vcx.simulate_resize(gpui_kit::size(px(width), px(600.)));
             vcx.run_until_parked();
             w.update(&mut vcx, |e, _, _| {
-                let l = e.layout.as_ref().unwrap();
+                let l = e.view.layout.as_ref().unwrap();
                 let b = &l.code_boxes[0];
                 assert_eq!(b.button.is_some(), fits, "at {width}");
                 assert!(b.button.is_none_or(|r| r.left() >= b.left));
@@ -4935,7 +4964,7 @@ mod tests {
             // The grammar may load in the background first.
             vcx.run_until_parked();
             w.update(&mut vcx, |e, _, _| {
-                let l = e.layout.as_ref().expect("painted");
+                let l = e.view.layout.as_ref().expect("painted");
                 let roles = |line: usize| -> Vec<(String, Role)> {
                     let pl = l.lines.iter().find(|pl| pl.line == line).expect("line");
                     let mut at = 0;
@@ -4992,7 +5021,7 @@ mod tests {
         w.update(&mut vcx, |e, _, cx| {
             // At the end, outside the block: nothing to copy.
             assert!(!e.caret_in_fenced_code());
-            assert!(!e.copy_code_block(e.caret, cx));
+            assert!(!e.copy_code_block(e.view.caret, cx));
             // On the closing fence, in Live Preview: both fences show.
             e.move_to(CODE.find("```\r\n\n").unwrap() + 3, false, false);
             assert_eq!(e.line_view(2).display, "```rust");
@@ -5003,8 +5032,10 @@ mod tests {
             assert!(e.caret_in_fenced_code());
         })
         .unwrap();
-        w.update(&mut vcx, |e, _, cx| assert!(e.copy_code_block(e.caret, cx)))
-            .unwrap();
+        w.update(&mut vcx, |e, _, cx| {
+            assert!(e.copy_code_block(e.view.caret, cx))
+        })
+        .unwrap();
         assert_eq!(
             vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("fn a() {}\r\n")
@@ -5022,7 +5053,7 @@ mod tests {
         redraw(w, &mut vcx);
         let (link, check) = w
             .update(&mut vcx, |e, _, _| {
-                assert!(e.layout.as_ref().unwrap().tables[0].chrome.is_empty());
+                assert!(e.view.layout.as_ref().unwrap().tables[0].chrome.is_empty());
                 let link = at(e, 0, None, 8.0);
                 let o = e.char_at_point(link).expect("the link's text");
                 assert_eq!(e.link_at(o).as_deref(), Some("https://e.com"));
@@ -5052,8 +5083,10 @@ mod tests {
         redraw(w, &mut vcx);
         let link = w.update(&mut vcx, |e, _, _| at(e, 0, None, 8.0)).unwrap();
         vcx.simulate_click(link, Modifiers::none());
-        w.update(&mut vcx, |e, _, _| assert_eq!(e.buffer.line_of(e.caret), 0))
-            .unwrap();
+        w.update(&mut vcx, |e, _, _| {
+            assert_eq!(e.buffer.line_of(e.view.caret), 0)
+        })
+        .unwrap();
     }
 
     /// A paragraph of one long line, and what follows it.
@@ -5067,14 +5100,14 @@ mod tests {
 
     /// The painted rows of `line`: (display range, x of the row's start).
     fn rows_of(e: &Editor, line: usize) -> Vec<std::ops::Range<usize>> {
-        let l = e.layout.as_ref().expect("painted");
+        let l = e.view.layout.as_ref().expect("painted");
         let pl = l.lines.iter().find(|pl| pl.line == line).expect("line");
         (0..pl.rows.count()).map(|r| pl.rows.range(r)).collect()
     }
 
     /// The window point `dx` into row `row` of `line`, mid-row.
     fn at_row(e: &Editor, line: usize, row: usize, dx: f32) -> Point<Pixels> {
-        let l = e.layout.as_ref().expect("painted");
+        let l = e.view.layout.as_ref().expect("painted");
         let g = &l.geometry;
         point(
             l.text_left + px(dx),
@@ -5092,14 +5125,14 @@ mod tests {
         w.update(&mut vcx, |e, _, _| e.move_to(0, false, false))
             .unwrap();
         for mode in [ViewMode::Live, ViewMode::Reading, ViewMode::Source] {
-            if w.update(&mut vcx, |e, _, _| e.live.mode).unwrap() != mode {
+            if w.update(&mut vcx, |e, _, _| e.view.mode).unwrap() != mode {
                 // Not the resize: switching modes, drawn before timing.
                 w.update(&mut vcx, |e, _, _| e.set_view_mode(mode)).unwrap();
                 redraw(w, &mut vcx);
             }
             redraw(w, &mut vcx);
             w.update(&mut vcx, |e, _, _| {
-                let col = px(e.column.width);
+                let col = px(e.view.column.width);
                 let rows = rows_of(e, 0);
                 assert!(rows.len() >= 2, "{mode:?}: {rows:?}");
                 // Rows cover the line, in order, each breaking after a space.
@@ -5109,7 +5142,7 @@ mod tests {
                     assert_eq!(r[0].end, r[1].start);
                     assert_eq!(doc.get(r[0].end - 1..r[0].end), Some(" "), "{mode:?}");
                 }
-                let l = e.layout.as_ref().unwrap();
+                let l = e.view.layout.as_ref().unwrap();
                 let pl = l.lines.iter().find(|pl| pl.line == 0).unwrap();
                 for (_, x, row) in pl.rows.iter() {
                     // Only its trailing space may pass the column's edge.
@@ -5138,20 +5171,20 @@ mod tests {
         use crate::live::ViewMode;
         let (w, mut vcx) = painted(cx, &long_doc());
         w.update(&mut vcx, |e, _, _| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             // A wide window: the measure, centred.
-            assert_eq!(e.column.width, crate::wrap::MEASURE);
+            assert_eq!(e.view.column.width, crate::wrap::MEASURE);
             let left = l.text_left - l.bounds.left();
-            let right = l.bounds.right() - (l.text_left + px(e.column.width));
+            let right = l.bounds.right() - (l.text_left + px(e.view.column.width));
             assert!((left - right).abs() < px(1.), "{left:?} {right:?}");
             e.set_view_mode(ViewMode::Source);
         })
         .unwrap();
         redraw(w, &mut vcx);
         w.update(&mut vcx, |e, _, _| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             assert_eq!(l.text_left - l.bounds.left(), px(PAD));
-            assert!(e.column.width > crate::wrap::MEASURE);
+            assert!(e.view.column.width > crate::wrap::MEASURE);
         })
         .unwrap();
     }
@@ -5174,11 +5207,11 @@ mod tests {
             // Down and Up keep to the column, by rows.
             e.move_to(2, false, false);
             e.vertical(1, false, window);
-            assert_eq!(e.caret, rows[1].start + 2);
+            assert_eq!(e.view.caret, rows[1].start + 2);
             e.vertical(1, false, window);
-            assert_eq!(e.caret, rows[2].start + 2);
+            assert_eq!(e.view.caret, rows[2].start + 2);
             e.vertical(-2, false, window);
-            assert_eq!(e.caret, 2);
+            assert_eq!(e.view.caret, 2);
             // Home and End: the row's start and end.
             e.move_to(rows[1].start + 3, false, false);
             let end = e.row_edge(true, window);
@@ -5189,7 +5222,7 @@ mod tests {
             assert_eq!(e.row_edge(true, window), e.buffer.line_end(0));
             // Down from the last row goes to the next line.
             e.vertical(1, false, window);
-            assert_eq!(e.buffer.line_of(e.caret), 1);
+            assert_eq!(e.buffer.line_of(e.view.caret), 1);
         })
         .unwrap();
     }
@@ -5204,7 +5237,7 @@ mod tests {
         redraw(w, &mut vcx);
         w.update(&mut vcx, |e, window, cx| {
             let rows = rows_of(e, 0);
-            let bounds = e.layout.as_ref().unwrap().bounds;
+            let bounds = e.view.layout.as_ref().unwrap().bounds;
             let o = rows[1].start + 1;
             let r = e.bounds_for_range(o..o + 1, bounds, window, cx).unwrap();
             let want = at_row(e, 0, 1, 0.);
@@ -5229,13 +5262,13 @@ mod tests {
         w.update(&mut vcx, |e, _, cx| {
             e.set_view_mode(crate::live::ViewMode::Source);
             e.move_to(0, false, false);
-            e.scroll_y = px(5000.);
+            e.view.scroll_y = px(5000.);
             cx.notify();
         })
         .unwrap();
         redraw(w, &mut vcx);
         let top_line = |e: &Editor| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             l.geometry
                 .line_at(f32::from(l.scroll_y - px(PAD)), e.buffer.len_lines())
         };
@@ -5254,7 +5287,7 @@ mod tests {
                     assert!(n > rows, "narrower: more rows ({n} vs {rows})");
                 }
                 // Painted lines are measured; the rest are estimates.
-                let l = e.layout.as_ref().unwrap();
+                let l = e.view.layout.as_ref().unwrap();
                 for pl in &l.lines {
                     assert_eq!(l.geometry.rows(pl.line), pl.rows.count().max(1));
                 }
@@ -5269,14 +5302,14 @@ mod tests {
         let (w, mut vcx) = painted(cx, &doc);
         w.update(&mut vcx, |e, _, cx| {
             e.move_to(0, false, false);
-            e.scroll_y = px(0.);
+            e.view.scroll_y = px(0.);
             cx.notify();
         })
         .unwrap();
         redraw(w, &mut vcx);
         let (thumb, track, view_h) = w
             .update(&mut vcx, |e, _, _| {
-                let l = e.layout.as_ref().unwrap();
+                let l = e.view.layout.as_ref().unwrap();
                 let sb = l.scrollbar.expect("a long Document has a scrollbar");
                 (sb.thumb, sb.track, l.bounds.size.height)
             })
@@ -5284,16 +5317,16 @@ mod tests {
         // A click in the track below the thumb: a page down.
         let below = point(thumb.center().x, track.bottom() - px(5.));
         vcx.simulate_click(below, Modifiers::none());
-        let scrolled = w.update(&mut vcx, |e, _, _| e.scroll_y).unwrap();
+        let scrolled = w.update(&mut vcx, |e, _, _| e.view.scroll_y).unwrap();
         assert_eq!(scrolled, view_h - px(crate::LINE_H));
         w.update(&mut vcx, |e, _, _| {
-            assert_eq!(e.caret, 0, "the caret stays")
+            assert_eq!(e.view.caret, 0, "the caret stays")
         })
         .unwrap();
         // Dragging the thumb to the bottom scrolls to the end.
         let thumb = w
             .update(&mut vcx, |e, _, _| {
-                e.layout.as_ref().unwrap().scrollbar.unwrap().thumb
+                e.view.layout.as_ref().unwrap().scrollbar.unwrap().thumb
             })
             .unwrap();
         vcx.simulate_mouse_down(thumb.center(), MouseButton::Left, Modifiers::none());
@@ -5309,16 +5342,16 @@ mod tests {
         );
         vcx.run_until_parked();
         w.update(&mut vcx, |e, _, _| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             assert_eq!(l.scroll_y, l.max_scroll);
             assert!(e.scrollbar_drag.is_none());
-            assert_eq!(e.caret, 0);
+            assert_eq!(e.view.caret, 0);
         })
         .unwrap();
         // A short Document has none.
         let (w, _vcx) = painted(cx, "short\n");
         w.update(cx, |e, _, _| {
-            assert!(e.layout.as_ref().unwrap().scrollbar.is_none())
+            assert!(e.view.layout.as_ref().unwrap().scrollbar.is_none())
         })
         .unwrap();
     }
@@ -5644,7 +5677,7 @@ mod tests {
             .flat_map(|m| widths.into_iter().map(move |w| (m, w)))
             .enumerate()
         {
-            if w.update(&mut vcx, |e, _, _| e.live.mode).unwrap() != mode {
+            if w.update(&mut vcx, |e, _, _| e.view.mode).unwrap() != mode {
                 // Not the resize: switching modes, drawn before timing.
                 w.update(&mut vcx, |e, _, _| e.set_view_mode(mode)).unwrap();
                 redraw(w, &mut vcx);
@@ -5654,7 +5687,7 @@ mod tests {
             vcx.run_until_parked();
             times.push(t.elapsed());
             w.update(&mut vcx, |e, _, _| {
-                let l = e.layout.as_ref().unwrap();
+                let l = e.view.layout.as_ref().unwrap();
                 // Only what is in view was shaped.
                 assert!(l.lines.len() < 100, "{}", l.lines.len());
                 assert!(l.scrollbar.is_some());
@@ -5675,7 +5708,7 @@ mod tests {
         let doc = format!("{}\n\nend\n", "**bold** ".repeat(70));
         let (w, mut vcx) = painted(cx, &doc);
         w.update(&mut vcx, |e, window, _| {
-            let painted = e.layout.as_ref().unwrap().lines[0].view.clone();
+            let painted = e.view.layout.as_ref().unwrap().lines[0].view.clone();
             e.move_to(0, false, false);
             e.move_to(e.buffer.line_end(0), true, false);
             let now = e.line_view(0);
@@ -5703,21 +5736,21 @@ mod tests {
             let mut e = Editor::open(None, cx.focus_handle());
             e.buffer = Buffer::open(doc.as_bytes()).unwrap();
             e.live.reset();
-            e.follow_caret = false;
+            e.view.follow_caret = false;
             e
         });
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         vcx.run_until_parked();
         w.update(&mut vcx, |e, _, cx| {
-            assert_eq!(e.layout.as_ref().unwrap().lines[0].line, 0);
-            e.follow_caret = false;
-            e.scroll_y = px(1e9);
+            assert_eq!(e.view.layout.as_ref().unwrap().lines[0].line, 0);
+            e.view.follow_caret = false;
+            e.view.scroll_y = px(1e9);
             cx.notify();
         })
         .unwrap();
         vcx.run_until_parked();
         w.update(&mut vcx, |e, _, _| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             let n = e.buffer.len_lines();
             assert_eq!(l.scroll_y, l.max_scroll);
             let (first, last) =
@@ -5756,8 +5789,8 @@ mod tests {
     fn typing_holds_the_carets_line_on_screen(cx: &mut TestAppContext) {
         // The caret's line's top, from the top of the view.
         let y = |e: &Editor| {
-            let l = e.layout.as_ref().unwrap();
-            f32::from(px(l.geometry.y_of(e.buffer.line_of(e.caret))) - l.scroll_y)
+            let l = e.view.layout.as_ref().unwrap();
+            f32::from(px(l.geometry.y_of(e.buffer.line_of(e.view.caret))) - l.scroll_y)
         };
         for para in [
             "illi till fill ".repeat(30),
@@ -5768,15 +5801,15 @@ mod tests {
             for nth in [0, 2, 6, 8] {
                 w.update(&mut vcx, |e, _, cx| {
                     e.move_to(0, false, false);
-                    e.follow_caret = false;
-                    e.scroll_y = px(1500. + 100. * nth as f32);
+                    e.view.follow_caret = false;
+                    e.view.scroll_y = px(1500. + 100. * nth as f32);
                     cx.notify();
                 })
                 .unwrap();
                 redraw(w, &mut vcx);
                 // As a click: the caret goes to the end of a line in view.
                 w.update(&mut vcx, |e, _, _| {
-                    let l = e.layout.as_ref().unwrap();
+                    let l = e.view.layout.as_ref().unwrap();
                     // The first is cut off at the top.
                     let line = l.lines[nth + 2].line;
                     let end = e.buffer.line_end(line);
@@ -5794,8 +5827,8 @@ mod tests {
                 // Enter goes down by the line's own height, no more.
                 let h = w
                     .update(&mut vcx, |e, _, _| {
-                        let line = e.buffer.line_of(e.caret);
-                        let h = e.layout.as_ref().unwrap().geometry.height(line);
+                        let line = e.buffer.line_of(e.view.caret);
+                        let h = e.view.layout.as_ref().unwrap().geometry.height(line);
                         e.insert("\n", true);
                         h
                     })
@@ -5812,7 +5845,7 @@ mod tests {
     #[gpui_kit::test]
     fn typing_holds_the_view_at_the_documents_ends(cx: &mut TestAppContext) {
         let top = |e: &Editor, line: usize| {
-            let l = e.layout.as_ref().unwrap();
+            let l = e.view.layout.as_ref().unwrap();
             f32::from(px(l.geometry.y_of(line)) - l.scroll_y)
         };
         for para in ["WOMWM MAWMW ".repeat(30), "illi till fill ".repeat(30)] {
@@ -5820,20 +5853,20 @@ mod tests {
             for (scroll, nth) in [(0., 4), (0., 0), (1e6, 1), (1e6, 4)] {
                 w.update(&mut vcx, |e, _, cx| {
                     e.move_to(0, false, false);
-                    e.follow_caret = false;
-                    e.scroll_y = px(scroll);
+                    e.view.follow_caret = false;
+                    e.view.scroll_y = px(scroll);
                     cx.notify();
                 })
                 .unwrap();
                 redraw(w, &mut vcx);
                 let (line, at) = w
                     .update(&mut vcx, |e, _, _| {
-                        let l = e.layout.as_ref().unwrap();
+                        let l = e.view.layout.as_ref().unwrap();
                         let line = l.lines[nth].line;
                         let start = e.buffer.line_start(line);
                         // In a row that is in view.
                         let end = e.buffer.line_end(line);
-                        let scroll = e.scroll_y;
+                        let scroll = e.view.scroll_y;
                         e.move_to(if scroll > px(0.) { end } else { start }, false, false);
                         (line, scroll)
                     })
@@ -5863,8 +5896,8 @@ mod tests {
             let (w, mut vcx) = painted(cx, &format!("line{nl}{nl}").repeat(200));
             w.update(&mut vcx, |e, _, cx| {
                 e.move_to(0, false, false);
-                e.follow_caret = false;
-                e.scroll_y = px(1000.);
+                e.view.follow_caret = false;
+                e.view.scroll_y = px(1000.);
                 cx.notify();
             })
             .unwrap();
@@ -5874,20 +5907,20 @@ mod tests {
             for back in [1, 4] {
                 let before = w
                     .update(&mut vcx, |e, _, _| {
-                        let l = e.layout.as_ref().unwrap();
+                        let l = e.view.layout.as_ref().unwrap();
                         let line = (l.lines[10].line..)
                             .find(|&l| e.buffer.line_end(l) > e.buffer.line_start(l))
                             .unwrap();
                         let at = e.buffer.line_start(line);
                         e.move_to(e.buffer.line_start(line - back), false, false);
                         e.move_to(at, true, false);
-                        e.scroll_y
+                        e.view.scroll_y
                     })
                     .unwrap();
                 redraw(w, &mut vcx);
                 w.update(&mut vcx, |e, _, _| e.delete(false)).unwrap();
                 redraw(w, &mut vcx);
-                let now = w.update(&mut vcx, |e, _, _| e.scroll_y).unwrap();
+                let now = w.update(&mut vcx, |e, _, _| e.view.scroll_y).unwrap();
                 assert_eq!(now, before, "{back} lines deleted, {nl:?}");
             }
         }
@@ -5909,8 +5942,8 @@ mod tests {
             .unwrap();
         redraw(w, &mut vcx);
         let y = |e: &Editor| {
-            let l = e.layout.as_ref().unwrap();
-            f32::from(px(l.geometry.y_of(e.buffer.line_of(e.caret))) - l.scroll_y)
+            let l = e.view.layout.as_ref().unwrap();
+            f32::from(px(l.geometry.y_of(e.buffer.line_of(e.view.caret))) - l.scroll_y)
         };
         let before = w.update(&mut vcx, |e, _, _| y(e)).unwrap();
         w.update(&mut vcx, |e, _, _| e.insert("~", false)).unwrap();
@@ -5931,7 +5964,10 @@ mod tests {
         })
         .unwrap();
         redraw(w, &mut vcx);
-        assert_eq!(w.update(&mut vcx, |e, _, _| e.scroll_y).unwrap(), px(0.));
+        assert_eq!(
+            w.update(&mut vcx, |e, _, _| e.view.scroll_y).unwrap(),
+            px(0.)
+        );
         for text in ["pasted\n".repeat(5), "\n".to_string()] {
             w.update(&mut vcx, |e, _, cx| {
                 e.move_to(0, false, false);
@@ -5941,8 +5977,8 @@ mod tests {
             .unwrap();
             redraw(w, &mut vcx);
             w.update(&mut vcx, |e, _, _| {
-                assert_eq!(e.scroll_y, px(0.), "after inserting {text:?}");
-                assert_eq!(e.layout.as_ref().unwrap().lines[0].line, 0);
+                assert_eq!(e.view.scroll_y, px(0.), "after inserting {text:?}");
+                assert_eq!(e.view.layout.as_ref().unwrap().lines[0].line, 0);
             })
             .unwrap();
         }
@@ -6001,7 +6037,7 @@ mod tests {
         let (w, mut vcx) = painted(cx, &doc);
         let rows = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
             w.update(vcx, |e, _, _| {
-                let l = e.layout.as_ref().unwrap();
+                let l = e.view.layout.as_ref().unwrap();
                 for pl in &l.lines {
                     assert_eq!(l.geometry.rows(pl.line), pl.rows.count().max(1));
                 }

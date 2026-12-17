@@ -256,7 +256,7 @@ impl Ribbon {
             .editor
             .as_ref()
             .and_then(WeakEntity::upgrade)
-            .is_some_and(|e| e.read(cx).marked.is_some());
+            .is_some_and(|e| e.read(cx).view.marked.is_some());
         if composing {
             return;
         }
@@ -462,7 +462,7 @@ impl Ribbon {
     pub(crate) fn announce(&self, what: &str, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_ref().and_then(WeakEntity::upgrade) {
             e.update(cx, |e, cx| {
-                e.a11y_notice = Some((e.caret, what.to_string()));
+                e.view.a11y_notice = Some((e.view.caret, what.to_string()));
                 cx.notify();
             });
         }

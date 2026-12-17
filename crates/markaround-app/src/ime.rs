@@ -31,18 +31,18 @@ impl Editor {
     fn input_target(&self, range_utf16: Option<Range<usize>>) -> Option<Range<usize>> {
         match range_utf16 {
             Some(r) => self.to_bytes_exact(&r),
-            None => Some(self.marked.clone().unwrap_or_else(|| self.sel())),
+            None => Some(self.view.marked.clone().unwrap_or_else(|| self.sel())),
         }
     }
 
     /// Drop the composition and every edit it made, restoring the caret to
     /// where it began.
     fn cancel_composition(&mut self) {
-        self.marked = None;
+        self.view.marked = None;
         if let Some(Reverted { caret, change }) = self.buffer.cancel_open_group() {
-            self.live.follow(&self.buffer, change);
-            self.caret = caret;
-            self.anchor = caret;
+            self.text_changed(change);
+            self.view.caret = caret;
+            self.view.anchor = caret;
         }
         // Where the Cell Edit's patch began may be outside the cell.
         self.settle_in_cell();
@@ -100,7 +100,7 @@ impl EntityInputHandler for Editor {
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
             range: self.to_utf16(&self.sel()),
-            reversed: self.caret < self.anchor,
+            reversed: self.view.caret < self.view.anchor,
         })
     }
 
@@ -109,7 +109,7 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.marked.as_ref().map(|r| self.to_utf16(r))
+        self.view.marked.as_ref().map(|r| self.to_utf16(r))
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -140,8 +140,8 @@ impl EntityInputHandler for Editor {
         let Some(r) = self.input_target(range_utf16) else {
             return;
         };
-        if self.marked.is_some() {
-            if text.is_empty() && self.marked.as_ref() == Some(&r) {
+        if self.view.marked.is_some() {
+            if text.is_empty() && self.view.marked.as_ref() == Some(&r) {
                 self.cancel_composition();
             } else {
                 self.replace_range(r, text, false);
@@ -173,7 +173,7 @@ impl EntityInputHandler for Editor {
         // Where the preedit lands: in a table cell, possibly elsewhere than
         // `r`, and escaped.
         let mut landed = start..start + new_text.len();
-        match self.marked.clone() {
+        match self.view.marked.clone() {
             Some(m) if new_text.is_empty() && m == r => {
                 self.cancel_composition();
                 cx.notify();
@@ -193,18 +193,18 @@ impl EntityInputHandler for Editor {
                 // A new composition starts its own undo group. Mark first so
                 // the preedit is not journaled.
                 self.buffer.commit_group();
-                self.marked = Some(r.clone());
+                self.view.marked = Some(r.clone());
                 match self.splice(r, new_text, false) {
                     Some(l) => landed = l,
                     None => {
-                        self.marked = None;
+                        self.view.marked = None;
                         return;
                     }
                 }
             }
         }
         let start = landed.start;
-        self.marked = Some(landed);
+        self.view.marked = Some(landed);
         if new_text.is_empty() {
             self.end_composition();
         }
@@ -212,6 +212,7 @@ impl EntityInputHandler for Editor {
         // which a Cell Edit may have written differently (`\|`, `<br>`).
         if let Some(sel) = new_selected_range {
             let written = self
+                .view
                 .marked
                 .clone()
                 .and_then(|m| self.buffer.slice(m))
@@ -233,8 +234,8 @@ impl EntityInputHandler for Editor {
                     self.buffer.next_char(o)
                 }
             };
-            self.anchor = snap(start + to_byte(sel.start));
-            self.caret = snap(start + to_byte(sel.end));
+            self.view.anchor = snap(start + to_byte(sel.start));
+            self.view.caret = snap(start + to_byte(sel.end));
         }
         cx.notify();
     }
@@ -261,9 +262,9 @@ impl EntityInputHandler for Editor {
         let o = element_bounds.origin;
         let g = self.geometry_rc();
         let row_h = g.row_h(line);
-        let y = px(PAD + g.y_of(line) + row_h * row as f32) - self.scroll_y;
+        let y = px(PAD + g.y_of(line) + row_h * row as f32) - self.view.scroll_y;
         Some(Bounds::new(
-            point(o.x + px(self.column.left) + x0, o.y + y),
+            point(o.x + px(self.view.column.left) + x0, o.y + y),
             size((x1 - x0).max(px(2.0)), px(row_h)),
         ))
     }
@@ -317,7 +318,7 @@ mod tests {
             let other = e.add_view(win, cx);
             at_end(e);
             e.replace_and_mark_text_in_range(None, "n", None, win, cx);
-            assert!(e.marked.is_some());
+            assert!(e.view.marked.is_some());
             let sel = gpui_kit::accesskit::TextSelection {
                 anchor: gpui_kit::accesskit::TextPosition {
                     node: gpui_kit::accesskit::NodeId(0),
@@ -330,8 +331,8 @@ mod tests {
             };
             e.a11y_select_in(other, &sel, win, cx);
             assert_eq!(e.view_id(), other);
-            assert!(e.focus.is_focused(win));
-            assert_eq!(e.with_view(first, |e| e.marked.clone()), Some(None));
+            assert!(e.view.focus.is_focused(win));
+            assert_eq!(e.with_view(first, |e| e.view.marked.clone()), Some(None));
             assert_eq!(e.buffer.text(), "abn", "the composed text stays");
         });
     }
@@ -346,7 +347,7 @@ mod tests {
             // A commit containing whitespace must not split the group.
             e.replace_text_in_range(None, "日本 ", win, cx);
             assert_eq!(e.buffer.text(), "ab日本 ");
-            assert!(e.marked.is_none());
+            assert!(e.view.marked.is_none());
             e.undo();
             assert_eq!(e.buffer.text(), "ab");
         });
@@ -382,7 +383,7 @@ mod tests {
             at_end(e);
             e.replace_and_mark_text_in_range(None, "n", None, win, cx);
             e.replace_and_mark_text_in_range(Some(0..1), "", None, win, cx);
-            assert!(e.marked.is_none());
+            assert!(e.view.marked.is_none());
             assert_eq!(e.buffer.text(), "bn");
             assert!(e
                 .journal
@@ -423,7 +424,7 @@ mod tests {
             e.replace_and_mark_text_in_range(None, "", None, win, cx);
             assert_eq!(e.buffer.text(), "hello");
             assert!(!e.buffer.is_dirty());
-            assert_eq!(e.caret, 5);
+            assert_eq!(e.view.caret, 5);
             assert_eq!(e.buffer.undo(), None);
             assert!(e
                 .journal
@@ -472,11 +473,11 @@ mod tests {
             e.replace_and_mark_text_in_range(None, "a", None, win, cx);
             e.replace_text_in_range(None, "one\ntwo\tx", win, cx);
             assert_eq!(e.buffer.text(), "one\ntwo\tx");
-            assert!(e.marked.is_none());
+            assert!(e.view.marked.is_none());
             // Other control characters are refused, and end the composition.
             e.replace_and_mark_text_in_range(None, "k", None, win, cx);
             e.replace_text_in_range(None, "\u{7}", win, cx);
-            assert!(e.marked.is_none());
+            assert!(e.view.marked.is_none());
             assert_eq!(e.buffer.text(), "one\ntwo\txk");
         });
     }
@@ -490,7 +491,7 @@ mod tests {
             e.replace_and_mark_text_in_range(None, "k", None, win, cx);
             e.replace_text_in_range(None, "x", win, cx);
             assert_eq!(e.buffer.text(), "abc");
-            assert!(e.marked.is_none());
+            assert!(e.view.marked.is_none());
         });
     }
 
@@ -503,7 +504,7 @@ mod tests {
             e.replace_and_mark_text_in_range(None, "k", None, win, cx);
             e.replace_text_in_range(None, "x", win, cx);
             assert_eq!(e.buffer.text(), "abc");
-            assert!(e.marked.is_none());
+            assert!(e.view.marked.is_none());
             e.toggle_reading_mode();
             assert!(e.accepts_text_input(win, cx));
         });
@@ -513,13 +514,13 @@ mod tests {
     fn edit_drops_drag_unit(cx: &mut TestAppContext) {
         let w = editor(cx, "hello");
         with(cx, w, |e, win, cx| {
-            e.dragging = true;
-            e.drag_unit = Some((2, 0..5));
+            e.view.dragging = true;
+            e.view.drag_unit = Some((2, 0..5));
             e.move_to(0, false, false);
             e.move_to(5, true, false);
             e.replace_text_in_range(None, "", win, cx);
             assert_eq!(e.buffer.text(), "");
-            assert!(e.drag_unit.is_none() && !e.dragging);
+            assert!(e.view.drag_unit.is_none() && !e.view.dragging);
         });
     }
 
@@ -538,12 +539,12 @@ mod tests {
             e.move_to(3, false, false);
             // AltGr+Home: Ctrl+Alt with character input.
             e.on_key(&key("ctrl-alt-home", true), win, cx);
-            assert_eq!(e.caret, 3);
+            assert_eq!(e.view.caret, 3);
             // Ctrl+Alt is never Ctrl, even without the platform's hint.
             e.on_key(&key("ctrl-alt-a", false), win, cx);
-            assert_eq!((e.anchor, e.caret), (3, 3));
+            assert_eq!((e.view.anchor, e.view.caret), (3, 3));
             e.on_key(&key("ctrl-home", false), win, cx);
-            assert_eq!(e.caret, 0);
+            assert_eq!(e.view.caret, 0);
         });
     }
 
@@ -559,7 +560,7 @@ mod tests {
             at_end(e);
             e.replace_and_mark_text_in_range(None, "k", None, win, cx);
             e.save(cx);
-            assert!(e.marked.is_none());
+            assert!(e.view.marked.is_none());
             assert!(!e.buffer.is_dirty());
             assert_eq!(std::fs::read(&path).unwrap(), b"abk");
         });
