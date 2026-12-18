@@ -3037,3 +3037,35 @@ fn wrapped_code_lines_are_the_wrapped_blocks(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// A table shown as raw text, while a selection reaches across its cells,
+/// scrolls sideways as its grid does, under the same key, following the
+/// caret: it is not cut off at the window's edge.
+#[gpui_kit::test]
+fn a_raw_table_scrolls_sideways_with_the_caret(cx: &mut TestAppContext) {
+    let long = "word ".repeat(80);
+    let doc = format!(
+        "| a | b |\n|---|---|\n| {} | end |\n\nafter\n",
+        long.trim_end()
+    );
+    let (w, mut vcx) = painted(cx, &doc);
+    w.update(&mut vcx, |e, _, cx| {
+        e.move_to(doc.find("a |").unwrap(), false, false);
+        e.move_to(doc.find("end").unwrap() + 3, true, false);
+        assert!(e.line_view(2).table.is_none(), "raw");
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        let (x, right) = line_of(e, 2).side.expect("scrolls sideways");
+        assert!(x > px(0.), "scrolled to the caret: {x:?}");
+        let l = e.view.layout.as_ref().unwrap();
+        assert!(l.wides.iter().any(|w| w.key == table(0)));
+        assert!(e.scrolled_to(table(0)) > px(0.));
+        // Its first line, unscrolled text and all, scrolls with it.
+        assert_eq!(line_of(e, 0).side.map(|s| s.1), Some(right));
+    })
+    .unwrap();
+}

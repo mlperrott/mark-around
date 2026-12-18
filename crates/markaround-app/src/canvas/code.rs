@@ -148,7 +148,7 @@ impl Drawing {
         if s.looks.iter().any(|d| d.hidden && d.lines.contains(&line)) {
             return None;
         }
-        let (key, lines) = e.code_block_of(line, view)?;
+        let (key, lines) = e.side_block_of(line, view)?;
         // In a pane too narrow for its text, or quoted too deep, nothing
         // of it shows to scroll.
         let shows = s.col_right - origin.x;
@@ -383,12 +383,35 @@ impl Editor {
         widest
     }
 
-    /// The code block `line` is in, as `code_block_of`, if it scrolls
-    /// sideways: the view does not wrap it.
+    /// The block of lines that don't wrap `line` is in, `view` being its
+    /// view: a code block, as `code_block_of`, or a table shown as raw text
+    /// (while a selection reaches across its cells), which scrolls as its
+    /// grid does, under the same key.
+    pub(super) fn side_block_of(
+        &mut self,
+        line: usize,
+        view: &LineView,
+    ) -> Option<(BlockKey, Range<usize>)> {
+        if let Some(block) = self.code_block_of(line, view) {
+            return Some(block);
+        }
+        if view.table.is_some() || view.code_block {
+            return None;
+        }
+        let lines = self.table_lines_of(line)?;
+        Some((
+            (Sideways::Table, self.buffer.line_start(lines.start)),
+            lines,
+        ))
+    }
+
+    /// The block `line` is in, as `side_block_of`, if it scrolls sideways:
+    /// the view does not wrap it.
     fn code_scroller(&mut self, line: usize, view: &LineView) -> Option<(BlockKey, Range<usize>)> {
-        let (key, lines) = self.code_block_of(line, view)?;
+        let (key, lines) = self.side_block_of(line, view)?;
         self.carry_side_scrolls();
-        (!self.view.side_scrolls.wrapped.contains(&key.1)).then_some((key, lines))
+        let wrapped = key.0 == Sideways::Code && self.view.side_scrolls.wrapped.contains(&key.1);
+        (!wrapped).then_some((key, lines))
     }
 
     /// The view wraps the code block `line`, whose view is `view`, is in.
