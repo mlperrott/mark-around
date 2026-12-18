@@ -30,8 +30,8 @@
 
 use crate::paths::{write_whole, Durability};
 use gpui_kit::{
-    point, px, size, App, Bounds, DisplayId, Global, Pixels, Task, Window, WindowBounds, WindowId,
-    WindowVisibility,
+    point, px, size, AnyWindowHandle, App, Bounds, DisplayId, Global, Pixels, Task, Window,
+    WindowBounds, WindowId, WindowVisibility,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -155,10 +155,17 @@ impl Placement {
             WindowBounds::Maximized(b) => (State::Maximized, b),
             WindowBounds::Fullscreen(b) => (State::Fullscreen, b),
         };
-        // Not every system says so in its bounds (X11, macOS).
+        let frame = window.bounds();
+        let area = window.display(cx).map(|d| d.visible_bounds());
+        // Not every system says so in its bounds (X11, macOS). macOS
+        // calls a window maximized by its size alone: it must fill the
+        // usable area, not just be as big.
         if window.is_fullscreen() {
             state = State::Fullscreen;
-        } else if state == State::Windowed && window.is_maximized() {
+        } else if state == State::Windowed
+            && window.is_maximized()
+            && area.is_some_and(|a| near(a.origin, frame.origin))
+        {
             state = State::Maximized;
         }
         let chrome = if cfg!(target_os = "macos") && state == State::Windowed {
@@ -176,10 +183,12 @@ impl Placement {
             f32::from(b.size.width),
             f32::from(b.size.height),
         ];
-        // Maximized goes back to where it last rested, which macOS and
-        // X11 do not say.
-        let bounds = match (state, rest) {
-            (State::Maximized, Some(rest)) => rest,
+        // A system that says where a maximized or full-screen window goes
+        // back to (Windows, Wayland, macOS full screen) gives bounds other
+        // than where it is; one that does not (macOS zoom, X11) gives
+        // where it is: it goes back to where it last rested.
+        let bounds = match rest {
+            Some(rest) if state != State::Windowed && b == frame => rest,
             _ => now,
         };
         Placement {
@@ -240,6 +249,8 @@ pub(crate) fn restore<I: Copy>(p: &Placement, screens: &[Screen<I>]) -> Option<(
     let open_h = (h - p.chrome).max(1.0);
     let b = Bounds::new(point(px(x), px(y)), size(px(w), px(open_h)));
     let bounds = match p.state {
+        // Already filling it: maximizing would be a toggle (macOS zoom).
+        State::Maximized if w >= aw && h >= ah => WindowBounds::Windowed(b),
         State::Windowed => WindowBounds::Windowed(b),
         State::Maximized => WindowBounds::Maximized(b),
         State::Fullscreen => WindowBounds::Fullscreen(b),
@@ -271,22 +282,34 @@ fn pick<'a, I>(p: &Placement, screens: &'a [Screen<I>]) -> Option<&'a Screen<I>>
     }
 }
 
-/// Where a window about to open goes, and on which display: the first of
-/// a launch where the last used was, a later one cascaded from the
-/// active one; `None` for the system's default.
-pub(crate) fn opening(cx: &mut App) -> (Option<WindowBounds>, Option<DisplayId>) {
-    cx.default_global::<Pending>().opening = None;
+/// Where a window about to open goes, on which display, and where it
+/// goes back to from maximized: `None`s for the system's default.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Opening {
+    pub bounds: Option<WindowBounds>,
+    pub display: Option<DisplayId>,
+    rest: Option<[f32; 4]>,
+}
+
+/// Where a window about to open goes: the first of a launch where the
+/// last used was, a later one cascaded from the active one.
+pub(crate) fn opening(cx: &mut App) -> Opening {
     let at = if cx.windows().is_empty() {
         first_window(cx)
     } else {
         next_window(cx)
     };
-    at.unzip()
+    at.map(|(bounds, display, rest)| Opening {
+        bounds: Some(bounds),
+        display: Some(display),
+        rest: Some(rest),
+    })
+    .unwrap_or_default()
 }
 
 /// Where the first window of a launch opens: where a window of this run
 /// last was, else from the file.
-fn first_window(cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
+fn first_window(cx: &mut App) -> Option<(WindowBounds, DisplayId, [f32; 4])> {
     let pending = cx.default_global::<Pending>();
     let p = match pending.last.clone() {
         Some(p) => p,
@@ -299,22 +322,44 @@ fn first_window(cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
             p
         }
     };
-    open_at(&p, cx)
+    open_at(&p, &screens(cx))
 }
 
-/// Where a later window opens: cascaded from the active one, by its
-/// bounds as kept here rather than GPUI's, which on macOS would make each
-/// a title bar taller.
-fn next_window(cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
-    let active = cx.active_window()?;
-    let p = active
-        .update(cx, |_, window, cx| measure(window, cx))
-        .ok()?;
+/// Where a later window opens: cascaded from the active window (else
+/// the one used last, else where that was), by its bounds as kept here
+/// rather than GPUI's, which on macOS would make each a title bar
+/// taller; on that window's display.
+fn next_window(cx: &mut App) -> Option<(WindowBounds, DisplayId, [f32; 4])> {
+    let live = cx.windows();
+    let from = cx.active_window().or_else(|| {
+        cx.default_global::<Pending>()
+            .used
+            .filter(|h| live.contains(h))
+    });
+    let measured = from.and_then(|h| {
+        h.update(cx, |_, window, cx| {
+            let p = measure(window, cx);
+            let screen = window.display(cx).map(|d| Screen {
+                id: d.id(),
+                uuid: p.display.clone(),
+                area: d.visible_bounds(),
+            });
+            (p, screen)
+        })
+        .ok()
+    });
+    let (p, screen) = match measured {
+        Some(m) => m,
+        None => (cx.default_global::<Pending>().last.clone()?, None),
+    };
     if !p.usable() {
         return None;
     }
-    let area = pick(&p, &screens(cx))?.area;
-    open_at(&p.cascaded(area), cx)
+    let screen = match screen {
+        Some(s) => s,
+        None => pick(&p, &screens(cx))?.clone(),
+    };
+    open_at(&p.cascaded(screen.area), std::slice::from_ref(&screen))
 }
 
 /// The displays, the primary first, the fallback.
@@ -334,30 +379,84 @@ fn screens(cx: &App) -> Vec<Screen<DisplayId>> {
         .collect()
 }
 
-/// Open a window at `p`, made to fit; its bounds, title bar and all, are
-/// kept for [`opened`] as where it goes back to from maximized.
-fn open_at(p: &Placement, cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
-    let (at, id) = restore(p, &screens(cx))?;
+/// Open a window at `p` on one of `screens`, made to fit; with its
+/// bounds, title bar and all, as where it goes back to from maximized.
+fn open_at(
+    p: &Placement,
+    screens: &[Screen<DisplayId>],
+) -> Option<(WindowBounds, DisplayId, [f32; 4])> {
+    let (at, id) = restore(p, screens)?;
     let b = at.get_bounds();
-    cx.default_global::<Pending>().opening = Some([
+    let rest = [
         f32::from(b.origin.x),
         f32::from(b.origin.y),
         f32::from(b.size.width),
         f32::from(b.size.height) + p.chrome,
-    ]);
-    Some((at, id))
+    ];
+    Some((at, id, rest))
 }
 
-/// `window` has just opened, at what [`opening`] said: keep that as
-/// where it goes back to from maximized, and note where it is once it is
-/// drawn, as it may be active already, before it could be observed.
-pub(crate) fn opened(window: &mut Window, cx: &mut App) {
+/// `window` has just opened, at `opening`: keep where it goes back to
+/// from maximized (where it opened, else where it is), forget windows
+/// gone, and note where it is once it is drawn, as it may be active
+/// already, before that could be observed.
+pub(crate) fn opened(window: &mut Window, opening: &Opening, cx: &mut App) {
     let id = window.window_handle().window_id();
+    let rest = opening.rest.or_else(|| {
+        let b = window.bounds();
+        (!window.is_maximized() && !window.is_fullscreen()).then(|| bounds_of(b))
+    });
+    let live: Vec<WindowId> = cx.windows().iter().map(|h| h.window_id()).collect();
     let pending = cx.default_global::<Pending>();
-    if let Some(b) = pending.opening.take() {
-        pending.rest.insert(id, b);
+    pending.rest.retain(|w, _| live.contains(w));
+    pending.settling.retain(|w, _| live.contains(w));
+    if let Some(rest) = rest {
+        pending.rest.insert(id, rest);
     }
     window.on_next_frame(|window, cx| note(window, cx));
+}
+
+/// `window` moved or resized: once it has rested windowed, that is where
+/// it goes back to from maximized; and note where it is.
+pub(crate) fn moved(window: &Window, cx: &mut App) {
+    let handle = window.window_handle();
+    let id = handle.window_id();
+    let bg = cx.background_executor().clone();
+    // Measured again once it has rested, not before, nor the sizes a
+    // zoom passes through: each window on its own, active or not.
+    let settling = cx.spawn(async move |cx| {
+        bg.timer(SETTLE).await;
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    let windowed = matches!(window.window_bounds(), WindowBounds::Windowed(_))
+                        && !window.is_maximized()
+                        && !window.is_fullscreen();
+                    if windowed {
+                        let b = bounds_of(window.bounds());
+                        cx.default_global::<Pending>().rest.insert(id, b);
+                    }
+                })
+                .ok()
+        });
+    });
+    cx.default_global::<Pending>().settling.insert(id, settling);
+    note(window, cx);
+}
+
+/// `b` as `[x, y, width, height]`.
+fn bounds_of(b: Bounds<Pixels>) -> [f32; 4] {
+    [
+        f32::from(b.origin.x),
+        f32::from(b.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height),
+    ]
+}
+
+/// Within a pixel.
+fn near(a: gpui_kit::Point<Pixels>, b: gpui_kit::Point<Pixels>) -> bool {
+    f32::from(a.x - b.x).abs() < 1.0 && f32::from(a.y - b.y).abs() < 1.0
 }
 
 /// Where `window` is now, by what is kept of it.
@@ -368,18 +467,19 @@ fn measure(window: &Window, cx: &mut App) -> Placement {
     Placement::of(window, cx, chrome, rest)
 }
 
-/// Where the active window last was, what of it is written, the wait
-/// before the next write, the title bar's height last measured, where
-/// each window last rested windowed, and where the window opening now
-/// goes.
+/// Where the window used last was and which it was, what of it is
+/// written, the wait before the next write, the title bar's height last
+/// measured, and for each window where it last rested windowed and the
+/// wait to measure that again.
 #[derive(Default)]
 struct Pending {
     last: Option<Placement>,
+    used: Option<AnyWindowHandle>,
     written: Option<Placement>,
     write: Option<Task<()>>,
     chrome: f32,
     rest: HashMap<WindowId, [f32; 4]>,
-    opening: Option<[f32; 4]>,
+    settling: HashMap<WindowId, Task<()>>,
 }
 
 impl Global for Pending {}
@@ -411,23 +511,25 @@ pub(crate) fn note(window: &Window, cx: &mut App) {
     if !p.usable() {
         return;
     }
+    let handle = window.window_handle();
     let pending = cx.default_global::<Pending>();
     pending.chrome = p.chrome;
+    pending.used = Some(handle);
     if pending.last.as_ref() == Some(&p) {
         return;
     }
     pending.last = Some(p.clone());
-    let n = NOTED.fetch_add(1, Ordering::SeqCst) + 1;
-    let id = window.window_handle().window_id();
     let bg = cx.background_executor().clone();
     let task = cx.spawn(async move |cx| {
         bg.timer(SETTLE).await;
-        // Rested windowed: where it goes back to from maximized. Not
-        // before, nor the sizes a zoom passes through.
-        if p.state == State::Windowed {
-            let b = p.bounds;
-            cx.update(|cx| cx.default_global::<Pending>().rest.insert(id, b));
-        }
+        // Where it is once it has rested, which a zoom or full screen
+        // still under way when it was noted may have changed.
+        let p = cx.update(|cx| {
+            let p = again(handle, cx).unwrap_or(p);
+            cx.default_global::<Pending>().last = Some(p.clone());
+            p
+        });
+        let n = NOTED.fetch_add(1, Ordering::SeqCst) + 1;
         let kept = p.clone();
         let written = bg.spawn(async move { write(&path, &kept, n) }).await;
         match written {
@@ -440,14 +542,31 @@ pub(crate) fn note(window: &Window, cx: &mut App) {
     cx.default_global::<Pending>().write = Some(task);
 }
 
-/// The app is quitting: write where the window last used was now, if it
+/// Where the window `handle` is now, if it is still open, shown, and
+/// somewhere usable.
+fn again(handle: AnyWindowHandle, cx: &mut App) -> Option<Placement> {
+    handle
+        .update(cx, |_, window, cx| {
+            (window.visibility() == WindowVisibility::Visible).then(|| measure(window, cx))
+        })
+        .ok()
+        .flatten()
+        .filter(Placement::usable)
+}
+
+/// The app is quitting: write where the window last used is now, if it
 /// is not written yet.
 pub(crate) fn flush(cx: &mut App) {
     let Some(path) = path() else {
         return;
     };
+    let used = cx.default_global::<Pending>().used;
+    let now = used.and_then(|h| again(h, cx));
     let pending = cx.default_global::<Pending>();
     pending.write = None;
+    if now.is_some() {
+        pending.last = now;
+    }
     let Some(p) = pending
         .last
         .clone()
@@ -455,7 +574,8 @@ pub(crate) fn flush(cx: &mut App) {
     else {
         return;
     };
-    match write(&path, &p, NOTED.load(Ordering::SeqCst)) {
+    let n = NOTED.fetch_add(1, Ordering::SeqCst) + 1;
+    match write(&path, &p, n) {
         Ok(()) => pending.written = Some(p),
         Err(e) => eprintln!("markaround: could not keep where the window is: {e}"),
     }
@@ -491,6 +611,23 @@ mod tests {
                 area: area(1440., 0., 1920., 1080.),
             },
         ]
+    }
+
+    #[test]
+    fn a_maximized_window_already_filling_its_display_is_not_zoomed_again() {
+        let screens = [Screen {
+            id: 1,
+            uuid: Some("d".to_string()),
+            area: area(0.0, 33.0, 1470.0, 833.0),
+        }];
+        // Where it goes back to is the whole usable area: zooming it
+        // (a toggle on macOS) would shrink it.
+        let full = placed(State::Maximized, [0.0, 0.0, 3000.0, 2000.0], Some("d"));
+        let (b, _) = restore(&full, &screens).unwrap();
+        assert_eq!(b, WindowBounds::Windowed(area(0.0, 33.0, 1470.0, 833.0)));
+        let smaller = placed(State::Maximized, [100.0, 100.0, 900.0, 600.0], Some("d"));
+        let (b, _) = restore(&smaller, &screens).unwrap();
+        assert_eq!(b, WindowBounds::Maximized(area(100.0, 100.0, 900.0, 600.0)));
     }
 
     #[test]

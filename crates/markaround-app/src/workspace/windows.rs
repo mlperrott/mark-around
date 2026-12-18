@@ -47,21 +47,21 @@ pub(crate) fn open_window(
 ) -> Task<Result<AnyWindowHandle>> {
     // The first window of a launch opens where the last one used was;
     // later ones cascade from the active window (`placement.rs`).
-    let (window_bounds, display_id) = crate::placement::opening(cx);
+    let placed = crate::placement::opening(cx);
     let options = WindowOptions {
         // Matches the .desktop file, so Linux desktops find the icon and
         // file associations (packaging/linux).
         app_id: Some(crate::os_open::APP_ID.into()),
         icon: crate::icon::window_icon(),
-        window_bounds,
-        display_id,
+        window_bounds: placed.bounds,
+        display_id: placed.display,
         ..WindowOptions::default()
     };
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-        crate::placement::opened(window, cx);
+        crate::placement::opened(window, &placed, cx);
         let ws = cx.new(|cx| {
             // Where it is, kept for the next launch.
-            cx.observe_window_bounds(window, |_, window, cx| crate::placement::note(window, cx))
+            cx.observe_window_bounds(window, |_, window, cx| crate::placement::moved(window, cx))
                 .detach();
             cx.observe_window_activation(window, |_, window, cx| {
                 crate::placement::note(window, cx)
