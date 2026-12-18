@@ -45,15 +45,37 @@ pub(crate) fn open_window(
     paths: Vec<PathBuf>,
     cx: &mut App,
 ) -> Task<Result<AnyWindowHandle>> {
+    // The first window of a launch opens where the last one used was;
+    // later ones cascade from the active window, as GPUI places a window
+    // given no bounds (`placement.rs`).
+    let (window_bounds, display_id) = if cx.windows().is_empty() {
+        crate::placement::first_window(cx).unzip()
+    } else {
+        (None, None)
+    };
     let options = WindowOptions {
         // Matches the .desktop file, so Linux desktops find the icon and
         // file associations (packaging/linux).
         app_id: Some(crate::os_open::APP_ID.into()),
         icon: crate::icon::window_icon(),
+        window_bounds,
+        display_id,
         ..WindowOptions::default()
     };
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-        let ws = cx.new(|cx| Workspace::new(folder, paths, window, cx));
+        let ws = cx.new(|cx| {
+            // Where it is, kept for the next launch.
+            cx.observe_window_bounds(window, |_, window, cx| crate::placement::note(window, cx))
+                .detach();
+            cx.observe_window_activation(window, |_, window, cx| {
+                crate::placement::note(window, cx)
+            })
+            .detach();
+            // Moved to another display, which its bounds may not say.
+            cx.observe_window_display(window, |_, window, cx| crate::placement::note(window, cx))
+                .detach();
+            Workspace::new(folder, paths, window, cx)
+        });
         let weak = ws.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |ws, cx| ws.should_close(window, cx))

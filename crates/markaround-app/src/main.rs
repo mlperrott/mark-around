@@ -51,6 +51,7 @@ mod live;
 mod notice;
 mod paste;
 mod paths;
+mod placement;
 mod preview;
 mod settings;
 mod structure;
@@ -1453,8 +1454,9 @@ fn main() {
         });
         bind_all_keys(cx);
         app_menu::init(cx);
-        cx.on_app_quit(|_| {
+        cx.on_app_quit(|cx| {
             journal_writer::finish_all(LAST_WRITES);
+            placement::flush(cx);
             async {}
         })
         .detach();
