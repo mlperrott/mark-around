@@ -26,6 +26,10 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// How a code block was drawn when its width was measured: the text's
+/// revision, the View Mode, and whether its syntax showed.
+pub(crate) type CodeDrawn = (u64, ViewMode, bool);
+
 /// A view of a Document: unique within the process, never reused.
 pub(crate) type ViewId = u64;
 
@@ -65,8 +69,8 @@ pub(crate) struct ViewState {
     /// sideways.
     pub(crate) side_scrolls: canvas::SideScrolls,
     /// How wide code blocks' widest lines are (`canvas::code`): each
-    /// block's lines, and the text revision measured at.
-    pub(crate) code_widths: Vec<(u64, Range<usize>, Pixels)>,
+    /// block's lines, and how it was drawn when measured.
+    pub(crate) code_widths: Vec<(CodeDrawn, Range<usize>, Pixels)>,
     pub(crate) dragging: bool,
     /// For a double- or triple-click drag: the click count and the word or
     /// line first selected, so the drag extends by whole units.

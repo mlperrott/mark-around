@@ -56,6 +56,8 @@ const BADGE_GAP: f32 = 8.0;
 /// How many of a code block's longest lines, by bytes, are shaped to find
 /// how wide it is.
 const LONGEST: usize = 4;
+/// How many code blocks' widths a view keeps, at most.
+const MAX_WIDTHS: usize = 64;
 
 /// A code block drawn this frame that scrolls sideways, in window
 /// coordinates: what shows of it, and how far it is scrolled and can be.
@@ -135,12 +137,17 @@ impl Drawing {
             return None;
         }
         let (key, lines) = e.code_block_of(line, view)?;
+        // In a pane too narrow for its text, or quoted too deep, nothing
+        // of it shows to scroll.
+        let shows = s.col_right - origin.x;
+        if shows <= px(0.) {
+            return None;
+        }
         let bottom = origin.y + h;
         match self.code_sides.iter().position(|c| c.key == key) {
             Some(i) => self.code_sides[i].bottom = bottom,
             None => {
                 let seen = self.code_seen.get(&key).copied().unwrap_or_default();
-                let shows = s.col_right - origin.x;
                 let (scroll_x, max_x) = e.code_scroll(key, lines, seen.max(width), shows, window);
                 self.code_sides.push(CodeSide {
                     key,
@@ -247,9 +254,10 @@ impl Drawing {
 
 impl Editor {
     /// The code block `line` is in, `view` being its view, if its lines
-    /// don't wrap (Live Preview, Reading Mode): its key and its lines. An
-    /// indented code block nested in a list or quote, which the index of
-    /// top-level blocks does not hold, scrolls a line at a time.
+    /// don't wrap (Live Preview, Reading Mode) and are drawn (not a
+    /// Diagram's source hidden under its picture): its key and its lines.
+    /// An indented code block nested in a list or quote, which the index
+    /// of top-level blocks does not hold, scrolls a line at a time.
     pub(super) fn code_block_of(
         &self,
         line: usize,
@@ -272,6 +280,10 @@ impl Editor {
                     .unwrap_or(line..line + 1)
             }
         };
+        // A Diagram's picture hides the lines after its header row.
+        if lines.len() > 1 && self.view.geometry.hidden(lines.start + 1) {
+            return None;
+        }
         Some(((Sideways::Code, self.buffer.line_start(lines.start)), lines))
     }
 
@@ -295,16 +307,28 @@ impl Editor {
         (self.scrolled_to(key).min(max), max)
     }
 
-    /// How wide the longest of `lines` (by bytes) are drawn: shaped once
-    /// for each text revision.
+    /// How wide the longest of `lines` (by bytes) are drawn. In a
+    /// monospace font a line's width grows with its bytes, but for tabs and
+    /// wide or multi-byte characters; a wider line missed here counts once
+    /// it is in view (`code_seen`). Shaped once for each text revision and
+    /// way the block is drawn: its fences and quote markers show while the
+    /// caret or selection is in it, in Live Preview.
     fn code_width(&mut self, lines: Range<usize>, window: &Window) -> Pixels {
-        let now = self.buffer.revision();
+        let start = self.buffer.line_start(lines.start);
+        let end = self.buffer.line_end(lines.end - 1);
+        let sel = self.sel();
+        let revealed = self.view.mode == crate::live::ViewMode::Live
+            && ((start <= self.view.caret && self.view.caret <= end)
+                || (sel.start <= end && sel.end >= start));
+        let now = (self.buffer.revision(), self.view.mode, revealed);
         let kept = &self.view.code_widths;
         if let Some(w) = kept.iter().find(|k| k.0 == now && k.1 == lines) {
             return w.2;
         }
-        let mut longest: Vec<(usize, usize)> = Vec::with_capacity(LONGEST + 1);
-        for (line, len) in lines.clone().zip(self.buffer.line_lens(lines.clone())) {
+        let lens = self.live.lens.get(&self.buffer);
+        let mut longest: Vec<(u32, usize)> = Vec::with_capacity(LONGEST + 1);
+        for line in lines.clone() {
+            let len = lens.get(line).copied().unwrap_or(0);
             if longest.len() < LONGEST || longest.last().is_some_and(|l| len > l.0) {
                 let at = longest.partition_point(|l| l.0 >= len);
                 longest.insert(at, (len, line));
@@ -317,7 +341,12 @@ impl Editor {
             widest = widest.max(self.rows_for(line, &view, window).width());
         }
         let kept = &mut self.view.code_widths;
-        kept.retain(|k| k.0 == now);
+        // Kept for the text as it is, and never many: scrolling a long
+        // Document past its code blocks keeps one each.
+        kept.retain(|k| k.0 .0 == now.0);
+        if kept.len() >= MAX_WIDTHS {
+            kept.clear();
+        }
         kept.push((now, lines, widest));
         widest
     }
@@ -353,6 +382,9 @@ impl Editor {
         let col = self.view.caret.saturating_sub(self.buffer.line_start(line));
         let (_, x) = rows.position(view.disp_of(col));
         let shows = px(self.view.column.width) - indent(view);
+        if shows <= px(0.) {
+            return false;
+        }
         let (was, max) = self.code_scroll(key, lines, rows.width(), shows, window);
         if max <= px(0.) {
             return false;
@@ -365,20 +397,25 @@ impl Editor {
         true
     }
 
-    /// How far `line`, whose view is `view`, is scrolled sideways: as last
-    /// painted, or else as last scrolled.
-    pub(super) fn side_scroll(&mut self, line: usize, view: &LineView) -> Pixels {
-        let painted = self.view.layout.as_ref().and_then(|l| {
-            let pl = l.lines.iter().find(|pl| pl.line == line)?;
-            (pl.view == *view).then(|| pl.side.map_or(px(0.), |s| s.0))
-        });
-        if let Some(x) = painted {
-            return x;
+    /// How far `line`, whose view is `view` and rows `width` wide, is
+    /// scrolled sideways now: as far as it was scrolled, but no further
+    /// than its block now goes, which an edit or a wider window may have
+    /// changed since it was painted.
+    pub(super) fn side_scroll(
+        &mut self,
+        line: usize,
+        view: &LineView,
+        width: Pixels,
+        window: &Window,
+    ) -> Pixels {
+        let Some((key, lines)) = self.code_block_of(line, view) else {
+            return px(0.);
+        };
+        let shows = px(self.view.column.width) - indent(view);
+        if shows <= px(0.) {
+            return px(0.);
         }
-        match self.code_block_of(line, view) {
-            Some((key, _)) => self.scrolled_to(key),
-            None => px(0.),
-        }
+        self.code_scroll(key, lines, width, shows, window).0
     }
 }
 

@@ -2701,3 +2701,85 @@ fn a_line_inserted_at_a_wide_blocks_start_keeps_its_sideways_scroll(cx: &mut Tes
     })
     .unwrap();
 }
+
+/// Neon: Up and Down keep the caret's column as it shows, though the
+/// block is scrolled past it; and how far a line is scrolled is never
+/// more than its block now goes.
+#[gpui_kit::test]
+fn a_caret_scrolled_out_of_view_keeps_its_column(cx: &mut TestAppContext) {
+    let doc = code_doc();
+    let key = code(doc.find("```").unwrap());
+    let (w, mut vcx) = painted(cx, &doc);
+    w.update(&mut vcx, |e, _, cx| {
+        let short = e.buffer.line_start(4);
+        e.move_to(short, false, false);
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        assert!(e.wheel_sideways(on_row(e, 4, 0, px(10.)), px(-300.)));
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, window, _| {
+        e.vertical(-1, false, window);
+        assert_eq!(e.view.caret, e.buffer.line_start(3));
+        // The long line cut short, the block fits: nothing is scrolled,
+        // though the scroll is still kept.
+        let long = e.buffer.line_start(3) + 8..e.buffer.line_end(3);
+        e.replace_raw(long, "", true);
+        assert!(e.view.layout.is_none());
+        assert!(e.scrolled_to(key) > px(0.));
+        let start = e.buffer.line_start(4);
+        assert_eq!(e.point_at(4, start, window).1, px(0.));
+    })
+    .unwrap();
+}
+
+/// Neon: a fence's info string wider than the column shows only while the
+/// caret is in its block, and the block is as wide as what shows.
+#[gpui_kit::test]
+fn a_long_fence_widens_its_block_only_while_it_shows(cx: &mut TestAppContext) {
+    let doc = format!(
+        "para\n\n```rust {}\nshort\n```\n\nend\n",
+        "attr ".repeat(40)
+    );
+    let key = code(doc.find("```").unwrap());
+    let (w, mut vcx) = painted(cx, &doc);
+    let max = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext, at: usize| {
+        w.update(vcx, |e: &mut Editor, _, cx| {
+            e.move_to(at, false, false);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, vcx);
+        w.update(vcx, |e, _, _| code_max(e, key)).unwrap()
+    };
+    let inside = doc.find("short").unwrap();
+    assert!(max(w, &mut vcx, inside).is_some(), "the fence shows");
+    assert_eq!(max(w, &mut vcx, doc.len()), None, "hidden, it fits");
+    assert!(max(w, &mut vcx, inside).is_some());
+}
+
+/// Neon: in a pane too narrow to show any of a code block's text, it does
+/// not scroll, and following the caret does nothing.
+#[gpui_kit::test]
+fn a_code_block_in_a_pane_too_narrow_does_not_scroll(cx: &mut TestAppContext) {
+    let doc = code_doc();
+    let (w, mut vcx) = painted(cx, &doc);
+    vcx.simulate_resize(gpui_kit::size(px(30.), px(600.)));
+    w.update(&mut vcx, |e, _, cx| {
+        let end = e.buffer.line_end(3);
+        e.move_to(end, false, false);
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        assert!(e.view.layout.as_ref().unwrap().wides.is_empty());
+        assert_eq!(line_of(e, 3).side, None);
+        assert_eq!(e.scrolled_to(code(doc.find("```").unwrap())), px(0.));
+    })
+    .unwrap();
+}

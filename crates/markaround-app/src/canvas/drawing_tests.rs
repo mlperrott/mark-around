@@ -347,3 +347,24 @@ fn a_code_block_scrolled_sideways_is_drawn_inside_its_box(cx: &mut TestAppContex
     assert_eq!(fades.len(), 1, "{fades:?}");
     assert_eq!(fades[0].right(), at.x + pl.side.map_or(px(0.), |s| s.1));
 }
+
+/// Neon: a scrolled fenced block's header row, its fence hidden, keeps its
+/// badge unfaded: it has no text scrolled out.
+#[gpui_kit::test]
+fn a_scrolled_blocks_badge_is_not_faded(cx: &mut TestAppContext) {
+    let long = format!("let x = {};", "word_".repeat(60));
+    let text = format!("para\n\n```rust\n{long}\nshort\n```\n\nend\n");
+    let (w, mut vcx) = editor(cx, &text);
+    w.update(&mut vcx, |e, _, _| {
+        e.move_to(text.len(), false, false);
+        e.scroll_side_to((Sideways::Code, text.find("```").unwrap()), px(100.));
+    })
+    .unwrap();
+    let p = draw(w, &mut vcx);
+    let (pl, at) = row(&p, 3);
+    assert_eq!(pl.side.map(|s| s.0), Some(px(100.)));
+    let over_row = |y: Pixels| p.layers.over.iter().filter(|q| q.bounds.top() == y).count();
+    assert_eq!(over_row(at.y), 2, "the scrolled line fades both ways");
+    let (_, header) = row(&p, 2);
+    assert_eq!(over_row(header.y), 0, "the header row's badge does not");
+}

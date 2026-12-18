@@ -120,7 +120,14 @@ impl Drawing {
         block_quads(&l, s.text_left, s.col_right, block_h, &mut self.layers);
         let cut = match side {
             Some((_, left, right)) => Some((left, right)),
-            None => (rows.count() == 1 && wrap.is_none()).then_some((s.bounds.left(), s.cut_right)),
+            None => (rows.count() == 1 && wrap.is_none()).then_some((
+                s.bounds.left(),
+                if view.code_block {
+                    s.col_right
+                } else {
+                    s.cut_right
+                },
+            )),
         };
         let marks_from = self.layers.quads.len();
         self.text_marks(s, &l);
@@ -131,8 +138,9 @@ impl Drawing {
         self.text_carets(s, &l, e.view.caret, cut);
 
         let text_right = l.text_x() + width;
-        if width > px(0.) {
-            let right = cut.map_or(text_right, |c| text_right.min(c.1));
+        let right = cut.map_or(text_right, |c| text_right.min(c.1));
+        // Not a code line scrolled out of view.
+        if width > px(0.) && right > s.text_left {
             self.content.push(Bounds::from_corners(
                 point(s.text_left, origin.y),
                 point(right, origin.y + text_h),
@@ -147,7 +155,9 @@ impl Drawing {
             if text_right > right {
                 self.layers.over.push(cut_fade(right, origin.y, row_h, bg));
             }
-            if l.shift > px(0.) {
+            // Text scrolled past the box's left edge, not just into its
+            // padding: never over a header row's badge, which stays.
+            if width > px(0.) && l.text_x() < left {
                 self.layers
                     .over
                     .push(cut_fade_left(left, origin.y, row_h, bg));
