@@ -25,6 +25,7 @@ actions!(
         Copy,
         SelectAll,
         CopyCodeBlock,
+        WrapCodeBlock,
         CopyDiagramPng,
         CopyDiagramSvg
     ]
@@ -84,6 +85,9 @@ pub(crate) fn on_actions<E: InteractiveElement>(
     let el = on::<Copy, _>(el, view, cx, |e, _, cx| e.copy(cx));
     let el = on::<CopyCodeBlock, _>(el, view, cx, |e, _, cx| {
         e.copy_code_block(e.view.caret, cx);
+    });
+    let el = on::<WrapCodeBlock, _>(el, view, cx, |e, _, _| {
+        e.toggle_code_wrap(e.view.caret);
     });
     let el = on::<CopyDiagramPng, _>(el, view, cx, |e, _, cx| {
         e.copy_diagram(e.view.caret, crate::diagrams::CopyAs::Png, cx);
@@ -178,13 +182,14 @@ pub(crate) fn forward_to_text_fields<E: InteractiveElement>(el: E) -> E {
 
 /// The commands as the Command Palette and the menus name them: (label,
 /// Action).
-pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 10] {
+pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 11] {
     [
         ("Undo", Box::new(Undo)),
         ("Redo", Box::new(Redo)),
         ("Cut", Box::new(Cut)),
         ("Copy", Box::new(Copy)),
         ("Copy Code Block", Box::new(CopyCodeBlock)),
+        ("Wrap Code Block", Box::new(WrapCodeBlock)),
         ("Copy Diagram as PNG", Box::new(CopyDiagramPng)),
         ("Copy Diagram as SVG", Box::new(CopyDiagramSvg)),
         ("Paste", Box::new(crate::Paste)),

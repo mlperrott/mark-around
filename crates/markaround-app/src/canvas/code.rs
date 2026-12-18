@@ -4,7 +4,9 @@
 //!
 //! In Live Preview and Reading Mode code doesn't wrap: a block with a line
 //! wider than the text column scrolls sideways as a whole, as a wide table
-//! does (`sideways.rs`). How wide its widest line is comes from shaping the
+//! does (`sideways.rs`), unless the view is asked to wrap it (its Wrap
+//! button, Wrap Code Block). A wrapped line's later rows start under its
+//! indentation. How wide its widest line is comes from shaping the
 //! few lines with the most bytes, once per edit, and the lines in view:
 //! never every line of a long block.
 
@@ -27,6 +29,11 @@ pub(crate) struct CodeBox {
     /// The button right of it that opens a Diagram's menu, when the block
     /// is one and its picture shows.
     pub menu: Option<Bounds<Pixels>>,
+    /// The button left of the copy button that wraps or unwraps the block,
+    /// when a line is too wide or it is wrapped, and the pane has room.
+    pub wrap: Option<Bounds<Pixels>>,
+    /// The view wraps it.
+    pub(super) wraps: bool,
 }
 
 /// What of a fenced code block is under the pointer.
@@ -36,6 +43,8 @@ pub(crate) enum CodeHit {
     Copy,
     /// The button that opens a Diagram's menu.
     Menu,
+    /// The button that wraps or unwraps the block.
+    Wrap,
 }
 
 impl CodeBox {
@@ -50,6 +59,9 @@ pub(super) const COPY_PAD: f32 = 6.0;
 /// The width of the button that opens a Diagram's menu, and its gap.
 const MENU_W: f32 = 20.0;
 const MENU_GAP: f32 = 4.0;
+/// The labels of the button that wraps a block, and that unwraps it.
+const WRAP: &str = "Wrap";
+const UNWRAP: &str = "Unwrap";
 /// Space between Front Matter's fence, which shows, and its badge.
 const BADGE_GAP: f32 = 8.0;
 
@@ -197,8 +209,9 @@ impl Drawing {
         if self.code_rows.is_empty() {
             return boxes;
         }
-        // The button fits its wider label.
-        let copy_w = shape_small("Copied", pal().muted, window).width + px(2. * COPY_PAD);
+        // The buttons fit their wider labels.
+        let width = |label: &str| shape_small(label, pal().muted, window).width + px(2. * COPY_PAD);
+        let (copy_w, wrap_w) = (width("Copied"), width(UNWRAP));
         for r in self.code_rows.drain(..) {
             match boxes.last_mut() {
                 Some(b) if b.block == r.block => b.bottom = r.bottom,
@@ -210,12 +223,24 @@ impl Drawing {
                     bottom: r.bottom,
                     button: None,
                     menu: None,
+                    wrap: None,
+                    wraps: false,
                 }),
             }
             if let Some(b) = boxes.last_mut().filter(|_| r.header) {
                 let line = e.buffer.line_of(b.block.start);
                 let drawn = s.looks.iter().any(|l| l.current && l.lines.contains(&line));
-                b.place_buttons(r.top, r.bottom, copy_w, drawn);
+                let key = e.buffer.line_start(line);
+                // Offered while a line is too wide to show, or it wraps;
+                // not over a Diagram's picture, which hides its code.
+                let hidden = s.looks.iter().any(|l| l.hidden && l.lines.contains(&line));
+                b.wraps = !hidden && e.view.side_scrolls.wrapped.contains(&key);
+                let wide = self
+                    .code_sides
+                    .iter()
+                    .any(|c| c.key == (Sideways::Code, key) && c.max_x > px(0.));
+                let wrap_w = (!hidden && (wide || b.wraps)).then_some(wrap_w);
+                b.place_buttons(r.top, r.bottom, copy_w, wrap_w, drawn);
             }
         }
         for b in &boxes {
@@ -234,7 +259,14 @@ impl Drawing {
         }
         let label = if copied { "Copied" } else { "Copy" };
         let menu = b.menu.map(|m| (m, CodeHit::Menu, "\u{25BE}"));
-        for (r, hit, label) in [(copy, CodeHit::Copy, label)].into_iter().chain(menu) {
+        let wrap = b
+            .wrap
+            .map(|w| (w, CodeHit::Wrap, if b.wraps { UNWRAP } else { WRAP }));
+        let buttons = [(copy, CodeHit::Copy, label)]
+            .into_iter()
+            .chain(menu)
+            .chain(wrap);
+        for (r, hit, label) in buttons {
             let hot = hover.is_some_and(|h| h.1 == hit);
             let ink = if hot { pal().text } else { pal().muted };
             let shaped = shape_small(label, ink, window);
@@ -281,7 +313,7 @@ impl Editor {
             }
         };
         // A Diagram's picture hides the lines after its header row.
-        if lines.len() > 1 && self.view.geometry.hidden(lines.start + 1) {
+        if self.hides_source(lines.start) {
             return None;
         }
         Some(((Sideways::Code, self.buffer.line_start(lines.start)), lines))
@@ -351,12 +383,88 @@ impl Editor {
         widest
     }
 
+    /// The code block `line` is in, as `code_block_of`, if it scrolls
+    /// sideways: the view does not wrap it.
+    fn code_scroller(&mut self, line: usize, view: &LineView) -> Option<(BlockKey, Range<usize>)> {
+        let (key, lines) = self.code_block_of(line, view)?;
+        self.carry_side_scrolls();
+        (!self.view.side_scrolls.wrapped.contains(&key.1)).then_some((key, lines))
+    }
+
+    /// The view wraps the code block `line`, whose view is `view`, is in.
+    pub(crate) fn code_wraps(&mut self, line: usize, view: &LineView) -> bool {
+        view.code_block
+            && self.code_block_of(line, view).is_some()
+            && self.code_scroller(line, view).is_none()
+    }
+
+    /// Wrap the code block holding byte `at` in this view, or unwrap it
+    /// if it is wrapped. False, doing nothing, outside a code block or in
+    /// Source Mode, which wraps all code.
+    pub(crate) fn toggle_code_wrap(&mut self, at: usize) -> bool {
+        let at = at.min(self.buffer.len_bytes());
+        let line = self.buffer.line_of(at);
+        let view = self.line_view(line);
+        let Some((key, _)) = self.code_block_of(line, &view) else {
+            return false;
+        };
+        self.carry_side_scrolls();
+        let s = &mut self.view.side_scrolls;
+        let said = match s.wrapped.iter().position(|&w| w == key.1) {
+            Some(i) => {
+                s.wrapped.remove(i);
+                "Code block unwrapped"
+            }
+            None => {
+                s.wrapped.push(key.1);
+                s.at.retain(|a| a.0 != key);
+                "Code block wrapped"
+            }
+        };
+        // Its lines are measured again; those out of view, estimated again
+        // (a block nested in a list or quote is not in the geometry's key).
+        self.view.layout = None;
+        self.view.ime_line = None;
+        self.view.geometry_key = None;
+        self.view.a11y_notice = Some((self.view.caret, said.to_string()));
+        true
+    }
+
+    /// The caret is in a code block Wrap Code Block acts on.
+    pub(crate) fn caret_in_wrappable_code(&mut self) -> bool {
+        let line = self.buffer.line_of(self.view.caret);
+        let view = self.line_view(line);
+        self.code_block_of(line, &view).is_some()
+    }
+
+    /// The lines of the top-level code blocks the view wraps, in order:
+    /// found from the few it wraps, as this is asked every frame.
+    pub(crate) fn wrapped_code_lines(&mut self) -> Vec<Range<usize>> {
+        self.carry_side_scrolls();
+        let code = &self.live.code_lines;
+        let mut out: Vec<Range<usize>> = self
+            .view
+            .side_scrolls
+            .wrapped
+            .iter()
+            .filter(|&&at| at <= self.buffer.len_bytes())
+            .filter_map(|&at| {
+                let line = self.buffer.line_of(at);
+                let r = code.get(code.partition_point(|r| r.start < line))?;
+                (r.start == line && self.buffer.line_start(line) == at).then(|| r.clone())
+            })
+            .collect();
+        out.sort_by_key(|r| r.start);
+        out.dedup();
+        out
+    }
+
     /// The widest line measured in `frame` of each code block that scrolls
     /// sideways.
-    pub(super) fn code_seen(&self, frame: &Frame) -> HashMap<BlockKey, Pixels> {
+    pub(super) fn code_seen(&mut self, frame: &Frame) -> HashMap<BlockKey, Pixels> {
         let mut seen: HashMap<BlockKey, Pixels> = HashMap::new();
         for (&line, (view, rows, _)) in frame {
-            if let Some((key, _)) = self.code_block_of(line, view) {
+            if let Some((key, _)) = self.code_scroller(line, view) {
                 let w = seen.entry(key).or_default();
                 *w = (*w).max(rows.width());
             }
@@ -376,7 +484,7 @@ impl Editor {
         let Some((view, rows, _)) = frame.get(&line) else {
             return false;
         };
-        let Some((key, lines)) = self.code_block_of(line, view) else {
+        let Some((key, lines)) = self.code_scroller(line, view) else {
             return false;
         };
         let col = self.view.caret.saturating_sub(self.buffer.line_start(line));
@@ -408,7 +516,7 @@ impl Editor {
         width: Pixels,
         window: &Window,
     ) -> Pixels {
-        let Some((key, lines)) = self.code_block_of(line, view) else {
+        let Some((key, lines)) = self.code_scroller(line, view) else {
             return px(0.);
         };
         let shows = px(self.view.column.width) - indent(view);
@@ -421,8 +529,17 @@ impl Editor {
 
 impl CodeBox {
     /// Place the buttons in the header row, `top` to `bottom`: one to copy,
-    /// `copy_w` wide, and if the block is a Diagram `drawn`, its menu's.
-    fn place_buttons(&mut self, top: Pixels, bottom: Pixels, copy_w: Pixels, drawn: bool) {
+    /// `copy_w` wide; if the block is a Diagram `drawn`, its menu's; and,
+    /// `wrap_w` wide if offered, one to wrap it, the first left out of a
+    /// narrow pane.
+    pub(super) fn place_buttons(
+        &mut self,
+        top: Pixels,
+        bottom: Pixels,
+        copy_w: Pixels,
+        wrap_w: Option<Pixels>,
+        drawn: bool,
+    ) {
         let row = (bottom - top).min(px(LINE_H));
         let y = top + (row - px(COPY_H)) / 2.;
         let mut right = self.right - px(COPY_PAD);
@@ -435,5 +552,9 @@ impl CodeBox {
         // In a pane too narrow for it, no button: one sticking out of the
         // block would be cut off.
         self.button = (x >= self.left).then(|| Bounds::new(point(x, y), size(copy_w, px(COPY_H))));
+        if let Some(w) = wrap_w.filter(|_| self.button.is_some()) {
+            let x = x - px(MENU_GAP) - w;
+            self.wrap = (x >= self.left).then(|| Bounds::new(point(x, y), size(w, px(COPY_H))));
+        }
     }
 }

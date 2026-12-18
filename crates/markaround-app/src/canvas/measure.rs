@@ -13,7 +13,9 @@ impl Editor {
             return None;
         }
         if self.view.mode.rendered()
-            && (view.code_block || self.in_table(line) || self.block_image_at(line).is_some())
+            && ((view.code_block && !self.code_wraps(line, view))
+                || self.in_table(line)
+                || self.block_image_at(line).is_some())
         {
             return None;
         }
@@ -23,8 +25,15 @@ impl Editor {
     /// Line `line`, whose view is `view`, shaped and cut into rows.
     pub(crate) fn rows_for(&mut self, line: usize, view: &LineView, window: &Window) -> Rows {
         let shaped = shape(view, window);
+        // A wrapped code block's later rows start under its line's
+        // indentation; a list item's, under its text.
+        let hang = if view.code_block && self.view.mode.rendered() {
+            crate::wrap::indent(&view.display)
+        } else {
+            crate::wrap::hang_at(&view.display)
+        };
         match self.wrap_width(line, view) {
-            Some(w) => Rows::wrap(shaped, w, crate::wrap::hang_at(&view.display)),
+            Some(w) => Rows::wrap(shaped, w, hang),
             None => Rows::single(shaped),
         }
     }

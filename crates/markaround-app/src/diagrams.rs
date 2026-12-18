@@ -639,6 +639,28 @@ impl Editor {
         (start <= self.view.caret && self.view.caret <= end) || (sel.start < end && sel.end > start)
     }
 
+    /// The Diagram holding `line` shows its picture in place of its source
+    /// now: as `diagram_looks` decides it, for one block, from the text and
+    /// caret as they are, not from a geometry built before they changed.
+    pub(crate) fn hides_source(&self, line: usize) -> bool {
+        let Some(b) = self.live.diagrams.iter().find(|b| b.lines.contains(&line)) else {
+            return false;
+        };
+        if self.reveals(b) {
+            return false;
+        }
+        // A picture that cannot be drawn again shows its source, with why.
+        let drawn = self
+            .diagram_store
+            .as_ref()
+            .and_then(|s| s.get(&b.key.now()));
+        match drawn {
+            Some(Err(_)) => false,
+            Some(Ok(_)) => true,
+            None => b.last.is_some(),
+        }
+    }
+
     /// The width a picture in `b` has.
     fn room(&self, b: &DiagramBlock) -> f32 {
         self.view.column.width
