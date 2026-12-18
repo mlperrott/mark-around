@@ -46,28 +46,30 @@ pub(crate) fn open_window(
     cx: &mut App,
 ) -> Task<Result<AnyWindowHandle>> {
     // The first window of a launch opens where the last one used was;
-    // later ones cascade from the active window, as GPUI places a window
-    // given no bounds (`placement.rs`).
-    let (window_bounds, display_id) = if cx.windows().is_empty() {
-        crate::placement::first_window(cx).unzip()
-    } else {
-        (None, None)
-    };
+    // later ones cascade from the active window (`placement.rs`).
+    let placed = crate::placement::opening(cx);
     let options = WindowOptions {
         // Matches the .desktop file, so Linux desktops find the icon and
         // file associations (packaging/linux).
         app_id: Some(crate::os_open::APP_ID.into()),
         icon: crate::icon::window_icon(),
-        window_bounds,
-        display_id,
+        window_bounds: placed.bounds,
+        display_id: placed.display,
         ..WindowOptions::default()
     };
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        crate::placement::opened(window, &placed, cx);
         let ws = cx.new(|cx| {
             // Where it is, kept for the next launch.
-            cx.observe_window_bounds(window, |_, window, cx| crate::placement::note(window, cx))
+            cx.observe_window_bounds(window, |_, window, cx| crate::placement::moved(window, cx))
                 .detach();
             cx.observe_window_activation(window, |_, window, cx| {
+                crate::placement::note(window, cx)
+            })
+            .detach();
+            // Shown: macOS makes a new window active while it is still
+            // hidden, when it is not noted.
+            cx.observe_window_visibility(window, |_, _, window, cx| {
                 crate::placement::note(window, cx)
             })
             .detach();
