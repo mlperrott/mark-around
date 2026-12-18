@@ -3037,3 +3037,102 @@ fn wrapped_code_lines_are_the_wrapped_blocks(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// A table shown as raw text, while a selection reaches across its cells,
+/// scrolls sideways as its grid does, under the same key, following the
+/// caret: it is not cut off at the window's edge.
+#[gpui_kit::test]
+fn a_raw_table_scrolls_sideways_with_the_caret(cx: &mut TestAppContext) {
+    let long = "word ".repeat(80);
+    let doc = format!(
+        "| a | b |\n|---|---|\n| {} | end |\n\nafter\n",
+        long.trim_end()
+    );
+    let (w, mut vcx) = painted(cx, &doc);
+    w.update(&mut vcx, |e, _, cx| {
+        e.move_to(doc.find("a |").unwrap(), false, false);
+        e.move_to(doc.find("end").unwrap() + 3, true, false);
+        assert!(e.line_view(2).table.is_none(), "raw");
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        let (x, right) = line_of(e, 2).side.expect("scrolls sideways");
+        assert!(x > px(0.), "scrolled to the caret: {x:?}");
+        let l = e.view.layout.as_ref().unwrap();
+        assert!(l.wides.iter().any(|w| w.key == table(0)));
+        assert!(e.scrolled_to(table(0)) > px(0.));
+        // Its first line, unscrolled text and all, scrolls with it.
+        assert_eq!(line_of(e, 0).side.map(|s| s.1), Some(right));
+        // Neon: cut off where its text starts, with no code block's inset,
+        // and its scrollbar under its last row, not over it.
+        let l = e.view.layout.as_ref().unwrap();
+        let w = l.wides.iter().find(|w| w.key == table(0)).unwrap();
+        assert_eq!(w.left, l.text_left);
+        assert!(w.bar.track.top() >= w.bottom.min(l.bounds.bottom() - px(9.)));
+    })
+    .unwrap();
+    // Neon: back to a grid that fits, it is not scrolled, nor is it when
+    // it shows raw again with the caret out of it.
+    w.update(&mut vcx, |e, _, cx| {
+        e.move_to(doc.find("after").unwrap(), false, false);
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        assert!(e.line_view(2).table.is_some(), "a grid");
+        assert_eq!(e.scrolled_to(table(0)), px(0.));
+    })
+    .unwrap();
+}
+
+/// Neon: a raw table's width follows what its caret and selection reveal
+/// of it, a link's address among them, not the width first measured; and
+/// a short line of it scrolls as far as its painted rows do.
+#[gpui_kit::test]
+fn a_raw_tables_width_follows_what_shows(cx: &mut TestAppContext) {
+    let url = format!("https://e.com/{}", "x".repeat(300));
+    let link = format!("| [l]({url}) | b |\n");
+    let doc = format!(
+        "| a | b |\n|---|---|\n{}| {} | z |\n| c | d |\n\nafter\n",
+        link.repeat(4),
+        "W".repeat(100)
+    );
+    let (w, mut vcx) = painted(cx, &doc);
+    let select = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext, from: usize, to: usize| {
+        w.update(vcx, |e, _, cx| {
+            e.move_to(from, false, false);
+            e.move_to(to, true, false);
+            cx.notify();
+        })
+        .unwrap();
+        redraw(w, vcx);
+        redraw(w, vcx);
+    };
+    let c = doc.find("| c").unwrap() + 2;
+    let max = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+        w.update(vcx, |e, _, _| {
+            let l = e.view.layout.as_ref().unwrap();
+            l.wides.iter().find(|w| w.key == table(0)).map(|w| w.max_x)
+        })
+        .unwrap()
+    };
+    // From the first link: its address shows.
+    select(w, &mut vcx, doc.find("[l]").unwrap() + 4, c + 4);
+    let wide = max(w, &mut vcx).unwrap();
+    // Across the last row's cells only: the addresses are hidden again.
+    select(w, &mut vcx, c, c + 4);
+    let narrow = max(w, &mut vcx).expect("the Ws are wide");
+    assert!(wide > narrow + px(100.), "{wide:?} {narrow:?}");
+    // Scrolled, its short last row scrolls as far as the Ws' row.
+    w.update(&mut vcx, |e, window, _| {
+        e.scroll_side_to(table(0), narrow);
+        let last = e.buffer.line_of(c);
+        let view = e.line_view(last);
+        assert_eq!(e.side_scroll(last, &view, px(40.), window), narrow);
+    })
+    .unwrap();
+}

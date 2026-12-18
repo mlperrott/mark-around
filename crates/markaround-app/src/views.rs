@@ -28,7 +28,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How a code block was drawn when its width was measured: the text's
 /// revision, the View Mode, and whether its syntax showed.
-pub(crate) type CodeDrawn = (u64, ViewMode, bool);
+/// How a block's width was measured: the text's revision, the View Mode,
+/// whether its source is revealed, and, for a table shown raw, which shows
+/// its syntax token by token, the caret and selection within it.
+pub(crate) type CodeDrawn = (u64, ViewMode, bool, Option<(usize, usize, usize)>);
 
 /// A view of a Document: unique within the process, never reused.
 pub(crate) type ViewId = u64;

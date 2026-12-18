@@ -172,12 +172,14 @@ impl Editor {
     ) -> (Pixels, Pixels, Pixels) {
         let total: f32 = table_columns(self, t, window).iter().sum();
         let max = px((total - self.view.column.width).max(0.));
-        let at = if max > px(0.) {
-            self.scrolled_to(table_key(self, t)).min(max)
-        } else {
-            px(0.)
-        };
-        (px(total), max, at)
+        let key = table_key(self, t);
+        let was = self.scrolled_to(key);
+        // Scrolled further as raw text (`code.rs`) than the grid goes: the
+        // grid shows as far as it goes, and keeps that.
+        if was > max {
+            self.scroll_side_to(key, max);
+        }
+        (px(total), max, was.min(max))
     }
 
     /// How far it is scrolled.

@@ -85,6 +85,15 @@ pub(super) struct CodeSide {
     pub(super) max_x: Pixels,
 }
 
+/// How far left of its text a block that scrolls sideways starts: a code
+/// block's background; a table shown raw has none.
+fn side_inset(key: BlockKey) -> Pixels {
+    match key.0 {
+        Sideways::Code => px(CODE_INSET),
+        _ => px(0.),
+    }
+}
+
 /// A line of a fenced code block, as drawn. A Diagram's picture is part of
 /// its row.
 pub(super) struct CodeRow {
@@ -148,7 +157,7 @@ impl Drawing {
         if s.looks.iter().any(|d| d.hidden && d.lines.contains(&line)) {
             return None;
         }
-        let (key, lines) = e.code_block_of(line, view)?;
+        let (key, lines) = e.side_block_of(line, view)?;
         // In a pane too narrow for its text, or quoted too deep, nothing
         // of it shows to scroll.
         let shows = s.col_right - origin.x;
@@ -163,7 +172,7 @@ impl Drawing {
                 let (scroll_x, max_x) = e.code_scroll(key, lines, seen.max(width), shows, window);
                 self.code_sides.push(CodeSide {
                     key,
-                    left: origin.x - px(CODE_INSET),
+                    left: origin.x - side_inset(key),
                     right: s.col_right,
                     top: origin.y,
                     bottom,
@@ -180,7 +189,13 @@ impl Drawing {
     /// below. `view` is the one drawn.
     pub(super) fn code_bars(&mut self, e: &Editor, s: &FrameView, view: crate::views::ViewId) {
         for c in self.code_sides.iter().filter(|c| c.max_x > px(0.)) {
-            let y = (c.bottom.min(s.bounds.bottom()) - px(SIDE_BAR_HIT)).max(c.top);
+            // Inside a code block's last row, its fence or padding; under a
+            // raw table, as under its grid, not over its last row's text.
+            let y = match c.key.0 {
+                Sideways::Code => c.bottom.min(s.bounds.bottom()) - px(SIDE_BAR_HIT),
+                _ => c.bottom.min(s.bounds.bottom() - px(SIDE_BAR_HIT)),
+            }
+            .max(c.top);
             let bar = side_bar(c.left, c.right, y, c.scroll_x, c.max_x);
             self.layers
                 .over
@@ -330,9 +345,9 @@ impl Editor {
         shows: Pixels,
         window: &Window,
     ) -> (Pixels, Pixels) {
-        let widest = self.code_width(lines, window).max(seen);
+        let widest = self.code_width(key, lines, window).max(seen);
         // Room past the widest line's end, as before its start.
-        let max = (widest + px(CODE_INSET) - shows).max(px(0.));
+        let max = (widest + side_inset(key) - shows).max(px(0.));
         if max <= px(0.) {
             return (px(0.), px(0.));
         }
@@ -345,14 +360,19 @@ impl Editor {
     /// it is in view (`code_seen`). Shaped once for each text revision and
     /// way the block is drawn: its fences and quote markers show while the
     /// caret or selection is in it, in Live Preview.
-    fn code_width(&mut self, lines: Range<usize>, window: &Window) -> Pixels {
+    fn code_width(&mut self, key: BlockKey, lines: Range<usize>, window: &Window) -> Pixels {
         let start = self.buffer.line_start(lines.start);
         let end = self.buffer.line_end(lines.end - 1);
         let sel = self.sel();
         let revealed = self.view.mode == crate::live::ViewMode::Live
             && ((start <= self.view.caret && self.view.caret <= end)
                 || (sel.start <= end && sel.end >= start));
-        let now = (self.buffer.revision(), self.view.mode, revealed);
+        // A raw table reveals its syntax where the caret and selection are,
+        // not all at once as a code block's fences.
+        let within = |o: usize| o.clamp(start, end);
+        let marks = (key.0 == Sideways::Table && revealed)
+            .then(|| (within(self.view.caret), within(sel.start), within(sel.end)));
+        let now = (self.buffer.revision(), self.view.mode, revealed, marks);
         let kept = &self.view.code_widths;
         if let Some(w) = kept.iter().find(|k| k.0 == now && k.1 == lines) {
             return w.2;
@@ -383,12 +403,35 @@ impl Editor {
         widest
     }
 
-    /// The code block `line` is in, as `code_block_of`, if it scrolls
-    /// sideways: the view does not wrap it.
+    /// The block of lines that don't wrap `line` is in, `view` being its
+    /// view: a code block, as `code_block_of`, or a table shown as raw text
+    /// (while a selection reaches across its cells), which scrolls as its
+    /// grid does, under the same key.
+    pub(super) fn side_block_of(
+        &mut self,
+        line: usize,
+        view: &LineView,
+    ) -> Option<(BlockKey, Range<usize>)> {
+        if let Some(block) = self.code_block_of(line, view) {
+            return Some(block);
+        }
+        if view.table.is_some() || view.code_block {
+            return None;
+        }
+        let lines = self.table_lines_of(line)?;
+        Some((
+            (Sideways::Table, self.buffer.line_start(lines.start)),
+            lines,
+        ))
+    }
+
+    /// The block `line` is in, as `side_block_of`, if it scrolls sideways:
+    /// the view does not wrap it.
     fn code_scroller(&mut self, line: usize, view: &LineView) -> Option<(BlockKey, Range<usize>)> {
-        let (key, lines) = self.code_block_of(line, view)?;
+        let (key, lines) = self.side_block_of(line, view)?;
         self.carry_side_scrolls();
-        (!self.view.side_scrolls.wrapped.contains(&key.1)).then_some((key, lines))
+        let wrapped = key.0 == Sideways::Code && self.view.side_scrolls.wrapped.contains(&key.1);
+        (!wrapped).then_some((key, lines))
     }
 
     /// The view wraps the code block `line`, whose view is `view`, is in.
@@ -523,7 +566,16 @@ impl Editor {
         if shows <= px(0.) {
             return px(0.);
         }
-        self.code_scroll(key, lines, width, shows, window).0
+        let (at, max) = self.code_scroll(key, lines, width, shows, window);
+        // A wider line measured when painted, which this one may not be.
+        let painted = self.view.layout.as_ref().and_then(|l| {
+            let w = l.wides.iter().find(|w| w.key == key)?;
+            Some(w.max_x)
+        });
+        match painted {
+            Some(p) if p > max => self.scrolled_to(key).min(p),
+            _ => at,
+        }
     }
 }
 

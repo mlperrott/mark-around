@@ -126,6 +126,20 @@ impl Editor {
         t.get(i).is_some_and(|t| t.lines.start <= line)
     }
 
+    /// The lines of the table, grid or raw, `line` is in. None in Source
+    /// Mode.
+    pub(crate) fn table_lines_of(&mut self, line: usize) -> Option<Range<usize>> {
+        if !self.view.mode.rendered() {
+            return None;
+        }
+        self.refresh_live();
+        let t = &self.live.tables;
+        let i = t.partition_point(|t| t.lines.end <= line);
+        t.get(i)
+            .filter(|t| t.lines.start <= line)
+            .map(|t| t.lines.clone())
+    }
+
     /// Byte `offset` is on the delimiter row of a table, grid or raw,
     /// which holds no cell: text put there would break the table. False in
     /// Source Mode, which keeps no tables.
