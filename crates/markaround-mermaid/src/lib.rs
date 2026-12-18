@@ -203,22 +203,39 @@ pub struct Part {
     pub h: f32,
 }
 
-/// Draw `part` of `svg`, made by [`render`], into `width` by `height`
-/// pixels, for a zoomed view of it; fewer if it would take too many. What
-/// lies past the Diagram's edges is clear.
-pub fn raster_part(
-    svg: &str,
-    part: Part,
-    width: u32,
-    height: u32,
-    fonts: &Arc<Fonts>,
-) -> Result<Pixels, String> {
-    if !(part.w > 0.0 && part.h > 0.0 && part.x.is_finite() && part.y.is_finite()) {
-        return Err("The part of the diagram has no size.".into());
+/// A Diagram's SVG read once, to draw parts of it again and again without
+/// reading it each time. Cheap to clone; any thread may use it.
+#[derive(Clone)]
+pub struct Parsed(Arc<resvg::usvg::Tree>);
+
+impl std::fmt::Debug for Parsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Parsed")
     }
+}
+
+/// Read `svg`, made by [`render`], for [`raster_part`]. Takes a moment:
+/// call it off the UI thread.
+pub fn parse(svg: &str, fonts: &Arc<Fonts>) -> Result<Parsed, String> {
     let (svg, fonts) = (svg.to_string(), fonts.clone());
     contain::run(TIME, &OperationControl::new(), move || {
-        let tree = fonts.tree(&svg)?;
+        fonts.tree(&svg).map(|t| Parsed(Arc::new(t)))
+    })
+    .unwrap_or_else(|gone| Err(gone.message().into()))
+}
+
+/// Draw `part` of the Diagram `svg` into `width` by `height` pixels, for a
+/// zoomed view of it; fewer if it would take too many. What lies past the
+/// Diagram's edges is clear.
+pub fn raster_part(svg: &Parsed, part: Part, width: u32, height: u32) -> Result<Pixels, String> {
+    let finite = [part.x, part.y, part.w, part.h]
+        .iter()
+        .all(|v| v.is_finite());
+    if !(finite && part.w > 1e-3 && part.h > 1e-3) {
+        return Err("The part of the diagram has no size.".into());
+    }
+    let tree = svg.0.clone();
+    contain::run(TIME, &OperationControl::new(), move || {
         let (w, h) = (width.max(1) as f32, height.max(1) as f32);
         let k = (MAX_SIDE / w)
             .min(MAX_SIDE / h)
@@ -232,6 +249,9 @@ pub fn raster_part(
         let (sx, sy) = (pw as f32 / part.w, ph as f32 / part.h);
         let ts =
             resvg::tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, -part.x * sx, -part.y * sy);
+        if !ts.is_finite() {
+            return Err("The part of the diagram has no size.".to_string());
+        }
         resvg::render(&tree, ts, &mut map.as_mut());
         let mut rgba = Vec::with_capacity(map.pixels().len() * 4);
         for p in map.pixels() {

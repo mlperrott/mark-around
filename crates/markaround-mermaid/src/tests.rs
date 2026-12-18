@@ -161,6 +161,7 @@ fn a_raster_keeps_the_shape_and_stays_within_bounds() {
 fn a_part_is_drawn_as_that_part_of_the_whole() {
     let d = draw(FLOW, false).unwrap();
     let whole = raster(&d.svg, d.width * 2.0, fonts()).unwrap();
+    let parsed = parse(&d.svg, fonts()).unwrap();
     let (x, y) = ((d.width / 2.0).floor(), (d.height / 2.0).floor());
     let part = Part {
         x,
@@ -168,7 +169,7 @@ fn a_part_is_drawn_as_that_part_of_the_whole() {
         w: 20.0,
         h: 10.0,
     };
-    let p = raster_part(&d.svg, part, 40, 20, fonts()).unwrap();
+    let p = raster_part(&parsed, part, 40, 20).unwrap();
     assert_eq!((p.width, p.height), (40, 20));
     let at = |px: &Pixels, x: u32, y: u32| {
         let i = ((y * px.width + x) * 4) as usize;
@@ -186,12 +187,24 @@ fn a_part_is_drawn_as_that_part_of_the_whole() {
         w: 50.0,
         h: 50.0,
     };
-    let clear = raster_part(&d.svg, past, 10, 10, fonts()).unwrap();
+    let clear = raster_part(&parsed, past, 10, 10).unwrap();
     assert!(clear.rgba.iter().all(|&b| b == 0));
-    let huge = raster_part(&d.svg, part, 100_000, 50_000, fonts()).unwrap();
+    let huge = raster_part(&parsed, part, 100_000, 50_000).unwrap();
     assert!((huge.width * huge.height) as f32 <= MAX_PIXELS * 1.01);
-    let none = Part { w: 0.0, ..part };
-    assert!(raster_part(&d.svg, none, 10, 10, fonts()).is_err());
+    for bad in [
+        Part { w: 0.0, ..part },
+        Part {
+            w: f32::INFINITY,
+            ..part
+        },
+        Part {
+            x: f32::NAN,
+            ..part
+        },
+        Part { h: 1e-30, ..part },
+    ] {
+        assert!(raster_part(&parsed, bad, 10, 10).is_err(), "{bad:?}");
+    }
 }
 
 /// A Document must not make the app read a file or fetch a URL.

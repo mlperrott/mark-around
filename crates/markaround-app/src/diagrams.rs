@@ -910,16 +910,18 @@ impl Editor {
             let me = me.clone();
             m.item(
                 PopupMenuItem::new("Open Diagram").on_click(move |_, window, cx| {
-                    let me = me.clone();
-                    // After the menu has gone, and given the focus back.
-                    window.defer(cx, move |window, cx| {
-                        me.update(cx, |e, cx| {
-                            if e.buffer.revision() == revision {
-                                e.open_diagram(block, window, cx);
-                            }
-                        })
-                        .ok();
-                    });
+                    me.update(cx, |e, cx| {
+                        // The menu goes first, giving the keyboard back,
+                        // without its dismissal taking it from the dialog;
+                        // closing the dialog gives it back again.
+                        e.diagram_menu = None;
+                        window.focus(&e.view.focus, cx);
+                        if e.buffer.revision() == revision {
+                            e.open_diagram(block, window, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
                 }),
             )
         });
@@ -1584,6 +1586,62 @@ mod tests {
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         assert!(with(w, &mut vcx, |e| e.diagram_menu.is_none()));
+        assert!(focused(&mut vcx));
+    }
+
+    /// Neon: Open Diagram from the Diagram's menu leaves the keyboard in
+    /// the dialog, not the Document behind it, and Escape gives it back.
+    #[gpui_kit::test]
+    fn open_diagram_from_its_menu_keeps_the_keyboard(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::AppContext as _;
+        crate::ribbon::init_for_tests(cx);
+        let text = doc(FLOW);
+        let mut editor = None;
+        let w = cx.add_window(|window, cx| {
+            let e = cx.new(|cx| {
+                let mut e = Editor::open(None, cx.focus_handle());
+                e.buffer = Buffer::open(text.as_bytes()).unwrap();
+                e.live.reset();
+                e
+            });
+            editor = Some(e.clone());
+            gpui_kit::base::Root::new(e, window, cx)
+        });
+        let e = editor.unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        for _ in 0..3 {
+            e.update(&mut vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+            vcx.executor().advance_clock(PAUSE * 2);
+            vcx.run_until_parked();
+        }
+        assert!(e.update(&mut vcx, |e, _| e
+            .diagram_at(e.buffer.line_start(2))
+            .is_some()));
+        vcx.update(|window, cx| {
+            e.update(cx, |e, cx| {
+                window.focus(&e.view.focus, cx);
+                let block = e.buffer.line_start(2);
+                e.open_diagram_menu(block, point(px(100.), px(100.)), window, cx);
+            })
+        });
+        vcx.run_until_parked();
+        // Its last item.
+        vcx.simulate_keystrokes("down down down down enter");
+        vcx.run_until_parked();
+        let focused = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| e.read(cx).view.focus.is_focused(window))
+        };
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(e.read_with(&vcx, |e, _| e.diagram_menu.is_none()));
+        assert!(!focused(&mut vcx));
+        vcx.simulate_keystrokes("= x");
+        vcx.run_until_parked();
+        assert_eq!(e.read_with(&vcx, |e, _| e.buffer.text()), text);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
         assert!(focused(&mut vcx));
     }
 

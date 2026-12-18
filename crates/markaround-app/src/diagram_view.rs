@@ -1,10 +1,11 @@
 //! Open Diagram: a Diagram in a dialog of its own, to zoom and pan.
 //!
-//! Only what shows is drawn. Each zoom or pan asks for the part of the
-//! Diagram in view, at the window's pixels, drawn off the UI thread
-//! ([`raster_part`]) after a short pause. Until it comes, the last part
-//! drawn is shown moved and scaled to where it now is, so zooming and
-//! panning never wait. At any zoom it holds one view's worth of pixels.
+//! Only what shows is drawn. Once the view has rested a moment after a
+//! zoom or pan, the part of the Diagram in view is drawn at the window's
+//! pixels, off the UI thread ([`raster_part`], from its SVG read once).
+//! Until it comes, the last part drawn is shown moved and scaled to where
+//! it now is, so zooming and panning never wait. At any zoom it holds one
+//! view's worth of pixels.
 //!
 //! It shows the Diagram as it was when opened. The dialog is gpui-kit's,
 //! as the About dialog is; the drawing in it uses core GPUI only.
@@ -13,12 +14,13 @@ use crate::appearance::current as pal;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
-use markaround_mermaid::{raster_part, Diagram, Part};
+use markaround_mermaid::{parse, raster_part, Diagram, Parsed, Part};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The most it zooms in, and how much one step zooms.
+/// The most it zooms in and out, and how much one step zooms.
 const MAX_ZOOM: f32 = 8.0;
+const MIN_ZOOM: f32 = 0.01;
 const STEP: f32 = 1.25;
 /// How far an arrow key pans, in the view's pixels.
 const PAN: f32 = 48.0;
@@ -48,10 +50,14 @@ pub(crate) struct DiagramView {
     /// Where the view was last laid out, and the window's scale.
     bounds: Bounds<Pixels>,
     scale: f32,
+    /// Its SVG, read once, when first drawn.
+    parsed: Option<Parsed>,
     /// The part last drawn, and its pixels.
-    shown: Option<(Part, Arc<RenderImage>)>,
-    /// The part being drawn; the part that could not be.
-    drawing: Option<Want>,
+    shown: Option<(Want, Arc<RenderImage>)>,
+    /// The part to be drawn once the view rests, and the wait and drawing
+    /// for it, which a newer part replaces and closing drops; the part
+    /// that could not be drawn.
+    pending: Option<(Want, Task<()>)>,
     failed: Option<Want>,
     /// A press that pans as it moves: where it was, and `at` then.
     drag: Option<(Point<Pixels>, (f32, f32))>,
@@ -80,8 +86,9 @@ pub(crate) fn open(
         DiagramView::new(diagram, cx.focus_handle())
     });
     let body = view.clone();
-    let width = (window.viewport_size().width * 0.9).max(px(320.));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
+        // As the window's size changes.
+        let width = (window.viewport_size().width * 0.9).max(px(320.));
         dialog.title(title.clone()).w(width).child(body.clone())
     });
     let focus = view.read(cx).focus.clone();
@@ -98,8 +105,9 @@ impl DiagramView {
             fitted: true,
             bounds: Bounds::default(),
             scale: 1.0,
+            parsed: None,
             shown: None,
-            drawing: None,
+            pending: None,
             failed: None,
             drag: None,
             focus,
@@ -114,26 +122,33 @@ impl DiagramView {
         )
     }
 
+    /// The Diagram's size, in its pixels: at least one each way.
+    fn diagram_size(&self) -> (f32, f32) {
+        let side = |v: f32| if v.is_finite() { v.max(1.0) } else { 1.0 };
+        (side(self.diagram.width), side(self.diagram.height))
+    }
+
     /// The zoom that fits the whole Diagram in the view, but never larger
-    /// than its own size.
+    /// than its own size, nor smaller than [`MIN_ZOOM`].
     fn fit_zoom(&self) -> f32 {
         let (vw, vh) = self.view_size();
-        let (dw, dh) = (self.diagram.width.max(1.0), self.diagram.height.max(1.0));
+        let (dw, dh) = self.diagram_size();
         if vw <= 0.0 || vh <= 0.0 {
             return 1.0;
         }
-        (vw / dw).min(vh / dh).min(1.0)
+        (vw / dw).min(vh / dh).clamp(MIN_ZOOM, 1.0)
     }
 
-    /// The least it zooms out: half the fit.
+    /// The least it zooms out: half the fit, within [`MIN_ZOOM`].
     fn min_zoom(&self) -> f32 {
-        (self.fit_zoom() / 2.0).max(0.01)
+        (self.fit_zoom() / 2.0).max(MIN_ZOOM)
     }
 
     /// Keep the Diagram in view: centred on a side it doesn't fill, and
     /// never scrolled past its edges on a side it does.
     fn clamp(&mut self) {
         let (vw, vh) = self.view_size();
+        let (dw, dh) = self.diagram_size();
         let axis = |at: f32, d: f32, v: f32, zoom: f32| {
             let shows = v / zoom;
             if d <= shows {
@@ -143,14 +158,17 @@ impl DiagramView {
             }
         };
         self.at = (
-            axis(self.at.0, self.diagram.width, vw, self.zoom),
-            axis(self.at.1, self.diagram.height, vh, self.zoom),
+            axis(self.at.0, dw, vw, self.zoom),
+            axis(self.at.1, dh, vh, self.zoom),
         );
     }
 
     /// Zoom to `zoom`, keeping the Diagram's point at `around` (from the
     /// view's top left) where it is.
     fn zoom_to(&mut self, zoom: f32, around: (f32, f32)) {
+        if !(zoom.is_finite() && around.0.is_finite() && around.1.is_finite()) {
+            return;
+        }
         let zoom = zoom.clamp(self.min_zoom(), MAX_ZOOM);
         let p = (
             self.at.0 + around.0 / self.zoom,
@@ -168,6 +186,12 @@ impl DiagramView {
         self.zoom_to(self.zoom * k, (vw / 2.0, vh / 2.0));
     }
 
+    /// Show the Diagram at its own size, around the view's centre.
+    fn actual_size(&mut self) {
+        let (vw, vh) = self.view_size();
+        self.zoom_to(1.0, (vw / 2.0, vh / 2.0));
+    }
+
     /// Fit the whole Diagram in the view.
     fn fit(&mut self) {
         self.fitted = true;
@@ -177,6 +201,9 @@ impl DiagramView {
 
     /// Pan by `d` of the view's pixels.
     fn pan(&mut self, d: (f32, f32)) {
+        if !(d.0.is_finite() && d.1.is_finite()) {
+            return;
+        }
         self.at = (self.at.0 + d.0 / self.zoom, self.at.1 + d.1 / self.zoom);
         self.clamp();
     }
@@ -187,10 +214,15 @@ impl DiagramView {
         if bounds != self.bounds || scale != self.scale {
             self.bounds = bounds;
             self.scale = scale;
+            let was = self.zoom;
             if self.fitted {
                 self.zoom = self.fit_zoom();
             }
             self.clamp();
+            // The zoom's label was drawn before this.
+            if self.zoom != was {
+                cx.notify();
+            }
         }
         self.request(cx);
     }
@@ -210,50 +242,60 @@ impl DiagramView {
         }
     }
 
-    /// Have the part in view drawn, after a pause, unless it is shown or
-    /// being drawn. One at a time: when it is done, the next paint asks for
-    /// whatever is in view then.
+    /// Have the part in view drawn once the view has rested a moment,
+    /// unless it is shown, failed or already to be drawn. A part asked for
+    /// before is given up: a pan or zoom starts the pause again.
     fn request(&mut self, cx: &mut Context<Self>) {
         let want = self.want();
         let (vw, vh) = self.view_size();
-        if vw < 1.0 || vh < 1.0 || self.drawing.is_some() || self.failed == Some(want) {
+        let ok = [want.part.x, want.part.y, want.part.w, want.part.h]
+            .iter()
+            .all(|v| v.is_finite());
+        if !ok || vw < 1.0 || vh < 1.0 || self.failed == Some(want) {
             return;
         }
-        if self.shown.as_ref().is_some_and(|(p, _)| *p == want.part) {
+        if self.shown.as_ref().is_some_and(|(w, _)| *w == want) {
+            self.pending = None;
             return;
         }
-        self.drawing = Some(want);
-        let diagram = self.diagram.clone();
+        if self.pending.as_ref().is_some_and(|(w, _)| *w == want) {
+            return;
+        }
+        let parsed = self.parsed.clone();
+        let svg = self.diagram.clone();
         let bg = cx.background_executor().clone();
-        cx.spawn(async move |me, cx| {
+        let task = cx.spawn(async move |me, cx| {
             bg.timer(SETTLE).await;
-            let fonts = crate::diagrams::fonts();
             let drawn = bg
                 .spawn(async move {
-                    raster_part(&diagram.svg, want.part, want.width, want.height, fonts)
+                    let parsed = match parsed {
+                        Some(p) => p,
+                        None => parse(&svg.svg, crate::diagrams::fonts())?,
+                    };
+                    let p = raster_part(&parsed, want.part, want.width, want.height)?;
+                    let image = image::RgbaImage::from_raw(p.width, p.height, p.rgba)
+                        .ok_or("The diagram has no pixels.")?;
+                    Ok::<_, String>((parsed, crate::images::to_render(image)))
                 })
                 .await;
             me.update(cx, |v, cx| {
-                v.drawing = None;
-                let image = drawn.ok().and_then(|p| {
-                    image::RgbaImage::from_raw(p.width, p.height, p.rgba)
-                        .map(crate::images::to_render)
-                });
-                match image {
-                    Some(image) => {
+                v.pending = None;
+                match drawn {
+                    Ok((parsed, image)) => {
+                        v.parsed = Some(parsed);
                         // The pixels it replaces leave the GPU's atlas.
-                        if let Some((_, old)) = v.shown.replace((want.part, image)) {
+                        if let Some((_, old)) = v.shown.replace((want, image)) {
                             cx.drop_image(old, None);
                         }
                         v.failed = None;
                     }
-                    None => v.failed = Some(want),
+                    Err(_) => v.failed = Some(want),
                 }
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
+        self.pending = Some((want, task));
     }
 
     /// Where `p` in the window is, from the view's top left.
@@ -288,7 +330,7 @@ impl DiagramView {
             "+" | "=" => self.zoom_by(STEP),
             "-" => self.zoom_by(1.0 / STEP),
             "0" => self.fit(),
-            "1" => self.zoom_by(1.0 / self.zoom),
+            "1" => self.actual_size(),
             "left" => self.pan((-PAN, 0.0)),
             "right" => self.pan((PAN, 0.0)),
             "up" => self.pan((0.0, -PAN)),
@@ -302,7 +344,8 @@ impl DiagramView {
     /// What to paint: the part last drawn, moved and scaled to where it is
     /// now, in window coordinates.
     fn placed(&self) -> Option<(Bounds<Pixels>, Arc<RenderImage>)> {
-        let (p, image) = self.shown.as_ref()?;
+        let (w, image) = self.shown.as_ref()?;
+        let p = &w.part;
         let o = self.bounds.origin;
         let place = Bounds::new(
             point(
@@ -380,6 +423,14 @@ impl Render for DiagramView {
                     cx.notify();
                 }),
             )
+            // Released outside the view.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _: &MouseUpEvent, _, cx| {
+                    v.drag = None;
+                    cx.notify();
+                }),
+            )
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -414,9 +465,7 @@ impl Render for DiagramView {
                 }))
                 .child(button("diagram-zoom-in", "Zoom In", |v| v.zoom_by(STEP)))
                 .child(button("diagram-fit", "Fit", Self::fit))
-                .child(button("diagram-actual", "Actual Size", |v| {
-                    v.zoom_by(1.0 / v.zoom)
-                }))
+                .child(button("diagram-actual", "Actual Size", Self::actual_size))
                 .child(div().ml_2().text_sm().child(self.zoom_label())),
         )
     }
@@ -442,8 +491,9 @@ mod tests {
             fitted: true,
             bounds: Bounds::new(point(px(10.), px(20.)), size(px(vw), px(vh))),
             scale: 1.0,
+            parsed: None,
             shown: None,
-            drawing: None,
+            pending: None,
             failed: None,
             drag: None,
             focus: cx.update(|cx| cx.focus_handle()),
@@ -511,15 +561,37 @@ mod tests {
     fn the_last_part_drawn_follows_the_view(cx: &mut TestAppContext) {
         let mut v = view(cx, 2000.0, 1000.0, 800.0, 400.0);
         v.zoom_to(1.0, (0.0, 0.0));
-        let part = v.want().part;
         let image = Arc::new(RenderImage::new(Vec::new()));
-        v.shown = Some((part, image));
+        v.shown = Some((v.want(), image));
         v.pan((100.0, 0.0));
         let (b, _) = v.placed().unwrap();
         assert_eq!(b.origin, point(px(10. - 100.), px(20.)));
         v.zoom_to(2.0, (0.0, 0.0));
         let (b, _) = v.placed().unwrap();
         assert_eq!(b.size, size(px(1600.), px(800.)));
+    }
+
+    /// Neon: a zoom or pan that is no number changes nothing; a Diagram
+    /// too big to fit at the least zoom zooms out no further; Actual Size
+    /// is its own size exactly.
+    #[gpui_kit::test]
+    fn no_zoom_or_pan_goes_astray(cx: &mut TestAppContext) {
+        let mut v = view(cx, 2000.0, 1000.0, 800.0, 400.0);
+        let was = (v.zoom, v.at);
+        v.zoom_to(f32::NAN, (0.0, 0.0));
+        v.zoom_to(2.0, (f32::INFINITY, 0.0));
+        v.pan((f32::NAN, 0.0));
+        assert_eq!((v.zoom, v.at), was);
+        v.actual_size();
+        assert_eq!(v.zoom, 1.0);
+
+        let mut huge = view(cx, 100_000.0, 10.0, 320.0, 400.0);
+        assert_eq!(huge.zoom, MIN_ZOOM);
+        huge.zoom_by(1.0 / STEP);
+        assert_eq!(huge.zoom, MIN_ZOOM);
+        let mut odd = view(cx, f32::NAN, 10.0, 320.0, 400.0);
+        odd.zoom_by(STEP);
+        assert!(odd.zoom.is_finite() && odd.at.0.is_finite());
     }
 
     /// A Diagram of a red box, `w` by `h`.
@@ -567,12 +639,12 @@ mod tests {
         assert!(vcx
             .update(|window, cx| open(red_box(10.0, 10.0), window, cx))
             .is_none());
-        let (zoom, part) = view.read_with(&vcx, |v, _| {
-            let (p, _) = v.shown.as_ref().expect("drawn");
+        let (zoom, drawn) = view.read_with(&vcx, |v, _| {
+            let (w, _) = v.shown.as_ref().expect("drawn");
             assert!(v.fitted && v.zoom < 1.0);
-            (v.zoom, *p)
+            (v.zoom, *w)
         });
-        assert_eq!(part, view.read_with(&vcx, |v, _| v.want().part));
+        assert_eq!(drawn, view.read_with(&vcx, |v, _| v.want()));
 
         vcx.simulate_keystrokes("=");
         settle(&mut vcx);
@@ -580,8 +652,29 @@ mod tests {
             assert_eq!(v.zoom, zoom * STEP);
             assert!(!v.fitted);
             // What shows now is drawn: no more of it than the view.
-            assert_eq!(v.shown.as_ref().unwrap().0, v.want().part);
+            assert_eq!(v.shown.as_ref().unwrap().0, v.want());
         });
+
+        // Neon: on a screen of twice the pixels, what shows is to be drawn
+        // again with them.
+        view.update(&mut vcx, |v, cx| {
+            assert!(v.pending.is_none());
+            let bounds = v.bounds;
+            v.layout(bounds, v.scale * 2.0, cx);
+            let (w, _) = v.pending.as_ref().expect("to be drawn again");
+            assert_eq!(w.width, v.shown.as_ref().unwrap().0.width * 2);
+        });
+        settle(&mut vcx);
+
+        // Neon: a drag let go of outside the view ends there.
+        let (inside, outside) = view.read_with(&vcx, |v, _| {
+            let b = v.bounds;
+            (b.center(), point(b.center().x, b.top() - px(30.)))
+        });
+        vcx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        assert!(view.read_with(&vcx, |v, _| v.drag.is_none()));
 
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
