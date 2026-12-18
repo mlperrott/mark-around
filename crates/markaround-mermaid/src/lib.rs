@@ -1,6 +1,7 @@
 //! Draws Mermaid Diagrams (ADR-0005): the source between a ```` ```mermaid ````
 //! block's fences becomes an SVG ([`render`]), and the SVG pixels
-//! ([`raster`]). No GPUI here; the app decides when, and shows the result.
+//! ([`raster`]), or a part of it zoomed ([`raster_part`]). No GPUI here;
+//! the app decides when, and shows the result.
 //!
 //! The source is whatever a Document holds, and merman, which lays the
 //! Diagram out, is not panic-free. So both run on a thread of their own with
@@ -177,6 +178,60 @@ pub fn raster(svg: &str, width: f32, fonts: &Arc<Fonts>) -> Result<Pixels, Strin
         );
         let mut map = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or("The diagram has no size.")?;
         let ts = resvg::tiny_skia::Transform::from_scale(pw as f32 / w, ph as f32 / h);
+        resvg::render(&tree, ts, &mut map.as_mut());
+        let mut rgba = Vec::with_capacity(map.pixels().len() * 4);
+        for p in map.pixels() {
+            let c = p.demultiply();
+            rgba.extend([c.red(), c.green(), c.blue(), c.alpha()]);
+        }
+        Ok(Pixels {
+            width: pw,
+            height: ph,
+            rgba,
+        })
+    })
+    .unwrap_or_else(|gone| Err(gone.message().into()))
+}
+
+/// The part of a Drawing to draw: `x, y` from its top left, `w` by `h`, in
+/// the Diagram's own pixels; it may reach past the Drawing's edges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Draw `part` of `svg`, made by [`render`], into `width` by `height`
+/// pixels, for a zoomed view of it; fewer if it would take too many. What
+/// lies past the Diagram's edges is clear.
+pub fn raster_part(
+    svg: &str,
+    part: Part,
+    width: u32,
+    height: u32,
+    fonts: &Arc<Fonts>,
+) -> Result<Pixels, String> {
+    if !(part.w > 0.0 && part.h > 0.0 && part.x.is_finite() && part.y.is_finite()) {
+        return Err("The part of the diagram has no size.".into());
+    }
+    let (svg, fonts) = (svg.to_string(), fonts.clone());
+    contain::run(TIME, &OperationControl::new(), move || {
+        let tree = fonts.tree(&svg)?;
+        let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+        let k = (MAX_SIDE / w)
+            .min(MAX_SIDE / h)
+            .min((MAX_PIXELS / (w * h)).sqrt())
+            .min(1.0);
+        let (pw, ph) = (
+            ((w * k).round() as u32).max(1),
+            ((h * k).round() as u32).max(1),
+        );
+        let mut map = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or("The diagram has no size.")?;
+        let (sx, sy) = (pw as f32 / part.w, ph as f32 / part.h);
+        let ts =
+            resvg::tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, -part.x * sx, -part.y * sy);
         resvg::render(&tree, ts, &mut map.as_mut());
         let mut rgba = Vec::with_capacity(map.pixels().len() * 4);
         for p in map.pixels() {

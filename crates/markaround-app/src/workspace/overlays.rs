@@ -543,7 +543,7 @@ impl Workspace {
                     "Copy Code Block" => in_code,
                     // A view setting: in a read-only Document too.
                     "Wrap Code Block" => wrappable,
-                    "Copy Diagram as PNG" | "Copy Diagram as SVG" => on_diagram,
+                    "Copy Diagram as PNG" | "Copy Diagram as SVG" | "Open Diagram" => on_diagram,
                     "Undo" | "Redo" => writable,
                     _ => editable,
                 };
@@ -1044,6 +1044,7 @@ mod tests {
                 "Wrap Code Block",
                 "Copy Diagram as PNG",
                 "Copy Diagram as SVG",
+                "Open Diagram",
                 "Block Remote Images"
             ]
         );

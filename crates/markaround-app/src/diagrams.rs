@@ -858,6 +858,21 @@ impl Editor {
         true
     }
 
+    /// Open the Diagram holding `offset` in a dialog of its own, to zoom and
+    /// pan. False, opening nothing, outside a Diagram, while it is not
+    /// drawn, or while another dialog is open.
+    pub(crate) fn open_diagram(
+        &mut self,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, p)) = self.diagram_at(offset) else {
+            return false;
+        };
+        crate::diagram_view::open(p.diagram.clone(), window, cx).is_some()
+    }
+
     /// Open the menu of the Diagram starting at `block`, at `at` in the
     /// window, with the keyboard in it.
     pub(crate) fn open_diagram_menu(
@@ -892,7 +907,21 @@ impl Editor {
                     .ok();
                 }));
             }
-            m
+            let me = me.clone();
+            m.item(
+                PopupMenuItem::new("Open Diagram").on_click(move |_, window, cx| {
+                    let me = me.clone();
+                    // After the menu has gone, and given the focus back.
+                    window.defer(cx, move |window, cx| {
+                        me.update(cx, |e, cx| {
+                            if e.buffer.revision() == revision {
+                                e.open_diagram(block, window, cx);
+                            }
+                        })
+                        .ok();
+                    });
+                }),
+            )
         });
         let sub = cx.subscribe_in(&menu, window, |e, _, _: &DismissEvent, window, cx| {
             e.diagram_menu = None;

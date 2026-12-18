@@ -37,6 +37,7 @@ mod cells;
 mod cli_install;
 mod clipboard_html;
 mod code_font;
+mod diagram_view;
 mod diagrams;
 mod edit;
 mod find;
