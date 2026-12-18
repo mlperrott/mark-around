@@ -57,6 +57,9 @@ pub(crate) const ERROR_H: f32 = 24.0;
 const COLUMN_W: f32 = 8.0;
 /// A picture's place is never narrower than this.
 const MIN_W: f32 = 40.0;
+/// A picture is never shrunk smaller than this, so its labels stay
+/// readable: one wider than its place then scrolls sideways.
+pub(crate) const MIN_SCALE: f32 = 0.75;
 /// Device pixels per logical pixel of a copied PNG.
 const COPY_SCALE: f32 = 2.0;
 
@@ -607,9 +610,9 @@ impl DiagramLook {
 }
 
 /// How large a Diagram `w` wide is shown in a place `room` wide: at its own
-/// size, or shrunk to fit.
-fn fit(w: f32, room: f32) -> f32 {
-    (room.max(MIN_W) / w.max(1.0)).min(1.0)
+/// size, or shrunk to fit, but never below [`MIN_SCALE`].
+pub(crate) fn fit(w: f32, room: f32) -> f32 {
+    (room.max(MIN_W) / w.max(1.0)).clamp(MIN_SCALE, 1.0)
 }
 
 /// `w` logical pixels in whole device pixels.
@@ -1155,14 +1158,20 @@ mod tests {
         });
     }
 
+    /// A Diagram is shrunk to fit its place, but never past `MIN_SCALE`.
+    #[test]
+    fn a_diagram_shrinks_no_further_than_min_scale() {
+        assert_eq!(fit(500.0, 640.0), 1.0);
+        assert_eq!(fit(800.0, 640.0), 0.8);
+        assert_eq!(fit(4000.0, 640.0), MIN_SCALE);
+    }
+
     /// The same Diagram at two widths keeps pixels for both: neither takes
-    /// the other's place, which would have them drawn again for ever.
+    /// the other's place, which would have them drawn again for ever. It is
+    /// a little too wide for either place, so is shrunk in both.
     #[gpui_kit::test]
     fn one_diagram_at_two_widths_settles(cx: &mut TestAppContext) {
-        let source = format!(
-            "flowchart LR\n    A --> {}\n",
-            "B --> C --> D --> E --> F --> G --> H --> I --> J --> K --> L --> M --> N --> O --> P"
-        );
+        let source = "flowchart LR\n    A --> B --> C --> D\n";
         let block = format!("```mermaid\n{source}```\n");
         let quoted: String = block.lines().map(|l| format!("> {l}\n")).collect();
         let text = format!("top\n\n{block}\n{quoted}");
