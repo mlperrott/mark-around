@@ -289,6 +289,17 @@ h2 { font-size: clamp(1.8rem, 4vw, 2.6rem); letter-spacing: -.035em; line-height
   .tile:hover { transform: rotate(0) translateY(-6px); }
 }
 
+/* Star the repo */
+.star { width: 1.2em; height: 1.2em; flex: none; }
+.star-cta {
+  margin: 70px 0 0; background: var(--card); border: 3px solid var(--line); border-radius: 16px;
+  padding: 26px 28px; box-shadow: var(--shadow); display: flex; align-items: center;
+  justify-content: space-between; gap: 20px; flex-wrap: wrap;
+}
+.star-cta > div { flex: 1 1 300px; min-width: 0; }
+.star-cta h2 { margin: 0 0 8px; }
+.star-cta p { margin: 0; color: var(--muted); }
+
 /* Speed strip */
 .strip { margin: 70px 0 0; border-block: 3px solid var(--line); background: var(--pop); color: #15171c; overflow: hidden; }
 .strip p { margin: 0; padding: 14px 22px; font-weight: 700; font-size: 1.15rem; text-align: center; }
@@ -323,6 +334,9 @@ footer nav.compare { flex-basis: 100%; }
       <circle cx="37" cy="27.2" r="2.7" fill="#ffffff" stroke="none"/>
     </g>
   </symbol>
+  <symbol id="star" viewBox="0 0 24 24">
+    <path d="M12 2.5l2.9 6.1 6.7.9-4.9 4.6 1.2 6.6L12 17.5l-5.9 3.2 1.2-6.6L2.4 9.5l6.7-.9z" fill="#ffd23f" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+  </symbol>
 </svg>
 
 <div class="wrap">
@@ -338,7 +352,7 @@ footer nav.compare { flex-basis: 100%; }
         <p class="lede">Double-click a <code>.md</code> and <strong>edit the rendered document</strong>: the <code>**</code> and <code>#</code> only show up where your cursor is. Written in Rust and built to open before you've finished blinking.</p>
         <div class="actions">
           <a class="btn primary" href="#download">Download v0.1.7</a>
-          <a class="btn secondary" href="https://github.com/mlperrott/mark-around">GitHub</a>
+          <a class="btn secondary" href="https://github.com/mlperrott/mark-around"><svg class="star" aria-hidden="true"><use href="#star"/></svg>Star on GitHub</a>
         </div>
         <ul class="chips" aria-label="Highlights">
           <li>No Electron</li>
@@ -461,6 +475,14 @@ footer nav.compare { flex-basis: 100%; }
           <p>Claude Code, Codex and Gemini CLI can edit the open document through the Agent CLI, and you watch it happen. Each edit is one undo step, and nothing reaches disk until someone saves. <a href="/agent-cli/">How the Agent CLI works</a></p>
         </article>
       </div>
+    </section>
+
+    <section class="star-cta" aria-labelledby="star-title">
+      <div>
+        <h2 id="star-title">Like it? Give it a star.</h2>
+        <p>MarkAround is free and open source. A star on GitHub helps other people find it.</p>
+      </div>
+      <a class="btn primary" href="https://github.com/mlperrott/mark-around"><svg class="star" aria-hidden="true"><use href="#star"/></svg>Star MarkAround on GitHub</a>
     </section>
   </main>
 </div>
