@@ -28,6 +28,7 @@ use gpui_kit::{
     WindowVisibility,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -38,8 +39,11 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// A restored window is never smaller than this, nor than its display.
 const MIN_W: f32 = 320.0;
 const MIN_H: f32 = 240.0;
-/// One write at a time, the newest last.
-static WRITING: Mutex<()> = Mutex::new(());
+/// Each placement noted takes the next number.
+static NOTED: AtomicU64 = AtomicU64::new(0);
+/// One write at a time; it holds the number of the placement written
+/// last, so a write that started late never puts back an older one.
+static WRITING: Mutex<u64> = Mutex::new(0);
 
 /// Where the file is. `None` in tests, which never touch the user's.
 fn path() -> Option<PathBuf> {
@@ -263,10 +267,16 @@ struct Pending {
 
 impl Global for Pending {}
 
-/// Write `p` to `path`, after any write before it.
-fn write(path: &Path, p: &Placement) -> std::io::Result<()> {
-    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    write_whole(path, p.to_text().as_bytes(), Durability::Synced)
+/// Write `p`, placement number `n`, to `path`, unless a newer one is
+/// written already.
+fn write(path: &Path, p: &Placement, n: u64) -> std::io::Result<()> {
+    let mut last = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if n <= *last {
+        return Ok(());
+    }
+    write_whole(path, p.to_text().as_bytes(), Durability::Synced)?;
+    *last = n;
+    Ok(())
 }
 
 /// `window` moved, resized, changed display or became active: write where
@@ -291,11 +301,12 @@ pub(crate) fn note(window: &Window, cx: &mut App) {
         return;
     }
     pending.last = Some(p.clone());
+    let n = NOTED.fetch_add(1, Ordering::SeqCst) + 1;
     let bg = cx.background_executor().clone();
     let task = cx.spawn(async move |cx| {
         bg.timer(SETTLE).await;
         let kept = p.clone();
-        let written = bg.spawn(async move { write(&path, &kept) }).await;
+        let written = bg.spawn(async move { write(&path, &kept, n) }).await;
         match written {
             Ok(()) => {
                 cx.update(|cx| cx.default_global::<Pending>().written = Some(p));
@@ -321,7 +332,7 @@ pub(crate) fn flush(cx: &mut App) {
     else {
         return;
     };
-    match write(&path, &p) {
+    match write(&path, &p, NOTED.load(Ordering::SeqCst)) {
         Ok(()) => pending.written = Some(p),
         Err(e) => eprintln!("markaround: could not keep where the window is: {e}"),
     }
@@ -357,6 +368,19 @@ mod tests {
                 area: area(1440., 0., 1920., 1080.),
             },
         ]
+    }
+
+    #[test]
+    fn a_write_that_starts_late_never_puts_back_an_older_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let newer = placed(State::Windowed, [10.0, 20.0, 800.0, 600.0], None);
+        let older = placed(State::Maximized, [0.0, 0.0, 400.0, 300.0], None);
+        let n = NOTED.fetch_add(2, Ordering::SeqCst) + 2;
+        write(&path, &newer, n).unwrap();
+        write(&path, &older, n - 1).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(Placement::parse(&text), Some(newer));
     }
 
     #[test]
