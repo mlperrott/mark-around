@@ -127,31 +127,75 @@ pub(super) fn chip_fade(b: Bounds<Pixels>, cut: Pixels, bg: Rgba) -> Option<Pain
 /// Draw what is under a Diagram's line, as `d` says: its picture and why
 /// its source can't be drawn, in `at`, the block's background there. The
 /// block's text starts at `left`. `tint` covers a picture that holds a match
-/// or is selected.
+/// or is selected. A picture wider than its place is scrolled sideways and
+/// cut off at the place's sides: what can be scrolled is returned, its
+/// scrollbar kept above `view_bottom`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_diagram(
     e: &mut Editor,
     d: &crate::diagrams::DiagramLook,
     at: Bounds<Pixels>,
     left: Pixels,
+    view_bottom: Pixels,
     tint: Option<Hsla>,
     window: &Window,
     layers: &mut Layers,
-) {
+) -> Option<Wide> {
     use crate::diagrams::{ERROR_H, PAD};
-    if d.picture.is_some() {
+    let mut wide = None;
+    // No room at all in a pane too narrow: as a code line, nothing shows.
+    if d.picture.is_some() && at.right() > at.left() {
         let (w, h) = d.size;
-        let place = Bounds::new(
-            point(left + px(d.x), at.top() + px(PAD)),
-            size(px(w), px(h)),
-        );
+        let x = left + px(d.x);
+        // Room past its right edge, as before its left; none to scroll in
+        // a place narrower than its indent, or by a rounding error.
+        let max_x = (x + px(w) + px(CODE_INSET) - at.right()).max(px(0.));
+        let scrolls = max_x > px(0.5) && at.right() > x;
+        let key = (Sideways::Diagram, e.buffer.line_start(d.lines.start));
+        let scroll_x = if scrolls {
+            e.scrolled_to(key).min(max_x)
+        } else {
+            px(0.)
+        };
+        let place = Bounds::new(point(x - scroll_x, at.top() + px(PAD)), size(px(w), px(h)));
+        let sides = scrolls.then_some((at.left(), at.right()));
+        // What shows of it, for the veil and tint.
+        let shown = match sides {
+            Some((l, r)) => Bounds::from_corners(
+                point(place.left().max(l), place.top()),
+                point(place.right().min(r), place.bottom()),
+            ),
+            None => place,
+        };
         layers
             .images
-            .extend(e.diagram_pixels(d).map(|image| (place, image)));
-        if d.stale {
-            let veil: Hsla = pal().code_block_bg.into();
-            layers.over.push(fill(place, veil.opacity(STALE_ALPHA)));
+            .extend(e.diagram_pixels(d).map(|image| (place, image, sides)));
+        if shown.size.width > px(0.) {
+            if d.stale {
+                let veil: Hsla = pal().code_block_bg.into();
+                layers.over.push(fill(shown, veil.opacity(STALE_ALPHA)));
+            }
+            layers.over.extend(tint.map(|t| fill(shown, t)));
         }
-        layers.over.extend(tint.map(|t| fill(place, t)));
+        if scrolls {
+            // In the padding under the picture, or the view's bottom while
+            // that is out of view, as a code block's is.
+            let bottom = at.top() + px(d.picture_h());
+            let y = (bottom.min(view_bottom) - px(SIDE_BAR_HIT)).max(at.top());
+            let bar = side_bar(at.left(), at.right(), y, scroll_x, max_x);
+            layers
+                .over
+                .push(side_thumb(&bar, e.side_bar_hot(e.view.id, key)));
+            wide = Some(Wide {
+                key,
+                left: at.left(),
+                right: at.right(),
+                top: at.top(),
+                bottom,
+                max_x,
+                bar,
+            });
+        }
     }
     if let Some(why) = &d.error {
         let top = at.top() + px(d.picture_h());
@@ -171,6 +215,7 @@ pub(super) fn paint_diagram(
             Some((at.left(), cut)),
         ));
     }
+    wide
 }
 
 /// Draw block image `b` with its top left at `at`: its pixels, a
@@ -205,7 +250,7 @@ pub(super) fn block_image(
         r
     };
     match look {
-        Look::Pixels(image, _) => layers.images.push((r, image)),
+        Look::Pixels(image, _) => layers.images.push((r, image, None)),
         Look::Sized(_) | Look::Loading => layers.quads.push(fill(r, pal().code_block_bg)),
         Look::Failed(why) => {
             let r = chip(

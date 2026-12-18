@@ -198,7 +198,7 @@ fn a_match_in_a_hidden_diagram_tints_its_picture(cx: &mut TestAppContext) {
         vcx.run_until_parked();
     }
     let tints = |p: &Prepaint| {
-        let [(picture, _)] = &p.layers.images[..] else {
+        let [(picture, _, _)] = &p.layers.images[..] else {
             panic!("one picture: {}", p.layers.images.len());
         };
         let of = |c: Rgba, alpha| filled(&p.layers.over, Hsla::from(c).opacity(alpha));
@@ -229,6 +229,90 @@ fn a_match_in_a_hidden_diagram_tints_its_picture(cx: &mut TestAppContext) {
         .unwrap();
         assert_eq!(tints(&draw(w, &mut vcx)), want, "{r:?} is current");
     }
+}
+
+/// A Mermaid flowchart far too wide for the text column, after `before`.
+fn wide_diagram_doc(before: &str) -> String {
+    let chain = (b'B'..=b'P')
+        .map(|c| (c as char).to_string())
+        .collect::<Vec<_>>()
+        .join(" --> ");
+    format!("{before}top\n\n```mermaid\nflowchart LR\n    A --> {chain}\n```\n\nend\n")
+}
+
+/// Wait for the Diagrams of `w`, in Reading Mode, to be drawn in the
+/// background, as `diagrams.rs` tests do.
+fn read_diagrams(w: WindowHandle<Editor>, vcx: &mut VisualTestContext) {
+    w.update(vcx, |e, _, _| e.set_view_mode(ViewMode::Reading))
+        .unwrap();
+    for _ in 0..3 {
+        w.update(vcx, |_, _, cx| cx.notify()).unwrap();
+        vcx.run_until_parked();
+        vcx.executor().advance_clock(crate::diagrams::PAUSE * 2);
+        vcx.run_until_parked();
+    }
+}
+
+/// The one picture drawn, and the sides it is cut off at.
+fn cut_picture(p: &Prepaint) -> (Bounds<Pixels>, (Pixels, Pixels)) {
+    let [(place, _, sides)] = &p.layers.images[..] else {
+        panic!("one picture: {}", p.layers.images.len());
+    };
+    (*place, sides.expect("cut off at its sides"))
+}
+
+/// A Diagram too wide for the column is shrunk no further than
+/// `MIN_SCALE`: its picture is cut off at the block's sides, has a
+/// scrollbar, and scrolls sideways under the wheel.
+#[gpui_kit::test]
+fn a_wide_diagram_scrolls_sideways(cx: &mut TestAppContext) {
+    let (w, mut vcx) = editor(cx, &wide_diagram_doc(""));
+    read_diagrams(w, &mut vcx);
+    let p = draw(w, &mut vcx);
+    let (place, (left, right)) = cut_picture(&p);
+    let natural = w
+        .update(&mut vcx, |e, _, _| {
+            e.diagram_looks()[0].picture.as_ref().unwrap().diagram.width
+        })
+        .unwrap();
+    assert_eq!(
+        f32::from(place.size.width),
+        natural * crate::diagrams::MIN_SCALE
+    );
+    assert!(place.right() > right && place.left() > left, "{place:?}");
+    let [wide] = p.layout.wides[..] else {
+        panic!("one wide block: {:?}", p.layout.wides);
+    };
+    assert_eq!(wide.key.0, Sideways::Diagram);
+    assert!(wide.bar.thumb.size.width < right - left);
+    // In the padding under the picture, within its block.
+    assert!(wide.bar.track.top() >= place.bottom() - px(1.));
+    assert!(wide.bar.track.bottom() <= wide.bottom);
+
+    let at = point(place.left() + px(10.), place.top() + px(10.));
+    w.update(&mut vcx, |e, _, _| {
+        e.view.layout = Some(p.layout);
+        assert!(e.wheel_sideways(at, px(-50.)));
+    })
+    .unwrap();
+    let (moved, _) = cut_picture(&draw(w, &mut vcx));
+    assert_eq!(moved.left(), place.left() - px(50.));
+}
+
+/// Neon: a wide Diagram whose bottom is out of view has its scrollbar at
+/// the view's bottom, as a code block's is, not out of reach.
+#[gpui_kit::test]
+fn a_wide_diagrams_scrollbar_stays_in_view(cx: &mut TestAppContext) {
+    let (w, mut vcx) = editor(cx, &wide_diagram_doc(&"line\n\n".repeat(11)));
+    read_diagrams(w, &mut vcx);
+    let p = draw(w, &mut vcx);
+    let (place, _) = cut_picture(&p);
+    let bottom = p.layout.bounds.bottom();
+    assert!(place.top() < bottom && place.bottom() > bottom, "{place:?}");
+    let [wide] = p.layout.wides[..] else {
+        panic!("one wide block: {:?}", p.layout.wides);
+    };
+    assert_eq!(wide.bar.track.bottom(), bottom);
 }
 
 /// The IME's candidate window is told to follow a composition that the

@@ -2784,6 +2784,35 @@ fn a_code_block_in_a_pane_too_narrow_does_not_scroll(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// Neon: in a pane too narrow to show any of it, a wide Diagram has no
+/// scrollbar, and nothing scrolls sideways.
+#[gpui_kit::test]
+fn a_diagram_in_a_pane_too_narrow_does_not_scroll(cx: &mut TestAppContext) {
+    let chain = (b'B'..=b'P')
+        .map(|c| (c as char).to_string())
+        .collect::<Vec<_>>()
+        .join(" --> ");
+    let doc = format!("top\n\n```mermaid\nflowchart LR\n    A --> {chain}\n```\n\nend\n");
+    let (w, mut vcx) = painted(cx, &doc);
+    w.update(&mut vcx, |e, _, _| {
+        e.set_view_mode(crate::live::ViewMode::Reading)
+    })
+    .unwrap();
+    for _ in 0..3 {
+        redraw(w, &mut vcx);
+        vcx.executor().advance_clock(crate::diagrams::PAUSE * 2);
+        vcx.run_until_parked();
+    }
+    let wides = |w: WindowHandle<Editor>, vcx: &mut VisualTestContext| {
+        w.update(vcx, |e, _, _| e.view.layout.as_ref().unwrap().wides.len())
+            .unwrap()
+    };
+    assert_eq!(wides(w, &mut vcx), 1, "wide in a wide pane");
+    vcx.simulate_resize(gpui_kit::size(px(30.), px(600.)));
+    redraw(w, &mut vcx);
+    assert_eq!(wides(w, &mut vcx), 0);
+}
+
 /// The code block starting at `start`'s box, as painted.
 fn code_box(e: &Editor, start: usize) -> &super::CodeBox {
     let l = e.view.layout.as_ref().expect("painted");

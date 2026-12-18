@@ -27,9 +27,17 @@ pub(super) struct Layers {
     pub(super) drop_caret: Option<PaintQuad>,
     /// Focus mode's veils over the lines outside the caret's block.
     pub(super) dim: Vec<Bounds<Pixels>>,
-    /// Block images' pixels, drawn over the quads.
-    pub(super) images: Vec<(Bounds<Pixels>, std::sync::Arc<RenderImage>)>,
+    /// Block images' pixels, drawn over the quads, and the sides a picture
+    /// scrolled sideways is cut off at.
+    pub(super) images: Vec<PlacedImage>,
 }
+
+/// Pixels to draw, where, and the sides they are cut off at, if any.
+pub(super) type PlacedImage = (
+    Bounds<Pixels>,
+    std::sync::Arc<RenderImage>,
+    Option<(Pixels, Pixels)>,
+);
 
 /// What a frame is drawn from, the same for all its lines: the view as it is.
 pub(super) struct FrameView {

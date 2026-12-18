@@ -246,12 +246,14 @@ impl Element for EditorCanvas {
             for q in prepaint.layers.quads.drain(..) {
                 window.paint_quad(q);
             }
-            for (b, image) in prepaint.layers.images.drain(..) {
+            for (b, image, sides) in prepaint.layers.images.drain(..) {
                 // A frame the atlas can't take is left out; the next
                 // paint tries again.
-                window
-                    .paint_image(b, b, Corners::default(), image, 0, false)
-                    .ok();
+                window.with_content_mask(cut(sides), |window| {
+                    window
+                        .paint_image(b, b, Corners::default(), image, 0, false)
+                        .ok();
+                });
             }
             for (origin, h, line, right) in &prepaint.layers.lines {
                 window.with_content_mask(cut(*right), |window| {
@@ -473,7 +475,7 @@ impl Element for EditorCanvas {
                 editor.update(cx, |e, cx| {
                     e.with_view(view, |e| {
                         let d = ev.delta.pixel_delta(px(LINE_H));
-                        // Sideways, over a wide table or code block, scrolls
+                        // Sideways, over a wide table, code block or Diagram, scrolls
                         // it. Shift turns a wheel sideways, on the systems
                         // that have not done so already.
                         let dx = if ev.modifiers.shift && d.x == px(0.) {

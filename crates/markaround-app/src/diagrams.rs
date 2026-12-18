@@ -57,6 +57,14 @@ pub(crate) const ERROR_H: f32 = 24.0;
 const COLUMN_W: f32 = 8.0;
 /// A picture's place is never narrower than this.
 const MIN_W: f32 = 40.0;
+/// A picture is never shrunk smaller than this, so its labels stay
+/// readable: one wider than its place then scrolls sideways.
+pub(crate) const MIN_SCALE: f32 = 0.75;
+/// The most device pixels a picture on screen is drawn with, in all and on
+/// a side, so a few big Diagrams fit [`PIXELS_CAP`] together and any GPU
+/// takes them; a bigger one is drawn with fewer and stretched.
+const SCREEN_PIXELS: f32 = 3.0 * 1024.0 * 1024.0;
+const SCREEN_SIDE: f32 = 4096.0;
 /// Device pixels per logical pixel of a copied PNG.
 const COPY_SCALE: f32 = 2.0;
 
@@ -234,14 +242,14 @@ impl DiagramStore {
     /// `owner` shows `key`: draw it, unless that is done or under way,
     /// after a pause if it is being `edited`. `last` is the picture the owner
     /// holds, taken back if it is this one and was forgotten. `width` tells how many pixels
-    /// wide a Diagram of some width will be shown.
+    /// wide a Diagram of some width and height will be shown.
     fn want(
         self: &Rc<Self>,
         owner: Owner,
         key: &Key,
         edited: bool,
         last: Option<&Rc<Picture>>,
-        width: impl Fn(f32) -> u32 + Send + 'static,
+        width: impl Fn(f32, f32) -> u32 + Send + 'static,
     ) {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
@@ -311,7 +319,7 @@ impl DiagramStore {
                             return Err(Failure::Cancelled);
                         }
                         // Its pixels in the same go: one redraw shows it.
-                        let w = width(d.width);
+                        let w = width(d.width, d.height);
                         let p = raster(&d.svg, w as f32, fonts()).map_err(Failure::Error)?;
                         Ok((d, w, p))
                     })
@@ -607,14 +615,34 @@ impl DiagramLook {
 }
 
 /// How large a Diagram `w` wide is shown in a place `room` wide: at its own
-/// size, or shrunk to fit.
+/// size, or shrunk to fit, but never below [`MIN_SCALE`].
 fn fit(w: f32, room: f32) -> f32 {
-    (room.max(MIN_W) / w.max(1.0)).min(1.0)
+    (room.max(MIN_W) / w.max(1.0)).clamp(MIN_SCALE, 1.0)
 }
 
-/// `w` logical pixels in whole device pixels.
-fn device_width(w: f32, scale: f32) -> u32 {
-    (w * scale).round().max(1.0) as u32
+/// The size a Diagram `w` by `h` is shown at in a place `room` wide, as
+/// [`fit`] says: never wider than the place when it is shrunk to fit it,
+/// which rounding could otherwise make it.
+pub(crate) fn shown_size(w: f32, h: f32, room: f32) -> (f32, f32) {
+    let k = fit(w, room);
+    let sw = if k > MIN_SCALE {
+        (w * k).min(room.max(MIN_W))
+    } else {
+        w * k
+    };
+    (sw, h * k)
+}
+
+/// How many device pixels wide a picture shown at `size` logical pixels is
+/// drawn: at `scale`, but within [`SCREEN_PIXELS`] and [`SCREEN_SIDE`].
+fn device_width(size: (f32, f32), scale: f32) -> u32 {
+    let (w, h) = (size.0 * scale, size.1 * scale);
+    let k = (SCREEN_PIXELS / (w * h).max(1.0))
+        .sqrt()
+        .min(SCREEN_SIDE / w.max(1.0))
+        .min(SCREEN_SIDE / h.max(1.0))
+        .min(1.0);
+    (w * k).round().max(1.0) as u32
 }
 
 impl Editor {
@@ -698,8 +726,7 @@ impl Editor {
                 let picture = b.last.clone().filter(|_| shown || error.is_none());
                 let room = self.room(&b);
                 let size = picture.as_ref().map_or((0.0, 0.0), |p| {
-                    let k = fit(p.diagram.width, room);
-                    (p.diagram.width * k, p.diagram.height * k)
+                    shown_size(p.diagram.width, p.diagram.height, room)
                 });
                 let look = DiagramLook {
                     lines: b.lines.clone(),
@@ -734,7 +761,7 @@ impl Editor {
                     &b.key.now(),
                     self.reveals(b),
                     b.last.as_ref(),
-                    move |w| device_width(w * fit(w, room), scale),
+                    move |w, h| device_width(shown_size(w, h, room), scale),
                 );
             }
         }
@@ -742,7 +769,7 @@ impl Editor {
 
     /// The pixels to draw `look`'s picture with, if they are ready.
     pub(crate) fn diagram_pixels(&self, look: &DiagramLook) -> Option<Arc<RenderImage>> {
-        let width = device_width(look.size.0, self.view.metrics.1);
+        let width = device_width(look.size, self.view.metrics.1);
         self.diagram_store
             .as_ref()?
             .pixels(look.picture.as_ref()?, width)
@@ -1155,14 +1182,39 @@ mod tests {
         });
     }
 
+    /// A Diagram is shrunk to fit its place, but never past `MIN_SCALE`.
+    #[test]
+    fn a_diagram_shrinks_no_further_than_min_scale() {
+        assert_eq!(fit(500.0, 640.0), 1.0);
+        assert_eq!(fit(800.0, 640.0), 0.8);
+        assert_eq!(fit(4000.0, 640.0), MIN_SCALE);
+    }
+
+    /// Neon: a Diagram shrunk to fit is never wider than its place, which
+    /// rounding made it, giving it a scrollbar it has no use for.
+    #[test]
+    fn a_diagram_shrunk_to_fit_is_no_wider_than_its_place() {
+        assert!(522.23 * fit(522.23, 474.0) > 474.0);
+        assert_eq!(shown_size(522.23, 100.0, 474.0).0, 474.0);
+        assert_eq!(shown_size(4000.0, 100.0, 474.0).0, 3000.0);
+    }
+
+    /// Neon: a big Diagram is drawn with a capped number of pixels, so it
+    /// can't crowd the others out of the cache or exceed a GPU's textures.
+    #[test]
+    fn a_big_diagram_is_drawn_with_capped_pixels() {
+        assert_eq!(device_width((600.0, 400.0), 2.0), 1200);
+        let w = device_width((3000.0, 2000.0), 2.0) as f32;
+        assert!(w * (w * 2.0 / 3.0) <= SCREEN_PIXELS * 1.01, "{w}");
+        assert!(device_width((9000.0, 100.0), 2.0) as f32 <= SCREEN_SIDE);
+    }
+
     /// The same Diagram at two widths keeps pixels for both: neither takes
-    /// the other's place, which would have them drawn again for ever.
+    /// the other's place, which would have them drawn again for ever. It is
+    /// a little too wide for either place, so is shrunk in both.
     #[gpui_kit::test]
     fn one_diagram_at_two_widths_settles(cx: &mut TestAppContext) {
-        let source = format!(
-            "flowchart LR\n    A --> {}\n",
-            "B --> C --> D --> E --> F --> G --> H --> I --> J --> K --> L --> M --> N --> O --> P"
-        );
+        let source = "flowchart LR\n    A --> B --> C --> D\n";
         let block = format!("```mermaid\n{source}```\n");
         let quoted: String = block.lines().map(|l| format!("> {l}\n")).collect();
         let text = format!("top\n\n{block}\n{quoted}");

@@ -1,5 +1,6 @@
 //! Scrolling a block sideways: a grid table too wide for the text column
-//! (`table.rs`), or a code block whose lines don't wrap (`code.rs`). Each
+//! (`table.rs`), a code block whose lines don't wrap (`code.rs`), or a
+//! Diagram's picture (`paint.rs`). Each
 //! view keeps how far each such block is scrolled, known by its kind and
 //! first byte and carried through edits. It is never saved.
 
@@ -11,6 +12,9 @@ use super::*;
 pub(crate) enum Sideways {
     Table,
     Code,
+    /// A Diagram's picture, which never shrinks past
+    /// [`crate::diagrams::MIN_SCALE`].
+    Diagram,
 }
 
 /// A block scrolled sideways: its kind and its first byte.
