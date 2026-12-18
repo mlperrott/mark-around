@@ -222,6 +222,8 @@ impl Editor {
 
         // Focus mode: the lines outside the caret's block are dimmed.
         let lit = self.focus_lines();
+        // Which code blocks wrap, as the text is now, for `code_boxes`.
+        self.carry_side_scrolls();
         let mut d = Drawing {
             code_seen: self.code_seen(&frame),
             ..Drawing::default()

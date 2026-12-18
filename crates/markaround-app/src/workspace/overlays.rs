@@ -529,6 +529,9 @@ impl Workspace {
         let in_code = editor
             .as_ref()
             .is_some_and(|e| e.update(cx, |e, _| e.caret_in_fenced_code()));
+        let wrappable = editor
+            .as_ref()
+            .is_some_and(|e| e.update(cx, |e, _| e.caret_in_wrappable_code()));
         let on_diagram = editor
             .as_ref()
             .is_some_and(|e| e.update(cx, |e, _| e.diagram_at(e.view.caret).is_some()));
@@ -538,6 +541,8 @@ impl Workspace {
                 let on = match label {
                     "Copy" | "Select All" => has_editor,
                     "Copy Code Block" => in_code,
+                    // A view setting: in a read-only Document too.
+                    "Wrap Code Block" => wrappable,
                     "Copy Diagram as PNG" | "Copy Diagram as SVG" => on_diagram,
                     "Undo" | "Redo" => writable,
                     _ => editable,
@@ -1017,10 +1022,10 @@ mod tests {
         // Block Remote Images, a rare undo of a setting, and About
         // MarkAround have none either.
         // Nor do the Display Modes by name: a shortcut cycles them; nor
-        // the Appearances, a setting chosen once; nor Copy Code Block,
-        // whose button is on the block, or the Diagram copies, in its
-        // menu; nor Insert Diagram, which opens a picker; nor New Window,
-        // whose usual Cmd/Ctrl+Shift+N is Numbered List.
+        // the Appearances, a setting chosen once; nor Copy Code Block or
+        // Wrap Code Block, whose buttons are on the block, or the Diagram
+        // copies, in its menu; nor Insert Diagram, which opens a picker;
+        // nor New Window, whose usual Cmd/Ctrl+Shift+N is Numbered List.
         assert_eq!(
             missing,
             [
@@ -1036,6 +1041,7 @@ mod tests {
                 "New Window",
                 "About MarkAround",
                 "Copy Code Block",
+                "Wrap Code Block",
                 "Copy Diagram as PNG",
                 "Copy Diagram as SVG",
                 "Block Remote Images"

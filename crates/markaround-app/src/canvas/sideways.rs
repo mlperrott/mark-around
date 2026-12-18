@@ -17,12 +17,30 @@ pub(crate) enum Sideways {
 pub(crate) type BlockKey = (Sideways, usize);
 
 /// How far each block of a view is scrolled sideways; a block not listed
-/// is not scrolled.
+/// is not scrolled. And the code blocks the view wraps instead, by their
+/// first byte (`code.rs`).
 #[derive(Debug, Default)]
 pub(crate) struct SideScrolls {
-    /// The text `at` is in.
+    /// The text `at` and `wrapped` are in.
     revision: u64,
     pub(super) at: Vec<(BlockKey, Pixels)>,
+    pub(super) wrapped: Vec<usize>,
+}
+
+/// Where a block starting at `at` starts after `removed` bytes at `start`
+/// were replaced by `inserted`, a line break last if `pushed`; false if the
+/// block is gone.
+fn carried(at: &mut usize, start: usize, removed: usize, inserted: usize, pushed: bool) -> bool {
+    // Lines inserted at a block's first byte push it down; other text
+    // there joins its first line.
+    if (*at >= start + removed && *at > start) || (*at == start && pushed) {
+        *at = *at - removed + inserted;
+        return true;
+    }
+    // Its first byte was replaced: by the block written anew (an edit of a
+    // table's header, a Structural Table Edit), which is about as long, or
+    // the block is gone and what comes after it must not take its place.
+    *at < start || (*at == start && inserted * 2 >= removed)
 }
 
 /// A sideways scrollbar's thumb being dragged: in which view, which block,
@@ -118,39 +136,31 @@ impl Editor {
     }
 
     /// Bring `side_scrolls` up to date with the text.
-    fn carry_side_scrolls(&mut self) {
+    pub(super) fn carry_side_scrolls(&mut self) {
         let now = self.buffer.revision();
         let s = &mut self.view.side_scrolls;
         if s.revision == now {
             return;
         }
-        if !s.at.is_empty() {
+        if !s.at.is_empty() || !s.wrapped.is_empty() {
             match self.buffer.edits_since(s.revision) {
                 Some(edits) => {
                     for (start, removed, inserted) in edits {
-                        // Lines inserted at a block's first byte push it
-                        // down; other text there joins its first line. The
-                        // text is as it is now, not as it was after this
-                        // edit, but between two paints there is seldom more
-                        // than one.
+                        // The text is as it is now, not as it was after
+                        // this edit, but between two paints there is
+                        // seldom more than one.
                         let pushed = removed == 0
                             && inserted > 0
                             && self.buffer.bytes_from(start + inserted - 1).next() == Some(b'\n');
-                        s.at.retain_mut(|((_, at), _)| {
-                            if (*at >= start + removed && *at > start) || (*at == start && pushed) {
-                                *at = *at - removed + inserted;
-                                return true;
-                            }
-                            // Its first byte was replaced: by the block
-                            // written anew (an edit of a table's header, a
-                            // Structural Table Edit), which is about as
-                            // long, or the block is gone and what comes
-                            // after it must not take its place.
-                            *at < start || (*at == start && inserted * 2 >= removed)
-                        });
+                        let carry = |at: &mut usize| carried(at, start, removed, inserted, pushed);
+                        s.at.retain_mut(|((_, at), _)| carry(at));
+                        s.wrapped.retain_mut(carry);
                     }
                 }
-                None => s.at.clear(),
+                None => {
+                    s.at.clear();
+                    s.wrapped.clear();
+                }
             }
         }
         s.revision = now;

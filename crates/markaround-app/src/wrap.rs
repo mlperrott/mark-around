@@ -106,7 +106,7 @@ fn last_grapheme(text: &str) -> usize {
 }
 
 /// The bytes of leading spaces and tabs in `text`.
-fn indent(text: &str) -> usize {
+pub(crate) fn indent(text: &str) -> usize {
     text.len() - text.trim_start_matches([' ', '\t']).len()
 }
 

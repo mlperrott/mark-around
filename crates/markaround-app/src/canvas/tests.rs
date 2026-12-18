@@ -2783,3 +2783,178 @@ fn a_code_block_in_a_pane_too_narrow_does_not_scroll(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// The code block starting at `start`'s box, as painted.
+fn code_box(e: &Editor, start: usize) -> &super::CodeBox {
+    let l = e.view.layout.as_ref().expect("painted");
+    l.code_boxes
+        .iter()
+        .find(|b| b.block.start == start)
+        .expect("a code box")
+}
+
+#[gpui_kit::test]
+fn the_wrap_button_wraps_a_wide_code_block_and_unwraps_it(cx: &mut TestAppContext) {
+    let doc = code_doc();
+    let start = doc.find("```").unwrap();
+    let (w, mut vcx) = painted(cx, &doc);
+    redraw(w, &mut vcx);
+    let button = w
+        .update(&mut vcx, |e, _, _| {
+            e.scroll_side_to(code(start), px(40.));
+            code_box(e, start)
+                .wrap
+                .expect("offered: a line is too wide")
+                .center()
+        })
+        .unwrap();
+    // Hovered, the buttons show; a click on it wraps.
+    vcx.simulate_mouse_move(button, None, Modifiers::none());
+    vcx.simulate_click(button, Modifiers::none());
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        let pl = line_of(e, 3);
+        assert!(pl.rows.count() > 1, "wrapped");
+        assert_eq!(pl.side, None);
+        assert!(e.view.layout.as_ref().unwrap().wides.is_empty());
+        assert!(code_box(e, start).wrap.is_some(), "offered, to unwrap");
+        assert_eq!(e.scrolled_to(code(start)), px(0.), "its scroll goes");
+        assert_eq!(e.view.caret, doc.len(), "the click was the button's");
+        assert_eq!(e.buffer.text(), doc, "nothing of the text changes");
+    })
+    .unwrap();
+    let button = w
+        .update(&mut vcx, |e, _, _| {
+            code_box(e, start).wrap.unwrap().center()
+        })
+        .unwrap();
+    vcx.simulate_click(button, Modifiers::none());
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        assert_eq!(line_of(e, 3).rows.count(), 1);
+        assert!(code_max(e, code(start)).is_some(), "it scrolls again");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_code_block_that_fits_offers_no_wrap(cx: &mut TestAppContext) {
+    let doc = "para\n\n```\nshort\n```\n\nend\n";
+    let (w, mut vcx) = painted(cx, doc);
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        let b = code_box(e, doc.find("```").unwrap());
+        assert!(b.button.is_some() && b.wrap.is_none());
+    })
+    .unwrap();
+}
+
+/// A narrow pane drops the Wrap button before the Copy button.
+#[test]
+fn a_narrow_header_drops_wrap_before_copy() {
+    let place = |w: f32| {
+        let mut b = super::CodeBox {
+            block: 0..10,
+            left: px(0.),
+            right: px(w),
+            top: px(0.),
+            bottom: px(22.),
+            button: None,
+            menu: None,
+            wrap: None,
+            wraps: false,
+        };
+        b.place_buttons(px(0.), px(22.), px(50.), Some(px(60.)), false);
+        (b.button.is_some(), b.wrap.is_some())
+    };
+    assert_eq!(place(200.), (true, true));
+    assert_eq!(place(80.), (true, false));
+    assert_eq!(place(40.), (false, false));
+}
+
+#[gpui_kit::test]
+fn a_wrapped_code_lines_rows_start_under_its_indentation(cx: &mut TestAppContext) {
+    let doc = format!("```\n        {}\n```\n", "word ".repeat(60));
+    let (w, mut vcx) = painted(cx, &doc);
+    w.update(&mut vcx, |e, _, cx| {
+        assert!(e.toggle_code_wrap(0));
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        let rows = &line_of(e, 1).rows;
+        assert!(rows.count() > 1);
+        let (_, under) = rows.position(8);
+        assert_eq!(rows.row_x(1), under);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_wrapped_code_block_stays_wrapped_through_edits(cx: &mut TestAppContext) {
+    let doc = code_doc();
+    let start = doc.find("```").unwrap();
+    let (w, mut vcx) = painted(cx, &doc);
+    w.update(&mut vcx, |e, _, cx| {
+        assert!(e.toggle_code_wrap(start + 4));
+        // A line above it, and one at its first byte.
+        e.replace_raw(0..0, "new\n", true);
+        e.replace_raw(start + 4..start + 4, "\n", true);
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        assert!(line_of(e, 5).rows.count() > 1, "still wrapped");
+    })
+    .unwrap();
+}
+
+/// The lines of a wrapped block out of view are estimated in rows, as
+/// prose is, so the scrollbar is right before they are drawn.
+#[gpui_kit::test]
+fn a_wrapped_code_blocks_lines_out_of_view_are_estimated_wrapped(cx: &mut TestAppContext) {
+    let long = "x ".repeat(200);
+    let doc = format!("```\n{}```\n", format!("{long}\n").repeat(300));
+    let (w, mut vcx) = painted(cx, &doc);
+    w.update(&mut vcx, |e, _, cx| {
+        e.move_to(0, false, false);
+        assert_eq!(e.geometry().rows(290), 1);
+        assert!(e.toggle_code_wrap(0));
+        assert!(e.geometry().rows(290) > 1);
+        cx.notify();
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn wrap_code_block_acts_on_the_carets_block(cx: &mut TestAppContext) {
+    let long = "y".repeat(200);
+    let doc = format!("para\n\n    {long}\n    short\n\nend\n");
+    let (w, mut vcx) = painted(cx, &doc);
+    let focus = w
+        .update(&mut vcx, |e, _, _| {
+            // Not outside a code block.
+            assert!(!e.caret_in_wrappable_code());
+            e.move_to(doc.find("short").unwrap(), false, false);
+            assert!(e.caret_in_wrappable_code());
+            e.view.focus.clone()
+        })
+        .unwrap();
+    vcx.update(|window, cx| focus.dispatch_action(&crate::edit::WrapCodeBlock, window, cx));
+    vcx.run_until_parked();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        assert!(line_of(e, 2).rows.count() > 1, "an indented block wraps");
+        assert_eq!(
+            e.view.a11y_notice.as_ref().map(|n| n.1.as_str()),
+            Some("Code block wrapped")
+        );
+        // Source Mode wraps all code: nothing to toggle.
+        e.view.mode = crate::live::ViewMode::Source;
+        assert!(!e.caret_in_wrappable_code());
+        assert!(!e.toggle_code_wrap(e.view.caret));
+    })
+    .unwrap();
+}

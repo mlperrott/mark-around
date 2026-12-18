@@ -172,6 +172,8 @@ impl Editor {
             CodeHit::Copy
         } else if on(b.menu) {
             CodeHit::Menu
+        } else if on(b.wrap) {
+            CodeHit::Wrap
         } else {
             CodeHit::Block
         };

@@ -21,6 +21,8 @@ pub(crate) struct GeometryKey {
     /// The Diagrams' lines, whether their source is hidden, and the height
     /// under them.
     diagrams: Vec<(Range<usize>, bool, f32)>,
+    /// The lines of the top-level code blocks the view wraps.
+    wrapped: Vec<Range<usize>>,
     /// `LiveState::generation`, in rendered views.
     generation: u64,
     /// `LineLens::revision`: lines came or went.
@@ -57,7 +59,7 @@ impl Editor {
     pub(crate) fn geometry_rc(&mut self) -> Rc<Geometry> {
         self.refresh_live();
         let rendered = self.view.mode.rendered();
-        let (raw, images, diagrams, generation) = if rendered {
+        let (raw, images, diagrams, wrapped, generation) = if rendered {
             (
                 self.raw_tables(),
                 self.image_line_heights(),
@@ -65,16 +67,18 @@ impl Editor {
                     .iter()
                     .map(|d: &DiagramLook| (d.lines.clone(), d.hidden, d.under()))
                     .collect(),
+                self.wrapped_code_lines(),
                 self.live.generation,
             )
         } else {
-            (0..0, vec![], vec![], 0)
+            (0..0, vec![], vec![], vec![], 0)
         };
         let key = GeometryKey {
             rendered,
             raw,
             images,
             diagrams,
+            wrapped,
             generation,
             lines: self.live.lens.revision(&self.buffer),
             wrap: self.view.column.width.to_bits(),
@@ -142,8 +146,24 @@ impl Editor {
                 fixed.push((l, b));
             }
         }
+        // Code doesn't wrap, unless the view wraps its block.
         for r in &self.live.code_lines {
-            fixed.extend(r.clone().map(|l| (l, LineBox::plain(LINE_H))));
+            let wraps = key.wrapped.contains(r);
+            fixed.extend(r.clone().map(|l| {
+                let rows = if wraps {
+                    estimate_rows(lens[l], MONO_EM, crate::FONT_SIZE, wrap)
+                } else {
+                    1
+                };
+                (
+                    l,
+                    LineBox {
+                        row_h: LINE_H,
+                        rows,
+                        extra: 0.0,
+                    },
+                )
+            }));
         }
         for &(l, h) in &key.images {
             fixed.push((
