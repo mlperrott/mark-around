@@ -273,6 +273,7 @@ fn view_menu(state: &MenuState) -> Menu {
         item("Outline", Box::new(ribbon::ToggleOutline)).checked(state.outline),
         item("Focus Mode", Box::new(ribbon::ToggleFocusMode)).checked(state.focus_mode),
         item("Wrap Code Block", Box::new(crate::edit::WrapCodeBlock)),
+        item("Open Diagram", Box::new(crate::edit::OpenDiagram)),
         MenuItem::separator(),
         item("Split Right", Box::new(ws::SplitRight)),
         item("Split Down", Box::new(ws::SplitDown)),

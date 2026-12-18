@@ -27,7 +27,8 @@ actions!(
         CopyCodeBlock,
         WrapCodeBlock,
         CopyDiagramPng,
-        CopyDiagramSvg
+        CopyDiagramSvg,
+        OpenDiagram
     ]
 );
 
@@ -94,6 +95,9 @@ pub(crate) fn on_actions<E: InteractiveElement>(
     });
     let el = on::<CopyDiagramSvg, _>(el, view, cx, |e, _, cx| {
         e.copy_diagram(e.view.caret, crate::diagrams::CopyAs::Svg, cx);
+    });
+    let el = on::<OpenDiagram, _>(el, view, cx, |e, window, cx| {
+        e.open_diagram(e.view.caret, window, cx);
     });
     on::<SelectAll, _>(el, view, cx, |e, _, _| e.select_all())
 }
@@ -182,7 +186,7 @@ pub(crate) fn forward_to_text_fields<E: InteractiveElement>(el: E) -> E {
 
 /// The commands as the Command Palette and the menus name them: (label,
 /// Action).
-pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 11] {
+pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 12] {
     [
         ("Undo", Box::new(Undo)),
         ("Redo", Box::new(Redo)),
@@ -192,6 +196,7 @@ pub(crate) fn edit_commands() -> [(&'static str, Box<dyn Action>); 11] {
         ("Wrap Code Block", Box::new(WrapCodeBlock)),
         ("Copy Diagram as PNG", Box::new(CopyDiagramPng)),
         ("Copy Diagram as SVG", Box::new(CopyDiagramSvg)),
+        ("Open Diagram", Box::new(OpenDiagram)),
         ("Paste", Box::new(crate::Paste)),
         ("Paste as Plain Text", Box::new(crate::PasteAsPlainText)),
         ("Select All", Box::new(SelectAll)),

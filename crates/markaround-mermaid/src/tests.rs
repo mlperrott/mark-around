@@ -155,6 +155,58 @@ fn a_raster_keeps_the_shape_and_stays_within_bounds() {
     assert_eq!((tiny.width, tiny.height), (1, 1));
 }
 
+/// A part of a Diagram is drawn as that part of the whole is, at any zoom;
+/// past its edges is clear.
+#[test]
+fn a_part_is_drawn_as_that_part_of_the_whole() {
+    let d = draw(FLOW, false).unwrap();
+    let whole = raster(&d.svg, d.width * 2.0, fonts()).unwrap();
+    let parsed = parse(&d.svg, fonts()).unwrap();
+    let (x, y) = ((d.width / 2.0).floor(), (d.height / 2.0).floor());
+    let part = Part {
+        x,
+        y,
+        w: 20.0,
+        h: 10.0,
+    };
+    let p = raster_part(&parsed, part, 40, 20).unwrap();
+    assert_eq!((p.width, p.height), (40, 20));
+    let at = |px: &Pixels, x: u32, y: u32| {
+        let i = ((y * px.width + x) * 4) as usize;
+        px.rgba[i..i + 4].to_vec()
+    };
+    let near = |a: Vec<u8>, b: Vec<u8>| a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 24);
+    for (px_, py_) in [(0, 0), (13, 7), (39, 19)] {
+        let wx = x as u32 * 2 + px_;
+        let wy = y as u32 * 2 + py_;
+        assert!(near(at(&p, px_, py_), at(&whole, wx, wy)), "{px_},{py_}");
+    }
+    let past = Part {
+        x: -100.0,
+        y: -100.0,
+        w: 50.0,
+        h: 50.0,
+    };
+    let clear = raster_part(&parsed, past, 10, 10).unwrap();
+    assert!(clear.rgba.iter().all(|&b| b == 0));
+    let huge = raster_part(&parsed, part, 100_000, 50_000).unwrap();
+    assert!((huge.width * huge.height) as f32 <= MAX_PIXELS * 1.01);
+    for bad in [
+        Part { w: 0.0, ..part },
+        Part {
+            w: f32::INFINITY,
+            ..part
+        },
+        Part {
+            x: f32::NAN,
+            ..part
+        },
+        Part { h: 1e-30, ..part },
+    ] {
+        assert!(raster_part(&parsed, bad, 10, 10).is_err(), "{bad:?}");
+    }
+}
+
 /// A Document must not make the app read a file or fetch a URL.
 #[test]
 fn images_in_a_diagram_are_not_loaded() {
