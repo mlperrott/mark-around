@@ -348,6 +348,9 @@ fn next_window(cx: &mut App) -> Option<(WindowBounds, DisplayId, [f32; 4])> {
         })
         .ok()
     });
+    // A window being updated cannot be read (an Action's handler): then
+    // where the window used last was noted, kept as it moved. New Window
+    // opens through the window queue, after the update, so reads it.
     let (p, screen) = match measured {
         Some(m) => m,
         None => (cx.default_global::<Pending>().last.clone()?, None),
