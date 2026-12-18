@@ -58,7 +58,7 @@ pub(crate) struct DiagramView {
     /// for it, which a newer part replaces and closing drops; the part
     /// that could not be drawn.
     pending: Option<(Want, Task<()>)>,
-    failed: Option<Want>,
+    failed: Option<(Want, String)>,
     /// A press that pans as it moves: where it was, and `at` then.
     drag: Option<(Point<Pixels>, (f32, f32))>,
     focus: FocusHandle,
@@ -251,7 +251,8 @@ impl DiagramView {
         let ok = [want.part.x, want.part.y, want.part.w, want.part.h]
             .iter()
             .all(|v| v.is_finite());
-        if !ok || vw < 1.0 || vh < 1.0 || self.failed == Some(want) {
+        let failed = self.failed.as_ref().is_some_and(|(w, _)| *w == want);
+        if !ok || vw < 1.0 || vh < 1.0 || failed {
             return;
         }
         if self.shown.as_ref().is_some_and(|(w, _)| *w == want) {
@@ -278,24 +279,39 @@ impl DiagramView {
                     Ok::<_, String>((parsed, crate::images::to_render(image)))
                 })
                 .await;
-            me.update(cx, |v, cx| {
-                v.pending = None;
-                match drawn {
-                    Ok((parsed, image)) => {
-                        v.parsed = Some(parsed);
-                        // The pixels it replaces leave the GPU's atlas.
-                        if let Some((_, old)) = v.shown.replace((want, image)) {
-                            cx.drop_image(old, None);
-                        }
-                        v.failed = None;
-                    }
-                    Err(_) => v.failed = Some(want),
-                }
-                cx.notify();
-            })
-            .ok();
+            me.update(cx, |v, cx| v.finish(want, drawn, cx)).ok();
         });
         self.pending = Some((want, task));
+    }
+
+    /// `want` was drawn, or could not be: show it, or say why. Not if a
+    /// newer part is to be drawn instead.
+    fn finish(
+        &mut self,
+        want: Want,
+        drawn: Result<(Parsed, Arc<RenderImage>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pending.as_ref().is_some_and(|(w, _)| *w == want) {
+            if let Ok((parsed, image)) = drawn {
+                self.parsed.get_or_insert(parsed);
+                cx.drop_image(image, None);
+            }
+            return;
+        }
+        self.pending = None;
+        match drawn {
+            Ok((parsed, image)) => {
+                self.parsed = Some(parsed);
+                // The pixels it replaces leave the GPU's atlas.
+                if let Some((_, old)) = self.shown.replace((want, image)) {
+                    cx.drop_image(old, None);
+                }
+                self.failed = None;
+            }
+            Err(why) => self.failed = Some((want, why)),
+        }
+        cx.notify();
     }
 
     /// Where `p` in the window is, from the view's top left.
@@ -466,7 +482,14 @@ impl Render for DiagramView {
                 .child(button("diagram-zoom-in", "Zoom In", |v| v.zoom_by(STEP)))
                 .child(button("diagram-fit", "Fit", Self::fit))
                 .child(button("diagram-actual", "Actual Size", Self::actual_size))
-                .child(div().ml_2().text_sm().child(self.zoom_label())),
+                .child(div().ml_2().text_sm().child(self.zoom_label()))
+                .children(self.failed.as_ref().map(|(_, why)| {
+                    div()
+                        .ml_2()
+                        .text_sm()
+                        .text_color(pal().error)
+                        .child(format!("This part could not be drawn: {why}"))
+                })),
         )
     }
 }
@@ -592,6 +615,39 @@ mod tests {
         let mut odd = view(cx, f32::NAN, 10.0, 320.0, 400.0);
         odd.zoom_by(STEP);
         assert!(odd.zoom.is_finite() && odd.at.0.is_finite());
+    }
+
+    /// Codex: a part drawn after a newer one was asked for is not shown,
+    /// and the newer one is still to be drawn; a part that can't be drawn
+    /// says why.
+    #[gpui_kit::test]
+    fn a_stale_part_is_not_shown(cx: &mut TestAppContext) {
+        let view = cx.new(|cx| {
+            let mut v = DiagramView::new(red_box(2000.0, 1000.0), cx.focus_handle());
+            v.bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(400.)));
+            v.fit();
+            v
+        });
+        view.update(cx, |v, cx| {
+            v.zoom_to(1.0, (0.0, 0.0));
+            let old = v.want();
+            v.pan((100.0, 0.0));
+            let new = v.want();
+            assert_ne!(old, new);
+            v.pending = Some((new, Task::ready(())));
+            let image = Arc::new(RenderImage::new(Vec::new()));
+            let parsed = parse(&v.diagram.svg, crate::diagrams::fonts()).unwrap();
+            v.finish(old, Ok((parsed.clone(), image.clone())), cx);
+            assert!(v.shown.is_none());
+            assert_eq!(v.pending.as_ref().map(|p| p.0), Some(new));
+            v.finish(new, Err("no".into()), cx);
+            assert!(v.pending.is_none());
+            assert_eq!(v.failed, Some((new, "no".to_string())));
+            v.pending = Some((new, Task::ready(())));
+            v.finish(new, Ok((parsed, image)), cx);
+            assert_eq!(v.shown.as_ref().map(|s| s.0), Some(new));
+            assert!(v.failed.is_none());
+        });
     }
 
     /// A Diagram of a red box, `w` by `h`.
