@@ -183,7 +183,8 @@ impl Drawing {
                 point(s.col_right, origin.y + h),
             );
             let tint = s.diagram_tint(e, d);
-            let wide = paint_diagram(e, d, at, origin.x, tint, window, &mut self.layers);
+            let bottom = s.bounds.bottom();
+            let wide = paint_diagram(e, d, at, origin.x, bottom, tint, window, &mut self.layers);
             self.wides.extend(wide);
             self.diagrams.push(DiagramBox {
                 lines: d.lines.clone(),

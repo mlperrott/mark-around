@@ -128,31 +128,37 @@ pub(super) fn chip_fade(b: Bounds<Pixels>, cut: Pixels, bg: Rgba) -> Option<Pain
 /// its source can't be drawn, in `at`, the block's background there. The
 /// block's text starts at `left`. `tint` covers a picture that holds a match
 /// or is selected. A picture wider than its place is scrolled sideways and
-/// cut off at the place's sides: what can be scrolled is returned.
+/// cut off at the place's sides: what can be scrolled is returned, its
+/// scrollbar kept above `view_bottom`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_diagram(
     e: &mut Editor,
     d: &crate::diagrams::DiagramLook,
     at: Bounds<Pixels>,
     left: Pixels,
+    view_bottom: Pixels,
     tint: Option<Hsla>,
     window: &Window,
     layers: &mut Layers,
 ) -> Option<Wide> {
     use crate::diagrams::{ERROR_H, PAD};
     let mut wide = None;
-    if d.picture.is_some() {
+    // No room at all in a pane too narrow: as a code line, nothing shows.
+    if d.picture.is_some() && at.right() > at.left() {
         let (w, h) = d.size;
         let x = left + px(d.x);
-        // Room past its right edge, as before its left.
+        // Room past its right edge, as before its left; none to scroll in
+        // a place narrower than its indent, or by a rounding error.
         let max_x = (x + px(w) + px(CODE_INSET) - at.right()).max(px(0.));
+        let scrolls = max_x > px(0.5) && at.right() > x;
         let key = (Sideways::Diagram, e.buffer.line_start(d.lines.start));
-        let scroll_x = if max_x > px(0.) {
+        let scroll_x = if scrolls {
             e.scrolled_to(key).min(max_x)
         } else {
             px(0.)
         };
         let place = Bounds::new(point(x - scroll_x, at.top() + px(PAD)), size(px(w), px(h)));
-        let sides = (max_x > px(0.)).then_some((at.left(), at.right()));
+        let sides = scrolls.then_some((at.left(), at.right()));
         // What shows of it, for the veil and tint.
         let shown = match sides {
             Some((l, r)) => Bounds::from_corners(
@@ -164,14 +170,18 @@ pub(super) fn paint_diagram(
         layers
             .images
             .extend(e.diagram_pixels(d).map(|image| (place, image, sides)));
-        if d.stale {
-            let veil: Hsla = pal().code_block_bg.into();
-            layers.over.push(fill(shown, veil.opacity(STALE_ALPHA)));
+        if shown.size.width > px(0.) {
+            if d.stale {
+                let veil: Hsla = pal().code_block_bg.into();
+                layers.over.push(fill(shown, veil.opacity(STALE_ALPHA)));
+            }
+            layers.over.extend(tint.map(|t| fill(shown, t)));
         }
-        layers.over.extend(tint.map(|t| fill(shown, t)));
-        if max_x > px(0.) {
-            // In the padding under the picture.
-            let y = place.bottom() + px((PAD - SIDE_BAR_HIT) / 2.);
+        if scrolls {
+            // In the padding under the picture, or the view's bottom while
+            // that is out of view, as a code block's is.
+            let bottom = at.top() + px(d.picture_h());
+            let y = (bottom.min(view_bottom) - px(SIDE_BAR_HIT)).max(at.top());
             let bar = side_bar(at.left(), at.right(), y, scroll_x, max_x);
             layers
                 .over
@@ -181,7 +191,7 @@ pub(super) fn paint_diagram(
                 left: at.left(),
                 right: at.right(),
                 top: at.top(),
-                bottom: at.top() + px(d.picture_h()),
+                bottom,
                 max_x,
                 bar,
             });
