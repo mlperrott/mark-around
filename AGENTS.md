@@ -40,8 +40,10 @@ A repository rule makes `v*` tags undeletable: a tag cut from the wrong commit i
 
 When a PR makes major changes (new user-facing features, CLI or platform changes, workspace crate changes, or build and packaging changes), update `README.md` to match.
 
-Before opening a PR that changes code, run the Neon review and fix what it finds, so Greptile only sees what Neon missed: [docs/neon-review.md](docs/neon-review.md). Pushing a branch is fine; opening the PR is what starts Greptile.
+Before opening a PR that changes code, run the two-pass review and fix what it finds: Neon, then a second model family on the fixed diff. [docs/code-review.md](docs/code-review.md) says which PRs need both passes and what the PR description records.
 
-Greptile reviews every open PR and comments on code quality. Verify each comment against the code: fix what holds up (a bug fix gets a regression test), reply with the reason for what doesn't, and resolve the thread. A Greptile comment saying it is out of credits means there was no review: tell the user, and say so in the PR description. A PR is ready to merge when CI is green and every Greptile thread is resolved; merge only when asked.
+No review bot is required on open PRs. If anyone comments on a PR (a person, Greptile or another bot), verify each comment against the code: fix what holds up (a bug fix gets a regression test), reply with the reason for what doesn't, and resolve the thread. A bot that is out of credits or rate-limited never blocks a merge.
+
+A PR is ready to merge when CI is green, the reviews docs/code-review.md asks for are done and recorded in the description, and every review thread is resolved; merge only when asked.
 
 macOS and Windows runners are slow, so PR CI runs on Ubuntu only. Add the `full-ci` label to also test macOS and Windows when a change touches platform code (windows, file paths, IME, fonts, OS integration). The weekly workflow runs all three on main.
