@@ -48,7 +48,7 @@ pub(crate) fn open_window(
     // The first window of a launch opens where the last one used was;
     // later ones cascade from the active window, as GPUI places a window
     // given no bounds (`placement.rs`).
-    let (window_bounds, display_id) = if all(cx).is_empty() {
+    let (window_bounds, display_id) = if cx.windows().is_empty() {
         crate::placement::first_window(cx).unzip()
     } else {
         (None, None)
@@ -71,6 +71,9 @@ pub(crate) fn open_window(
                 crate::placement::note(window, cx)
             })
             .detach();
+            // Moved to another display, which its bounds may not say.
+            cx.observe_window_display(window, |_, window, cx| crate::placement::note(window, cx))
+                .detach();
             Workspace::new(folder, paths, window, cx)
         });
         let weak = ws.downgrade();

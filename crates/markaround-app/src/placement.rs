@@ -1,15 +1,22 @@
 //! Where a window opens (PRD 4.1): the first window of a launch where the
 //! last window used was, and later ones cascaded from the active window.
 //!
-//! The window's size, place, state (windowed, maximized or full screen)
-//! and display are noted as it moves, resizes or becomes active, and
-//! written a moment later to `window.conf` in the state directory: plain
-//! `key = value` lines. The first window of a launch is opened from it,
-//! on the display it names if that is still connected, and moved and
-//! shrunk to lie wholly within that display's usable area (the menu bar
-//! and Dock or taskbar left out), so a window last seen on a monitor
-//! since unplugged is never opened out of reach. A file that is missing
-//! or does not parse leaves the system's default place.
+//! The active window's size, place, state (windowed, maximized or full
+//! screen) and display are noted as it moves, resizes, changes display or
+//! becomes active, and written a moment later, and at the latest on quit,
+//! to `window.conf` in the state directory: plain `key = value` lines. The
+//! first window of a launch is opened from it, on the display it names if
+//! that is still connected (else the primary), shrunk and moved to lie
+//! wholly within that display's usable area (the menu bar and Dock or
+//! taskbar left out), so a window last seen on a monitor since unplugged
+//! is never opened out of reach. A file that is missing or does not parse
+//! leaves the system's default place.
+//!
+//! Places are in GPUI's coordinates, which on macOS are the display's own
+//! (each display's top left is 0, 0), elsewhere the desktop's. On macOS a
+//! window's bounds include its title bar, but a window is opened by the
+//! size of what is under it: the title bar's height is kept too, and taken
+//! off when it is opened, or each launch would make it taller.
 //!
 //! Later windows cascade from the active one, which GPUI does when given
 //! no bounds. Wayland compositors place windows themselves: there only
@@ -18,8 +25,10 @@
 use crate::paths::{write_whole, Durability};
 use gpui_kit::{
     point, px, size, App, Bounds, DisplayId, Global, Pixels, Task, Window, WindowBounds,
+    WindowVisibility,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// The file's name in the state directory.
@@ -29,6 +38,8 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// A restored window is never smaller than this, nor than its display.
 const MIN_W: f32 = 320.0;
 const MIN_H: f32 = 240.0;
+/// One write at a time, the newest last.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// Where the file is. `None` in tests, which never touch the user's.
 fn path() -> Option<PathBuf> {
@@ -47,22 +58,25 @@ pub(crate) enum State {
 }
 
 /// Where a window was: its state, its bounds when windowed (those it goes
-/// back to from maximized or full screen), and its display's stable id.
+/// back to from maximized or full screen), its display's stable id, and
+/// the height of its title bar where its bounds include it (macOS).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Placement {
     pub state: State,
-    /// x, y, width, height in logical pixels, in the system's global
-    /// coordinates.
+    /// x, y, width, height in logical pixels, in GPUI's coordinates.
     pub bounds: [f32; 4],
     pub display: Option<String>,
+    pub chrome: f32,
 }
 
 impl Placement {
     /// Read from the file's text; `None` if it lacks a usable size.
     pub(crate) fn parse(text: &str) -> Option<Self> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut state = State::Windowed;
         let mut bounds = [f32::NAN; 4];
         let mut display = None;
+        let mut chrome = 0.0;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -81,16 +95,24 @@ impl Placement {
                 "y" => bounds[1] = num()?,
                 "width" => bounds[2] = num()?,
                 "height" => bounds[3] = num()?,
+                "chrome" => chrome = num().unwrap_or(0.0).max(0.0),
                 "display" if !v.is_empty() => display = Some(v.to_string()),
                 _ => {}
             }
         }
-        let ok = bounds.iter().all(|n| n.is_finite()) && bounds[2] > 0.0 && bounds[3] > 0.0;
-        ok.then_some(Placement {
+        let p = Placement {
             state,
             bounds,
             display,
-        })
+            chrome,
+        };
+        p.usable().then_some(p)
+    }
+
+    /// Its bounds are numbers, and of some size.
+    fn usable(&self) -> bool {
+        let [_, _, w, h] = self.bounds;
+        self.bounds.iter().all(|n| n.is_finite()) && w > 0.0 && h > 0.0
     }
 
     /// As the file's text.
@@ -102,7 +124,8 @@ impl Placement {
         };
         let [x, y, w, h] = self.bounds;
         let mut text = format!(
-            "# Where the last MarkAround window was.\nstate = {state}\nx = {x}\ny = {y}\nwidth = {w}\nheight = {h}\n"
+            "# Where the last MarkAround window was.\nstate = {state}\nx = {x}\ny = {y}\nwidth = {w}\nheight = {h}\nchrome = {}\n",
+            self.chrome
         );
         if let Some(d) = &self.display {
             text.push_str(&format!("display = {d}\n"));
@@ -110,12 +133,22 @@ impl Placement {
         text
     }
 
-    /// Where `window` is now.
-    fn of(window: &Window, cx: &App) -> Self {
-        let (state, b) = match window.window_bounds() {
+    /// Where `window` is now; `chrome` is its title bar's height as last
+    /// measured, for a window not windowed now.
+    fn of(window: &Window, cx: &App, chrome: f32) -> Self {
+        let (mut state, b) = match window.window_bounds() {
             WindowBounds::Windowed(b) => (State::Windowed, b),
             WindowBounds::Maximized(b) => (State::Maximized, b),
             WindowBounds::Fullscreen(b) => (State::Fullscreen, b),
+        };
+        // Not every system says so in its bounds (X11).
+        if window.is_fullscreen() {
+            state = State::Fullscreen;
+        }
+        let chrome = if cfg!(target_os = "macos") && state == State::Windowed {
+            f32::from(b.size.height - window.viewport_size().height).max(0.0)
+        } else {
+            chrome
         };
         let display = window
             .display(cx)
@@ -130,6 +163,7 @@ impl Placement {
                 f32::from(b.size.height),
             ],
             display,
+            chrome,
         }
     }
 }
@@ -143,26 +177,40 @@ pub(crate) struct Screen<I> {
 }
 
 /// Where to open a window last at `p`, given the displays connected now,
-/// the primary first: on its display if still connected, else on the one
-/// holding its centre, else the primary; shrunk to fit that display's
-/// usable area and moved wholly into it. `None` with no display.
+/// the primary first: on its display if still connected, else the
+/// primary; for a place with no display named, the display holding its
+/// centre. Shrunk to fit that display's usable area and moved wholly into
+/// it, its title bar then taken off its height. `None` with no display.
 pub(crate) fn restore<I: Copy>(p: &Placement, screens: &[Screen<I>]) -> Option<(WindowBounds, I)> {
+    let sized = |s: &&Screen<I>| {
+        let (o, z) = (s.area.origin, s.area.size);
+        let all = [o.x, o.y, z.width, z.height].map(f32::from);
+        all.iter().all(|n| n.is_finite()) && all[2] > 0.0 && all[3] > 0.0
+    };
     let [x, y, w, h] = p.bounds;
     let centre = point(px(x + w / 2.0), px(y + h / 2.0));
-    let screen = screens
-        .iter()
-        .find(|s| s.uuid.is_some() && s.uuid == p.display)
-        .or_else(|| screens.iter().find(|s| s.area.contains(&centre)))
-        .or_else(|| screens.first())?;
+    let mut usable = screens.iter().filter(sized);
+    let screen = match &p.display {
+        Some(d) => usable
+            .clone()
+            .find(|s| s.uuid.as_ref() == Some(d))
+            .or_else(|| usable.next()),
+        None => usable
+            .clone()
+            .find(|s| s.area.contains(&centre))
+            .or_else(|| usable.next()),
+    }?;
     let a = screen.area;
     let (aw, ah) = (f32::from(a.size.width), f32::from(a.size.height));
     let w = w.max(MIN_W.min(aw)).min(aw);
     let h = h.max(MIN_H.min(ah)).min(ah);
-    let left = f32::from(a.origin.x);
-    let top = f32::from(a.origin.y);
-    let x = x.clamp(left, left + aw - w);
-    let y = y.clamp(top, top + ah - h);
-    let b = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+    let (left, top) = (f32::from(a.origin.x), f32::from(a.origin.y));
+    // Never past its far edge, nor before its near one; no `clamp`, which
+    // a rounding error in `left + aw - w` could make panic.
+    let x = x.min(left + (aw - w)).max(left);
+    let y = y.min(top + (ah - h)).max(top);
+    let open_h = (h - p.chrome).max(1.0);
+    let b = Bounds::new(point(px(x), px(y)), size(px(w), px(open_h)));
     let bounds = match p.state {
         State::Windowed => WindowBounds::Windowed(b),
         State::Maximized => WindowBounds::Maximized(b),
@@ -171,11 +219,21 @@ pub(crate) fn restore<I: Copy>(p: &Placement, screens: &[Screen<I>]) -> Option<(
     Some((bounds, screen.id))
 }
 
-/// Where the first window of a launch opens, from the file: `None` for
-/// the system's default.
-pub(crate) fn first_window(cx: &App) -> Option<(WindowBounds, DisplayId)> {
-    let text = std::fs::read_to_string(path()?).ok()?;
-    let p = Placement::parse(&text)?;
+/// Where the first window of a launch opens: where a window of this run
+/// last was, else from the file; `None` for the system's default.
+pub(crate) fn first_window(cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
+    let pending = cx.default_global::<Pending>();
+    let p = match pending.last.clone() {
+        Some(p) => p,
+        None => {
+            let p = Placement::parse(&std::fs::read_to_string(path()?).ok()?)?;
+            // Written already: the first activation need not write it.
+            pending.last = Some(p.clone());
+            pending.written = Some(p.clone());
+            pending.chrome = p.chrome;
+            p
+        }
+    };
     let mut displays = cx.displays();
     // The primary first, the fallback.
     if let Some(primary) = cx.primary_display() {
@@ -193,43 +251,80 @@ pub(crate) fn first_window(cx: &App) -> Option<(WindowBounds, DisplayId)> {
     restore(&p, &screens)
 }
 
-/// What is to be written, and the wait before it is.
+/// Where the active window last was, what of it is written, the wait
+/// before the next write, and the title bar's height last measured.
 #[derive(Default)]
 struct Pending {
     last: Option<Placement>,
+    written: Option<Placement>,
     write: Option<Task<()>>,
+    chrome: f32,
 }
 
 impl Global for Pending {}
 
-/// `window` moved, resized or became active: write where it is once it
-/// has rested. An inactive window's move is not noted: the active one's
-/// place is what the next launch restores.
+/// Write `p` to `path`, after any write before it.
+fn write(path: &Path, p: &Placement) -> std::io::Result<()> {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    write_whole(path, p.to_text().as_bytes(), Durability::Synced)
+}
+
+/// `window` moved, resized, changed display or became active: write where
+/// it is once it has rested. Only the active window, shown: the next
+/// launch restores where the window last used was, and a minimized one
+/// says nothing useful.
 pub(crate) fn note(window: &Window, cx: &mut App) {
     let Some(path) = path() else {
         return;
     };
-    if !window.is_window_active() {
+    if !window.is_window_active() || window.visibility() != WindowVisibility::Visible {
         return;
     }
-    let p = Placement::of(window, cx);
+    let chrome = cx.default_global::<Pending>().chrome;
+    let p = Placement::of(window, cx, chrome);
+    if !p.usable() {
+        return;
+    }
     let pending = cx.default_global::<Pending>();
+    pending.chrome = p.chrome;
     if pending.last.as_ref() == Some(&p) {
         return;
     }
     pending.last = Some(p.clone());
     let bg = cx.background_executor().clone();
-    let write = cx.spawn(async move |_| {
+    let task = cx.spawn(async move |cx| {
         bg.timer(SETTLE).await;
-        let text = p.to_text();
-        let written = bg
-            .spawn(async move { write_whole(&path, text.as_bytes(), Durability::Synced) })
-            .await;
-        if let Err(e) = written {
-            eprintln!("markaround: could not keep where the window is: {e}");
+        let kept = p.clone();
+        let written = bg.spawn(async move { write(&path, &kept) }).await;
+        match written {
+            Ok(()) => {
+                cx.update(|cx| cx.default_global::<Pending>().written = Some(p));
+            }
+            Err(e) => eprintln!("markaround: could not keep where the window is: {e}"),
         }
     });
-    cx.default_global::<Pending>().write = Some(write);
+    cx.default_global::<Pending>().write = Some(task);
+}
+
+/// The app is quitting: write where the window last used was now, if it
+/// is not written yet.
+pub(crate) fn flush(cx: &mut App) {
+    let Some(path) = path() else {
+        return;
+    };
+    let pending = cx.default_global::<Pending>();
+    pending.write = None;
+    let Some(p) = pending
+        .last
+        .clone()
+        .filter(|p| pending.written.as_ref() != Some(p))
+    else {
+        return;
+    };
+    match write(&path, &p) {
+        Ok(()) => pending.written = Some(p),
+        Err(e) => eprintln!("markaround: could not keep where the window is: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -245,6 +340,7 @@ mod tests {
             state,
             bounds: b,
             display: display.map(str::to_string),
+            chrome: 0.0,
         }
     }
 
@@ -320,5 +416,53 @@ mod tests {
         let (b, _) = restore(&p, &screens()).unwrap();
         assert_eq!(b.get_bounds().size, size(px(MIN_W), px(MIN_H)));
         assert_eq!(restore::<u32>(&p, &[]), None);
+    }
+
+    /// Neon: a display whose usable area starts at a fraction, as one at
+    /// 150% does, never makes it panic, however wide the window was.
+    #[test]
+    fn a_fractional_display_never_panics() {
+        let s = vec![Screen {
+            id: 1,
+            uuid: Some("d".into()),
+            area: area(960., 0., 1706.6666, 1013.3333),
+        }];
+        for w in [1706.6666, 5000., 1.] {
+            let p = placed(State::Windowed, [-9999., 9999., w, 2000.], Some("d"));
+            let (b, _) = restore(&p, &s).unwrap();
+            let b = b.get_bounds();
+            assert!(b.left() >= px(960.) && b.right() <= px(960. + 1706.6666 + 0.01));
+            assert!(b.top() >= px(0.) && b.bottom() <= px(1013.3333 + 0.01));
+        }
+    }
+
+    /// Neon: a display named but gone means the primary, even with the
+    /// window's centre over another; displays of no size are passed over.
+    #[test]
+    fn a_named_display_gone_means_the_primary() {
+        let p = placed(State::Windowed, [2000., 100., 600., 400.], Some("gone"));
+        assert_eq!(restore(&p, &screens()).map(|r| r.1), Some(1));
+        let mut s = screens();
+        s.insert(
+            0,
+            Screen {
+                id: 9,
+                uuid: None,
+                area: area(0., 0., 0., f32::NAN),
+            },
+        );
+        assert_eq!(restore(&p, &s).map(|r| r.1), Some(1));
+    }
+
+    /// Neon: on macOS a window opens by the size under its title bar, so
+    /// the title bar kept is taken off; a byte order mark is no matter.
+    #[test]
+    fn the_title_bar_is_taken_off_and_a_bom_is_no_matter() {
+        let mut p = placed(State::Windowed, [100., 100., 800., 628.], Some("main"));
+        p.chrome = 28.0;
+        let text = format!("\u{feff}{}", p.to_text());
+        assert_eq!(Placement::parse(&text), Some(p.clone()));
+        let (b, _) = restore(&p, &screens()).unwrap();
+        assert_eq!(b.get_bounds().size, size(px(800.), px(600.)));
     }
 }
