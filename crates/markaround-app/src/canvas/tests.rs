@@ -64,6 +64,11 @@ fn painted(cx: &mut TestAppContext, text: &str) -> (WindowHandle<Editor>, Visual
     (w, vcx)
 }
 
+/// The sideways scroll key of the table starting at byte `start`.
+fn table(start: usize) -> super::BlockKey {
+    (super::Sideways::Table, start)
+}
+
 /// The window point at `dx` past the text start of cell `col` on
 /// `line` (or of the text area, for a line without cells), mid-line.
 fn at(e: &Editor, line: usize, col: Option<usize>, dx: f32) -> Point<Pixels> {
@@ -1041,7 +1046,7 @@ fn the_wheel_and_the_bar_scroll_a_wide_table(cx: &mut TestAppContext) {
     redraw(w, &mut vcx);
     w.update(&mut vcx, |e, _, _| {
         assert_eq!(state(e).0, max);
-        assert!(e.table_bar_drag.is_none());
+        assert!(e.side_bar_drag.is_none());
         assert_eq!(e.view.caret, doc.len(), "the press was the bar's");
         assert!(e.sel().is_empty());
     })
@@ -1069,9 +1074,9 @@ fn what_is_scrolled_out_of_a_wide_table_is_not_hit(cx: &mut TestAppContext) {
     w.update(&mut vcx, |e, _, _| {
         // Two turns of the wheel before a paint add up.
         let p = on_row(e, 4, 0, px(60.));
-        assert!(e.wheel_table(p, px(-300.)));
-        assert!(e.wheel_table(p, px(-2.)));
-        assert_eq!(e.scrolled_to(start), px(302.));
+        assert!(e.wheel_sideways(p, px(-300.)));
+        assert!(e.wheel_sideways(p, px(-2.)));
+        assert_eq!(e.scrolled_to(table(start)), px(302.));
     })
     .unwrap();
     redraw(w, &mut vcx);
@@ -1117,30 +1122,30 @@ fn a_deleted_tables_sideways_scroll_goes_with_it(cx: &mut TestAppContext) {
         let b = one.len() + 1 + a;
         // The later table first: the order they were scrolled in is not
         // the order they are in.
-        e.scroll_table_to(b, px(20.));
-        e.scroll_table_to(a, px(50.));
+        e.scroll_side_to(table(b), px(20.));
+        e.scroll_side_to(table(a), px(50.));
         e.replace_raw(a..b, "", true);
-        assert_eq!(e.scrolled_to(a), px(20.));
-        assert_eq!(e.view.table_scrolls.at.len(), 1);
+        assert_eq!(e.scrolled_to(table(a)), px(20.));
+        assert_eq!(e.view.side_scrolls.at.len(), 1);
         // Nor does it pass to a table that was not scrolled.
         e.undo();
-        e.scroll_table_to(b, px(0.));
-        e.scroll_table_to(a, px(50.));
+        e.scroll_side_to(table(b), px(0.));
+        e.scroll_side_to(table(a), px(50.));
         for over in ["", "x"] {
             e.replace_raw(a..b, over, true);
             assert!(
-                e.scrolled_to(a) == px(0.) && e.view.table_scrolls.at.is_empty(),
+                e.scrolled_to(table(a)) == px(0.) && e.view.side_scrolls.at.is_empty(),
                 "{over:?}"
             );
             e.undo();
-            e.scroll_table_to(a, px(50.));
+            e.scroll_side_to(table(a), px(50.));
         }
         // Its header edited, or the table written anew, it keeps it.
         let header = e.buffer.slice(a..a + 9).unwrap();
         e.replace_raw(a..a + 9, &format!("{header}s"), true);
-        assert_eq!(e.scrolled_to(a), px(50.));
+        assert_eq!(e.scrolled_to(table(a)), px(50.));
         e.replace_raw(0..0, "above\n\n", true);
-        assert_eq!(e.scrolled_to(a + 7), px(50.));
+        assert_eq!(e.scrolled_to(table(a + 7)), px(50.));
     })
     .unwrap();
 }
@@ -2513,4 +2518,186 @@ fn revealed_syntax_rewraps_its_line(cx: &mut TestAppContext) {
     redraw(w, &mut vcx);
     let shown = rows(w, &mut vcx);
     assert!(shown > hidden, "{shown} rows with syntax, {hidden} without");
+}
+
+/// A fenced code block with a line far wider than the text column, then a
+/// short one: lines 3 and 4.
+fn code_doc() -> String {
+    let long = format!("let x = {};", "word_".repeat(60));
+    format!("para\n\n```rust\n{long}\nshort\n```\n\nend\n")
+}
+
+/// The sideways scroll key of the code block starting at byte `start`.
+fn code(start: usize) -> super::BlockKey {
+    (super::Sideways::Code, start)
+}
+
+/// How far the painted code block `key` can be scrolled sideways.
+fn code_max(e: &Editor, key: super::BlockKey) -> Option<Pixels> {
+    let l = e.view.layout.as_ref().expect("painted");
+    l.wides.iter().find(|w| w.key == key).map(|w| w.max_x)
+}
+
+#[gpui_kit::test]
+fn a_long_code_line_scrolls_sideways_to_the_caret(cx: &mut TestAppContext) {
+    let doc = code_doc();
+    let key = code(doc.find("```").unwrap());
+    let (w, mut vcx) = painted(cx, &doc);
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, cx| {
+        assert_eq!(e.scrolled_to(key), px(0.));
+        assert!(code_max(e, key).unwrap() > px(100.));
+        // To the end of the long line, typing there.
+        let end = e.buffer.line_end(3);
+        e.move_to(end, false, false);
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, window, _| {
+        let (x, max) = (e.scrolled_to(key), code_max(e, key).unwrap());
+        assert!(x > max - px(60.) && x <= max, "{x} of {max}");
+        // The caret shows, and the line is drawn as far scrolled.
+        let (_, at) = e.point_at(3, e.view.caret, window);
+        assert!(at > px(0.) && at < px(e.view.column.width), "{at}");
+        assert_eq!(line_of(e, 3).side.map(|s| s.0), Some(x));
+        assert_eq!(line_of(e, 4).side.map(|s| s.0), Some(x), "the block as one");
+        // A click goes by what shows.
+        let p = on_row(e, 3, 0, at - px(10.));
+        let o = e.offset_at_point(p).unwrap();
+        assert!(o < e.view.caret && o + 3 >= e.view.caret, "{o}");
+        // Past what shows: no character, and the caret at its edge.
+        let past = on_row(e, 3, 0, px(e.view.column.width + 30.));
+        assert_eq!(e.char_at_point(past), None);
+        assert!(e.offset_at_point(past).unwrap() <= e.view.caret);
+        // Home takes it back.
+        let start = e.buffer.line_start(3);
+        e.move_to(start, false, false);
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| assert_eq!(e.scrolled_to(key), px(0.)))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_wheel_and_the_bar_scroll_a_wide_code_block(cx: &mut TestAppContext) {
+    let doc = code_doc();
+    let key = code(doc.find("```").unwrap());
+    let (w, mut vcx) = painted(cx, &doc);
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        // Over its short line, which scrolls with the rest.
+        let p = on_row(e, 4, 0, px(10.));
+        assert!(e.wheel_sideways(p, px(-50.)));
+        assert_eq!(e.scrolled_to(key), px(50.));
+        // Not over the text after it.
+        assert!(!e.wheel_sideways(on_row(e, 7, 0, px(10.)), px(-50.)));
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    let (thumb, room, max) = w
+        .update(&mut vcx, |e, _, _| {
+            assert_eq!(line_of(e, 3).side.map(|s| s.0), Some(px(50.)));
+            let l = e.view.layout.as_ref().unwrap();
+            let b = l.wides.iter().find(|b| b.key == key).unwrap();
+            // Inside the block: the line below keeps its clicks.
+            assert!(b.bar.track.bottom() <= b.bottom);
+            let room = b.right - b.left - b.bar.thumb.size.width;
+            (b.bar.thumb.center(), room, b.max_x)
+        })
+        .unwrap();
+    vcx.simulate_mouse_down(thumb, MouseButton::Left, Modifiers::none());
+    let end = point(thumb.x + room * 2., thumb.y);
+    vcx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        assert_eq!(e.scrolled_to(key), max);
+        assert!(e.side_bar_drag.is_none());
+        assert_eq!(
+            e.view.caret,
+            e.buffer.len_bytes(),
+            "the press was the bar's"
+        );
+    })
+    .unwrap();
+    // In Reading Mode too.
+    w.update(&mut vcx, |e, _, cx| {
+        e.view.mode = crate::live::ViewMode::Reading;
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        let p = on_row(e, 4, 0, px(10.));
+        assert!(e.wheel_sideways(p, px(30.)));
+        assert_eq!(e.scrolled_to(key), max - px(30.));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_code_block_is_as_wide_as_its_widest_line_out_of_view(cx: &mut TestAppContext) {
+    let long = "x".repeat(300);
+    let short = "short\n".repeat(400);
+    let doc = format!("```\n{short}{long}\n```\n");
+    let (w, mut vcx) = painted(cx, &doc);
+    w.update(&mut vcx, |e, _, cx| {
+        e.move_to(0, false, false);
+        cx.notify();
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        let l = e.view.layout.as_ref().unwrap();
+        assert!(
+            l.lines.iter().all(|pl| pl.line < 400),
+            "the long line is out of view"
+        );
+        assert!(code_max(e, code(0)).unwrap() > px(100.));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_indented_code_block_scrolls_as_one(cx: &mut TestAppContext) {
+    let long = "y".repeat(200);
+    let doc = format!("para\n\n    {long}\n    short\n\nend\n");
+    let (w, mut vcx) = painted(cx, &doc);
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        let p = on_row(e, 3, 0, px(10.));
+        assert!(e.wheel_sideways(p, px(-40.)));
+    })
+    .unwrap();
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        assert_eq!(line_of(e, 2).side.map(|s| s.0), Some(px(40.)));
+        assert_eq!(line_of(e, 3).side.map(|s| s.0), Some(px(40.)));
+    })
+    .unwrap();
+}
+
+/// Neon: a line inserted at a wide block's first byte pushes the block
+/// down, and it kept its sideways scroll at the byte the new line took.
+#[gpui_kit::test]
+fn a_line_inserted_at_a_wide_blocks_start_keeps_its_sideways_scroll(cx: &mut TestAppContext) {
+    let doc = wide_doc();
+    let (w, mut vcx) = painted(cx, &doc);
+    redraw(w, &mut vcx);
+    w.update(&mut vcx, |e, _, _| {
+        let a = doc.find('|').unwrap();
+        e.scroll_side_to(table(a), px(50.));
+        e.replace_raw(a..a, "\n", true);
+        assert_eq!(e.scrolled_to(table(a + 1)), px(50.));
+        assert_eq!(e.scrolled_to(table(a)), px(0.));
+        // Text typed there joins the block's first line, which still
+        // starts there.
+        e.undo();
+        e.scroll_side_to(table(a), px(50.));
+        e.replace_raw(a..a, "x", true);
+        assert_eq!(e.scrolled_to(table(a)), px(50.));
+    })
+    .unwrap();
 }

@@ -152,6 +152,13 @@ pub(super) struct Drawing {
     pub(super) remote_buttons: Vec<Bounds<Pixels>>,
     pub(super) diagrams: Vec<DiagramBox>,
     pub(super) code_rows: Vec<CodeRow>,
+    /// The code blocks drawn: how far each is scrolled sideways
+    /// (`code.rs`), and where it is.
+    pub(super) code_sides: Vec<CodeSide>,
+    /// The widest line measured this frame of each code block in view.
+    pub(super) code_seen: HashMap<BlockKey, Pixels>,
+    /// The tables and code blocks drawn that scroll sideways.
+    pub(super) wides: Vec<Wide>,
     /// Where the text of lines outside grid tables is drawn, from the text
     /// area's left edge (bullets, checkboxes and quote bars included); table
     /// chrome keeps off it.
@@ -215,7 +222,10 @@ impl Editor {
 
         // Focus mode: the lines outside the caret's block are dimmed.
         let lit = self.focus_lines();
-        let mut d = Drawing::default();
+        let mut d = Drawing {
+            code_seen: self.code_seen(&frame),
+            ..Drawing::default()
+        };
         for line in s.lines.clone() {
             if s.geometry.hidden(line) {
                 continue;
@@ -235,6 +245,7 @@ impl Editor {
                 d.text_line(self, &s, line, view, rows, window);
             }
         }
+        d.code_bars(self, &s, view);
         let code_boxes = d.code_boxes(self, &s, window);
         // A tint in view keeps fading: the next frame repaints it.
         if d.tint_shown {
@@ -266,6 +277,7 @@ impl Editor {
                 remote_buttons: d.remote_buttons,
                 code_boxes,
                 diagrams: d.diagrams,
+                wides: d.wides,
                 hitbox: hitbox.clone(),
                 text_left: s.text_left,
                 scrollbar: Scrollbar::new(bounds, total, s.scroll_y, max_scroll),

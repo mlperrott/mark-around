@@ -22,6 +22,9 @@ pub(super) struct TextLine<'a> {
     /// Where its text starts, and the height of each of its rows.
     pub(super) origin: Point<Pixels>,
     pub(super) row_h: Pixels,
+    /// How far its text is scrolled left of `origin`, in a code block
+    /// scrolled sideways.
+    pub(super) shift: Pixels,
 }
 
 impl TextLine<'_> {
@@ -34,7 +37,12 @@ impl TextLine<'_> {
     /// Where offset `o` is: its x, and its row's top.
     fn at(&self, o: usize) -> Point<Pixels> {
         let (r, x) = self.rows.position(self.disp(o));
-        point(self.origin.x + x, self.row_top(r))
+        point(self.text_x() + x, self.row_top(r))
+    }
+
+    /// Where its text starts as drawn: scrolled.
+    fn text_x(&self) -> Pixels {
+        self.origin.x - self.shift
     }
 
     /// Where its text ends.
@@ -53,7 +61,7 @@ impl TextLine<'_> {
 
     /// The box of one of those.
     fn span_box(&self, (row, x0, x1): (usize, Pixels, Pixels)) -> Bounds<Pixels> {
-        let (x, y) = (self.origin.x, self.row_top(row));
+        let (x, y) = (self.text_x(), self.row_top(row));
         Bounds::from_corners(
             point(x + x0.min(x1), y),
             point(x + x0.max(x1), y + self.row_h),
@@ -74,15 +82,26 @@ impl Drawing {
     ) {
         let (h, row_h) = (px(s.geometry.height(line)), px(s.geometry.row_h(line)));
         let indent = indent(&view);
+        let origin = point(s.text_left + indent, s.top(line));
+        let width = rows.width();
+        // A line that doesn't wrap is cut off: in a code block, at its
+        // edges, as it is scrolled sideways; else short of the scrollbar.
+        let wrap = e.wrap_width(line, &view);
+        let side = if rows.count() == 1 && wrap.is_none() {
+            self.code_side(e, s, line, &view, width, origin, row_h, window)
+                .map(|c| (c.scroll_x, c.left, c.right))
+        } else {
+            None
+        };
         let l = TextLine {
             view: &view,
             rows: &rows,
             start: e.buffer.line_start(line),
             end: e.buffer.line_end(line),
-            origin: point(s.text_left + indent, s.top(line)),
+            origin,
             row_h,
+            shift: side.map_or(px(0.), |c| c.0),
         };
-        let origin = l.origin;
         // A block image's line: a row of text, then the image.
         let image = e.block_image_at(line);
         // As is a Diagram's, then its picture and error.
@@ -99,39 +118,43 @@ impl Drawing {
 
         self.code_row(s, &l, block_h, window);
         block_quads(&l, s.text_left, s.col_right, block_h, &mut self.layers);
-        // A line that doesn't wrap is cut off at the column's edge (code)
-        // or short of the scrollbar, and fades there.
-        let wrap = e.wrap_width(line, &view);
-        let cut = (rows.count() == 1 && wrap.is_none()).then_some(if view.code_block {
-            s.col_right
-        } else {
-            s.cut_right
-        });
+        let cut = match side {
+            Some((_, left, right)) => Some((left, right)),
+            None => (rows.count() == 1 && wrap.is_none()).then_some((s.bounds.left(), s.cut_right)),
+        };
         let marks_from = self.layers.quads.len();
         self.text_marks(s, &l);
-        if let Some(c) = cut {
-            clip_right(&mut self.layers.quads[marks_from..], c);
+        if let Some((left, right)) = cut {
+            clip_left(&mut self.layers.quads[marks_from..], left);
+            clip_right(&mut self.layers.quads[marks_from..], right);
         }
-        self.text_carets(s, &l, e.view.caret);
+        self.text_carets(s, &l, e.view.caret, cut);
 
-        let width = rows.width();
+        let text_right = l.text_x() + width;
         if width > px(0.) {
+            let right = cut.map_or(text_right, |c| text_right.min(c.1));
             self.content.push(Bounds::from_corners(
                 point(s.text_left, origin.y),
-                point(origin.x + width, origin.y + text_h),
+                point(right, origin.y + text_h),
             ));
         }
-        if let Some(c) = cut.filter(|&c| origin.x + width > c) {
+        if let Some((left, right)) = cut {
             let bg = if view.code_block {
                 pal().code_block_bg
             } else {
                 pal().background
             };
-            self.layers.over.push(cut_fade(c, origin.y, row_h, bg));
+            if text_right > right {
+                self.layers.over.push(cut_fade(right, origin.y, row_h, bg));
+            }
+            if l.shift > px(0.) {
+                self.layers
+                    .over
+                    .push(cut_fade_left(left, origin.y, row_h, bg));
+            }
         }
         for (i, x, row) in rows.iter() {
-            let p = point(origin.x + x, l.row_top(i));
-            let cut = cut.map(|c| (s.bounds.left(), c));
+            let p = point(l.text_x() + x, l.row_top(i));
             self.layers.lines.push((p, row_h, row.clone(), cut));
         }
 
@@ -162,6 +185,7 @@ impl Drawing {
             indent,
             cells: vec![],
             shows: px(0.),
+            side: side.map(|(x, _, right)| (x, right - origin.x)),
         });
     }
 
@@ -192,14 +216,22 @@ impl Drawing {
         let marked = s.marked.as_ref();
         if let Some(m) = marked.filter(|m| m.start < l.end && m.end > l.start) {
             for (r, a, b) in l.spans(m) {
-                quads.push(underline(l.origin.x + a, l.origin.x + b, l.row_top(r + 1)));
+                quads.push(underline(l.text_x() + a, l.text_x() + b, l.row_top(r + 1)));
             }
         }
     }
 
-    /// The caret, and where dragged files would go, if they are on `l`.
-    fn text_carets(&mut self, s: &FrameView, l: &TextLine, caret: usize) {
-        let on = |o: usize| l.start <= o && o <= l.end;
+    /// The caret, and where dragged files would go, if they are on `l` and
+    /// not cut off by `cut`.
+    fn text_carets(
+        &mut self,
+        s: &FrameView,
+        l: &TextLine,
+        caret: usize,
+        cut: Option<(Pixels, Pixels)>,
+    ) {
+        let shows = |o: usize| cut.is_none_or(|(a, b)| (a..=b).contains(&l.at(o).x));
+        let on = |o: usize| l.start <= o && o <= l.end && shows(o);
         if s.show_caret && on(caret) {
             self.layers.caret = Some(caret_quad(l.at(caret), l.row_h));
         }

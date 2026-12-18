@@ -92,8 +92,8 @@ struct Editor {
     last_edit: Instant,
     /// A scrollbar thumb being dragged, in any view of the Document.
     scrollbar_drag: Option<canvas::ScrollDrag>,
-    /// The same for a wide table's scrollbar.
-    table_bar_drag: Option<canvas::TableBarDrag>,
+    /// The same for a wide table's or code block's sideways scrollbar.
+    side_bar_drag: Option<canvas::SideBarDrag>,
     live: live::LiveState,
     /// Image state not derived from the text (`images.rs`).
     images: images::EditorImages,
@@ -310,7 +310,7 @@ impl Editor {
             journal_failure: None,
             last_edit: Instant::now(),
             scrollbar_drag: None,
-            table_bar_drag: None,
+            side_bar_drag: None,
             live: live::LiveState::new(),
             images: Default::default(),
             disk,
@@ -480,7 +480,7 @@ impl Editor {
     fn drop_table_ui(&mut self) {
         self.view.cell_sel = None;
         self.view.grip_drag = None;
-        self.table_bar_drag = None;
+        self.side_bar_drag = None;
         self.view.drag_cell = None;
         self.view.pending_table = None;
         self.view.table_hover = None;

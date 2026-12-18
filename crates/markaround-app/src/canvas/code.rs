@@ -1,5 +1,12 @@
-//! Fenced code blocks on the canvas: their background and badge, and the
-//! buttons that copy the code or open a Diagram's menu.
+//! Code blocks on the canvas: their background and badge, the buttons
+//! that copy a fenced block's code or open a Diagram's menu, and scrolling
+//! a block sideways.
+//!
+//! In Live Preview and Reading Mode code doesn't wrap: a block with a line
+//! wider than the text column scrolls sideways as a whole, as a wide table
+//! does (`sideways.rs`). How wide its widest line is comes from shaping the
+//! few lines with the most bytes, once per edit, and the lines in view:
+//! never every line of a long block.
 
 use super::*;
 
@@ -46,6 +53,24 @@ const MENU_GAP: f32 = 4.0;
 /// Space between Front Matter's fence, which shows, and its badge.
 const BADGE_GAP: f32 = 8.0;
 
+/// How many of a code block's longest lines, by bytes, are shaped to find
+/// how wide it is.
+const LONGEST: usize = 4;
+
+/// A code block drawn this frame that scrolls sideways, in window
+/// coordinates: what shows of it, and how far it is scrolled and can be.
+pub(super) struct CodeSide {
+    pub(super) key: BlockKey,
+    /// Its background's left edge, where scrolled text is cut off, and the
+    /// column's right edge.
+    pub(super) left: Pixels,
+    pub(super) right: Pixels,
+    pub(super) top: Pixels,
+    pub(super) bottom: Pixels,
+    pub(super) scroll_x: Pixels,
+    pub(super) max_x: Pixels,
+}
+
 /// A line of a fenced code block, as drawn. A Diagram's picture is part of
 /// its row.
 pub(super) struct CodeRow {
@@ -79,12 +104,77 @@ impl Drawing {
         // fence, which shows.
         if let Some(badge) = &f.badge {
             let shaped = shape_small(badge, pal().muted, window);
+            // Where it is unscrolled: it stays put while the code scrolls.
             let mut p = l.line_end();
+            p.x += l.shift;
             if !l.view.display.is_empty() {
                 p.x += px(BADGE_GAP);
             }
             let cut = Some((s.bounds.left(), s.col_right));
             self.layers.lines.push((p, l.row_h, shaped, cut));
+        }
+    }
+
+    /// If `line`, shaped `width` wide with its text at `origin` and `h`
+    /// tall, is in a code block that scrolls sideways: that block.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn code_side(
+        &mut self,
+        e: &mut Editor,
+        s: &FrameView,
+        line: usize,
+        view: &LineView,
+        width: Pixels,
+        origin: Point<Pixels>,
+        h: Pixels,
+        window: &Window,
+    ) -> Option<&CodeSide> {
+        // A Diagram's source, while its picture shows in its place, is not
+        // drawn.
+        if s.looks.iter().any(|d| d.hidden && d.lines.contains(&line)) {
+            return None;
+        }
+        let (key, lines) = e.code_block_of(line, view)?;
+        let bottom = origin.y + h;
+        match self.code_sides.iter().position(|c| c.key == key) {
+            Some(i) => self.code_sides[i].bottom = bottom,
+            None => {
+                let seen = self.code_seen.get(&key).copied().unwrap_or_default();
+                let shows = s.col_right - origin.x;
+                let (scroll_x, max_x) = e.code_scroll(key, lines, seen.max(width), shows, window);
+                self.code_sides.push(CodeSide {
+                    key,
+                    left: origin.x - px(CODE_INSET),
+                    right: s.col_right,
+                    top: origin.y,
+                    bottom,
+                    scroll_x,
+                    max_x,
+                });
+            }
+        }
+        self.code_sides.iter().find(|c| c.key == key)
+    }
+
+    /// The scrollbars of the code blocks drawn that scroll sideways: inside
+    /// each block's last row, or at the bottom of the view while its end is
+    /// below. `view` is the one drawn.
+    pub(super) fn code_bars(&mut self, e: &Editor, s: &FrameView, view: crate::views::ViewId) {
+        for c in self.code_sides.iter().filter(|c| c.max_x > px(0.)) {
+            let y = (c.bottom.min(s.bounds.bottom()) - px(SIDE_BAR_HIT)).max(c.top);
+            let bar = side_bar(c.left, c.right, y, c.scroll_x, c.max_x);
+            self.layers
+                .over
+                .push(side_thumb(&bar, e.side_bar_hot(view, c.key)));
+            self.wides.push(Wide {
+                key: c.key,
+                left: c.left,
+                right: c.right,
+                top: c.top,
+                bottom: c.bottom,
+                max_x: c.max_x,
+                bar,
+            });
         }
     }
 
@@ -151,6 +241,143 @@ impl Drawing {
                 quad(r, px(4.), bg, px(1.), pal().border, BorderStyle::Solid),
                 (point(x, r.top()), r.size.height, shaped, None),
             ));
+        }
+    }
+}
+
+impl Editor {
+    /// The code block `line` is in, `view` being its view, if its lines
+    /// don't wrap (Live Preview, Reading Mode): its key and its lines. An
+    /// indented code block nested in a list or quote, which the index of
+    /// top-level blocks does not hold, scrolls a line at a time.
+    pub(super) fn code_block_of(
+        &self,
+        line: usize,
+        view: &LineView,
+    ) -> Option<(BlockKey, Range<usize>)> {
+        if !view.code_block || view.table.is_some() || !self.view.mode.rendered() {
+            return None;
+        }
+        let lines = match &view.fence {
+            Some(f) => {
+                let last = f.block.end.saturating_sub(1).max(f.block.start);
+                self.buffer.line_of(f.block.start)..self.buffer.line_of(last) + 1
+            }
+            None => {
+                let code = &self.live.code_lines;
+                let i = code.partition_point(|r| r.end <= line);
+                code.get(i)
+                    .filter(|r| r.contains(&line))
+                    .cloned()
+                    .unwrap_or(line..line + 1)
+            }
+        };
+        Some(((Sideways::Code, self.buffer.line_start(lines.start)), lines))
+    }
+
+    /// How far code block `key`, on `lines`, is scrolled sideways, and can
+    /// be, showing `shows` of its width; `seen` is the widest of its lines
+    /// measured this frame.
+    pub(super) fn code_scroll(
+        &mut self,
+        key: BlockKey,
+        lines: Range<usize>,
+        seen: Pixels,
+        shows: Pixels,
+        window: &Window,
+    ) -> (Pixels, Pixels) {
+        let widest = self.code_width(lines, window).max(seen);
+        // Room past the widest line's end, as before its start.
+        let max = (widest + px(CODE_INSET) - shows).max(px(0.));
+        if max <= px(0.) {
+            return (px(0.), px(0.));
+        }
+        (self.scrolled_to(key).min(max), max)
+    }
+
+    /// How wide the longest of `lines` (by bytes) are drawn: shaped once
+    /// for each text revision.
+    fn code_width(&mut self, lines: Range<usize>, window: &Window) -> Pixels {
+        let now = self.buffer.revision();
+        let kept = &self.view.code_widths;
+        if let Some(w) = kept.iter().find(|k| k.0 == now && k.1 == lines) {
+            return w.2;
+        }
+        let mut longest: Vec<(usize, usize)> = Vec::with_capacity(LONGEST + 1);
+        for (line, len) in lines.clone().zip(self.buffer.line_lens(lines.clone())) {
+            if longest.len() < LONGEST || longest.last().is_some_and(|l| len > l.0) {
+                let at = longest.partition_point(|l| l.0 >= len);
+                longest.insert(at, (len, line));
+                longest.truncate(LONGEST);
+            }
+        }
+        let mut widest = px(0.);
+        for (_, line) in longest {
+            let view = self.line_view(line);
+            widest = widest.max(self.rows_for(line, &view, window).width());
+        }
+        let kept = &mut self.view.code_widths;
+        kept.retain(|k| k.0 == now);
+        kept.push((now, lines, widest));
+        widest
+    }
+
+    /// The widest line measured in `frame` of each code block that scrolls
+    /// sideways.
+    pub(super) fn code_seen(&self, frame: &Frame) -> HashMap<BlockKey, Pixels> {
+        let mut seen: HashMap<BlockKey, Pixels> = HashMap::new();
+        for (&line, (view, rows, _)) in frame {
+            if let Some((key, _)) = self.code_block_of(line, view) {
+                let w = seen.entry(key).or_default();
+                *w = (*w).max(rows.width());
+            }
+        }
+        seen
+    }
+
+    /// Scroll the caret's code block sideways, if it is wide, to bring the
+    /// caret on `line`, as measured in `frame`, into view. True if it
+    /// scrolled.
+    pub(super) fn follow_caret_in_code(
+        &mut self,
+        line: usize,
+        frame: &Frame,
+        window: &Window,
+    ) -> bool {
+        let Some((view, rows, _)) = frame.get(&line) else {
+            return false;
+        };
+        let Some((key, lines)) = self.code_block_of(line, view) else {
+            return false;
+        };
+        let col = self.view.caret.saturating_sub(self.buffer.line_start(line));
+        let (_, x) = rows.position(view.disp_of(col));
+        let shows = px(self.view.column.width) - indent(view);
+        let (was, max) = self.code_scroll(key, lines, rows.width(), shows, window);
+        if max <= px(0.) {
+            return false;
+        }
+        let to = follow(x, shows, was, max);
+        if to == was {
+            return false;
+        }
+        self.scroll_side_to(key, to);
+        true
+    }
+
+    /// How far `line`, whose view is `view`, is scrolled sideways: as last
+    /// painted, or else as last scrolled.
+    pub(super) fn side_scroll(&mut self, line: usize, view: &LineView) -> Pixels {
+        let painted = self.view.layout.as_ref().and_then(|l| {
+            let pl = l.lines.iter().find(|pl| pl.line == line)?;
+            (pl.view == *view).then(|| pl.side.map_or(px(0.), |s| s.0))
+        });
+        if let Some(x) = painted {
+            return x;
+        }
+        match self.code_block_of(line, view) {
+            Some((key, _)) => self.scrolled_to(key),
+            None => px(0.),
         }
     }
 }

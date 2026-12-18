@@ -50,9 +50,16 @@ impl Editor {
     pub(super) fn char_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
         let left = self.view.layout.as_ref()?.text_left;
         let (pl, row) = self.painted_line_at(p)?;
-        let x = p.x - left - pl.indent;
+        let mut x = p.x - left - pl.indent;
         if x < px(0.) {
             return None;
+        }
+        if let Some((scroll_x, shows)) = pl.side {
+            // Past what shows of a code line scrolled sideways.
+            if x >= shows {
+                return None;
+            }
+            x += scroll_x;
         }
         let disp = if pl.view.table.is_some() {
             pl.table_char_at(row, x)?
@@ -106,7 +113,11 @@ impl Editor {
                 self.buffer.line_end(line)
             });
         };
-        let x = (p.x - left - pl.indent).max(px(0.));
+        let mut x = (p.x - left - pl.indent).max(px(0.));
+        if let Some((scroll_x, shows)) = pl.side {
+            // In what shows of a code line scrolled sideways.
+            x = x.min(shows) + scroll_x;
+        }
         let row = ((y - g.y_of(line)) / f32::from(pl.row_h)) as usize;
         let disp = if pl.view.table.is_some() {
             // A click on a cell puts the caret in that cell's text.

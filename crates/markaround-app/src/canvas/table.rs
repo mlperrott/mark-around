@@ -48,33 +48,6 @@ pub(crate) struct TableBox {
     pub(super) bar: Option<Scrollbar>,
 }
 
-/// How far each wide table of a view is scrolled sideways. A table is known
-/// by its first byte, carried through edits.
-#[derive(Debug, Default)]
-pub(crate) struct TableScrolls {
-    /// The text `at` is in.
-    revision: u64,
-    pub(super) at: Vec<(usize, Pixels)>,
-}
-
-/// A wide table's scrollbar thumb being dragged: in which view, which table
-/// (its first byte), from where, how far it was scrolled then, and how far
-/// it scrolls for each pixel the thumb moves.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TableBarDrag {
-    pub view: crate::views::ViewId,
-    pub(super) span_start: usize,
-    from_x: Pixels,
-    scroll_x: Pixels,
-    per_px: f32,
-}
-
-/// The height of a wide table's scrollbar, and the room it takes under the
-/// table, all of which can be pressed.
-pub(super) const TABLE_BAR_H: f32 = 5.0;
-const TABLE_BAR_HIT: f32 = 9.0;
-/// How near a wide table's edge the caret may get before it scrolls.
-const TABLE_MARGIN: f32 = 40.0;
 /// The least of a column that must show for it to have a grip.
 const GRIP_MIN_W: f32 = 14.0;
 
@@ -119,19 +92,30 @@ impl TableBox {
         if self.max_x <= px(0.) {
             return;
         }
-        let w = self.right - self.left;
         let y = self
             .bottom
-            .min(view_bottom - px(TABLE_BAR_HIT))
+            .min(view_bottom - px(SIDE_BAR_HIT))
             .max(self.top);
-        let track = Bounds::new(point(self.left, y), size(w, px(TABLE_BAR_HIT)));
-        let thumb_w = (w * (w / (w + self.max_x))).max(px(THUMB_MIN)).min(w);
-        let x = self.left + (w - thumb_w) * (self.scroll_x / self.max_x);
-        let thumb = Bounds::new(
-            point(x, y + px((TABLE_BAR_HIT - TABLE_BAR_H) / 2.)),
-            size(thumb_w, px(TABLE_BAR_H)),
-        );
-        self.bar = Some(Scrollbar { track, thumb });
+        self.bar = Some(side_bar(
+            self.left,
+            self.right,
+            y,
+            self.scroll_x,
+            self.max_x,
+        ));
+    }
+
+    /// What of it scrolls sideways, if it can.
+    pub(super) fn wide(&self) -> Option<Wide> {
+        Some(Wide {
+            key: (Sideways::Table, self.span_start),
+            left: self.left,
+            right: self.right,
+            top: self.top,
+            bottom: self.bottom,
+            max_x: self.max_x,
+            bar: self.bar?,
+        })
     }
 
     /// Lay out the grips and `+` buttons.
@@ -162,11 +146,7 @@ impl TableBox {
             // belongs to another block, which keeps the rest of it.
             let mid = (self.left + self.right) / 2.;
             let w = (self.right - self.left).min(px(ADD_ROW_W));
-            let gap = px(if self.bar.is_some() {
-                TABLE_BAR_HIT
-            } else {
-                3.
-            });
+            let gap = px(if self.bar.is_some() { SIDE_BAR_HIT } else { 3. });
             let b = Bounds::from_corners(
                 point(mid - w / 2., self.bottom + gap),
                 point(mid + w / 2., self.bottom + gap + px(12.)),
@@ -193,8 +173,7 @@ impl Editor {
         let total: f32 = table_columns(self, t, window).iter().sum();
         let max = px((total - self.view.column.width).max(0.));
         let at = if max > px(0.) {
-            self.scrolled_to(self.buffer.line_start(t.lines.start))
-                .min(max)
+            self.scrolled_to(table_key(self, t)).min(max)
         } else {
             px(0.)
         };
@@ -204,56 +183,6 @@ impl Editor {
     /// How far it is scrolled.
     pub(super) fn table_scroll(&mut self, t: &TableRow, window: &Window) -> Pixels {
         self.table_extent(t, window).2
-    }
-
-    /// How far the table starting at byte `start` was last scrolled, which
-    /// may be further than it now goes. A painted `TableBox` says how far it
-    /// was when drawn: several events can come between two paints.
-    pub(super) fn scrolled_to(&mut self, start: usize) -> Pixels {
-        self.carry_table_scrolls();
-        let at = self.view.table_scrolls.at.iter().find(|s| s.0 == start);
-        at.map_or(px(0.), |s| s.1)
-    }
-
-    /// Bring `table_scrolls` up to date with the text.
-    fn carry_table_scrolls(&mut self) {
-        let now = self.buffer.revision();
-        let s = &mut self.view.table_scrolls;
-        if s.revision == now {
-            return;
-        }
-        if !s.at.is_empty() {
-            match self.buffer.edits_since(s.revision) {
-                Some(edits) => {
-                    for (start, removed, inserted) in edits {
-                        s.at.retain_mut(|(at, _)| {
-                            if *at >= start + removed && *at > start {
-                                *at = *at - removed + inserted;
-                                return true;
-                            }
-                            // Its first byte was replaced: by the table
-                            // written anew (an edit of its header, a
-                            // Structural Table Edit), which is about as
-                            // long, or the table is gone and what comes
-                            // after it must not take its place.
-                            *at < start || (*at == start && inserted * 2 >= removed)
-                        });
-                    }
-                }
-                None => s.at.clear(),
-            }
-        }
-        s.revision = now;
-    }
-
-    /// Scroll the table starting at byte `start` sideways to `x`.
-    pub(super) fn scroll_table_to(&mut self, start: usize, x: Pixels) {
-        self.carry_table_scrolls();
-        let at = &mut self.view.table_scrolls.at;
-        at.retain(|s| s.0 != start);
-        if x > px(0.) {
-            at.push((start, x));
-        }
     }
 
     /// Scroll the caret's table sideways, if it is wide, to bring the caret
@@ -274,80 +203,16 @@ impl Editor {
         if max <= px(0.) {
             return false;
         }
-        let w = px(self.view.column.width);
-        let margin = px(TABLE_MARGIN).min(w / 4.);
-        let to = was.max(x + margin - w).min(x - margin).clamp(px(0.), max);
+        let to = follow(x, px(self.view.column.width), was, max);
         if to == was {
             return false;
         }
-        self.scroll_table_to(self.buffer.line_start(t.lines.start), to);
+        self.scroll_side_to(table_key(self, t), to);
         true
     }
+}
 
-    /// A wide table's scrollbar, or the table itself, is at `p`.
-    fn wide_table_at(&self, p: Point<Pixels>, bar_only: bool) -> Option<&TableBox> {
-        let l = self.view.layout.as_ref()?;
-        l.tables.iter().find(|b| {
-            b.bar.is_some_and(|bar| {
-                let over = b.left <= p.x && p.x < b.right && b.top <= p.y && p.y < b.bottom;
-                bar.track.contains(&p) || (over && !bar_only)
-            })
-        })
-    }
-
-    /// The wheel turned by `dx` sideways at `p`: scroll the wide table
-    /// there. False if there is none.
-    pub(super) fn wheel_table(&mut self, p: Point<Pixels>, dx: Pixels) -> bool {
-        let at = self.wide_table_at(p, false);
-        let Some((start, max)) = at.map(|b| (b.span_start, b.max_x)) else {
-            return false;
-        };
-        let was = self.scrolled_to(start).min(max);
-        self.scroll_table_to(start, (was - dx).clamp(px(0.), max));
-        true
-    }
-
-    /// A press at `p` on a wide table's scrollbar in view `view`: as
-    /// `scrollbar_down` for the Document's.
-    pub(super) fn table_bar_down(&mut self, view: crate::views::ViewId, p: Point<Pixels>) -> bool {
-        let Some((b, bar)) = self.wide_table_at(p, true).and_then(|b| Some((b, b.bar?))) else {
-            return false;
-        };
-        let (start, max, w) = (b.span_start, b.max_x, b.right - b.left);
-        let scroll_x = self.scrolled_to(start).min(max);
-        if bar.thumb.left() <= p.x && p.x < bar.thumb.right() {
-            let room = (w - bar.thumb.size.width).max(px(1.));
-            self.table_bar_drag = Some(TableBarDrag {
-                view,
-                span_start: start,
-                from_x: p.x,
-                scroll_x,
-                per_px: max / room,
-            });
-        } else {
-            let page = if p.x < bar.thumb.left() { -w } else { w };
-            self.scroll_table_to(start, (scroll_x + page * 0.8).clamp(px(0.), max));
-        }
-        true
-    }
-
-    /// Follow a dragged table scrollbar thumb to `p`. True if it scrolled.
-    pub(super) fn drag_table_bar(&mut self, p: Point<Pixels>) -> bool {
-        let Some(d) = self.table_bar_drag else {
-            return false;
-        };
-        let found = self
-            .view
-            .layout
-            .as_ref()
-            .and_then(|l| l.tables.iter().find(|b| b.span_start == d.span_start))
-            .map(|b| b.max_x);
-        let Some(max) = found else {
-            return false;
-        };
-        let to = (d.scroll_x + (p.x - d.from_x) * d.per_px).clamp(px(0.), max);
-        let was = self.scrolled_to(d.span_start);
-        self.scroll_table_to(d.span_start, to);
-        to != was
-    }
+/// The key of the table grid row `t` is in.
+fn table_key(e: &Editor, t: &TableRow) -> BlockKey {
+    (Sideways::Table, e.buffer.line_start(t.lines.start))
 }
