@@ -9,8 +9,10 @@
 //! that is still connected (else the primary), shrunk and moved to lie
 //! wholly within that display's usable area (the menu bar and Dock or
 //! taskbar left out), so a window last seen on a monitor since unplugged
-//! is never opened out of reach. A file that is missing or does not parse
-//! leaves the system's default place.
+//! is never opened out of reach. With a file that is missing or does not
+//! parse it opens centred on the primary display, clearly smaller than the
+//! usable area, so a later window is seen to open and zoom has a size to
+//! go back to.
 //!
 //! Places are in GPUI's coordinates, which on macOS are the display's own
 //! (each display's top left is 0, 0), elsewhere the desktop's. On macOS a
@@ -21,7 +23,9 @@
 //! Not every system says a window is maximized (macOS never does), nor
 //! where it goes back to (X11 gives the maximized bounds): each window's
 //! bounds once it last rested windowed are kept, and a window filling
-//! its display's usable area is maximized, restored to those.
+//! its display's usable area is maximized, restored to those. On macOS
+//! one a point or two short of it is too: sized by hand, a window stops a
+//! point short of the full height.
 //!
 //! Later windows cascade 25 px from the active one, as GPUI would given
 //! no bounds, but by the bounds kept here, title bar and all, or on macOS
@@ -46,6 +50,15 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// A restored window is never smaller than this, nor than its display.
 const MIN_W: f32 = 320.0;
 const MIN_H: f32 = 240.0;
+/// With no place kept, a window takes this much of each side of the usable
+/// area, up to this size.
+const DEFAULT_SHARE: f32 = 0.8;
+const DEFAULT_W: f32 = 1200.0;
+const DEFAULT_H: f32 = 900.0;
+/// How far from its display's usable area a window may be and still fill
+/// it. Only on macOS, where size is all that says a window is maximized;
+/// elsewhere the system knows.
+const SLACK: f32 = if cfg!(target_os = "macos") { 2.0 } else { 0.0 };
 /// How far a later window opens from the active one, as GPUI does.
 const CASCADE: f32 = 25.0;
 /// Each placement noted takes the next number.
@@ -163,7 +176,7 @@ impl Placement {
         if window.is_fullscreen() {
             state = State::Fullscreen;
         } else if state == State::Windowed
-            && window.is_maximized()
+            && as_big_as_maximized(window, cx)
             && area.is_some_and(|a| near(a.origin, frame.origin))
         {
             state = State::Maximized;
@@ -229,6 +242,14 @@ pub(crate) struct Screen<I> {
     pub area: Bounds<Pixels>,
 }
 
+impl<I> Screen<I> {
+    /// Its usable area is numbers, and of some size.
+    fn sized(&self) -> bool {
+        let all = bounds_of(self.area);
+        all.iter().all(|n| n.is_finite()) && all[2] > 0.0 && all[3] > 0.0
+    }
+}
+
 /// Where to open a window last at `p`, given the displays connected now,
 /// the primary first: on its display if still connected, else the
 /// primary; for a place with no display named, the display holding its
@@ -246,11 +267,14 @@ pub(crate) fn restore<I: Copy>(p: &Placement, screens: &[Screen<I>]) -> Option<(
     // a rounding error in `left + aw - w` could make panic.
     let x = x.min(left + (aw - w)).max(left);
     let y = y.min(top + (ah - h)).max(top);
-    let open_h = (h - p.chrome).max(1.0);
-    let b = Bounds::new(point(px(x), px(y)), size(px(w), px(open_h)));
+    let under_bar = |h: f32| px((h - p.chrome).max(1.0));
+    let b = Bounds::new(point(px(x), px(y)), size(px(w), under_bar(h)));
     let bounds = match p.state {
-        // Already filling it: maximizing would be a toggle (macOS zoom).
-        State::Maximized if w >= aw && h >= ah => WindowBounds::Windowed(b),
+        // Already filling it: maximizing would be a toggle (macOS zoom),
+        // so it is opened over the whole of it instead.
+        State::Maximized if as_big(size(px(w), px(h)), a.size, SLACK) => {
+            WindowBounds::Windowed(Bounds::new(a.origin, size(a.size.width, under_bar(ah))))
+        }
         State::Windowed => WindowBounds::Windowed(b),
         State::Maximized => WindowBounds::Maximized(b),
         State::Fullscreen => WindowBounds::Fullscreen(b),
@@ -258,18 +282,27 @@ pub(crate) fn restore<I: Copy>(p: &Placement, screens: &[Screen<I>]) -> Option<(
     Some((bounds, screen.id))
 }
 
+/// Where a window opens on a display of usable area `area` when no place
+/// is kept: centred, clearly smaller than it, of a comfortable size.
+fn default_bounds(area: Bounds<Pixels>) -> [f32; 4] {
+    let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
+    let w = (aw * DEFAULT_SHARE).min(DEFAULT_W);
+    let h = (ah * DEFAULT_SHARE).min(DEFAULT_H);
+    [
+        f32::from(area.origin.x) + (aw - w) / 2.0,
+        f32::from(area.origin.y) + (ah - h) / 2.0,
+        w,
+        h,
+    ]
+}
+
 /// The display `p` opens on: the one it names if connected, else the
 /// first (the primary); if it names none, the one holding its centre.
 /// Displays of no size are passed over.
 fn pick<'a, I>(p: &Placement, screens: &'a [Screen<I>]) -> Option<&'a Screen<I>> {
-    let sized = |s: &&Screen<I>| {
-        let (o, z) = (s.area.origin, s.area.size);
-        let all = [o.x, o.y, z.width, z.height].map(f32::from);
-        all.iter().all(|n| n.is_finite()) && all[2] > 0.0 && all[3] > 0.0
-    };
     let [x, y, w, h] = p.bounds;
     let centre = point(px(x + w / 2.0), px(y + h / 2.0));
-    let mut usable = screens.iter().filter(sized);
+    let mut usable = screens.iter().filter(|s| s.sized());
     match &p.display {
         Some(d) => usable
             .clone()
@@ -299,37 +332,56 @@ pub(crate) fn opening(cx: &mut App) -> Opening {
     } else {
         next_window(cx)
     };
-    at.map(|(bounds, display, rest)| Opening {
-        bounds: Some(bounds),
-        display: Some(display),
-        rest: Some(rest),
-    })
-    .unwrap_or_default()
+    at.unwrap_or_default()
 }
 
 /// Where the first window of a launch opens: where a window of this run
-/// last was, else from the file.
-fn first_window(cx: &mut App) -> Option<(WindowBounds, DisplayId, [f32; 4])> {
+/// last was, else from the file, else a default place.
+fn first_window(cx: &mut App) -> Option<Opening> {
+    let screens = screens(cx);
     let pending = cx.default_global::<Pending>();
-    let p = match pending.last.clone() {
-        Some(p) => p,
-        None => {
-            let p = Placement::parse(&std::fs::read_to_string(path()?).ok()?)?;
+    if pending.last.is_none() {
+        if let Some(p) = read() {
             // Written already: the first activation need not write it.
             pending.last = Some(p.clone());
             pending.written = Some(p.clone());
             pending.chrome = p.chrome;
-            p
         }
+    }
+    match pending.last.clone() {
+        Some(p) => open_at(&p, &screens),
+        None => open_default(&screens),
+    }
+}
+
+/// The placement in the file, if there is a usable one.
+fn read() -> Option<Placement> {
+    Placement::parse(&std::fs::read_to_string(path()?).ok()?)
+}
+
+/// Open a window where none was kept, on the primary display.
+fn open_default(screens: &[Screen<DisplayId>]) -> Option<Opening> {
+    let screen = screens.iter().find(|s| s.sized())?;
+    let p = Placement {
+        state: State::Windowed,
+        bounds: default_bounds(screen.area),
+        display: None,
+        chrome: 0.0,
     };
-    open_at(&p, &screens(cx))
+    let (at, id) = restore(&p, std::slice::from_ref(screen))?;
+    Some(Opening {
+        bounds: Some(at),
+        display: Some(id),
+        // Its title bar's height is not known yet: `opened` measures it.
+        rest: None,
+    })
 }
 
 /// Where a later window opens: cascaded from the active window (else
 /// the one used last, else where that was), by its bounds as kept here
 /// rather than GPUI's, which on macOS would make each a title bar
 /// taller; on that window's display.
-fn next_window(cx: &mut App) -> Option<(WindowBounds, DisplayId, [f32; 4])> {
+fn next_window(cx: &mut App) -> Option<Opening> {
     let live = cx.windows();
     let from = cx.active_window().or_else(|| {
         cx.default_global::<Pending>()
@@ -384,10 +436,7 @@ fn screens(cx: &App) -> Vec<Screen<DisplayId>> {
 
 /// Open a window at `p` on one of `screens`, made to fit; with its
 /// bounds, title bar and all, as where it goes back to from maximized.
-fn open_at(
-    p: &Placement,
-    screens: &[Screen<DisplayId>],
-) -> Option<(WindowBounds, DisplayId, [f32; 4])> {
+fn open_at(p: &Placement, screens: &[Screen<DisplayId>]) -> Option<Opening> {
     let (at, id) = restore(p, screens)?;
     let b = at.get_bounds();
     let rest = [
@@ -396,7 +445,11 @@ fn open_at(
         f32::from(b.size.width),
         f32::from(b.size.height) + p.chrome,
     ];
-    Some((at, id, rest))
+    Some(Opening {
+        bounds: Some(at),
+        display: Some(id),
+        rest: Some(rest),
+    })
 }
 
 /// `window` has just opened, at `opening`: keep where it goes back to
@@ -408,7 +461,7 @@ pub(crate) fn opened(window: &mut Window, opening: &Opening, cx: &mut App) {
     let id = window.window_handle().window_id();
     let rest = opening.rest.or_else(|| {
         let b = window.bounds();
-        (!window.is_maximized() && !window.is_fullscreen()).then(|| bounds_of(b))
+        (!as_big_as_maximized(window, cx) && !window.is_fullscreen()).then(|| bounds_of(b))
     });
     let live: Vec<WindowId> = cx.windows().iter().map(|h| h.window_id()).collect();
     let pending = cx.default_global::<Pending>();
@@ -434,7 +487,7 @@ pub(crate) fn moved(window: &Window, cx: &mut App) {
             handle
                 .update(cx, |_, window, cx| {
                     let windowed = matches!(window.window_bounds(), WindowBounds::Windowed(_))
-                        && !window.is_maximized()
+                        && !as_big_as_maximized(window, cx)
                         && !window.is_fullscreen();
                     if windowed {
                         let b = bounds_of(window.bounds());
@@ -458,9 +511,26 @@ fn bounds_of(b: Bounds<Pixels>) -> [f32; 4] {
     ]
 }
 
-/// Within a pixel.
+/// Within a pixel, or what a window filling its display may be short by.
 fn near(a: gpui_kit::Point<Pixels>, b: gpui_kit::Point<Pixels>) -> bool {
-    f32::from(a.x - b.x).abs() < 1.0 && f32::from(a.y - b.y).abs() < 1.0
+    let close = |d: Pixels| f32::from(d).abs() < 1.0 || f32::from(d).abs() <= SLACK;
+    close(a.x - b.x) && close(a.y - b.y)
+}
+
+/// `a` is the size of `b`, give or take `slack` on each side.
+fn as_big(a: gpui_kit::Size<Pixels>, b: gpui_kit::Size<Pixels>, slack: f32) -> bool {
+    f32::from(a.width - b.width).abs() <= slack && f32::from(a.height - b.height).abs() <= slack
+}
+
+/// The system says `window` is maximized, or on macOS, which says so only
+/// of one exactly as big as the usable area, it is about that big. That
+/// is no size to go back to, wherever the window is.
+fn as_big_as_maximized(window: &Window, cx: &App) -> bool {
+    window.is_maximized()
+        || cfg!(target_os = "macos")
+            && window
+                .display(cx)
+                .is_some_and(|d| as_big(window.bounds().size, d.visible_bounds().size, SLACK))
 }
 
 /// Where `window` is now, by what is kept of it.
@@ -632,6 +702,57 @@ mod tests {
         let smaller = placed(State::Maximized, [100.0, 100.0, 900.0, 600.0], Some("d"));
         let (b, _) = restore(&smaller, &screens).unwrap();
         assert_eq!(b, WindowBounds::Maximized(area(100.0, 100.0, 900.0, 600.0)));
+    }
+
+    /// #128: macOS stops a window sized by hand a point short of the full
+    /// height. Elsewhere the system says what is maximized.
+    #[test]
+    fn a_window_just_short_of_its_display_fills_it_on_macos() {
+        let usable = area(0.0, 33.0, 1470.0, 833.0);
+        let sized = |w, h| as_big(size(px(w), px(h)), usable.size, 2.0);
+        assert!(sized(1470.0, 833.0) && sized(1470.0, 832.0) && sized(1468.0, 831.0));
+        assert!(!sized(1467.0, 833.0) && !sized(1470.0, 830.0));
+
+        let mac = cfg!(target_os = "macos");
+        assert!(near(usable.origin, point(px(0.5), px(33.0))));
+        assert_eq!(near(usable.origin, point(px(0.0), px(35.0))), mac);
+        assert!(!near(usable.origin, point(px(0.0), px(36.0))));
+
+        let screens = [Screen {
+            id: 1,
+            uuid: Some("d".to_string()),
+            area: usable,
+        }];
+        let open = |h| {
+            let mut p = placed(State::Maximized, [0.0, 33.0, 1470.0, h], Some("d"));
+            p.chrome = 32.0;
+            restore(&p, &screens).unwrap().0
+        };
+        let filling = WindowBounds::Windowed(area(0.0, 33.0, 1470.0, 801.0));
+        let zoomed = |h: f32| WindowBounds::Maximized(area(0.0, 33.0, 1470.0, h - 32.0));
+        assert_eq!(open(833.0), filling);
+        let just_inside = if mac { filling } else { zoomed(831.0) };
+        assert_eq!(open(831.0), just_inside);
+        assert_eq!(open(830.0), zoomed(830.0));
+    }
+
+    /// #126: with no place kept, the first window leaves room around it,
+    /// so the next one is seen to open and zoom has a size to go back to.
+    #[test]
+    fn with_no_place_kept_it_opens_centred_and_smaller_than_the_display() {
+        let small = area(0.0, 33.0, 1470.0, 833.0);
+        let large = area(0.0, 25.0, 2560.0, 1415.0);
+        assert_eq!(default_bounds(large), [680.0, 282.5, 1200.0, 900.0]);
+        for usable in [small, large] {
+            let [x, y, w, h] = default_bounds(usable);
+            let (aw, ah) = (f32::from(usable.size.width), f32::from(usable.size.height));
+            assert!(w <= aw * 0.8 + 0.01 && h <= ah * 0.8 + 0.01);
+            let centre = usable.center();
+            assert!((x + w / 2.0 - f32::from(centre.x)).abs() < 0.01);
+            assert!((y + h / 2.0 - f32::from(centre.y)).abs() < 0.01);
+            let next = placed(State::Windowed, [x, y, w, h], None).cascaded(usable);
+            assert_eq!(next.bounds, [x + CASCADE, y + CASCADE, w, h]);
+        }
     }
 
     #[test]
