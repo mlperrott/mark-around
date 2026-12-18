@@ -231,13 +231,15 @@ impl Drawing {
                 let line = e.buffer.line_of(b.block.start);
                 let drawn = s.looks.iter().any(|l| l.current && l.lines.contains(&line));
                 let key = e.buffer.line_start(line);
-                b.wraps = e.view.side_scrolls.wrapped.contains(&key);
-                // Offered while a line is too wide to show, or it wraps.
+                // Offered while a line is too wide to show, or it wraps;
+                // not over a Diagram's picture, which hides its code.
+                let hidden = s.looks.iter().any(|l| l.hidden && l.lines.contains(&line));
+                b.wraps = !hidden && e.view.side_scrolls.wrapped.contains(&key);
                 let wide = self
                     .code_sides
                     .iter()
                     .any(|c| c.key == (Sideways::Code, key) && c.max_x > px(0.));
-                let wrap_w = (wide || b.wraps).then_some(wrap_w);
+                let wrap_w = (!hidden && (wide || b.wraps)).then_some(wrap_w);
                 b.place_buttons(r.top, r.bottom, copy_w, wrap_w, drawn);
             }
         }
@@ -311,7 +313,7 @@ impl Editor {
             }
         };
         // A Diagram's picture hides the lines after its header row.
-        if lines.len() > 1 && self.view.geometry.hidden(lines.start + 1) {
+        if self.hides_source(lines.start) {
             return None;
         }
         Some(((Sideways::Code, self.buffer.line_start(lines.start)), lines))
@@ -419,9 +421,11 @@ impl Editor {
                 "Code block wrapped"
             }
         };
-        // Its lines are measured again.
+        // Its lines are measured again; those out of view, estimated again
+        // (a block nested in a list or quote is not in the geometry's key).
         self.view.layout = None;
         self.view.ime_line = None;
+        self.view.geometry_key = None;
         self.view.a11y_notice = Some((self.view.caret, said.to_string()));
         true
     }
@@ -433,19 +437,26 @@ impl Editor {
         self.code_block_of(line, &view).is_some()
     }
 
-    /// The lines of the top-level code blocks the view wraps, in order.
+    /// The lines of the top-level code blocks the view wraps, in order:
+    /// found from the few it wraps, as this is asked every frame.
     pub(crate) fn wrapped_code_lines(&mut self) -> Vec<Range<usize>> {
         self.carry_side_scrolls();
-        let wrapped = &self.view.side_scrolls.wrapped;
-        if wrapped.is_empty() {
-            return vec![];
-        }
-        self.live
-            .code_lines
+        let code = &self.live.code_lines;
+        let mut out: Vec<Range<usize>> = self
+            .view
+            .side_scrolls
+            .wrapped
             .iter()
-            .filter(|r| wrapped.contains(&self.buffer.line_start(r.start)))
-            .cloned()
-            .collect()
+            .filter(|&&at| at <= self.buffer.len_bytes())
+            .filter_map(|&at| {
+                let line = self.buffer.line_of(at);
+                let r = code.get(code.partition_point(|r| r.start < line))?;
+                (r.start == line && self.buffer.line_start(line) == at).then(|| r.clone())
+            })
+            .collect();
+        out.sort_by_key(|r| r.start);
+        out.dedup();
+        out
     }
 
     /// The widest line measured in `frame` of each code block that scrolls

@@ -2958,3 +2958,53 @@ fn wrap_code_block_acts_on_the_carets_block(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// Neon: a Diagram whose picture hides its source offers no Wrap button,
+/// though the view wrapped its source; and whether the picture hides it is
+/// known from the caret as it is, before the next paint.
+#[gpui_kit::test]
+fn a_diagram_showing_its_picture_offers_no_wrap(cx: &mut TestAppContext) {
+    let src = format!("flowchart LR\n    A[{}] --> B[b]\n", "long ".repeat(40));
+    let doc = format!("go\n\n```mermaid\n{src}```\n\nend\n");
+    let start = doc.find("```").unwrap();
+    let (w, mut vcx) = painted(cx, &doc);
+    // Its source shows while the caret is in it: wrap it there.
+    w.update(&mut vcx, |e, _, _| {
+        e.move_to(doc.find("flowchart").unwrap(), false, false);
+        assert!(e.toggle_code_wrap(e.view.caret));
+        e.move_to(doc.len(), false, false);
+    })
+    .unwrap();
+    // Let its picture be drawn in the background.
+    for _ in 0..3 {
+        redraw(w, &mut vcx);
+        vcx.executor().advance_clock(crate::diagrams::PAUSE * 2);
+        vcx.run_until_parked();
+    }
+    w.update(&mut vcx, |e, _, _| {
+        assert!(e.hides_source(3), "its picture shows");
+        let b = code_box(e, start);
+        assert!(b.wrap.is_none() && !b.wraps, "no Unwrap over the picture");
+        // The caret back in it, its source shows, before any paint.
+        e.move_to(doc.find("flowchart").unwrap(), false, false);
+        assert!(!e.hides_source(3));
+        assert!(e.caret_in_wrappable_code());
+    })
+    .unwrap();
+}
+
+/// The wrapped blocks are found from the ones wrapped, in order.
+#[gpui_kit::test]
+fn wrapped_code_lines_are_the_wrapped_blocks(cx: &mut TestAppContext) {
+    let doc = "```\na\n```\n\n```\nb\n```\n\n```\nc\n```\n";
+    let (w, mut vcx) = painted(cx, doc);
+    w.update(&mut vcx, |e, _, _| {
+        assert!(e.wrapped_code_lines().is_empty());
+        assert!(e.toggle_code_wrap(doc.find('c').unwrap()));
+        assert!(e.toggle_code_wrap(doc.find('a').unwrap()));
+        assert_eq!(e.wrapped_code_lines(), [0..3, 8..11]);
+        assert!(e.toggle_code_wrap(doc.find('a').unwrap()));
+        assert_eq!(e.wrapped_code_lines(), vec![(8..11)]);
+    })
+    .unwrap();
+}

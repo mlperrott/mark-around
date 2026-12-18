@@ -109,7 +109,11 @@ impl Drawing {
             .looks
             .get(s.looks.partition_point(|d| d.lines.end <= line))
             .filter(|d| d.line() == line && d.under() > 0.0);
-        let text_h = if image.is_some() || look.is_some() {
+        // A Diagram's last line, its source shown, may wrap: its picture
+        // goes under all its rows.
+        let text_h = if look.is_some() {
+            row_h * rows.count().max(1) as f32
+        } else if image.is_some() {
             row_h
         } else {
             h
@@ -175,7 +179,7 @@ impl Drawing {
         }
         if let Some(d) = look {
             let at = Bounds::from_corners(
-                point(origin.x - px(CODE_INSET), origin.y + row_h),
+                point(origin.x - px(CODE_INSET), origin.y + text_h),
                 point(s.col_right, origin.y + h),
             );
             let tint = s.diagram_tint(e, d);

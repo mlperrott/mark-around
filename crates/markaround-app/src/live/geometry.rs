@@ -148,7 +148,10 @@ impl Editor {
         }
         // Code doesn't wrap, unless the view wraps its block.
         for r in &self.live.code_lines {
-            let wraps = key.wrapped.contains(r);
+            let wraps = key
+                .wrapped
+                .binary_search_by_key(&r.start, |w| w.start)
+                .is_ok();
             fixed.extend(r.clone().map(|l| {
                 let rows = if wraps {
                     estimate_rows(lens[l], MONO_EM, crate::FONT_SIZE, wrap)
