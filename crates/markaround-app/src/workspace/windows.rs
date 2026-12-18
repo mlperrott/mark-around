@@ -67,6 +67,12 @@ pub(crate) fn open_window(
                 crate::placement::note(window, cx)
             })
             .detach();
+            // Shown: macOS makes a new window active while it is still
+            // hidden, when it is not noted.
+            cx.observe_window_visibility(window, |_, _, window, cx| {
+                crate::placement::note(window, cx)
+            })
+            .detach();
             // Moved to another display, which its bounds may not say.
             cx.observe_window_display(window, |_, window, cx| crate::placement::note(window, cx))
                 .detach();

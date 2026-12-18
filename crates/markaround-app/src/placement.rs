@@ -402,7 +402,8 @@ fn open_at(
 /// `window` has just opened, at `opening`: keep where it goes back to
 /// from maximized (where it opened, else where it is), forget windows
 /// gone, and note where it is once it is drawn, as it may be active
-/// already, before that could be observed.
+/// already, before that could be observed (one still hidden then is noted
+/// once it is shown).
 pub(crate) fn opened(window: &mut Window, opening: &Opening, cx: &mut App) {
     let id = window.window_handle().window_id();
     let rest = opening.rest.or_else(|| {
