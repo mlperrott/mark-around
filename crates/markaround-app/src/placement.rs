@@ -270,9 +270,12 @@ pub(crate) fn restore<I: Copy>(p: &Placement, screens: &[Screen<I>]) -> Option<(
     let under_bar = |h: f32| px((h - p.chrome).max(1.0));
     let b = Bounds::new(point(px(x), px(y)), size(px(w), under_bar(h)));
     let bounds = match p.state {
-        // Already filling it: maximizing would be a toggle (macOS zoom),
-        // so it is opened over the whole of it instead.
-        State::Maximized if as_big(size(px(w), px(h)), a.size, SLACK) => {
+        // Already filling it: on macOS maximizing is a toggle (zoom), which
+        // would shrink it, so it is opened over the whole of it instead.
+        // Elsewhere it would open filling it but not maximized.
+        State::Maximized
+            if cfg!(target_os = "macos") && as_big(size(px(w), px(h)), a.size, SLACK) =>
+        {
             WindowBounds::Windowed(Bounds::new(a.origin, size(a.size.width, under_bar(ah))))
         }
         State::Windowed => WindowBounds::Windowed(b),
@@ -286,8 +289,8 @@ pub(crate) fn restore<I: Copy>(p: &Placement, screens: &[Screen<I>]) -> Option<(
 /// is kept: centred, clearly smaller than it, of a comfortable size.
 fn default_bounds(area: Bounds<Pixels>) -> [f32; 4] {
     let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
-    let w = (aw * DEFAULT_SHARE).min(DEFAULT_W);
-    let h = (ah * DEFAULT_SHARE).min(DEFAULT_H);
+    let w = (aw * DEFAULT_SHARE).min(DEFAULT_W).max(MIN_W.min(aw));
+    let h = (ah * DEFAULT_SHARE).min(DEFAULT_H).max(MIN_H.min(ah));
     [
         f32::from(area.origin.x) + (aw - w) / 2.0,
         f32::from(area.origin.y) + (ah - h) / 2.0,
@@ -378,7 +381,8 @@ fn open_default(screens: &[Screen<DisplayId>]) -> Option<Opening> {
 }
 
 /// Where a later window opens: cascaded from the active window (else
-/// the one used last, else where that was), by its bounds as kept here
+/// the one used last, else one open but not used yet, else where the last
+/// used was, else a default place), by its bounds as kept here
 /// rather than GPUI's, which on macOS would make each a title bar
 /// taller; on that window's display.
 fn next_window(cx: &mut App) -> Option<Opening> {
@@ -387,6 +391,8 @@ fn next_window(cx: &mut App) -> Option<Opening> {
         cx.default_global::<Pending>()
             .used
             .filter(|h| live.contains(h))
+            // Opened while the app is in the background: none is used yet.
+            .or_else(|| live.last().copied())
     });
     let measured = from.and_then(|h| {
         h.update(cx, |_, window, cx| {
@@ -403,13 +409,10 @@ fn next_window(cx: &mut App) -> Option<Opening> {
     // A window being updated cannot be read (an Action's handler): then
     // where the window used last was noted, kept as it moved. New Window
     // opens through the window queue, after the update, so reads it.
-    let (p, screen) = match measured {
-        Some(m) => m,
-        None => (cx.default_global::<Pending>().last.clone()?, None),
+    let noted = |cx: &mut App| Some((cx.default_global::<Pending>().last.clone()?, None));
+    let Some((p, screen)) = measured.or_else(|| noted(cx)).filter(|(p, _)| p.usable()) else {
+        return open_default(&screens(cx));
     };
-    if !p.usable() {
-        return None;
-    }
     let screen = match screen {
         Some(s) => s,
         None => pick(&p, &screens(cx))?.clone(),
@@ -694,11 +697,16 @@ mod tests {
             uuid: Some("d".to_string()),
             area: area(0.0, 33.0, 1470.0, 833.0),
         }];
-        // Where it goes back to is the whole usable area: zooming it
-        // (a toggle on macOS) would shrink it.
+        // Where it goes back to is the whole usable area: on macOS zooming
+        // it (a toggle) would shrink it. Neon: elsewhere it stays maximized.
         let full = placed(State::Maximized, [0.0, 0.0, 3000.0, 2000.0], Some("d"));
         let (b, _) = restore(&full, &screens).unwrap();
-        assert_eq!(b, WindowBounds::Windowed(area(0.0, 33.0, 1470.0, 833.0)));
+        let filling = area(0.0, 33.0, 1470.0, 833.0);
+        if cfg!(target_os = "macos") {
+            assert_eq!(b, WindowBounds::Windowed(filling));
+        } else {
+            assert_eq!(b, WindowBounds::Maximized(filling));
+        }
         let smaller = placed(State::Maximized, [100.0, 100.0, 900.0, 600.0], Some("d"));
         let (b, _) = restore(&smaller, &screens).unwrap();
         assert_eq!(b, WindowBounds::Maximized(area(100.0, 100.0, 900.0, 600.0)));
@@ -728,11 +736,13 @@ mod tests {
             p.chrome = 32.0;
             restore(&p, &screens).unwrap().0
         };
-        let filling = WindowBounds::Windowed(area(0.0, 33.0, 1470.0, 801.0));
+        let filling = |h: f32| match mac {
+            true => WindowBounds::Windowed(area(0.0, 33.0, 1470.0, 801.0)),
+            false => WindowBounds::Maximized(area(0.0, 33.0, 1470.0, h - 32.0)),
+        };
         let zoomed = |h: f32| WindowBounds::Maximized(area(0.0, 33.0, 1470.0, h - 32.0));
-        assert_eq!(open(833.0), filling);
-        let just_inside = if mac { filling } else { zoomed(831.0) };
-        assert_eq!(open(831.0), just_inside);
+        assert_eq!(open(833.0), filling(833.0));
+        assert_eq!(open(831.0), filling(831.0));
         assert_eq!(open(830.0), zoomed(830.0));
     }
 
@@ -753,6 +763,27 @@ mod tests {
             let next = placed(State::Windowed, [x, y, w, h], None).cascaded(usable);
             assert_eq!(next.bounds, [x + CASCADE, y + CASCADE, w, h]);
         }
+    }
+
+    /// Neon: on a tiny display the least size is centred too.
+    #[test]
+    fn the_default_place_is_centred_on_a_tiny_display() {
+        let at = |w, h| default_bounds(area(0.0, 0.0, w, h));
+        assert_eq!(at(380.0, 280.0), [30.0, 20.0, MIN_W, MIN_H]);
+        assert_eq!(at(300.0, 200.0), [0.0, 0.0, 300.0, 200.0]);
+    }
+
+    /// Neon: a second window opened while the app is in the background,
+    /// before any is used or noted, cascades from the first.
+    #[gpui_kit::test]
+    fn a_later_window_cascades_from_one_not_used_yet(cx: &mut gpui_kit::TestAppContext) {
+        cx.open_window(size(px(900.0), px(600.0)), |_, _| gpui_kit::Empty);
+        cx.update(|cx| {
+            assert!(cx.active_window().is_none());
+            assert!(cx.default_global::<Pending>().last.is_none());
+            let next = opening(cx).bounds.unwrap();
+            assert_eq!(next, WindowBounds::Windowed(area(25.0, 25.0, 900.0, 600.0)));
+        });
     }
 
     #[test]
