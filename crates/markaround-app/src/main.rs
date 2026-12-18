@@ -51,6 +51,7 @@ mod live;
 mod notice;
 mod paste;
 mod paths;
+mod placement;
 mod preview;
 mod settings;
 mod structure;
