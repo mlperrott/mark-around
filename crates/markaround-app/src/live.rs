@@ -85,8 +85,8 @@ pub(crate) struct LiveState {
     tables: Vec<TableSpan>,
     /// Every line's length, for estimating the rows of lines not shaped.
     pub(crate) lens: crate::wrap::LineLens,
-    /// The lines of top-level code blocks, which don't wrap.
-    code_lines: Vec<Range<usize>>,
+    /// The lines of top-level code blocks, which don't wrap, in order.
+    pub(crate) code_lines: Vec<Range<usize>>,
     /// Counts rebuilds of the line sizes and tables, so a view's geometry
     /// knows it is stale even if it was parked when they changed.
     generation: u64,

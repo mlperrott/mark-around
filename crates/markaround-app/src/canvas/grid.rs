@@ -112,6 +112,7 @@ impl Drawing {
             indent: px(0.),
             cells,
             shows,
+            side: None,
         });
     }
 
@@ -275,18 +276,9 @@ impl Drawing {
                 .as_ref()
                 .filter(|g| g.lines_start == b.lines.start);
             b.place_bar(s.bounds.bottom());
-            if let Some(bar) = &b.bar {
-                let hot = e
-                    .table_bar_drag
-                    .is_some_and(|d| d.view == view && d.span_start == b.span_start);
-                over.push(quad(
-                    bar.thumb,
-                    px(TABLE_BAR_H / 2.),
-                    if hot { pal().thumb_hot } else { pal().thumb },
-                    px(0.),
-                    transparent_black(),
-                    BorderStyle::Solid,
-                ));
+            if let Some(w) = b.wide() {
+                over.push(side_thumb(&w.bar, e.side_bar_hot(view, w.key)));
+                self.wides.push(w);
             }
             b.place_chrome();
             if e.locked() {

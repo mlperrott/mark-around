@@ -29,6 +29,7 @@ mod paint;
 mod pointer;
 mod scroll;
 mod shape;
+mod sideways;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -41,8 +42,10 @@ use paint::*;
 use scroll::*;
 pub(crate) use scroll::{ScrollAnchor, ScrollDrag};
 use shape::*;
+use sideways::*;
+pub(crate) use sideways::{SideBarDrag, SideScrolls};
+pub(crate) use table::Chrome;
 use table::*;
-pub(crate) use table::{Chrome, TableBarDrag, TableScrolls};
 use text::*;
 
 /// Room for one block quote's bar, by which quoted text is indented.
@@ -88,6 +91,8 @@ pub(crate) struct CanvasLayout {
     pub(crate) code_boxes: Vec<CodeBox>,
     /// The Diagrams painted.
     diagrams: Vec<DiagramBox>,
+    /// The tables and code blocks painted that scroll sideways.
+    wides: Vec<Wide>,
     /// The canvas's hitbox: hovered unless something is over it.
     pub(crate) hitbox: Hitbox,
     /// The window x where the text column starts.
@@ -201,6 +206,7 @@ impl Element for EditorCanvas {
                 remote_buttons: vec![],
                 code_boxes: vec![],
                 diagrams: vec![],
+                wides: vec![],
                 hitbox,
                 text_left: bounds.left(),
                 scrollbar: None,
@@ -306,7 +312,7 @@ impl Element for EditorCanvas {
                         return;
                     }
                     window.focus(&e.view.focus, cx);
-                    if e.scrollbar_down(view, ev.position) || e.table_bar_down(view, ev.position) {
+                    if e.scrollbar_down(view, ev.position) || e.side_bar_down(view, ev.position) {
                         cx.notify();
                         return;
                     }
@@ -402,7 +408,7 @@ impl Element for EditorCanvas {
                     // The button may have been released outside the window.
                     if ev.pressed_button != Some(MouseButton::Left) {
                         e.scrollbar_drag = None;
-                        e.table_bar_drag = None;
+                        e.side_bar_drag = None;
                         e.view.dragging = false;
                         e.view.drag_unit = None;
                         e.view.drag_cell = None;
@@ -422,8 +428,8 @@ impl Element for EditorCanvas {
                         if e.drag_scrollbar(ev.position) {
                             cx.notify();
                         }
-                    } else if e.table_bar_drag.is_some_and(|d| d.view == view) {
-                        if e.drag_table_bar(ev.position) {
+                    } else if e.side_bar_drag.is_some_and(|d| d.view == view) {
+                        if e.drag_side_bar(ev.position) {
                             cx.notify();
                         }
                     } else if e.view.grip_drag.is_some() {
@@ -442,7 +448,7 @@ impl Element for EditorCanvas {
             if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
                 editor.update(cx, |e, cx| {
                     e.with_view(view, |e| {
-                        if e.scrollbar_drag.take().is_some() || e.table_bar_drag.take().is_some() {
+                        if e.scrollbar_drag.take().is_some() || e.side_bar_drag.take().is_some() {
                             cx.notify();
                         }
                         e.view.dragging = false;
@@ -462,16 +468,16 @@ impl Element for EditorCanvas {
                 editor.update(cx, |e, cx| {
                     e.with_view(view, |e| {
                         let d = ev.delta.pixel_delta(px(LINE_H));
-                        // Sideways, over a wide table, scrolls it. Shift
-                        // turns a wheel sideways, on the systems that have
-                        // not done so already.
+                        // Sideways, over a wide table or code block, scrolls
+                        // it. Shift turns a wheel sideways, on the systems
+                        // that have not done so already.
                         let dx = if ev.modifiers.shift && d.x == px(0.) {
                             d.y
                         } else {
                             d.x
                         };
                         if (ev.modifiers.shift || dx.abs() > d.y.abs())
-                            && e.wheel_table(ev.position, dx)
+                            && e.wheel_sideways(ev.position, dx)
                         {
                             e.view.table_hover = None;
                             e.view.chrome_hover = None;

@@ -45,6 +45,9 @@ pub(super) struct PaintedLine {
     pub(super) cells: Vec<PaintedCell>,
     /// How much of a table row's width shows: the rest is scrolled out.
     pub(super) shows: Pixels,
+    /// A line of a code block that scrolls sideways: how far it is
+    /// scrolled, and how much of it shows from where its text starts.
+    pub(super) side: Option<(Pixels, Pixels)>,
 }
 
 /// One table cell as drawn. Positions are from the left of the text area.

@@ -130,8 +130,9 @@ impl Editor {
             self.view.follow_caret = false;
             // Measuring what is around it must not move it.
             keep = Some(line);
-            // Nor sideways, in a wide table.
-            scrolled_x = self.follow_caret_in_table(line, frame, window);
+            // Nor sideways, in a wide table or code block.
+            scrolled_x = self.follow_caret_in_table(line, frame, window)
+                || self.follow_caret_in_code(line, frame, window);
         }
         self.measure_in_view(keep, view_h, window, frame);
         // Keep the IME candidate window next to the text when it moves.

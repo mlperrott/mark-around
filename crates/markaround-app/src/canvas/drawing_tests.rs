@@ -273,3 +273,98 @@ fn a_composition_scrolled_by_the_frame_is_followed(cx: &mut TestAppContext) {
     let (asked, y2, x) = told(last, true);
     assert!(asked && y2 == y && x > px(0.), "scrolled sideways to it");
 }
+
+/// A code block scrolled sideways to the caret is cut off at its edges:
+/// its text, and the selection in it, are drawn only inside its box, with a
+/// fade on each side that has more; the caret shows, and the IME is told
+/// that the composition moved.
+#[gpui_kit::test]
+fn a_code_block_scrolled_sideways_is_drawn_inside_its_box(cx: &mut TestAppContext) {
+    let long = format!("let x = {};", "word_".repeat(60));
+    let text = format!("para\n\n```rust\n{long}\nshort\n```\n\nend\n");
+    let (w, mut vcx) = editor(cx, &text);
+    let (start, end) = (text.find("let").unwrap(), text.find("short").unwrap() - 1);
+    w.update(&mut vcx, |e, _, _| {
+        e.move_to(end, false, false);
+        e.move_to(end - 20, true, false);
+        e.view.marked = Some(end - 20..end);
+    })
+    .unwrap();
+    vcx.update(|window, cx| window.simulate_next_frame(cx));
+    let p = draw(w, &mut vcx);
+    let asked = vcx.update(|window, cx| window.simulate_next_frame(cx));
+    assert!(asked > 0, "the composition moved sideways");
+    let (pl, at) = row(&p, 3);
+    let (scroll_x, shows) = pl.side.expect("it scrolls");
+    assert!(scroll_x > px(0.));
+    let (left, right) = (at.x - px(CODE_INSET), at.x + shows);
+    // Its text is cut off at the box.
+    let cuts: Vec<_> = p
+        .layers
+        .lines
+        .iter()
+        .filter(|r| r.0.y == at.y)
+        .map(|r| r.3)
+        .collect();
+    assert!(
+        !cuts.is_empty() && cuts.iter().all(|c| *c == Some((left, right))),
+        "{cuts:?}"
+    );
+    // The selection is inside it.
+    let sel = filled(&p.layers.quads, pal().selection);
+    assert!(!sel.is_empty() && sel.iter().all(|b| b.left() >= left && b.right() <= right));
+    // A fade on each side: the caret, at the selection's start, is short
+    // of the line's end.
+    let fades: Vec<_> = p
+        .layers
+        .over
+        .iter()
+        .map(|q| q.bounds)
+        .filter(|b| b.top() == at.y)
+        .collect();
+    let mut edges: Vec<_> = fades.iter().map(|b| (b.left(), b.right())).collect();
+    edges.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+    assert_eq!(edges.len(), 2, "{fades:?}");
+    assert!(edges[0].0 == left && edges[1].1 == right, "{fades:?}");
+    let caret = p.layers.caret.as_ref().expect("a caret").bounds;
+    assert!(caret.left() > left && caret.left() <= right);
+    // Back at the line's start: the caret there, a fade only on the right.
+    w.update(&mut vcx, |e, _, _| {
+        e.view.marked = None;
+        e.move_to(start, false, false);
+    })
+    .unwrap();
+    let p = draw(w, &mut vcx);
+    let (pl, at) = row(&p, 3);
+    assert_eq!(pl.side.map(|s| s.0), Some(px(0.)));
+    let fades: Vec<_> = p
+        .layers
+        .over
+        .iter()
+        .map(|q| q.bounds)
+        .filter(|b| b.top() == at.y)
+        .collect();
+    assert_eq!(fades.len(), 1, "{fades:?}");
+    assert_eq!(fades[0].right(), at.x + pl.side.map_or(px(0.), |s| s.1));
+}
+
+/// Neon: a scrolled fenced block's header row, its fence hidden, keeps its
+/// badge unfaded: it has no text scrolled out.
+#[gpui_kit::test]
+fn a_scrolled_blocks_badge_is_not_faded(cx: &mut TestAppContext) {
+    let long = format!("let x = {};", "word_".repeat(60));
+    let text = format!("para\n\n```rust\n{long}\nshort\n```\n\nend\n");
+    let (w, mut vcx) = editor(cx, &text);
+    w.update(&mut vcx, |e, _, _| {
+        e.move_to(text.len(), false, false);
+        e.scroll_side_to((Sideways::Code, text.find("```").unwrap()), px(100.));
+    })
+    .unwrap();
+    let p = draw(w, &mut vcx);
+    let (pl, at) = row(&p, 3);
+    assert_eq!(pl.side.map(|s| s.0), Some(px(100.)));
+    let over_row = |y: Pixels| p.layers.over.iter().filter(|q| q.bounds.top() == y).count();
+    assert_eq!(over_row(at.y), 2, "the scrolled line fades both ways");
+    let (_, header) = row(&p, 2);
+    assert_eq!(over_row(header.y), 0, "the header row's badge does not");
+}

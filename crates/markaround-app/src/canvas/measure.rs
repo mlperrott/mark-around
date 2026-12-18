@@ -220,7 +220,11 @@ impl Editor {
             .min(self.buffer.line_end(line) - start);
         let (view, rows) = self.visual_line(line, window);
         let (row, x) = rows.position(view.disp_of(col));
-        (row, indent(&view) + x)
+        // As it shows, in a code block scrolled sideways.
+        (
+            row,
+            indent(&view) + x - self.side_scroll(line, &view, rows.width(), window),
+        )
     }
 
     /// How many rows `line` is drawn in: for a table row drawn as a grid,
@@ -257,7 +261,11 @@ impl Editor {
             return self.line_offset(line, buf.unwrap_or(0));
         }
         let (view, rows) = self.visual_line(line, window);
-        let d = rows.closest_index(row, (x - indent(&view)).max(px(0.)));
+        // The inverse of `point_at`: a caret scrolled out of view to the
+        // left keeps its column.
+        let scrolled = self.side_scroll(line, &view, rows.width(), window);
+        let x = (x - indent(&view) + scrolled).max(px(0.));
+        let d = rows.closest_index(row, x);
         self.line_offset(line, view.buf_of(d))
     }
 

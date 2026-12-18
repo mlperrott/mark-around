@@ -26,6 +26,10 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// How a code block was drawn when its width was measured: the text's
+/// revision, the View Mode, and whether its syntax showed.
+pub(crate) type CodeDrawn = (u64, ViewMode, bool);
+
 /// A view of a Document: unique within the process, never reused.
 pub(crate) type ViewId = u64;
 
@@ -61,8 +65,12 @@ pub(crate) struct ViewState {
     pub(crate) scroll_anchor: Option<canvas::ScrollAnchor>,
     /// This view's text column, as last painted (`wrap::Column`).
     pub(crate) column: wrap::Column,
-    /// How far this view's wide tables are scrolled sideways.
-    pub(crate) table_scrolls: canvas::TableScrolls,
+    /// How far this view's wide tables and code blocks are scrolled
+    /// sideways.
+    pub(crate) side_scrolls: canvas::SideScrolls,
+    /// How wide code blocks' widest lines are (`canvas::code`): each
+    /// block's lines, and how it was drawn when measured.
+    pub(crate) code_widths: Vec<(CodeDrawn, Range<usize>, Pixels)>,
     pub(crate) dragging: bool,
     /// For a double- or triple-click drag: the click count and the word or
     /// line first selected, so the drag extends by whole units.
@@ -152,7 +160,8 @@ impl ViewState {
             reveal_top: false,
             scroll_anchor: None,
             column: Default::default(),
-            table_scrolls: Default::default(),
+            side_scrolls: Default::default(),
+            code_widths: vec![],
             dragging: false,
             drag_unit: None,
             layout: None,
@@ -411,7 +420,7 @@ impl Editor {
         }
         let before = self.parked.len();
         self.parked.retain(|s| s.state.id != id);
-        self.table_bar_drag = self.table_bar_drag.filter(|d| d.view != id);
+        self.side_bar_drag = self.side_bar_drag.filter(|d| d.view != id);
         self.parked.len() != before
     }
 
