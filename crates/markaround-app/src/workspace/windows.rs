@@ -46,13 +46,8 @@ pub(crate) fn open_window(
     cx: &mut App,
 ) -> Task<Result<AnyWindowHandle>> {
     // The first window of a launch opens where the last one used was;
-    // later ones cascade from the active window, as GPUI places a window
-    // given no bounds (`placement.rs`).
-    let (window_bounds, display_id) = if cx.windows().is_empty() {
-        crate::placement::first_window(cx).unzip()
-    } else {
-        (None, None)
-    };
+    // later ones cascade from the active window (`placement.rs`).
+    let (window_bounds, display_id) = crate::placement::opening(cx);
     let options = WindowOptions {
         // Matches the .desktop file, so Linux desktops find the icon and
         // file associations (packaging/linux).
@@ -63,6 +58,7 @@ pub(crate) fn open_window(
         ..WindowOptions::default()
     };
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        crate::placement::opened(window, cx);
         let ws = cx.new(|cx| {
             // Where it is, kept for the next launch.
             cx.observe_window_bounds(window, |_, window, cx| crate::placement::note(window, cx))

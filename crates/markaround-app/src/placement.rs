@@ -18,15 +18,22 @@
 //! size of what is under it: the title bar's height is kept too, and taken
 //! off when it is opened, or each launch would make it taller.
 //!
-//! Later windows cascade from the active one, which GPUI does when given
-//! no bounds. Wayland compositors place windows themselves: there only
-//! the size and state are restored.
+//! Not every system says a window is maximized (macOS never does), nor
+//! where it goes back to (X11 gives the maximized bounds): each window's
+//! bounds once it last rested windowed are kept, and a window filling
+//! its display's usable area is maximized, restored to those.
+//!
+//! Later windows cascade 25 px from the active one, as GPUI would given
+//! no bounds, but by the bounds kept here, title bar and all, or on macOS
+//! each would be a title bar taller. Wayland compositors place windows
+//! themselves: there only the size and state are restored.
 
 use crate::paths::{write_whole, Durability};
 use gpui_kit::{
-    point, px, size, App, Bounds, DisplayId, Global, Pixels, Task, Window, WindowBounds,
+    point, px, size, App, Bounds, DisplayId, Global, Pixels, Task, Window, WindowBounds, WindowId,
     WindowVisibility,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -39,6 +46,8 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// A restored window is never smaller than this, nor than its display.
 const MIN_W: f32 = 320.0;
 const MIN_H: f32 = 240.0;
+/// How far a later window opens from the active one, as GPUI does.
+const CASCADE: f32 = 25.0;
 /// Each placement noted takes the next number.
 static NOTED: AtomicU64 = AtomicU64::new(0);
 /// One write at a time; it holds the number of the placement written
@@ -138,16 +147,19 @@ impl Placement {
     }
 
     /// Where `window` is now; `chrome` is its title bar's height as last
-    /// measured, for a window not windowed now.
-    fn of(window: &Window, cx: &App, chrome: f32) -> Self {
+    /// measured, for a window not windowed now, and `rest` its bounds
+    /// when it last rested windowed, if known.
+    fn of(window: &Window, cx: &App, chrome: f32, rest: Option<[f32; 4]>) -> Self {
         let (mut state, b) = match window.window_bounds() {
             WindowBounds::Windowed(b) => (State::Windowed, b),
             WindowBounds::Maximized(b) => (State::Maximized, b),
             WindowBounds::Fullscreen(b) => (State::Fullscreen, b),
         };
-        // Not every system says so in its bounds (X11).
+        // Not every system says so in its bounds (X11, macOS).
         if window.is_fullscreen() {
             state = State::Fullscreen;
+        } else if state == State::Windowed && window.is_maximized() {
+            state = State::Maximized;
         }
         let chrome = if cfg!(target_os = "macos") && state == State::Windowed {
             f32::from(b.size.height - window.viewport_size().height).max(0.0)
@@ -158,16 +170,44 @@ impl Placement {
             .display(cx)
             .and_then(|d| d.uuid().ok())
             .map(|u| u.to_string());
+        let now = [
+            f32::from(b.origin.x),
+            f32::from(b.origin.y),
+            f32::from(b.size.width),
+            f32::from(b.size.height),
+        ];
+        // Maximized goes back to where it last rested, which macOS and
+        // X11 do not say.
+        let bounds = match (state, rest) {
+            (State::Maximized, Some(rest)) => rest,
+            _ => now,
+        };
         Placement {
             state,
-            bounds: [
-                f32::from(b.origin.x),
-                f32::from(b.origin.y),
-                f32::from(b.size.width),
-                f32::from(b.size.height),
-            ],
+            bounds,
             display,
             chrome,
+        }
+    }
+
+    /// Where a window opened from one at `self` goes: 25 px on, back to
+    /// the near edge of `area` on a side it would run past, as GPUI does.
+    fn cascaded(&self, area: Bounds<Pixels>) -> Self {
+        let [x, y, w, h] = self.bounds;
+        let (left, top) = (f32::from(area.origin.x), f32::from(area.origin.y));
+        let right = left + f32::from(area.size.width);
+        let bottom = top + f32::from(area.size.height);
+        let (nx, ny) = (x + CASCADE, y + CASCADE);
+        let (fits_x, fits_y) = (nx + w <= right, ny + h <= bottom);
+        let (x, y) = match (fits_x, fits_y) {
+            (true, true) => (nx, ny),
+            (false, true) => (left, y),
+            (true, false) => (x, top),
+            (false, false) => (left, top),
+        };
+        Placement {
+            bounds: [x, y, w, h],
+            ..self.clone()
         }
     }
 }
@@ -186,24 +226,8 @@ pub(crate) struct Screen<I> {
 /// centre. Shrunk to fit that display's usable area and moved wholly into
 /// it, its title bar then taken off its height. `None` with no display.
 pub(crate) fn restore<I: Copy>(p: &Placement, screens: &[Screen<I>]) -> Option<(WindowBounds, I)> {
-    let sized = |s: &&Screen<I>| {
-        let (o, z) = (s.area.origin, s.area.size);
-        let all = [o.x, o.y, z.width, z.height].map(f32::from);
-        all.iter().all(|n| n.is_finite()) && all[2] > 0.0 && all[3] > 0.0
-    };
+    let screen = pick(p, screens)?;
     let [x, y, w, h] = p.bounds;
-    let centre = point(px(x + w / 2.0), px(y + h / 2.0));
-    let mut usable = screens.iter().filter(sized);
-    let screen = match &p.display {
-        Some(d) => usable
-            .clone()
-            .find(|s| s.uuid.as_ref() == Some(d))
-            .or_else(|| usable.next()),
-        None => usable
-            .clone()
-            .find(|s| s.area.contains(&centre))
-            .or_else(|| usable.next()),
-    }?;
     let a = screen.area;
     let (aw, ah) = (f32::from(a.size.width), f32::from(a.size.height));
     let w = w.max(MIN_W.min(aw)).min(aw);
@@ -223,9 +247,46 @@ pub(crate) fn restore<I: Copy>(p: &Placement, screens: &[Screen<I>]) -> Option<(
     Some((bounds, screen.id))
 }
 
+/// The display `p` opens on: the one it names if connected, else the
+/// first (the primary); if it names none, the one holding its centre.
+/// Displays of no size are passed over.
+fn pick<'a, I>(p: &Placement, screens: &'a [Screen<I>]) -> Option<&'a Screen<I>> {
+    let sized = |s: &&Screen<I>| {
+        let (o, z) = (s.area.origin, s.area.size);
+        let all = [o.x, o.y, z.width, z.height].map(f32::from);
+        all.iter().all(|n| n.is_finite()) && all[2] > 0.0 && all[3] > 0.0
+    };
+    let [x, y, w, h] = p.bounds;
+    let centre = point(px(x + w / 2.0), px(y + h / 2.0));
+    let mut usable = screens.iter().filter(sized);
+    match &p.display {
+        Some(d) => usable
+            .clone()
+            .find(|s| s.uuid.as_ref() == Some(d))
+            .or_else(|| usable.next()),
+        None => usable
+            .clone()
+            .find(|s| s.area.contains(&centre))
+            .or_else(|| usable.next()),
+    }
+}
+
+/// Where a window about to open goes, and on which display: the first of
+/// a launch where the last used was, a later one cascaded from the
+/// active one; `None` for the system's default.
+pub(crate) fn opening(cx: &mut App) -> (Option<WindowBounds>, Option<DisplayId>) {
+    cx.default_global::<Pending>().opening = None;
+    let at = if cx.windows().is_empty() {
+        first_window(cx)
+    } else {
+        next_window(cx)
+    };
+    at.unzip()
+}
+
 /// Where the first window of a launch opens: where a window of this run
-/// last was, else from the file; `None` for the system's default.
-pub(crate) fn first_window(cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
+/// last was, else from the file.
+fn first_window(cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
     let pending = cx.default_global::<Pending>();
     let p = match pending.last.clone() {
         Some(p) => p,
@@ -238,31 +299,87 @@ pub(crate) fn first_window(cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
             p
         }
     };
+    open_at(&p, cx)
+}
+
+/// Where a later window opens: cascaded from the active one, by its
+/// bounds as kept here rather than GPUI's, which on macOS would make each
+/// a title bar taller.
+fn next_window(cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
+    let active = cx.active_window()?;
+    let p = active
+        .update(cx, |_, window, cx| measure(window, cx))
+        .ok()?;
+    if !p.usable() {
+        return None;
+    }
+    let area = pick(&p, &screens(cx))?.area;
+    open_at(&p.cascaded(area), cx)
+}
+
+/// The displays, the primary first, the fallback.
+fn screens(cx: &App) -> Vec<Screen<DisplayId>> {
     let mut displays = cx.displays();
-    // The primary first, the fallback.
     if let Some(primary) = cx.primary_display() {
         let id = primary.id();
         displays.sort_by_key(|d| d.id() != id);
     }
-    let screens: Vec<Screen<DisplayId>> = displays
+    displays
         .iter()
         .map(|d| Screen {
             id: d.id(),
             uuid: d.uuid().ok().map(|u| u.to_string()),
             area: d.visible_bounds(),
         })
-        .collect();
-    restore(&p, &screens)
+        .collect()
+}
+
+/// Open a window at `p`, made to fit; its bounds, title bar and all, are
+/// kept for [`opened`] as where it goes back to from maximized.
+fn open_at(p: &Placement, cx: &mut App) -> Option<(WindowBounds, DisplayId)> {
+    let (at, id) = restore(p, &screens(cx))?;
+    let b = at.get_bounds();
+    cx.default_global::<Pending>().opening = Some([
+        f32::from(b.origin.x),
+        f32::from(b.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height) + p.chrome,
+    ]);
+    Some((at, id))
+}
+
+/// `window` has just opened, at what [`opening`] said: keep that as
+/// where it goes back to from maximized, and note where it is once it is
+/// drawn, as it may be active already, before it could be observed.
+pub(crate) fn opened(window: &mut Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let pending = cx.default_global::<Pending>();
+    if let Some(b) = pending.opening.take() {
+        pending.rest.insert(id, b);
+    }
+    window.on_next_frame(|window, cx| note(window, cx));
+}
+
+/// Where `window` is now, by what is kept of it.
+fn measure(window: &Window, cx: &mut App) -> Placement {
+    let id = window.window_handle().window_id();
+    let pending = cx.default_global::<Pending>();
+    let (chrome, rest) = (pending.chrome, pending.rest.get(&id).copied());
+    Placement::of(window, cx, chrome, rest)
 }
 
 /// Where the active window last was, what of it is written, the wait
-/// before the next write, and the title bar's height last measured.
+/// before the next write, the title bar's height last measured, where
+/// each window last rested windowed, and where the window opening now
+/// goes.
 #[derive(Default)]
 struct Pending {
     last: Option<Placement>,
     written: Option<Placement>,
     write: Option<Task<()>>,
     chrome: f32,
+    rest: HashMap<WindowId, [f32; 4]>,
+    opening: Option<[f32; 4]>,
 }
 
 impl Global for Pending {}
@@ -290,8 +407,7 @@ pub(crate) fn note(window: &Window, cx: &mut App) {
     if !window.is_window_active() || window.visibility() != WindowVisibility::Visible {
         return;
     }
-    let chrome = cx.default_global::<Pending>().chrome;
-    let p = Placement::of(window, cx, chrome);
+    let p = measure(window, cx);
     if !p.usable() {
         return;
     }
@@ -302,9 +418,16 @@ pub(crate) fn note(window: &Window, cx: &mut App) {
     }
     pending.last = Some(p.clone());
     let n = NOTED.fetch_add(1, Ordering::SeqCst) + 1;
+    let id = window.window_handle().window_id();
     let bg = cx.background_executor().clone();
     let task = cx.spawn(async move |cx| {
         bg.timer(SETTLE).await;
+        // Rested windowed: where it goes back to from maximized. Not
+        // before, nor the sizes a zoom passes through.
+        if p.state == State::Windowed {
+            let b = p.bounds;
+            cx.update(|cx| cx.default_global::<Pending>().rest.insert(id, b));
+        }
         let kept = p.clone();
         let written = bg.spawn(async move { write(&path, &kept, n) }).await;
         match written {
@@ -368,6 +491,44 @@ mod tests {
                 area: area(1440., 0., 1920., 1080.),
             },
         ]
+    }
+
+    #[test]
+    fn a_later_window_opens_25_on_and_back_to_the_edge_it_would_pass() {
+        let screen = area(0.0, 30.0, 1400.0, 800.0);
+        let at = |b: [f32; 4]| {
+            placed(State::Windowed, b, Some("d"))
+                .cascaded(screen)
+                .bounds
+        };
+        assert_eq!(
+            at([200.0, 150.0, 900.0, 632.0]),
+            [225.0, 175.0, 900.0, 632.0]
+        );
+        // Would pass the right edge: back to the left, same height.
+        assert_eq!(at([490.0, 100.0, 900.0, 600.0]), [0.0, 100.0, 900.0, 600.0]);
+        // Would pass the bottom: back to the top.
+        assert_eq!(
+            at([100.0, 220.0, 900.0, 600.0]),
+            [100.0, 30.0, 900.0, 600.0]
+        );
+        assert_eq!(at([490.0, 220.0, 900.0, 600.0]), [0.0, 30.0, 900.0, 600.0]);
+    }
+
+    #[test]
+    fn a_later_window_keeps_the_size_and_title_bar_of_the_one_before() {
+        // macOS: a 632 frame of which 32 is title bar opens by its 600
+        // under the bar, so a window cascaded from it is no taller.
+        let screens = [Screen {
+            id: 1,
+            uuid: Some("d".to_string()),
+            area: area(0.0, 33.0, 1470.0, 833.0),
+        }];
+        let mut first = placed(State::Windowed, [200.0, 150.0, 900.0, 632.0], Some("d"));
+        first.chrome = 32.0;
+        let next = first.cascaded(screens[0].area);
+        let (b, _) = restore(&next, &screens).unwrap();
+        assert_eq!(b, WindowBounds::Windowed(area(225.0, 175.0, 900.0, 600.0)));
     }
 
     #[test]
