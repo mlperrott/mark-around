@@ -38,6 +38,7 @@ const GUIDE: &str = "\
 #
 # One setting a line, as in the examples: without the # at the start, the
 # line is in use. Save this file to put your changes to use.
+# If two lines set the same thing, the last one is used.
 #
 # How the app is drawn: system, light or dark.
 #   appearance = system
@@ -121,18 +122,28 @@ impl Settings {
             .map(|(_, v)| v)
     }
 
-    /// Set `key` to `value`, in place if the file has it, else at the end.
+    /// Set `key` to `value`, in place if the file has it, else where the
+    /// guide shows it, else at the end. A line at the end
+    /// would win over the guide's, were that put to use by hand.
     pub(crate) fn set(&mut self, key: &str, value: &str) {
         let line = format!("{key} = {value}");
-        match self
+        let sets = |l: &String| entry(l).is_some_and(|(k, _)| k == key);
+        let at = self
             .lines
             .iter()
-            .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
-        {
+            .rposition(sets)
+            .or_else(|| self.lines.iter().position(|l| example(l) == Some(key)));
+        match at {
             Some(i) => self.lines[i] = line,
             None => self.lines.push(line),
         }
     }
+}
+
+/// The key a line of the guide shows an example of (`#   key = value`).
+fn example(line: &str) -> Option<&str> {
+    let (key, _) = line.strip_prefix("#   ")?.split_once(" = ")?;
+    Some(key)
 }
 
 /// The user's settings and the file they came from (`None`: not saved).
@@ -179,7 +190,8 @@ impl UserSettings {
 }
 
 /// Make sure the settings file is there with its `GUIDE`, and say where it
-/// is. What it holds already is kept, after the guide.
+/// is. The settings the guide shows take their place in it, with the value
+/// in use; what else the file holds is kept, after the guide.
 fn with_guide(path: &Path) -> std::io::Result<()> {
     let has = read(path)?;
     if has.lines.iter().any(|l| l.trim() == GUIDE_TITLE) {
@@ -187,8 +199,20 @@ fn with_guide(path: &Path) -> std::io::Result<()> {
     }
     let guide = GUIDE.replace("KEYTIPS", crate::ribbon::default_keytips_shortcut());
     let mut lines: Vec<String> = guide.lines().map(String::from).collect();
-    lines.extend(has.lines);
-    let guided = Settings { lines, ..has };
+    let shown = |l: &str| {
+        let key = entry(l).map(|(k, _)| k);
+        key.is_some() && guide.lines().any(|g| example(g) == key)
+    };
+    lines.extend(has.lines.iter().filter(|l| !shown(l)).cloned());
+    let mut guided = Settings { lines, ..has };
+    for (key, value) in has
+        .lines
+        .iter()
+        .filter(|l| shown(l))
+        .filter_map(|l| entry(l))
+    {
+        guided.set(key, value);
+    }
     write_whole(path, guided.to_text().as_bytes(), Durability::Synced)
 }
 
@@ -276,7 +300,11 @@ mod tests {
         use crate::appearance::{self, Appearance};
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("settings.conf");
-        std::fs::write(&path, "ribbon_display = classic\n").unwrap();
+        std::fs::write(
+            &path,
+            "ribbon_display = hidden\nother = 1\nribbon_display = classic\n",
+        )
+        .unwrap();
         crate::ribbon::init_for_tests(cx);
         cx.update(|cx| {
             cx.set_global(UserSettings::load(Some(path.clone())));
@@ -294,7 +322,11 @@ mod tests {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches(super::GUIDE_TITLE).count(), 1);
-        assert!(text.ends_with("\n\nribbon_display = classic\n"), "{text}");
+        // The setting in use is in the guide's place for it, once, so an
+        // example put to use is never overruled by a line further down.
+        assert!(text.ends_with("\n\nother = 1\n"), "{text}");
+        assert!(text.contains("hidden.\nribbon_display = classic\n#\n"));
+        assert_eq!(text.matches("ribbon_display").count(), 1);
         assert_eq!(
             Settings::parse(&text).get("ribbon_display"),
             Some("classic")
@@ -311,8 +343,9 @@ mod tests {
             assert_eq!(e.view.mode, crate::live::ViewMode::Source);
             // Settings are not Markdown: a `#` is no heading.
             assert_eq!(e.line_view(0).runs.len(), 1);
-            let end = e.buffer.len_bytes();
-            assert!(e.replace_range(end..end, "appearance = dark\n", true));
+            let shown = "#   appearance = system";
+            let at = e.buffer.text().find(shown).unwrap();
+            assert!(e.replace_range(at..at + shown.len(), "appearance = dark", true));
             e.save(cx);
         });
         vcx.run_until_parked();
@@ -331,6 +364,19 @@ mod tests {
         );
         assert_eq!(Settings::parse("# k = v\n").get("k"), None);
         assert_eq!(Settings::parse("k = a\nk=b").get("k"), Some("b"));
+    }
+
+    /// A setting made in the app goes where the guide shows it, where one
+    /// the user puts to use by hand would be.
+    #[test]
+    fn a_new_setting_goes_in_the_guides_place() {
+        let mut s = Settings::parse("# About a.\n#   a = 1\n#\n# Mine: b = 2\nc = 3\n");
+        s.set("a", "5");
+        s.set("b", "6");
+        assert_eq!(
+            s.to_text(),
+            "# About a.\na = 5\n#\n# Mine: b = 2\nc = 3\nb = 6\n"
+        );
     }
 
     #[test]
