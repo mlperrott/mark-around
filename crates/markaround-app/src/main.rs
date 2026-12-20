@@ -1586,6 +1586,63 @@ mod key_tests {
         format!("{:?} {}", k.modifiers, k.key)
     }
 
+    /// No binding takes a key macOS keeps for itself: Close Split was once
+    /// Cmd+Alt+Shift+Q, which logs the user out without asking (#130), and
+    /// Inline Code Cmd+`, which switches windows (#135).
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn no_shortcut_is_one_of_the_systems(cx: &mut TestAppContext) {
+        let system: Vec<String> = [
+            "cmd-shift-q",     // Log Out
+            "cmd-alt-shift-q", // Log Out, without asking
+            "cmd-ctrl-q",      // Lock Screen
+            "cmd-`",           // the next window
+            "cmd-shift-`",     // the previous window, also
+            "cmd-~",           // as GPUI reports it
+            "cmd-alt-`",       // the window's drawer
+            "cmd-tab",         // switch apps
+            "cmd-shift-tab",
+            "cmd-space", // Spotlight
+            "cmd-alt-space",
+            "ctrl-space", // input sources
+            "ctrl-alt-space",
+            "cmd-ctrl-space", // emoji
+            "cmd-alt-d",      // the Dock
+            "cmd-alt-escape", // Force Quit
+            "cmd-alt-shift-escape",
+            "cmd-shift-3", // screenshots
+            "cmd-shift-4",
+            "cmd-shift-5",
+            "cmd-#", // as GPUI reports them
+            "cmd-$",
+            "cmd-%",
+            "cmd-ctrl-f", // full screen
+            "ctrl-up",    // Mission Control and spaces
+            "ctrl-down",
+            "ctrl-left",
+            "ctrl-right",
+        ]
+        .iter()
+        .map(|k| norm(&Keystroke::parse(k).unwrap()))
+        .collect();
+        cx.update(|cx| {
+            super::bind_all_keys(cx);
+            crate::app_menu::init(cx);
+            let keymap = cx.key_bindings();
+            for b in keymap.borrow().bindings() {
+                for k in b.keystrokes() {
+                    let name = b.action().name();
+                    // gpui-kit's own bindings are not ours to choose.
+                    assert!(
+                        !name.starts_with("markaround") || !system.contains(&norm(k.inner())),
+                        "{name} takes {:?}, which is macOS's",
+                        k.inner()
+                    );
+                }
+            }
+        });
+    }
+
     /// No keystroke runs two different Actions where focus can be: in the
     /// Editor (inside the Workspace), in an overlay or in the Ribbon (also
     /// inside it). A binding in an inner context shadows an outer one
