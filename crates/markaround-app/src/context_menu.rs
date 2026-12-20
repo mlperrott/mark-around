@@ -96,8 +96,14 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sub = cx.subscribe_in(&menu, window, |e, _, _: &DismissEvent, window, cx| {
-            e.close_menu(window, cx);
+        let sub = cx.subscribe_in(&menu, window, |e, menu, _: &DismissEvent, window, cx| {
+            // A click elsewhere has the keyboard there already.
+            if menu.focus_handle(cx).contains_focused(window, cx) {
+                e.close_menu(window, cx);
+            } else {
+                e.open_menu = None;
+                cx.notify();
+            }
         });
         menu.focus_handle(cx).focus(window, cx);
         self.open_menu = Some(OpenMenu {
@@ -391,6 +397,39 @@ mod tests {
         draw(t.0, &mut t.1);
         right_click(&mut t, p);
         assert_eq!(sel(&mut t), (11, 11));
+    }
+
+    /// Neon: closing the menu took the keyboard from where a click outside
+    /// it had put it.
+    #[gpui_kit::test]
+    fn a_click_elsewhere_keeps_the_keyboard_there(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::bind_all_keys);
+        let (ws, mut vcx) = crate::test_support::open_workspace(cx, None, vec![]);
+        let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        let focus = e.read_with(&vcx, |e, _| e.view.focus.clone());
+        vcx.update(|window, cx| window.focus(&focus, cx));
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+        vcx.simulate_keystrokes(find);
+        vcx.run_until_parked();
+        // In the Find Bar, as the click on its field below leaves it.
+        let field = vcx.update(|window, cx| window.focused(cx)).unwrap();
+        assert!(field != focus);
+        vcx.update(|window, cx| {
+            e.update(cx, |e, cx| e.context_menu_at_caret(window, cx));
+        });
+        vcx.run_until_parked();
+        assert!(e.read_with(&vcx, |e, _| e.open_menu.is_some()));
+        // The menu hears of the press first, then the field takes it.
+        vcx.update(|window, cx| window.focus(&field, cx));
+        vcx.simulate_click(point(px(5.), px(5.)), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(e.read_with(&vcx, |e, _| e.open_menu.is_none()));
+        assert!(!vcx.update(|window, _| focus.is_focused(window)));
     }
 
     /// Control-click is macOS's other right click.
