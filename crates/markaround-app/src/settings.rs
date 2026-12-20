@@ -31,7 +31,8 @@ actions!(markaround, [OpenSettings]);
 const GUIDE_TITLE: &str = "# MarkAround settings";
 
 /// What the settings are, at the top of the file once *Settings…* has been
-/// used. Every line is a comment: the file's own settings follow.
+/// used. Every line is a comment: the file's own settings follow. `KEYTIPS`
+/// stands for this platform's default.
 const GUIDE: &str = "\
 # MarkAround settings
 #
@@ -45,7 +46,7 @@ const GUIDE: &str = "\
 #   ribbon_display = compact
 #
 # The keys that show KeyTips, such as f10 or cmd-alt-k.
-#   keytips_shortcut = f10
+#   keytips_shortcut = KEYTIPS
 #
 # The folder pasted images are saved in, beside the Document.
 #   attachments_folder = assets
@@ -184,7 +185,8 @@ fn with_guide(path: &Path) -> std::io::Result<()> {
     if has.lines.iter().any(|l| l.trim() == GUIDE_TITLE) {
         return Ok(());
     }
-    let mut lines: Vec<String> = GUIDE.lines().map(String::from).collect();
+    let guide = GUIDE.replace("KEYTIPS", crate::ribbon::default_keytips_shortcut());
+    let mut lines: Vec<String> = guide.lines().map(String::from).collect();
     lines.extend(has.lines);
     let guided = Settings { lines, ..has };
     write_whole(path, guided.to_text().as_bytes(), Durability::Synced)
@@ -297,6 +299,7 @@ mod tests {
             Settings::parse(&text).get("ribbon_display"),
             Some("classic")
         );
+        assert!(!text.contains("KEYTIPS"));
         // The guide sets nothing.
         assert_eq!(Settings::parse(&text).get("appearance"), None);
         let e = ws.read_with(&vcx, |ws, _| {
