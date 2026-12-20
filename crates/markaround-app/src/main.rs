@@ -1557,8 +1557,10 @@ mod key_tests {
             "cmd-shift-3", // screenshots
             "cmd-shift-4",
             "cmd-shift-5",
+            "cmd-#", // as GPUI reports them
+            "cmd-$",
+            "cmd-%",
             "cmd-ctrl-f", // full screen
-            "cmd-,",      // Settings
             "ctrl-up",    // Mission Control and spaces
             "ctrl-down",
             "ctrl-left",
