@@ -159,6 +159,8 @@ pub(crate) fn open(path: PathBuf, cx: &mut App) {
 fn changed(cx: &mut App) {
     cx.default_global::<Recents>().save();
     crate::app_menu::rebuild(cx);
+    // A Folder window with no tab lists them.
+    cx.refresh_windows();
 }
 
 #[cfg(test)]

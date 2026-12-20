@@ -255,7 +255,7 @@ pub(crate) fn saved(path: &Path, cx: &mut App) {
         Err(e) => return eprintln!("markaround: cannot read {}: {e}", path.display()),
     }
     crate::ribbon::rebind_keytips(cx);
-    crate::appearance::follow(cx.window_appearance(), cx);
+    crate::appearance::apply(cx);
     cx.refresh_windows();
 }
 

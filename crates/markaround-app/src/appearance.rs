@@ -140,12 +140,17 @@ impl AppearanceSetting {
     /// Make `self` the user's setting: saved, and drawn in every window.
     pub(crate) fn choose(self, cx: &mut App) {
         settings::set(cx, SETTING, self.key());
-        // The chrome first: on macOS a window's Appearance is the one it
-        // was last told, so the system's own, once no pick forces it, is
-        // only the app's.
-        set_chrome(self, cx);
-        follow(cx.window_appearance(), cx);
+        apply(cx);
     }
+}
+
+/// Draw every window in the Appearance the settings now say.
+pub(crate) fn apply(cx: &mut App) {
+    // The chrome first: on macOS a window's Appearance is the one it was
+    // last told, so the system's own, once no pick forces it, is only the
+    // app's.
+    set_chrome(AppearanceSetting::current(cx), cx);
+    follow(cx.window_appearance(), cx);
 }
 
 thread_local! {

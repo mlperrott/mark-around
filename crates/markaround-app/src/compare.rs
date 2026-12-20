@@ -10,7 +10,7 @@
 //! compares again first, so the user never chooses on an old comparison.
 
 use crate::appearance::current as pal;
-use crate::lifecycle::canonical_path;
+use crate::lifecycle::{canonical_path, DiskStamp, External};
 use crate::Editor;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -138,23 +138,43 @@ pub(crate) struct CompareView {
     hash: u64,
     /// The file changed while this was up, and is compared again.
     again: bool,
+    /// A choice was made, and the file is being looked at first.
+    choosing: bool,
     list: ListState,
     focus: FocusHandle,
+    /// The view whose banner this came from: the keyboard goes back there.
+    back: FocusHandle,
 }
 
-/// What a background look at the file gives: its hash and the comparison.
-type Looked = std::io::Result<(u64, Comparison)>;
+/// The dialog's choices, the banner's own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Reload,
+    KeepMine,
+}
 
-fn look(path: PathBuf, mine: String, cx: &App) -> Task<Looked> {
+/// What a background look at the file gives.
+struct Look {
+    bytes: Vec<u8>,
+    stamp: Option<DiskStamp>,
+    hash: u64,
+    shown: Comparison,
+}
+
+fn look(path: PathBuf, mine: String, cx: &App) -> Task<std::io::Result<Look>> {
     cx.background_executor().spawn(async move {
+        let stamp = DiskStamp::of(&path).ok();
         let bytes = std::fs::read(&path)?;
         let file = String::from_utf8_lossy(&bytes);
         let file = file.strip_prefix('\u{feff}').unwrap_or(&file);
         let deadline = Instant::now() + DEADLINE;
-        Ok((
-            crate::content_hash(&bytes),
-            compare(file, &mine, Some(deadline)),
-        ))
+        let shown = compare(file, &mine, Some(deadline));
+        Ok(Look {
+            hash: crate::content_hash(&bytes),
+            shown,
+            stamp,
+            bytes,
+        })
     })
 }
 
@@ -165,15 +185,16 @@ impl Editor {
             return;
         };
         self.end_composition();
+        let back = self.view.focus.clone();
         let looking = look(path.clone(), self.buffer.text(), cx);
         cx.spawn_in(window, async move |this, cx| {
             let looked = looking.await;
             // The tab or its window may have closed meanwhile.
             let _ = this.update_in(cx, |e, window, cx| match looked {
-                Ok((hash, shown)) => {
+                Ok(Look { hash, shown, .. }) => {
                     let editor = cx.entity().downgrade();
                     window.defer(cx, move |window, cx| {
-                        open(editor, path, hash, shown, window, cx);
+                        open(editor, path, (hash, shown), back, window, cx);
                     });
                 }
                 Err(err) => {
@@ -192,8 +213,8 @@ impl Editor {
 fn open(
     editor: WeakEntity<Editor>,
     path: PathBuf,
-    hash: u64,
-    shown: Comparison,
+    (hash, shown): (u64, Comparison),
+    back: FocusHandle,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Entity<CompareView>> {
@@ -211,7 +232,9 @@ fn open(
         shown: Rc::new(shown),
         hash,
         again: false,
+        choosing: false,
         focus: cx.focus_handle(),
+        back,
     });
     let body = view.clone();
     let title = SharedString::from(format!("Compare {name}"));
@@ -227,11 +250,14 @@ fn open(
 impl CompareView {
     /// Run the user's choice on the Document and close. If the file is no
     /// longer as it was compared, compare it again instead.
-    fn choose(&mut self, act: fn(&mut Editor), window: &mut Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.upgrade() else {
             window.close_dialog(cx);
             return;
         };
+        if std::mem::replace(&mut self.choosing, true) {
+            return;
+        }
         let path = self.path.clone();
         let mine = editor.read(cx).buffer.text();
         let shown = self.hash;
@@ -239,26 +265,43 @@ impl CompareView {
         cx.spawn_in(window, async move |this, cx| {
             let looked = looking.await;
             let _ = this.update_in(cx, |v, window, cx| {
-                if let Ok((hash, now)) = looked {
-                    if hash != shown {
-                        v.hash = hash;
-                        v.list.reset(now.rows.len());
-                        v.shown = Rc::new(now);
+                v.choosing = false;
+                if let Ok(now) = &looked {
+                    if now.hash != shown {
+                        v.hash = now.hash;
+                        v.list.reset(now.shown.rows.len());
+                        v.shown = Rc::new(now.shown.clone());
                         v.again = true;
                         cx.notify();
                         return;
                     }
                 }
-                // As compared, or gone: the choice stands (Reload says
-                // why it cannot).
-                let focus = editor.update(cx, |e, cx| {
+                editor.update(cx, |e, cx| {
                     let same = e.path.as_deref().map(canonical_path) == Some(canonical_path(&path));
-                    if same {
-                        act(e);
+                    // Not if it was settled meanwhile: the file changed
+                    // back, say.
+                    if same && e.external.is_some() {
+                        // The choice is about the file as it was compared,
+                        // not as the last check found it.
+                        match (choice, looked) {
+                            (Choice::Reload, Ok(now)) => e.reload_from(&now.bytes, now.stamp),
+                            // Says why it cannot.
+                            (Choice::Reload, Err(_)) => e.reload(),
+                            (Choice::KeepMine, looked) => {
+                                let gone =
+                                    looked.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                                e.external = Some(if gone {
+                                    External::Deleted
+                                } else {
+                                    External::Changed(shown)
+                                });
+                                e.keep_mine();
+                            }
+                        }
                     }
                     cx.notify();
-                    e.view.focus.clone()
                 });
+                let focus = v.back.clone();
                 window.close_dialog(cx);
                 window.focus(&focus, cx);
             });
@@ -381,7 +424,14 @@ impl Render for CompareView {
                     "The file changed again. This is how it is now.",
                 ))
             })
-            .child(div().text_color(pal().muted).child(summary.clone()))
+            .child(
+                div()
+                    .text_color(pal().muted)
+                    // With no rows the keyboard is here: Escape closes the
+                    // dialog from inside it.
+                    .when(self.shown.rows.is_empty(), |d| d.track_focus(&self.focus))
+                    .child(summary.clone()),
+            )
             .when(!self.shown.rows.is_empty(), |d| {
                 d.child(
                     div()
@@ -416,7 +466,7 @@ impl Render for CompareView {
                             .label("Reload the file's text")
                             .outline()
                             .on_click(cx.listener(|v, _, window, cx| {
-                                v.choose(Editor::reload, window, cx);
+                                v.choose(Choice::Reload, window, cx);
                             })),
                     )
                     .child(
@@ -425,7 +475,7 @@ impl Render for CompareView {
                             .label("Keep mine")
                             .primary()
                             .on_click(cx.listener(|v, _, window, cx| {
-                                v.choose(Editor::keep_mine, window, cx);
+                                v.choose(Choice::KeepMine, window, cx);
                             })),
                     ),
             )
@@ -529,5 +579,59 @@ mod tests {
         assert!(e.read_with(&vcx, |e, _| e.external.is_none()));
         let focus = e.read_with(&vcx, |e, _| e.view.focus.clone());
         assert!(vcx.update(|window, _| focus.is_focused(window)));
+    }
+
+    /// Neon: Keep mine keeps it over the file as last compared, not as the
+    /// banner first saw it; a second click does nothing more; and Escape
+    /// works when only the line endings differ.
+    #[gpui_kit::test]
+    fn keep_mine_is_about_the_file_compared(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "one\n").unwrap();
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::bind_all_keys);
+        let (ws, mut vcx) = crate::test_support::open_workspace(cx, None, vec![p.clone()]);
+        let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        let change = |vcx: &mut gpui_kit::VisualTestContext, text: &str| {
+            std::fs::write(&p, text).unwrap();
+            e.update(vcx, |e, cx| {
+                e.buffer.mark_unsaved();
+                assert!(e.check_disk());
+                cx.notify();
+            });
+            vcx.run_until_parked();
+        };
+        let click = |vcx: &mut gpui_kit::VisualTestContext, id: &'static str, n: usize| {
+            let at = vcx.debug_bounds(id).expect(id).center();
+            for _ in 0..n {
+                vcx.simulate_click(at, Modifiers::none());
+            }
+            vcx.run_until_parked();
+        };
+        let up = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.update(|window, cx| window.has_active_dialog(cx))
+        };
+        change(&mut vcx, "theirs\n");
+        click(&mut vcx, "compare", 1);
+        std::fs::write(&p, "theirs again\n").unwrap();
+        click(&mut vcx, "compare-keep", 1);
+        assert!(up(&mut vcx));
+        click(&mut vcx, "compare-keep", 2);
+        assert!(!up(&mut vcx));
+        e.update(&mut vcx, |e, cx| {
+            assert_eq!(e.external, None);
+            assert!(e.try_save(cx).is_ok(), "over the version compared");
+        });
+        assert_eq!(std::fs::read(&p).unwrap(), b"one\n");
+
+        change(&mut vcx, "one\r\n");
+        click(&mut vcx, "compare", 1);
+        assert!(up(&mut vcx));
+        assert!(vcx.debug_bounds("compare-rows").is_none());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!up(&mut vcx));
     }
 }

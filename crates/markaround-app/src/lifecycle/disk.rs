@@ -244,14 +244,17 @@ impl Editor {
         };
         let stamp = DiskStamp::of(&path).ok();
         match std::fs::read(&path) {
-            Ok(bytes) => {
-                if self.apply_disk(&bytes) {
-                    self.disk = stamp;
-                }
-            }
+            Ok(bytes) => self.reload_from(&bytes, stamp),
             Err(e) => self
                 .status
                 .set(crate::notice::Notice::error(format!("Cannot reload: {e}"))),
+        }
+    }
+
+    /// Reload from `bytes`, read from the file just after its `stamp`.
+    pub(crate) fn reload_from(&mut self, bytes: &[u8], stamp: Option<DiskStamp>) {
+        if self.apply_disk(bytes) {
+            self.disk = stamp;
         }
     }
 

@@ -1066,6 +1066,7 @@ fn utf16_without_a_bom_opens_read_only(cx: &mut TestAppContext) {
 fn a_link_to_a_file_not_created_yet_is_keyed_by_its_target(cx: &mut TestAppContext) {
     use super::{canonical_path, editor_for, open_key};
     use std::os::unix::fs::symlink;
+    cx.update(gpui_kit::init);
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().canonicalize().unwrap();
     fs::create_dir(d.join("sub")).unwrap();
