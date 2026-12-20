@@ -209,7 +209,7 @@ impl LineView {
         let mut roles: Vec<(Range<usize>, Role)> = vec![];
         for s in decos.iter().flat_map(|d| &d.spans) {
             let role = match s.style {
-                Style::Heading(_) => Role::Keyword,
+                Style::Heading(_) => Role::Constant,
                 Style::Math => Role::String,
                 Style::ListNumber => Role::Punctuation,
                 _ => continue,
@@ -1312,7 +1312,7 @@ mod tests {
         assert!(style("[to](http://x.y) c", "](http://x.y)").dim);
         assert!(style("# Title", "# ").dim);
         let title = style("# Title", "Title");
-        assert!(title.bold && title.syntax == Some(Role::Keyword));
+        assert!(title.bold && title.syntax == Some(Role::Constant));
         assert!(style("> said", "> ").dim && style("> said", "said").quote);
         assert!(style("> [!TIP]", "TIP").alert.is_some());
         assert!(style("- item", "-").dim);

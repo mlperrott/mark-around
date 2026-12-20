@@ -814,25 +814,28 @@ impl Ribbon {
     /// The Home tab's Alert: a menu of GitHub's five kinds. Its KeyTips run each one (`keytips.rs`).
     fn alert_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let me = cx.entity().downgrade();
-        self.face(
-            Button::new("alert").ghost(),
-            assets::IconName::MessageSquareWarning,
-            "Alert",
-        )
-        .map(|b| with_caret(b, self.alert_enabled()))
-        .accessibility_label("Alert")
-        .tooltip("Alert")
-        .debug_selector(|| "ribbon-alert".into())
-        .disabled(!self.alert_enabled())
-        .dropdown_menu(move |mut menu, _, cx| {
-            if let Some(t) = me.upgrade().and_then(|r| r.read(cx).target.clone()) {
-                menu = menu.action_context(t);
-            }
-            for a in Alert::ALL {
-                menu = menu.menu(alert_label(a), alert_action(a));
-            }
-            menu
-        })
+        let b = Button::new("alert").ghost();
+        let icon = assets::IconName::MessageSquareWarning;
+        let b = if self.display == DisplayMode::Classic {
+            self.face(b, icon, "Alert")
+        } else {
+            // As the code block button (`pickers.rs`): room for the caret.
+            b.child(Icon::new(icon))
+        };
+        b.map(|b| with_caret(b, self.alert_enabled()))
+            .accessibility_label("Alert")
+            .tooltip("Alert")
+            .debug_selector(|| "ribbon-alert".into())
+            .disabled(!self.alert_enabled())
+            .dropdown_menu(move |mut menu, _, cx| {
+                if let Some(t) = me.upgrade().and_then(|r| r.read(cx).target.clone()) {
+                    menu = menu.action_context(t);
+                }
+                for a in Alert::ALL {
+                    menu = menu.menu(alert_label(a), alert_action(a));
+                }
+                menu
+            })
     }
 
     /// The View tab's Appearance: a menu of System, Light and Dark, the
