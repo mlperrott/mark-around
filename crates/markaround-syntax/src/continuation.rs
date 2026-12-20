@@ -261,34 +261,35 @@ pub fn enter(
         text,
     };
     if s == e && rest.trim_matches([' ', '\t']).is_empty() {
-        // The line keeps `kept` of its quote markers and loses the rest.
-        let leave = |kept: usize| -> Option<Vec<TextEdit>> {
-            let quote = line.get(..kept)?;
-            if above.is_none_or(is_blank) {
-                return Some(vec![at(kept..line.len(), String::new())]);
+        // A nested item moves out a level.
+        if marker.is_some() && a.indent_end > a.quote_end {
+            let edits = indent(&[Line { start, text: line }], false);
+            if !edits.is_empty() {
+                let c = map(&edits, start + e, true);
+                return Some(Outcome {
+                    edits,
+                    anchor: c,
+                    caret: c,
+                });
             }
+            // Indented by something Outdent leaves alone: the indentation
+            // and marker go.
+        }
+        // The line keeps these quote markers and loses the rest.
+        let quote = match marker {
+            Some(_) => line.get(..a.quote_end)?,
+            None => line.get(..line.get(..a.quote_end)?.rfind('>')?)?,
+        };
+        let (from, text) = if above.is_none_or(is_blank) {
+            (quote.len(), String::new())
+        } else {
             let blank = quote.trim_end_matches([' ', '\t']).len();
-            Some(vec![at(blank..line.len(), format!("{eol}{quote}"))])
+            (blank, format!("{eol}{quote}"))
         };
-        let edits = match &marker {
-            Some(_) if a.indent_end > a.quote_end => {
-                let l = Line { start, text: line };
-                let out = indent(&[l], false);
-                if out.is_empty() {
-                    // Indented by something Outdent leaves alone: the
-                    // indentation and marker go.
-                    leave(a.quote_end)?
-                } else {
-                    out
-                }
-            }
-            // The marker goes; the quote markers stay.
-            Some(_) => leave(a.quote_end)?,
-            None => leave(line.get(..a.quote_end)?.rfind('>')?)?,
-        };
-        let c = map(&edits, start + e, true);
+        // Wherever on the line the caret was, the new paragraph's start.
+        let c = start + from + text.len();
         return Some(Outcome {
-            edits,
+            edits: vec![at(from..line.len(), text)],
             anchor: c,
             caret: c,
         });
@@ -482,8 +483,13 @@ mod tests {
             (">> |", ">> a", ">\n>|"),
             // Out a level: still in the list.
             ("  - |", "  - b", "- |"),
+            // Wherever on the line the caret is.
+            ("|- ", "- a", "\n|"),
+            ("-| ", "- a", "\n|"),
+            (">| - ", "> - a", ">\n> |"),
             // A blank line is there already.
             ("- |", "", "|"),
+            (">| - ", ">", "> |"),
             ("- |", "  ", "|"),
             ("> - |", ">", "> |"),
             ("> |", "> ", "|"),
@@ -598,12 +604,16 @@ mod tests {
             at in 0usize..32,
             crlf in any::<bool>(),
             before in "[a-z\n]{0,8}",
+            above in prop::option::of(prop::sample::select(vec!["", "> ", "- a", "> a"])),
         ) {
             let line = format!("{prefix}{body}");
             let caret = at.min(line.len());
             let start = before.len();
             let eol = if crlf { "\r\n" } else { "\n" };
-            if let Some(out) = enter(&line, start, start + caret, start + caret, eol) {
+            let out = super::prefix(&line).and_then(|role| {
+                super::enter(&line, start, start + caret, start + caret, eol, role, above)
+            });
+            if let Some(out) = out {
                 let doc = format!("{before}{line}\nafter");
                 for e in &out.edits {
                     prop_assert!(start <= e.range.start && e.range.end <= start + line.len());
@@ -616,6 +626,11 @@ mod tests {
                 prop_assert!(new.is_char_boundary(out.caret) && out.caret <= new.len() - 6);
                 let added = with.matches(eol).count();
                 prop_assert!(added <= 1);
+                // Never inside a line break, and on the line added.
+                prop_assert!(!new.get(..out.caret).unwrap().ends_with('\r'));
+                if added == 1 {
+                    prop_assert!(out.caret >= r.start + with.find(eol).unwrap() + eol.len());
+                }
                 if added == 1 {
                     // The kept part of the line is the line up to the cut.
                     prop_assert_eq!(doc.get(..r.start), new.get(..r.start));
