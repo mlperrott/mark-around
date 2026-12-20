@@ -6,13 +6,15 @@
 //! Each holds a lock in the journal folder for as long as it runs, however
 //! it ends, and only one that finds nobody else there looks for journals.
 
-use crate::journal::Journal;
+use crate::journal::{content_hash, Journal};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// In the journal folder: locked by every MarkAround running.
 const LOCK: &str = "lock";
+/// In the journal folder: locked by the one that is looking for journals.
+const LOOKING: &str = "looking";
 /// In the journal folder: work is being brought back (`Trial`).
 const TRIAL: &str = "reopening";
 
@@ -36,10 +38,14 @@ pub struct Found {
     /// at it: it must not be tried again at once, or what ended it could
     /// keep the app from ever starting.
     pub failed_last_time: bool,
+    /// With work to bring back now: the mark that it is being tried, or why
+    /// it could not be made.
+    pub trial: Option<io::Result<Trial>>,
 }
 
 /// Marks in the journal folder that work is being brought back. Finish it
 /// once the app has shown that it runs with that work open.
+#[derive(Debug)]
 pub struct Trial(PathBuf);
 
 impl Trial {
@@ -58,31 +64,38 @@ impl Trial {
 }
 
 /// Take hold of the journal folder `dir`, and find the work left there if
-/// no other MarkAround holds it.
+/// no other MarkAround holds it. Launches do this one at a time: between
+/// looking for the work and sharing the hold, no other may look, or both
+/// would open it.
 pub fn take(dir: &Path) -> io::Result<(Hold, Found)> {
     fs::create_dir_all(dir)?;
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(LOCK))?;
+    let open = |name| {
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(name))
+    };
+    let looking = open(LOOKING)?;
+    looking.lock()?;
+    let lock = open(LOCK)?;
     let mut found = Found::default();
     match lock.try_lock() {
         Ok(()) => {
             found.work = find(dir)?;
             found.failed_last_time = !found.work.is_empty() && dir.join(TRIAL).exists();
             Trial(dir.join(TRIAL)).finish()?;
+            if !found.work.is_empty() && !found.failed_last_time {
+                found.trial = Some(Trial::begin(dir));
+            }
             lock.unlock()?;
         }
         Err(fs::TryLockError::WouldBlock) => {}
         Err(fs::TryLockError::Error(e)) => return Err(e),
     }
-    // Held by no one alone now, but for the moment in which another launch
-    // looks for journals itself.
-    match lock.try_lock_shared() {
-        Err(fs::TryLockError::Error(e)) => Err(e),
-        _ => Ok((Hold(lock), found)),
-    }
+    // Only the one looking ever holds it alone, so this does not wait.
+    lock.lock_shared()?;
+    Ok((Hold(lock), found))
 }
 
 /// The journals in `dir` with work to bring back. One that holds what its
@@ -97,15 +110,19 @@ fn find(dir: &Path) -> io::Result<Vec<LeftBehind>> {
         if path.extension().is_none_or(|e| e != "mdj") {
             continue;
         }
-        let journal = Journal::at(path);
+        let mut journal = Journal::at(path);
         let Ok(Some(head)) = journal.head() else {
             continue;
         };
         let doc = match head.doc {
-            Some(doc) if doc.is_absolute() => Some(doc),
+            Some(doc) if doc.is_absolute() => {
+                journal.belongs_to(&doc);
+                Some(doc)
+            }
             None if journal.is_untitled() => None,
             _ => continue,
         };
+        let nothing = head.len == 0 && head.base_hash == content_hash(b"");
         let redundant = match doc.as_deref().map(fs::metadata) {
             // Only a file as long as the work can hold the same.
             Some(Ok(m)) => {
@@ -117,7 +134,10 @@ fn find(dir: &Path) -> io::Result<Vec<LeftBehind>> {
                     )
                 }
             }
-            Some(Err(_)) | None => head.len == 0,
+            // A file not created yet; not one that can't be looked at, or
+            // whose text was all deleted before it went.
+            Some(Err(e)) => nothing && e.kind() == io::ErrorKind::NotFound,
+            None => head.len == 0,
         };
         if redundant {
             // Left there, it is found redundant again next time.
@@ -134,7 +154,6 @@ fn find(dir: &Path) -> io::Result<Vec<LeftBehind>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::content_hash;
     use crate::Buffer;
 
     fn write(j: &Journal, base: &[u8], work: &[u8]) {
@@ -199,6 +218,14 @@ mod tests {
         write(&empty, b"", b"");
         assert_eq!(found(&dir), []);
         assert!(!same.path().exists() && !empty.path().exists());
+        // Text the user deleted from a file that is gone, or can't be
+        // looked at, is work too; a new file's nothing is not.
+        let gone = d.path().join("gone.md");
+        let emptied = Journal::new(&dir, &gone);
+        write(&emptied, b"base", b"");
+        assert_eq!(found(&dir), [(Some(gone), String::new())]);
+        write(&emptied, b"", b"");
+        assert_eq!(found(&dir), []);
         // As long as the file, but not the same.
         write(&same, b"base", b"SAVED");
         assert_eq!(found(&dir), [(Some(a), "SAVED".to_string())]);
@@ -240,13 +267,40 @@ mod tests {
     fn work_is_not_brought_back_right_after_that_failed() {
         let d = tempfile::tempdir().unwrap();
         write(&Journal::untitled(d.path()), b"", b"work");
-        let failed = || take(d.path()).unwrap().1.failed_last_time;
-        assert!(!failed());
-        let trial = Trial::begin(d.path()).unwrap();
-        assert!(failed(), "it ended before the trial did");
-        assert!(!failed(), "then it is tried again");
-        Trial::begin(d.path()).unwrap().finish().unwrap();
-        trial.finish().unwrap();
-        assert!(!failed());
+        let launch = || take(d.path()).unwrap().1;
+        let first = launch();
+        assert!(!first.failed_last_time && first.trial.is_some());
+        let second = launch();
+        assert!(second.failed_last_time, "it ended before the trial did");
+        assert!(second.trial.is_none());
+        let third = launch();
+        assert!(!third.failed_last_time, "then it is tried again");
+        third.trial.unwrap().unwrap().finish().unwrap();
+        assert!(!launch().failed_last_time);
+    }
+
+    /// Neon: of launches at the same moment, one finds the work, and each
+    /// holds the folder after.
+    #[test]
+    fn launches_at_once_find_the_work_once() {
+        let d = tempfile::tempdir().unwrap();
+        for _ in 0..20 {
+            write(&Journal::untitled(d.path()), b"", b"work");
+            let taken: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..6)
+                    .map(|_| s.spawn(|| take(d.path()).unwrap()))
+                    .collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let finders = taken.iter().filter(|(_, f)| !f.work.is_empty());
+            assert_eq!(finders.count(), 1);
+            for (hold, _) in taken {
+                assert_eq!(take(d.path()).unwrap().1.work.len(), 0);
+                drop(hold);
+            }
+            for l in take(d.path()).unwrap().1.work {
+                l.journal.clear().unwrap();
+            }
+        }
     }
 }

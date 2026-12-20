@@ -289,10 +289,10 @@ impl Editor {
         Self::open_with(path, journal, focus)
     }
 
-    /// The Untitled Document whose unsaved work is in `journal`, left by an
-    /// earlier launch. It goes on being kept there.
-    fn reopen_untitled(journal: Journal, focus: FocusHandle) -> Self {
-        Self::open_with(None, JournalWriter::new(journal), focus)
+    /// The Document (of the file `path`, or Untitled) whose unsaved work is
+    /// in `journal`, left by an earlier launch. It goes on being kept there.
+    fn reopen(path: Option<PathBuf>, journal: Journal, focus: FocusHandle) -> Self {
+        Self::open_with(path, JournalWriter::new(journal), focus)
     }
 
     fn open_with(path: Option<PathBuf>, journal: JournalWriter, focus: FocusHandle) -> Self {
@@ -1407,7 +1407,12 @@ fn open_at_launch(
         // One after another: a file opens in the window of a Folder named
         // before it, and windows open on a later turn of the foreground.
         cx.spawn(async move |cx| {
-            for (dir, inside) in folders {
+            // With work to open in between, the files named open after it.
+            let mut named = vec![];
+            for (dir, mut inside) in folders {
+                if !left.is_empty() {
+                    named.append(&mut inside);
+                }
                 cx.update(|cx| workspace::open_window_or_report(Some(dir), inside, cx))
                     .await;
             }
@@ -1415,7 +1420,8 @@ fn open_at_launch(
             cx.update(|cx| bring_back::open(left, cx)).await;
             // The remaining files, Loose Documents, share the window used last,
             // or a new one.
-            cx.update(|cx| os_open::open(files, cx)).await;
+            named.extend(files);
+            cx.update(|cx| os_open::open(named, cx)).await;
             cx.update(|cx| os_open::open(sent, cx)).await;
             cx.update(|cx| bring_back::tell(held_back, cx));
         })

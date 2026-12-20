@@ -3,7 +3,6 @@
 //! whether or not this launch names them.
 
 use crate::os_open;
-use crate::workspace;
 use gpui_kit::*;
 use markaround_text::left_behind::{self, Hold, LeftBehind, Trial};
 use std::path::Path;
@@ -53,8 +52,8 @@ pub(crate) fn look(dir: &Path, cx: &mut App) -> Work {
     if work.held_back {
         work.left.clear();
     }
-    let trial = (!work.is_empty())
-        .then(|| Trial::begin(dir))
+    let trial = found
+        .trial
         .and_then(|t| t.map_err(|e| eprintln!("markaround: {e}")).ok());
     cx.set_global(State { _hold: hold, trial });
     work
@@ -68,11 +67,7 @@ pub(crate) fn open(work: Work, cx: &mut App) -> Task<()> {
     }
     cx.spawn(async move |cx| {
         for LeftBehind { journal, doc } in work.left {
-            cx.update(|cx| match doc {
-                Some(path) => os_open::open(vec![path], cx),
-                None => os_open::reopen_untitled(journal, cx),
-            })
-            .await;
+            cx.update(|cx| os_open::reopen(doc, journal, cx)).await;
         }
         cx.update(|cx| {
             cx.spawn(async move |cx| {
@@ -84,12 +79,12 @@ pub(crate) fn open(work: Work, cx: &mut App) -> Task<()> {
     })
 }
 
-/// If the work was held back, say so in a window, once one is open.
+/// If the work was held back, say so in the window used last, once one is open.
 pub(crate) fn tell(held_back: bool, cx: &mut App) {
     if !held_back {
         return;
     }
-    let Some((_, ws)) = workspace::all(cx).into_iter().next() else {
+    let Some((_, ws)) = crate::agents::windows_by_use(cx).into_iter().next() else {
         return;
     };
     ws.update(cx, |ws, cx| {
@@ -121,7 +116,7 @@ pub(crate) fn finish(cx: &mut App) {
 mod tests {
     // By name: a `gpui_kit::*` would shadow `#[test]`.
     use super::{finish, look, open, State, PROVEN};
-    use crate::{journal_dir, open_at_launch, workspace, Editor};
+    use crate::{open_at_launch, workspace, Editor};
     use gpui_kit::{Entity, TestAppContext};
     use markaround_text::journal::{content_hash, Journal};
     use markaround_text::left_behind::Trial;
@@ -182,8 +177,6 @@ mod tests {
         fs::write(&file, b"base").unwrap();
         left(&Journal::untitled(&dir), b"", b"never saved");
         left(&Journal::new(&dir, &file), b"base", b"base mine");
-        // Where the Editor looks for it in tests.
-        left(&Journal::new(&journal_dir(), &file), b"base", b"base mine");
         let windows = launch(cx, &dir, vec![]);
         assert_eq!(windows.len(), 1);
         let mut got = tabs(cx, &windows[0]);
@@ -196,6 +189,89 @@ mod tests {
             ]
         );
         assert_eq!(fs::read(&file).unwrap(), b"base", "nothing is saved");
+    }
+
+    /// Neon: work goes back to the Document in the journal it was found in.
+    /// Looked up again by the file, it was missed, at every launch, once
+    /// the file's canonical path changed or a Folder took its name.
+    #[gpui_kit::test]
+    fn work_is_opened_from_the_journal_found(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("journal");
+        let root = d.path().canonicalize().unwrap();
+        let (file, folder) = (root.join("a.md"), root.join("b.md"));
+        left(&Journal::new(&dir, &file), b"base", b"mine");
+        left(&Journal::new(&dir, &folder), b"base", b"mine too");
+        fs::create_dir(&folder).unwrap();
+        fs::write(root.join("other.md"), b"base").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("other.md"), &file).unwrap();
+        let windows = launch(cx, &dir, vec![]);
+        assert_eq!(windows.len(), 1);
+        let mut got = tabs(cx, &windows[0]);
+        got.sort();
+        assert_eq!(
+            got,
+            [tab("a.md", "mine", true), tab("b.md", "mine too", true)]
+        );
+        // Each goes on being kept in the same journal, which still says
+        // whose it is.
+        cx.update(|cx| {
+            for e in &windows[0].0 {
+                e.update(cx, |e, _| {
+                    assert_eq!(
+                        e.journal.as_ref().unwrap().settled().path().parent(),
+                        Some(&*dir)
+                    );
+                    e.insert("more ", true);
+                    e.sync_journal();
+                    e.journal.as_ref().unwrap().settled();
+                });
+            }
+            cx.remove_global::<State>();
+            finish(cx);
+            let again = look(&dir, cx);
+            let mut docs: Vec<_> = again.left.iter().map(|l| l.doc.clone()).collect();
+            docs.sort();
+            assert!(again.held_back() || docs == [Some(file), Some(folder)]);
+        });
+    }
+
+    /// Neon: a file named beside its Folder is the tab shown too, and what
+    /// could not be brought back as text still says so.
+    #[gpui_kit::test]
+    fn work_does_not_hide_what_the_launch_names(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("journal");
+        let docs = d.path().canonicalize().unwrap().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("a.md");
+        fs::write(&file, b"named").unwrap();
+        let nul = Journal::untitled(&dir);
+        fs::create_dir(&dir).unwrap();
+        let mut raw = b"MDJ2".to_vec();
+        raw.extend(content_hash(b"").to_le_bytes());
+        raw.extend(0u32.to_le_bytes());
+        raw.extend(b"a\0b");
+        fs::write(nul.path(), raw).unwrap();
+        crate::ribbon::init_for_tests(cx);
+        cx.update(|cx| {
+            let work = look(&dir, cx);
+            assert!(!work.is_empty());
+            open_at_launch(work, vec![(docs, vec![file])], vec![], vec![], cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let all = workspace::all(cx);
+            assert_eq!(all.len(), 1);
+            let ws = all[0].1.read(cx);
+            let names: Vec<_> = ws.editors().map(|e| e.read(cx).file_name()).collect();
+            assert_eq!(names, ["Untitled.md", "a.md"]);
+            let kept = ws.editors().next().unwrap().read(cx);
+            assert!(kept.status.text().unwrap().contains("NUL"));
+            let active = ws.active_editor().unwrap().read(cx);
+            assert_eq!(active.file_name(), "a.md");
+        });
     }
 
     #[gpui_kit::test]
@@ -255,7 +331,7 @@ mod tests {
         let from = Journal::untitled(&dir);
         let at = from.path().to_path_buf();
         left(&from, b"", b"work");
-        let w = cx.add_window(|_, cx| Editor::reopen_untitled(from, cx.focus_handle()));
+        let w = cx.add_window(|_, cx| Editor::reopen(None, from, cx.focus_handle()));
         w.update(cx, |e, window, cx| {
             assert_eq!(e.status.text(), Some("Recovered unsaved changes."));
             assert!(e.external.is_none());

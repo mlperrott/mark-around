@@ -20,7 +20,7 @@ mod paths;
 pub(crate) use disk::{DiskStamp, External};
 pub(crate) use open_paths::{editor_at_key, editor_for, open_key};
 use paths::*;
-pub(crate) use paths::{canonical_path, lexical, resolve_links};
+pub(crate) use paths::{canonical_path, lexical, plain, resolve_links};
 
 /// An Untitled Document's name: on its tab, in the window title and the
 /// status bar, and the name Save As suggests.

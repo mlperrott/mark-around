@@ -58,6 +58,8 @@ impl Workspace {
                 && !e.saving_as
                 && !e.closing
                 && e.images_pending == 0
+                // Such as where work that can't come back was kept.
+                && e.status.get().is_none()
         }
     }
 
@@ -87,10 +89,11 @@ impl Workspace {
         self.add_editor(|focus| Editor::open(path, focus), window, cx);
     }
 
-    /// Open the Untitled Document whose unsaved work an earlier launch left
-    /// in `journal`.
-    pub(crate) fn reopen_untitled(
+    /// Open the Document, of the file `path` or Untitled, whose unsaved work
+    /// an earlier launch left in `journal`.
+    pub(crate) fn reopen(
         &mut self,
+        path: Option<PathBuf>,
         journal: Journal,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -98,7 +101,7 @@ impl Workspace {
         if self.is_pristine(cx) {
             self.tabs.clear();
         }
-        self.add_editor(|focus| Editor::reopen_untitled(journal, focus), window, cx);
+        self.add_editor(|focus| Editor::reopen(path, journal, focus), window, cx);
     }
 
     fn add_editor(

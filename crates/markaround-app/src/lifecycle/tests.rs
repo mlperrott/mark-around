@@ -322,7 +322,11 @@ fn status_paths_on_windows() {
 /// status bar must neither show nor let stop a home or Folder matching.
 #[test]
 fn verbatim_prefixes_are_left_out() {
-    use super::unverbatim;
+    use super::{plain, unverbatim};
+    let long = format!(r"\\?\C:\{}", "x".repeat(300));
+    assert_eq!(plain(Path::new(&long)), Path::new(&long));
+    let short = plain(Path::new(r"\\?\C:\a.md"));
+    assert_eq!(short, Path::new(r"C:\a.md"));
     use std::path::Path;
     let u = |s: &str| unverbatim(Path::new(s)).to_string_lossy().into_owned();
     assert_eq!(u(r"\\?\C:\Users\ann"), r"C:\Users\ann");

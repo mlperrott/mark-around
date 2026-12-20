@@ -36,7 +36,7 @@ pub struct Recovered {
 /// What a journal says before the text.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Head {
-    base_hash: u64,
+    pub(crate) base_hash: u64,
     /// The Document's file, if it is recorded.
     pub(crate) doc: Option<PathBuf>,
     /// The length of the text.
@@ -87,6 +87,11 @@ impl Journal {
             path,
             doc: String::new(),
         }
+    }
+
+    /// Say in it, when next written, that it is for `doc`.
+    pub(crate) fn belongs_to(&mut self, doc: &Path) {
+        self.doc = doc.to_str().unwrap_or_default().to_owned();
     }
 
     pub(crate) fn is_untitled(&self) -> bool {
