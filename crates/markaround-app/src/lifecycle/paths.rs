@@ -47,6 +47,19 @@ pub(super) fn unverbatim(p: &Path) -> std::borrow::Cow<'_, Path> {
     Cow::Borrowed(p)
 }
 
+/// The canonical path `p` as a user would name it: without a verbatim
+/// prefix, under which Windows takes neither `/` nor `..`, unless the path
+/// is too long for Windows to take without one.
+pub(crate) fn plain(p: &Path) -> PathBuf {
+    const MAX_PATH: usize = 260;
+    let plain = unverbatim(p);
+    if plain.as_os_str().len() < MAX_PATH {
+        plain.into_owned()
+    } else {
+        p.to_path_buf()
+    }
+}
+
 /// `path` strictly inside `base`, as the names between them: none when it
 /// is not, or when the remainder steps out again with `..` (`strip_prefix`
 /// is lexical, so `notes/../other/b.md` would pass as "inside" `notes`).
