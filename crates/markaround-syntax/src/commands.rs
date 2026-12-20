@@ -51,7 +51,8 @@ pub struct TextEdit {
 }
 
 /// What a command does: edits sorted by position and not overlapping, and
-/// the selection afterwards (offsets in the edited text).
+/// the selection afterwards (offsets in the edited text). With no edits,
+/// only the caret moves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub edits: Vec<TextEdit>,
@@ -626,6 +627,75 @@ fn deletions(mut ranges: Vec<Range<usize>>, base: usize) -> Vec<TextEdit> {
     edits
 }
 
+/// Where a caret at `c` goes to end `style`: past the closing delimiter of
+/// the span whose text it is at the end of. `None` when it is not at the
+/// end of one.
+fn past_end(style: Inline, spans: &[Styled], region: &str, c: usize) -> Option<usize> {
+    let sp = spans
+        .iter()
+        .filter(|sp| sp.style == style && sp.inner.start < c && c < sp.outer.end)
+        .min_by_key(|sp| sp.outer.len())?;
+    // Only the closing delimiters of spans inside it may be in between.
+    let mut at = c;
+    while at < sp.inner.end {
+        at = spans
+            .iter()
+            .filter(|t| t.inner.end == at && t.outer.end <= sp.inner.end)
+            .map(|t| t.outer.end)
+            .find(|&end| end > at)?;
+    }
+    // In one run of `*`, which of them closes what is settled by what is
+    // typed between: `***a***` is left in italic as `***a**|*`, whichever
+    // span the parse puts outside.
+    if region.get(c..sp.outer.end)?.bytes().all(|b| b == b'*') {
+        let run = region.get(c..)?.bytes().take_while(|&b| b == b'*').count();
+        return Some(c + run.min(sp.outer.end - sp.inner.end));
+    }
+    Some(sp.outer.end)
+}
+
+/// A caret at the end of styled text: the text stays styled, and what is
+/// typed next is not. Just after the span it goes back in, to continue it.
+/// `None` elsewhere, where the command wraps or unwraps a word.
+fn step_over_end(style: Inline, region: &str, base: usize, caret: usize) -> Option<Outcome> {
+    let c = caret.checked_sub(base)?;
+    let outcome = |edits, to: usize| Outcome {
+        edits,
+        anchor: to + base,
+        caret: to + base,
+    };
+    let spans = styled_spans(region);
+    if let Some(to) = past_end(style, &spans, region, c) {
+        return Some(outcome(vec![], to));
+    }
+    let (before, after) = region.split_at_checked(c)?;
+    if !after.chars().next().is_some_and(is_word) {
+        if let Some(sp) = spans
+            .iter()
+            .find(|sp| sp.style == style && sp.outer.end == c)
+        {
+            return Some(outcome(vec![], sp.inner.end));
+        }
+    }
+    // `**word |**` is not bold: a closing delimiter can't follow a space.
+    // The space typed goes outside.
+    let text = before.trim_end_matches([' ', '\t']);
+    let space = before.get(text.len()..).filter(|s| !s.is_empty())?;
+    let trimmed = format!("{text}{after}");
+    let to = past_end(style, &styled_spans(&trimmed), &trimmed, text.len())? + space.len();
+    let edits = vec![
+        TextEdit {
+            range: text.len() + base..c + base,
+            text: String::new(),
+        },
+        TextEdit {
+            range: to + base..to + base,
+            text: space.to_string(),
+        },
+    ];
+    Some(outcome(edits, to))
+}
+
 fn toggle_inline(
     style: Inline,
     region: &str,
@@ -639,6 +709,11 @@ fn toggle_inline(
     // selection, the word around the caret (possibly empty).
     let mut segs: Vec<Range<usize>> = vec![];
     let empty = sel.is_empty();
+    if empty {
+        if let Some(out) = step_over_end(style, region, base, caret) {
+            return Some(out);
+        }
+    }
     for l in lines {
         let a = anatomy(l.text);
         let (ls, le) = (l.start - base, l.end() - base);
@@ -869,6 +944,9 @@ mod tests {
         let re = re.max(rs);
         let region = &text[rs..re];
         let out = apply(cmd, region, rs, anchor, caret)?;
+        if out.edits.is_empty() {
+            return Some((text.to_string(), out.anchor, out.caret));
+        }
         let (range, with) = out.splice(region, rs)?;
         let mut t = text.to_string();
         t.replace_range(range, &with);
@@ -896,6 +974,67 @@ mod tests {
         assert_eq!(run(Command::InlineCode, "|# Title"), "# `|Title`");
         assert_eq!(run(Command::Bold, "|# "), "# **|**");
         assert_eq!(run(Command::Bold, "- |"), "- **|**");
+    }
+
+    /// Issue #134: the command that starts bold text and the one that ends
+    /// it are the same key, so at the end of the text it must not take the
+    /// bold away.
+    #[test]
+    fn a_caret_at_the_end_of_styled_text_steps_out_of_it() {
+        for (cmd, inside, after) in [
+            (Command::Bold, "a **word|** b", "a **word**| b"),
+            (Command::Bold, "a **two words!|**", "a **two words!**|"),
+            (Command::Bold, "a __word|__ b", "a __word__| b"),
+            (Command::Italic, "*word|*", "*word*|"),
+            (Command::Strikethrough, "~~word|~~", "~~word~~|"),
+            (Command::InlineCode, "`word|`", "`word`|"),
+            (Command::InlineCode, "`` a`b`| ``", "`` a`b` ``|"),
+            // Through the end of what is inside it.
+            (Command::Bold, "**a `b|`**", "**a `b`**|"),
+            (Command::Strikethrough, "~~**b|**~~", "~~**b**~~|"),
+        ] {
+            assert_eq!(run(cmd, inside), after);
+        }
+        // And back in, to go on with it.
+        assert_eq!(run(Command::Bold, "a **word**| b"), "a **word|** b");
+        assert_eq!(run(Command::InlineCode, "`word`|"), "`word|`");
+        // Not at the end: the word loses it, or gets its own.
+        assert_eq!(run(Command::Bold, "**|word**"), "|word");
+        assert_eq!(run(Command::Bold, "**one| two**"), "one| two");
+        assert_eq!(run(Command::Bold, "**one `x|` two**"), "one `x|` two");
+    }
+
+    #[test]
+    fn leaving_one_of_two_styles_keeps_the_other() {
+        assert_eq!(run(Command::Italic, "***word|***"), "***word*|**");
+        assert_eq!(run(Command::Bold, "***word*|**"), "***word***|");
+        assert_eq!(run(Command::Bold, "***word|***"), "***word**|*");
+        assert_eq!(run(Command::Italic, "***word**|*"), "***word***|");
+        // What is typed there has the style that was not left.
+        let styles = |t: &str, at: &str| {
+            let at = t.find(at).unwrap();
+            let mut s: Vec<_> = styled_spans(t)
+                .into_iter()
+                .filter(|sp| sp.inner.contains(&at))
+                .map(|sp| format!("{:?}", sp.style))
+                .collect();
+            s.sort();
+            s.join(" ")
+        };
+        assert_eq!(styles("***word* more**", "word"), "Bold Italic");
+        assert_eq!(styles("***word* more**", "more"), "Bold");
+        assert_eq!(styles("***word** more*", "word"), "Bold Italic");
+        assert_eq!(styles("***word** more*", "more"), "Italic");
+    }
+
+    #[test]
+    fn a_space_typed_before_leaving_goes_outside() {
+        assert_eq!(run(Command::Bold, "a **word |**"), "a **word** |");
+        assert_eq!(run(Command::Italic, "*a b  |* c"), "*a b*  | c");
+        assert_eq!(run(Command::Bold, "***word |***"), "***word** |*");
+        // In code it is text.
+        assert_eq!(run(Command::InlineCode, "`word |`"), "`word `|");
+        assert_eq!(run(Command::Bold, "**a** |"), "**a** **|**");
     }
 
     #[test]
@@ -1106,6 +1245,12 @@ mod tests {
                 prop_assert!(!ed.text.contains(['\n', '\r']));
                 prev_end = ed.range.end;
             }
+            if out.edits.is_empty() {
+                // Only the caret moves.
+                prop_assert!(out.anchor == out.caret && (rs..=re).contains(&out.caret));
+                prop_assert!(text.is_char_boundary(out.caret));
+                return Ok(());
+            }
             let (range, with) = out.splice(region, rs).unwrap();
             let mut new = text.clone();
             new.replace_range(range.clone(), &with);
@@ -1189,10 +1334,14 @@ mod tests {
                 let d = text[anchor..].chars().next();
                 c.is_some_and(is_word) || d.is_some_and(is_word)
             });
+            // At the end of a word, the second one leaves the style.
+            let leaves = anchor == caret
+                && !text[caret..].chars().next().is_some_and(is_word)
+                && cmd.is_inline();
             // Inline toggles must select something on the line they touch.
             if let Some((once, a1, c1)) = run_on(cmd, &text, anchor, caret) {
                 let (twice, _, _) = run_on(cmd, &once, a1, c1).expect("second toggle");
-                prop_assert_eq!(twice, text);
+                prop_assert_eq!(twice, if leaves { once } else { text });
             }
         }
     }
