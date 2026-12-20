@@ -228,6 +228,17 @@ impl Workspace {
         ws
     }
 
+    /// Show `text` under the tabs until it is dismissed.
+    pub(crate) fn tell(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        self.notice.set(crate::notice::Notice::error(text));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn told(&self) -> Option<String> {
+        self.notice.text().map(str::to_owned)
+    }
+
     /// Show `dir` as this window's Folder and keep it current.
     pub(crate) fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
         let root = canonical_path(dir);

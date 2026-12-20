@@ -78,6 +78,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - A Dirty indicator on the tab.
   - "Save changes?" on close.
   - A crash-recovery journal keeps unsaved work without touching the real file. Opening the file after a crash brings the work back as unsaved changes. If the file changed or was deleted in the meantime, the banner for external changes shows above them.
+    - The next launch reopens every Document left with unsaved work, Untitled ones included, as tabs; a file named on the launch is the one shown. It leaves alone the work of another MarkAround still running. If the app ends while reopening the work, the next launch leaves it and says so, and the one after tries again.
   - Autosave is an optional setting.
 - **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner above it with *Reload / Keep mine / Compare*, which has no **×**: the user must choose. Its buttons are in the focus order, so Shift+Tab from the Document reaches them.
 - **Undo:**

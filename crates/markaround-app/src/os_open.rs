@@ -16,6 +16,7 @@
 use crate::lifecycle::{canonical_path, editor_for};
 use crate::workspace::{self, Workspace};
 use gpui_kit::*;
+use markaround_text::journal::Journal;
 use std::path::{Path, PathBuf};
 
 /// The app's id for the desktop: the Linux `.desktop` file's name and the
@@ -105,6 +106,32 @@ fn open_one(path: PathBuf, cx: &mut App) -> Task<Result<()>> {
         })),
         None => opened(workspace::open_window(None, vec![path], cx), cx),
     }
+}
+
+/// Open the Untitled Document whose unsaved work an earlier launch left in
+/// `journal`, in the window used last, or a new one.
+pub(crate) fn reopen_untitled(journal: Journal, cx: &mut App) -> Task<()> {
+    let here = |journal: Journal, cx: &mut App| match windows_staying(cx).first().cloned() {
+        Some((h, ws)) => {
+            let opened = h.update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| ws.reopen_untitled(journal, window, cx));
+            });
+            if let Err(e) = opened {
+                eprintln!("markaround: could not reopen an Untitled Document: {e}");
+            }
+            None
+        }
+        None => Some(journal),
+    };
+    let Some(journal) = here(journal, cx) else {
+        return Task::ready(());
+    };
+    let opening = workspace::open_window_or_report(None, vec![], cx);
+    cx.spawn(async move |cx| {
+        opening.await;
+        // With no window its journal stays for the next launch.
+        cx.update(|cx| drop(here(journal, cx)));
+    })
 }
 
 /// Done once the window `opening` has opened.
