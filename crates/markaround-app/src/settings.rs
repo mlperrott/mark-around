@@ -206,22 +206,27 @@ pub(crate) fn open(cx: &mut App) {
     crate::workspace::open_as_source(path, cx);
 }
 
+/// The file at canonical path `path` is the settings file.
+pub(crate) fn is_own(path: &Path, cx: &App) -> bool {
+    let own = cx
+        .try_global::<UserSettings>()
+        .and_then(|s| s.path.as_deref());
+    own.is_some_and(|own| {
+        own.file_name() == path.file_name() && crate::lifecycle::canonical_path(own) == path
+    })
+}
+
 /// The Document at `path` was saved: if it is the settings file, put what
 /// it says to use. A KeyTips shortcut it no longer names still works until
 /// the app quits.
 pub(crate) fn saved(path: &Path, cx: &mut App) {
-    let Some(s) = cx.try_global::<UserSettings>() else {
-        return;
-    };
-    let canonical = crate::lifecycle::canonical_path;
-    let Some(own) = s.path.clone() else { return };
-    if own.file_name() != path.file_name() || canonical(&own) != canonical(path) {
+    if !is_own(&crate::lifecycle::canonical_path(path), cx) {
         return;
     }
-    match read(&own) {
+    match read(path) {
         Ok(settings) => cx.global_mut::<UserSettings>().settings = settings,
         // Just written: only another program can have taken it away.
-        Err(e) => return eprintln!("markaround: cannot read {}: {e}", own.display()),
+        Err(e) => return eprintln!("markaround: cannot read {}: {e}", path.display()),
     }
     crate::ribbon::rebind_keytips(cx);
     crate::appearance::follow(cx.window_appearance(), cx);

@@ -227,6 +227,17 @@ pub(crate) fn open_anywhere(folder: bool, cx: &mut App) {
     });
 }
 
+/// Open `path`, which the user chose from a list, as the OS's open would.
+/// Not while a window has a dialog or a "Save changes?" up.
+pub(crate) fn open_chosen(path: PathBuf, cx: &mut App) {
+    // As `open_anywhere`: the Action runs inside a window's update.
+    cx.defer(move |cx| {
+        if !busy_anywhere(cx) {
+            crate::os_open::open_in_turn(vec![path], cx);
+        }
+    });
+}
+
 /// Open `path` as the OS's open would, in Source Mode (the settings file,
 /// which is not Markdown); one already open keeps its View Mode. Not while
 /// a window has a dialog or a "Save changes?" up.

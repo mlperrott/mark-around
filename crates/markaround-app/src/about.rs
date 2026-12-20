@@ -15,6 +15,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -61,14 +62,17 @@ fn app_icon(size: f32) -> Div {
 /// An empty pane: the Critter, a line saying what is (not) here, a
 /// suggestion, and buttons for the actions that fill it, each with its
 /// shortcut. The buttons dispatch their Actions from where they are, so
-/// the Workspace around them runs them as their shortcuts would.
+/// the Workspace around them runs them as their shortcuts would. Under
+/// them, the `recent` files and Folders, if any.
 pub(crate) fn empty_state(
     id: &'static str,
     title: &'static str,
     hint: &'static str,
     actions: Vec<(&'static str, Box<dyn Action>)>,
+    recent: Vec<(String, crate::recent::OpenRecent)>,
     window: &Window,
 ) -> Stateful<Div> {
+    let first_recent = actions.len();
     let rows = actions.into_iter().enumerate().map(|(i, (label, action))| {
         let kbd = Kbd::binding_for_action(&*action, Some("Workspace"), window);
         // The button is the whole row, its shortcut included.
@@ -108,6 +112,21 @@ pub(crate) fn empty_state(
         )
         .child(div().text_size(px(13.)).text_center().child(hint))
         .child(div().mt_2().flex().flex_col().children(rows))
+        .when(!recent.is_empty(), |d| {
+            let rows = recent.into_iter().enumerate().map(|(i, (label, open))| {
+                Button::new((id, first_recent + i))
+                    .ghost()
+                    .w(px(300.))
+                    .accessibility_label(format!("Open Recent: {label}"))
+                    .tooltip(label.clone())
+                    .child(div().w(px(276.)).truncate().child(label))
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(open.clone()), cx);
+                    })
+            });
+            d.child(div().mt_2().text_size(px(13.)).child("Recent"))
+                .child(div().flex().flex_col().children(rows))
+        })
 }
 
 /// What the About dialog shows.

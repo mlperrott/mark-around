@@ -47,11 +47,11 @@ impl Ribbon {
         let has_doc = editor.is_some();
         let writable = editor.is_some_and(|e| e.read(cx).read_only.is_none());
         let back = context.clone();
-        let menu = PopupMenu::build(window, cx, move |mut m, _, _| {
+        let menu = PopupMenu::build(window, cx, move |mut m, window, cx| {
             if let Some(c) = context {
                 m = m.action_context(c);
             }
-            for item in crate::app_menu::file_menu() {
+            for item in crate::app_menu::file_menu(crate::recent::list(cx)) {
                 m = match item {
                     MenuItem::Action { name, action, .. } => {
                         let a = action.as_any();
@@ -63,6 +63,28 @@ impl Ribbon {
                             true
                         };
                         m.menu_with_enable(name, action, on)
+                    }
+                    // Open Recent: a menu of plain items.
+                    MenuItem::Submenu(menu) => {
+                        let items = menu.items;
+                        m.submenu(menu.name, window, cx, move |mut m, _, _| {
+                            for item in &items {
+                                m = match item {
+                                    MenuItem::Action {
+                                        name,
+                                        action,
+                                        disabled,
+                                        ..
+                                    } => m.menu_with_enable(
+                                        name.clone(),
+                                        action.boxed_clone(),
+                                        !disabled,
+                                    ),
+                                    _ => m.separator(),
+                                };
+                            }
+                            m
+                        })
                     }
                     _ => m.separator(),
                 };
@@ -257,9 +279,11 @@ mod tests {
             for want in [
                 "New File",
                 "Open File…",
+                "Open Recent",
                 "Save",
                 "Save As…",
                 "Close Tab",
+                "Settings…",
                 "Quit",
             ] {
                 assert!(

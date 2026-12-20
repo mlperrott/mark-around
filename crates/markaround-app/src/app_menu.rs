@@ -24,6 +24,7 @@ use crate::edit::{
     Copy, CopyCodeBlock, CopyDiagramPng, CopyDiagramSvg, Cut, Redo, Save, SaveAs, SelectAll, Undo,
 };
 use crate::live::ViewMode;
+use crate::recent::{ClearRecent, OpenRecent, Recent};
 use crate::ribbon::{self, DisplayMode};
 use crate::settings::OpenSettings;
 use crate::workspace::{self as ws, Quit};
@@ -44,6 +45,8 @@ pub(crate) fn init(cx: &mut App) {
     cx.on_action(|_: &ws::NewWindow, cx| ws::new_window(cx));
     cx.on_action(|_: &ws::OpenFile, cx| ws::open_anywhere(false, cx));
     cx.on_action(|_: &ws::OpenFolder, cx| ws::open_anywhere(true, cx));
+    cx.on_action(|a: &OpenRecent, cx| crate::recent::open(a.path.clone(), cx));
+    cx.on_action(|_: &ClearRecent, cx| crate::recent::clear(cx));
     cx.on_action(|_: &OpenSettings, cx| crate::settings::open(cx));
     // A Workspace chooses the Appearance (closing its Ribbon's overlay);
     // with no window, or a dialog over one, the app does.
@@ -101,7 +104,16 @@ pub(crate) fn sync(state: MenuState, cx: &mut App) {
     }
     *shown = Some(state);
     if cfg!(target_os = "macos") {
-        cx.set_menus(menus(&state));
+        cx.set_menus(menus(&state, crate::recent::list(cx)));
+    }
+}
+
+/// Build the menu bar again: the recent files changed. Nothing to do
+/// before it is first built.
+pub(crate) fn rebuild(cx: &mut App) {
+    let state = cx.try_global::<Shown>().and_then(|s| s.0);
+    if let Some(state) = state.filter(|_| cfg!(target_os = "macos")) {
+        cx.set_menus(menus(&state, crate::recent::list(cx)));
     }
 }
 
@@ -126,14 +138,38 @@ fn os(name: &str, action: impl Action, os_action: OsAction) -> MenuItem {
     MenuItem::os_action(name.to_string(), action, os_action)
 }
 
+/// Open Recent: the files and Folders opened last, and a way to forget
+/// them.
+fn recent_menu(recent: &[Recent]) -> Menu {
+    let mut items: Vec<MenuItem> = recent
+        .iter()
+        .map(|r| {
+            let path = r.path.clone();
+            item(&r.label(), Box::new(OpenRecent { path }))
+        })
+        .collect();
+    if !items.is_empty() {
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::Action {
+        name: "Clear Recent".into(),
+        action: Box::new(ClearRecent),
+        os_action: None,
+        checked: false,
+        disabled: recent.is_empty(),
+    });
+    Menu::new("Open Recent").items(items)
+}
+
 /// The File menu's items: on macOS the File menu, elsewhere the start of
 /// the Ribbon's File menu.
-fn file_items() -> Vec<MenuItem> {
+fn file_items(recent: &[Recent]) -> Vec<MenuItem> {
     vec![
         item("New File", Box::new(ws::NewFile)),
         item("New Window", Box::new(ws::NewWindow)),
         item("Open File…", Box::new(ws::OpenFile)),
         item("Open Folder…", Box::new(ws::OpenFolder)),
+        MenuItem::submenu(recent_menu(recent)),
         MenuItem::separator(),
         item("Save", Box::new(Save)),
         item("Save As…", Box::new(SaveAs)),
@@ -144,8 +180,8 @@ fn file_items() -> Vec<MenuItem> {
 
 /// The Ribbon's File menu on Windows and Linux: the file commands, then
 /// About and Quit (macOS has these in its app menu).
-pub(crate) fn file_menu() -> Vec<MenuItem> {
-    let mut items = file_items();
+pub(crate) fn file_menu(recent: &[Recent]) -> Vec<MenuItem> {
+    let mut items = file_items(recent);
     items.extend([
         MenuItem::separator(),
         item("Settings…", Box::new(OpenSettings)),
@@ -300,8 +336,9 @@ fn view_menu(state: &MenuState) -> Menu {
     ])
 }
 
-/// The macOS menu bar, its View menu checking `state`.
-pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
+/// The macOS menu bar, its View menu checking `state`, with `recent` in
+/// its File menu.
+pub(crate) fn menus(state: &MenuState, recent: &[Recent]) -> Vec<Menu> {
     vec![
         Menu::new("MarkAround").items([
             item("About MarkAround", Box::new(About)),
@@ -320,7 +357,7 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::separator(),
             item("Quit MarkAround", Box::new(Quit)),
         ]),
-        Menu::new("File").items(file_items()),
+        Menu::new("File").items(file_items(recent)),
         edit_menu(),
         format_menu(),
         insert_menu(),
@@ -369,7 +406,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn all() -> Vec<(String, String, Option<OsAction>)> {
-        menus(&MenuState::default())
+        menus(&MenuState::default(), &[])
             .iter()
             .flat_map(|m| flatten(&m.items))
             .map(|(n, a, o)| (n, a.name().to_string(), o))
@@ -449,7 +486,7 @@ mod tests {
         assert!(os.contains(&("Select All", OsAction::SelectAll)));
         assert!(os.contains(&("Undo", OsAction::Undo)));
         assert!(os.contains(&("Redo", OsAction::Redo)));
-        let titles: Vec<String> = menus(&MenuState::default())
+        let titles: Vec<String> = menus(&MenuState::default(), &[])
             .iter()
             .map(|m| m.name.to_string())
             .collect();
@@ -468,7 +505,7 @@ mod tests {
         );
     }
 
-    /// The names of the items `menus(state)` checks.
+    /// The names of the items `menus(state, &[])` checks.
     fn checked(state: &MenuState) -> Vec<String> {
         fn walk(items: &[MenuItem], out: &mut Vec<String>) {
             for i in items {
@@ -484,7 +521,7 @@ mod tests {
             }
         }
         let mut out = vec![];
-        for m in menus(state) {
+        for m in menus(state, &[]) {
             walk(&m.items, &mut out);
         }
         out
@@ -575,7 +612,7 @@ mod tests {
         cx.update(|window, cx| window.focus(&focus, cx));
         e.update(&mut cx, |e, _| e.move_to(2, false, false));
         let menu = |name: &str| {
-            menus(&MenuState::default())
+            menus(&MenuState::default(), &[])
                 .iter()
                 .flat_map(|m| flatten(&m.items))
                 .find(|i| i.0 == name)

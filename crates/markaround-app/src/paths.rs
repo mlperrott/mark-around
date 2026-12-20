@@ -20,6 +20,16 @@ fn home(rel: &str) -> Option<PathBuf> {
     env("HOME").map(|h| h.join(rel))
 }
 
+/// `dir` for a person to read, with `~` for the user's home directory.
+pub(crate) fn tilde(dir: &Path) -> String {
+    let rest = env("HOME").and_then(|h| dir.strip_prefix(h).ok().map(Path::to_path_buf));
+    match rest {
+        Some(r) if r.as_os_str().is_empty() => "~".into(),
+        Some(r) => Path::new("~").join(r).display().to_string(),
+        None => dir.display().to_string(),
+    }
+}
+
 /// The per-user config directory, for settings: `%APPDATA%\MarkAround` on
 /// Windows, `~/Library/Application Support/MarkAround` on macOS, else
 /// `$XDG_CONFIG_HOME/markaround` (or `~/.config/markaround`). None when

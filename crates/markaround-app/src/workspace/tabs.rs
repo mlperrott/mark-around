@@ -42,6 +42,7 @@ impl Workspace {
         if self.is_pristine(cx) {
             self.tabs.clear();
         }
+        crate::recent::note(&path, false, cx);
         self.add_tab(Some(path), window, cx);
     }
 

@@ -53,6 +53,7 @@ mod paste;
 mod paths;
 mod placement;
 mod preview;
+mod recent;
 mod settings;
 mod structure;
 mod tab_order;
@@ -821,6 +822,7 @@ impl Editor {
             // Its key moves with its journal's.
             self.claim_path(cx);
             settings::saved(&path, cx);
+            recent::note(&path, false, cx);
             Ok(())
         } else {
             Err(self.status.text().unwrap_or("Save failed.").to_owned())
@@ -1516,6 +1518,7 @@ fn main() {
         gpui_kit::init(cx);
         // Before the bindings: the KeyTips shortcut is the user's.
         cx.set_global(settings::UserSettings::load(settings::settings_path()));
+        cx.set_global(recent::Recents::load(recent::file()));
         // The user's Appearance, until each window tells the system's.
         appearance::follow(cx.window_appearance(), cx);
         // Documents macOS sent with the launch count as named: no

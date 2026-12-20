@@ -118,6 +118,7 @@ impl Editor {
         let saved = self.write_to(&path);
         if saved {
             self.claim_path(cx);
+            crate::recent::note(&path, false, cx);
         }
         saved
     }
