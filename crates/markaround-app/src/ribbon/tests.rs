@@ -426,6 +426,28 @@ fn table_tools_hide_in_reading_mode(cx: &mut TestAppContext) {
     });
 }
 
+/// Issue #155: in a code block or Front Matter the inline commands do
+/// nothing, so their buttons are off, as block commands are in a cell.
+#[gpui_kit::test]
+fn inline_buttons_are_off_in_code_and_front_matter(cx: &mut TestAppContext) {
+    let text = "---\ntitle: a\n---\n\nword\n\n```\ncode\n```\n";
+    let w = editor(cx, text);
+    let e = w.root(cx).unwrap();
+    let ribbon = cx.new(|_| Ribbon::new());
+    for (at, on) in [("title", false), ("word", true), ("code", false)] {
+        let at = text.find(at).unwrap();
+        e.update(cx, |e, _| e.move_to(at, false, false));
+        ribbon.update(cx, |r, cx| {
+            r.refresh(Some(&e), cx);
+            let commands = r.commands(false);
+            for label in ["Bold", "Italic", "Strikethrough", "Inline Code"] {
+                let c = commands.iter().find(|c| c.label == label).unwrap();
+                assert_eq!(c.enabled, on, "{label} at {at}");
+            }
+        });
+    }
+}
+
 #[gpui_kit::test]
 fn shortcuts_dispatch_the_ribbon_actions(cx: &mut TestAppContext) {
     cx.update(bind_keys);

@@ -364,6 +364,7 @@ fn a_window_with_an_open_dialog_up_is_not_pristine(cx: &mut TestAppContext) {
 /// represents its file (the macOS title's Cmd-click menu).
 #[gpui_kit::test]
 fn the_window_names_the_focused_file_without_its_folders(cx: &mut TestAppContext) {
+    use crate::lifecycle::title;
     let (d, _) = files(&[("a.md", "a")]);
     // Opened by a path with `..` (a followed link): the window still
     // represents the file by its absolute, canonical path (Neon).
@@ -374,7 +375,10 @@ fn the_window_names_the_focused_file_without_its_folders(cx: &mut TestAppContext
     let (ws, mut cx) = crate::test_support::open_workspace(cx, Some(dir), p);
     let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
     let file = fs::canonicalize(d.path().join("a.md")).unwrap();
-    assert_eq!(cx.window_title().as_deref(), Some("a.md — MarkAround"));
+    assert_eq!(
+        cx.window_title().as_deref(),
+        Some(title("a.md", false).as_str())
+    );
     assert_eq!(cx.document_path(), Some(file));
     assert_eq!(e.update(&mut cx, |e, _| e.status_path()), "a.md");
     e.update(&mut cx, |e, cx| {
@@ -382,20 +386,24 @@ fn the_window_names_the_focused_file_without_its_folders(cx: &mut TestAppContext
         cx.notify();
     });
     cx.run_until_parked();
-    assert_eq!(cx.window_title().as_deref(), Some("a.md • — MarkAround"));
+    assert_eq!(
+        cx.window_title().as_deref(),
+        Some(title("a.md", true).as_str())
+    );
+    ws.read_with(&cx, |ws, _| assert!(ws.edited, "the close button's dot"));
     // The title is set only when it changes: on macOS each set moves
     // the traffic lights (Neon).
     cx.update(|window, cx| {
-        assert!(!crate::title_window(window, "a.md • — MarkAround", cx));
-        assert!(crate::title_window(window, "b.md — MarkAround", cx));
-        assert!(crate::title_window(window, "a.md • — MarkAround", cx));
+        assert!(!crate::title_window(window, &title("a.md", true), cx));
+        assert!(crate::title_window(window, &title("b.md", false), cx));
+        assert!(crate::title_window(window, &title("a.md", true), cx));
     });
     // An Untitled Document represents no file.
     cx.update(|window, cx| ws.update(cx, |ws, cx| ws.add_tab(None, window, cx)));
     cx.run_until_parked();
     assert_eq!(
         cx.window_title().as_deref(),
-        Some("Untitled.md — MarkAround")
+        Some(title("Untitled.md", false).as_str())
     );
     assert_eq!(cx.document_path(), None);
 }

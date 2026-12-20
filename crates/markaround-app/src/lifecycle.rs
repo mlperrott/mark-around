@@ -26,6 +26,16 @@ pub(crate) use paths::{canonical_path, lexical, resolve_links};
 /// status bar, and the name Save As suggests.
 const UNTITLED: &str = "Untitled.md";
 
+/// The title of a window showing `name`. On macOS the menu bar names the
+/// app and the close button shows the Dirty dot, so it is the name alone.
+pub(crate) fn title(name: &str, dirty: bool) -> String {
+    if cfg!(target_os = "macos") {
+        return name.to_owned();
+    }
+    let dirty = if dirty { " •" } else { "" };
+    format!("{name}{dirty} — MarkAround")
+}
+
 /// The outcome of `Editor::request_close`, emitted to whoever holds the
 /// Editor (its tab).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,8 +150,7 @@ impl Editor {
     /// The window title while this Document's View names the window: its
     /// file name and Dirty marker, never its folders (issue #66).
     pub(crate) fn window_title(&self) -> String {
-        let dirty = if self.buffer.is_dirty() { " •" } else { "" };
-        format!("{}{dirty} — MarkAround", self.file_name())
+        title(&self.file_name(), self.buffer.is_dirty())
     }
 
     /// Where the Document is, for its status bar: see [`status_path`].

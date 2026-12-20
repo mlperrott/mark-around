@@ -407,8 +407,10 @@ impl Workspace {
             // which on a short tab name is the close button: each gets its
             // own handler instead (found by the Neon review).
             let (me, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
+            let group = SharedString::from(format!("tab-{second}-{key}"));
             div()
                 .id(("tab", key))
+                .group(group.clone())
                 .debug_selector({
                     let name = name.clone();
                     move || format!("tab-{name}")
@@ -424,7 +426,7 @@ impl Workspace {
                 .role(Role::Tab)
                 .aria_selected(active)
                 .aria_label(if dirty {
-                    format!("{name} (modified)")
+                    format!("{name}, unsaved changes")
                 } else {
                     name.to_string()
                 })
@@ -472,8 +474,26 @@ impl Workspace {
                         .text_color(crate::appearance::current().muted)
                         .cursor_pointer()
                         // The Dirty dot sits where the close button is, as
-                        // in most editors; both close the tab.
-                        .child(if dirty { "●" } else { "×" })
+                        // in most editors, and gives way to it under the
+                        // pointer; both close the tab.
+                        .relative()
+                        .when(dirty, |d| {
+                            d.child(
+                                div()
+                                    .group_hover(group.clone(), |s| s.invisible())
+                                    .child("●"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .when(dirty, |d| {
+                                    d.absolute()
+                                        .inset_0()
+                                        .invisible()
+                                        .group_hover(group, |s| s.visible())
+                                })
+                                .child("×"),
+                        )
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             cx.stop_propagation();
                             ws.close_from_strip(second, id, window, cx)

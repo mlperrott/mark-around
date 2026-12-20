@@ -720,6 +720,31 @@ fn tab_moves_out_of_the_find_field(cx: &mut TestAppContext) {
     assert!(w.query_focused());
 }
 
+/// Issue #138: Tab from Find went through six buttons before Replace, so
+/// the replacement typed straight after it was lost.
+#[gpui_kit::test]
+fn tab_goes_from_find_to_replace(cx: &mut TestAppContext) {
+    let mut w = window(cx, b"cat\n");
+    w.keys(REPLACE);
+    w.typed("cat");
+    w.keys("tab");
+    w.typed("dog");
+    let (_, replacement) = w.bar().read_with(&w.cx, |b, _| b.fields_for_tests());
+    let typed = replacement.read_with(&w.cx, |r, _| r.value().to_string());
+    assert_eq!(typed, "dog");
+    // The buttons come after both, and Shift+Tab goes back the same way.
+    w.keys("tab");
+    let in_replace = |w: &mut Win| {
+        let f = replacement.read_with(&w.cx, |r, cx| r.focus_handle(cx));
+        w.cx.update(|window, _| f.is_focused(window))
+    };
+    assert!(!in_replace(&mut w) && !w.query_focused());
+    w.keys("shift-tab");
+    assert!(in_replace(&mut w));
+    w.keys("shift-tab");
+    assert!(w.query_focused());
+}
+
 /// More matches than the cap show as "10,000+".
 #[gpui_kit::test]
 fn the_count_is_capped(cx: &mut TestAppContext) {

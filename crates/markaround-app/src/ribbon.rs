@@ -588,9 +588,15 @@ impl Ribbon {
     }
 
     /// Whether a Home button is on: a block command in a table cell would
-    /// break the table.
+    /// break the table, and in a code block or Front Matter the inline
+    /// commands do nothing (`Editor::try_command`).
     fn home_enabled(&self, b: &HomeButton) -> bool {
-        self.enabled && !(b.block && self.table.is_some())
+        let off = if b.block {
+            self.table.is_some()
+        } else {
+            self.flags.contains(F::CODE_BLOCK)
+        };
+        self.enabled && !off
     }
 
     fn button(&self, b: &HomeButton, f: F, cx: &mut Context<Self>) -> Button {
@@ -680,8 +686,8 @@ impl Ribbon {
             };
             g = self.put(
                 g,
-                b.accessibility_label(*label)
-                    .tooltip_with_action(*label, &*action, Some("Editor"))
+                b.accessibility_label(mode.label())
+                    .tooltip_with_action(mode.label(), &*action, Some("Editor"))
                     .selected(current)
                     .toggled(current)
                     .disabled(!self.has_editor)

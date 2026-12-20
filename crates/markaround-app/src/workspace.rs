@@ -137,6 +137,8 @@ pub(crate) struct Workspace {
     /// The file the window was last said to represent (macOS shows it on
     /// Cmd-click of the title), so it is set only when it changes.
     document_path: Option<PathBuf>,
+    /// Whether the window was last said to hold unsaved changes.
+    edited: bool,
     /// Re-reads the Folder; dropping it stops.
     folder_poll: Option<Task<()>>,
     /// The Folder tree panel.
@@ -183,6 +185,7 @@ impl Workspace {
             folder: None,
             folder_poll: None,
             document_path: None,
+            edited: false,
             tree: tree::TreePanel::new(cx),
             focus: cx.focus_handle(),
             loading: false,
@@ -845,7 +848,7 @@ impl Render for Workspace {
         if self.tabs.is_empty() {
             // The Editor sets the title when there is one.
             let title = match &self.folder {
-                Some(f) => format!("{} — MarkAround", f.name()),
+                Some(f) => crate::lifecycle::title(&f.name(), false),
                 None => "MarkAround".into(),
             };
             crate::title_window(window, &title, cx);
@@ -860,6 +863,13 @@ impl Render for Workspace {
         if doc != self.document_path.as_deref() {
             window.set_document_path(doc);
             self.document_path = doc.map(Path::to_path_buf);
+        }
+        // The dot in the close button, on macOS: closing the window asks
+        // about every Dirty tab, so any of them counts.
+        let edited = self.all_tabs().any(|t| t.header.1);
+        if edited != self.edited {
+            window.set_window_edited(edited);
+            self.edited = edited;
         }
         crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), window, cx);
         if window.is_window_active() {
