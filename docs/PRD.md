@@ -139,7 +139,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
     - *Copy* copies the source. *Copy Diagram as PNG* (at twice its size) and *Copy Diagram as SVG* are in a menu beside it, the Edit menu and the Command Palette, and act on the Diagram at the caret.
     - In Reading Mode a Find match in a hidden source tints the whole picture. Assistive technology reads a Diagram as an image named by its type, described by its source.
   - Front Matter is drawn as a dimmed code block in its language, highlighted with the YAML or TOML grammar: monospace, both fences always shown dimmed (nothing hides, line heights never change), and a small `YAML` or `TOML` badge after the opening fence, in Live Preview and Reading Mode. The Ribbon treats the caret in it as in a code block, rich paste into it is plain text, and assistive technology sees a code node named "Front matter (YAML)" or "Front matter (TOML)".
-  - Blockquotes, alerts, horizontal rules, footnotes and math.
+  - Blockquotes, alerts, horizontal rules, footnotes and math. Until math is drawn, it shows as its source, dollar signs included.
 - **Links:**
   - In Live Preview, a click places the cursor and **Cmd/Ctrl+Click** follows the link, with a tooltip saying so.
   - In Reading Mode, a click follows the link.
