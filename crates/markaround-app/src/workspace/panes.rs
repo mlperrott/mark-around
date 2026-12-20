@@ -33,14 +33,15 @@ actions!(
 
 pub(crate) fn bind_keys(cx: &mut App) {
     // As the View tab's other commands: Cmd/Ctrl+Alt+Shift and a letter,
-    // which stays clear of the desktop's own Ctrl+Alt shortcuts.
+    // which stays clear of the desktop's own Ctrl+Alt shortcuts. Close Split
+    // is W, as Close Tab is: with Q, macOS logs the user out at once (#130).
     let mac = cfg!(target_os = "macos");
     let k = |m: &'static str, o: &'static str| if mac { m } else { o };
     let ctx = Some("Workspace");
     cx.bind_keys([
         KeyBinding::new(k("cmd-alt-shift-s", "ctrl-alt-shift-s"), SplitRight, ctx),
         KeyBinding::new(k("cmd-alt-shift-u", "ctrl-alt-shift-u"), SplitDown, ctx),
-        KeyBinding::new(k("cmd-alt-shift-q", "ctrl-alt-shift-q"), CloseSplit, ctx),
+        KeyBinding::new(k("cmd-alt-shift-w", "ctrl-alt-shift-w"), CloseSplit, ctx),
         KeyBinding::new(
             k("cmd-alt-shift-p", "ctrl-alt-shift-p"),
             FocusOtherPane,
