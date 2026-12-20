@@ -87,7 +87,7 @@ impl Ribbon {
             b.child(Icon::new(assets::IconName::SquareCode))
         };
         let trigger = b
-            .dropdown_caret(true)
+            .map(|b| with_caret(b, self.enabled))
             .accessibility_label("Insert Code Block")
             .tooltip_with_action("Code Block", &InsertCodeBlock, Some("Editor"))
             .debug_selector(|| "insert-code-block".into())
@@ -158,7 +158,7 @@ impl Ribbon {
             b.child(Icon::new(assets::IconName::Workflow))
         };
         let trigger = b
-            .dropdown_caret(true)
+            .map(|b| with_caret(b, self.enabled))
             .accessibility_label("Insert Diagram")
             .tooltip_with_action("Diagram", &InsertDiagram, Some("Editor"))
             .debug_selector(|| "insert-diagram".into())
@@ -222,7 +222,7 @@ impl Ribbon {
             b.icon(Icon::new(assets::IconName::Table)).label("Table")
         };
         let trigger = b
-            .dropdown_caret(true)
+            .map(|b| with_caret(b, self.enabled))
             .accessibility_label("Insert Table")
             .tooltip_with_action("Insert Table", &InsertTable, Some("Editor"))
             .debug_selector(|| "insert-table".into())

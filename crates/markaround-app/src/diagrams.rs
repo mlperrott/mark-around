@@ -885,6 +885,25 @@ impl Editor {
         let me = cx.entity().downgrade();
         let revision = self.buffer.revision();
         let menu = PopupMenu::build(window, cx, move |mut m, _, _| {
+            let open = me.clone();
+            m = m
+                .item(
+                    PopupMenuItem::new("Open Diagram").on_click(move |_, window, cx| {
+                        open.update(cx, |e, cx| {
+                            // The menu goes first, giving the keyboard back,
+                            // without its dismissal taking it from the dialog;
+                            // closing the dialog gives it back again.
+                            e.diagram_menu = None;
+                            window.focus(&e.view.focus, cx);
+                            if e.buffer.revision() == revision {
+                                e.open_diagram(block, window, cx);
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    }),
+                )
+                .separator();
             for (label, to) in [
                 ("Copy Source", None),
                 ("Copy Diagram as PNG", Some(CopyAs::Png)),
@@ -907,23 +926,7 @@ impl Editor {
                     .ok();
                 }));
             }
-            let me = me.clone();
-            m.item(
-                PopupMenuItem::new("Open Diagram").on_click(move |_, window, cx| {
-                    me.update(cx, |e, cx| {
-                        // The menu goes first, giving the keyboard back,
-                        // without its dismissal taking it from the dialog;
-                        // closing the dialog gives it back again.
-                        e.diagram_menu = None;
-                        window.focus(&e.view.focus, cx);
-                        if e.buffer.revision() == revision {
-                            e.open_diagram(block, window, cx);
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                }),
-            )
+            m
         });
         let sub = cx.subscribe_in(&menu, window, |e, _, _: &DismissEvent, window, cx| {
             e.diagram_menu = None;
@@ -1627,8 +1630,8 @@ mod tests {
             })
         });
         vcx.run_until_parked();
-        // Its last item.
-        vcx.simulate_keystrokes("down down down down enter");
+        // Its first item.
+        vcx.simulate_keystrokes("down enter");
         vcx.run_until_parked();
         let focused = |vcx: &mut VisualTestContext| {
             vcx.update(|window, cx| e.read(cx).view.focus.is_focused(window))
@@ -1643,6 +1646,45 @@ mod tests {
         vcx.run_until_parked();
         assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
         assert!(focused(&mut vcx));
+    }
+
+    /// The Open button beside Copy opens the dialog, with the keyboard in it.
+    #[gpui_kit::test]
+    fn the_open_button_opens_the_diagram(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::AppContext as _;
+        crate::ribbon::init_for_tests(cx);
+        let text = doc(FLOW);
+        let mut editor = None;
+        let w = cx.add_window(|window, cx| {
+            let e = cx.new(|cx| {
+                let mut e = Editor::open(None, cx.focus_handle());
+                e.buffer = Buffer::open(text.as_bytes()).unwrap();
+                e.live.reset();
+                e
+            });
+            editor = Some(e.clone());
+            gpui_kit::base::Root::new(e, window, cx)
+        });
+        let e = editor.unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        for _ in 0..3 {
+            e.update(&mut vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+            vcx.executor().advance_clock(PAUSE * 2);
+            vcx.run_until_parked();
+        }
+        let open = e.read_with(&vcx, |e, _| {
+            let l = e.view.layout.as_ref().unwrap();
+            let b = l.code_boxes.iter().find_map(|b| b.open);
+            b.expect("the Open button").center()
+        });
+        vcx.simulate_mouse_move(open, None, Modifiers::none());
+        vcx.simulate_click(open, Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(!vcx.update(|window, cx| e.read(cx).view.focus.is_focused(window)));
+        assert_eq!(e.read_with(&vcx, |e, _| e.buffer.text()), text);
     }
 
     /// Reading Mode: following the caret into a hidden source (Find does)

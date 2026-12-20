@@ -29,7 +29,10 @@ pub(crate) struct CodeBox {
     /// The button right of it that opens a Diagram's menu, when the block
     /// is one and its picture shows.
     pub menu: Option<Bounds<Pixels>>,
-    /// The button left of the copy button that wraps or unwraps the block,
+    /// The button left of the copy button that opens the Diagram in a
+    /// dialog, when its menu shows and the pane has room.
+    pub open: Option<Bounds<Pixels>>,
+    /// The button left of those that wraps or unwraps the block,
     /// when a line is too wide or it is wrapped, and the pane has room.
     pub wrap: Option<Bounds<Pixels>>,
     /// The view wraps it.
@@ -43,6 +46,8 @@ pub(crate) enum CodeHit {
     Copy,
     /// The button that opens a Diagram's menu.
     Menu,
+    /// The button that opens a Diagram in a dialog.
+    Open,
     /// The button that wraps or unwraps the block.
     Wrap,
 }
@@ -62,6 +67,8 @@ const MENU_GAP: f32 = 4.0;
 /// The labels of the button that wraps a block, and that unwraps it.
 const WRAP: &str = "Wrap";
 const UNWRAP: &str = "Unwrap";
+/// The label of the button that opens a Diagram.
+const OPEN: &str = "Open";
 /// Space between Front Matter's fence, which shows, and its badge.
 const BADGE_GAP: f32 = 8.0;
 
@@ -226,7 +233,7 @@ impl Drawing {
         }
         // The buttons fit their wider labels.
         let width = |label: &str| shape_small(label, pal().muted, window).width + px(2. * COPY_PAD);
-        let (copy_w, wrap_w) = (width("Copied"), width(UNWRAP));
+        let (copy_w, wrap_w, open_w) = (width("Copied"), width(UNWRAP), width(OPEN));
         for r in self.code_rows.drain(..) {
             match boxes.last_mut() {
                 Some(b) if b.block == r.block => b.bottom = r.bottom,
@@ -238,6 +245,7 @@ impl Drawing {
                     bottom: r.bottom,
                     button: None,
                     menu: None,
+                    open: None,
                     wrap: None,
                     wraps: false,
                 }),
@@ -255,7 +263,7 @@ impl Drawing {
                     .iter()
                     .any(|c| c.key == (Sideways::Code, key) && c.max_x > px(0.));
                 let wrap_w = (!hidden && (wide || b.wraps)).then_some(wrap_w);
-                b.place_buttons(r.top, r.bottom, copy_w, wrap_w, drawn);
+                b.place_buttons(r.top, r.bottom, copy_w, wrap_w, drawn.then_some(open_w));
             }
         }
         for b in &boxes {
@@ -274,12 +282,14 @@ impl Drawing {
         }
         let label = if copied { "Copied" } else { "Copy" };
         let menu = b.menu.map(|m| (m, CodeHit::Menu, "\u{25BE}"));
+        let open = b.open.map(|o| (o, CodeHit::Open, OPEN));
         let wrap = b
             .wrap
             .map(|w| (w, CodeHit::Wrap, if b.wraps { UNWRAP } else { WRAP }));
         let buttons = [(copy, CodeHit::Copy, label)]
             .into_iter()
             .chain(menu)
+            .chain(open)
             .chain(wrap);
         for (r, hit, label) in buttons {
             let hot = hover.is_some_and(|h| h.1 == hit);
@@ -581,21 +591,22 @@ impl Editor {
 
 impl CodeBox {
     /// Place the buttons in the header row, `top` to `bottom`: one to copy,
-    /// `copy_w` wide; if the block is a Diagram `drawn`, its menu's; and,
-    /// `wrap_w` wide if offered, one to wrap it, the first left out of a
-    /// narrow pane.
+    /// `copy_w` wide; if the block is a Diagram that is drawn, its menu's
+    /// and, `open_w` wide, one to open it; and, `wrap_w` wide if offered,
+    /// one to wrap it, the first left out of a narrow pane, then the one to
+    /// open it.
     pub(super) fn place_buttons(
         &mut self,
         top: Pixels,
         bottom: Pixels,
         copy_w: Pixels,
         wrap_w: Option<Pixels>,
-        drawn: bool,
+        open_w: Option<Pixels>,
     ) {
         let row = (bottom - top).min(px(LINE_H));
         let y = top + (row - px(COPY_H)) / 2.;
         let mut right = self.right - px(COPY_PAD);
-        if drawn && right - px(MENU_W + MENU_GAP) - copy_w >= self.left {
+        if open_w.is_some() && right - px(MENU_W + MENU_GAP) - copy_w >= self.left {
             let at = point(right - px(MENU_W), y);
             self.menu = Some(Bounds::new(at, size(px(MENU_W), px(COPY_H))));
             right -= px(MENU_W + MENU_GAP);
@@ -604,9 +615,16 @@ impl CodeBox {
         // In a pane too narrow for it, no button: one sticking out of the
         // block would be cut off.
         self.button = (x >= self.left).then(|| Bounds::new(point(x, y), size(copy_w, px(COPY_H))));
-        if let Some(w) = wrap_w.filter(|_| self.button.is_some()) {
-            let x = x - px(MENU_GAP) - w;
-            self.wrap = (x >= self.left).then(|| Bounds::new(point(x, y), size(w, px(COPY_H))));
-        }
+        let mut x = x;
+        let mut before = |w: Option<Pixels>, wanted: bool| {
+            let at = x - px(MENU_GAP) - w.filter(|_| wanted)?;
+            (at >= self.left).then(|| {
+                let b = Bounds::from_corners(point(at, y), point(x - px(MENU_GAP), y + px(COPY_H)));
+                x = at;
+                b
+            })
+        };
+        self.open = before(open_w, self.menu.is_some());
+        self.wrap = before(wrap_w, self.button.is_some());
     }
 }

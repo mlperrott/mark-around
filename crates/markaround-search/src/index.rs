@@ -1,8 +1,8 @@
-//! A Folder's files as one flat list, for the Quick Switcher (and, next,
+//! A Folder's Markdown files as one flat list, for the Quick Switcher (and, next,
 //! full-text search).
 //!
 //! The Folder tree reads only the directories on screen; searching needs
-//! every file. `walk` reads the whole Folder once, on a background thread,
+//! every one. `walk` reads the whole Folder once, on a background thread,
 //! and the caller keeps the result and re-walks only when the search opens
 //! again, never per keystroke. Like `git`, it leaves out what `.gitignore`
 //! (and `.ignore`) files ignore and the `.git` directory itself, so a
@@ -13,19 +13,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The most files indexed, and the most Markdown files: past either the
-/// index is marked `truncated`.
+/// The most files indexed: past it the index is marked `truncated`.
 pub const MAX_FILES: usize = 200_000;
 
-/// One file in the Folder.
+/// One Markdown file in the Folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedFile {
     /// The path relative to the Folder, `/`-separated on every platform.
     pub rel: String,
     /// The path as reached through the Folder (what opens).
     pub path: PathBuf,
-    /// Only Markdown files open in the editor.
-    pub opens: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -97,28 +94,20 @@ pub fn is_markdown(p: &Path) -> bool {
     })
 }
 
-/// Every file under `root`: up to `limit` files in all, past which only
-/// Markdown files are still listed, up to `limit` of those, so a Folder
-/// crowded with other files still finds every Document. Blocking: call it
-/// off the UI thread. Unreadable directories are skipped. `None` if
+/// Every Markdown file under `root` (no other file opens), up to `limit`.
+/// Blocking: call it off the UI thread. Unreadable directories are skipped. `None` if
 /// `cancel` was set meanwhile (the Folder or window closed).
 pub fn walk(root: &Path, limit: usize, cancel: &AtomicBool) -> Option<FolderIndex> {
     let mut files = vec![];
-    let mut markdown = 0;
     let mut truncated = false;
     for entry in walker(root).build().filter_map(Result::ok) {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        if !is_file(&entry) {
+        if !is_markdown(entry.path()) || !is_file(&entry) {
             continue;
         }
-        let opens = is_markdown(entry.path());
-        if !opens && files.len() >= limit {
-            truncated = true;
-            continue;
-        }
-        if opens && markdown == limit {
+        if files.len() == limit {
             truncated = true;
             break;
         }
@@ -127,8 +116,7 @@ pub fn walk(root: &Path, limit: usize, cancel: &AtomicBool) -> Option<FolderInde
             continue;
         };
         let rel = rel_string(rel);
-        markdown += usize::from(opens);
-        files.push(IndexedFile { opens, rel, path });
+        files.push(IndexedFile { rel, path });
     }
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     Some(FolderIndex { files, truncated })
@@ -158,13 +146,11 @@ mod tests {
     }
 
     #[test]
-    fn lists_every_file_relative_and_sorted() {
+    fn lists_every_markdown_file_relative_and_sorted() {
         let d = tree(&["b.md", "a/c.txt", "a/deep/d.MD", ".hidden.md"]);
         let i = go(d.path(), MAX_FILES);
-        assert_eq!(rels(&i), [".hidden.md", "a/c.txt", "a/deep/d.MD", "b.md"]);
-        let opens: Vec<bool> = i.files.iter().map(|f| f.opens).collect();
-        assert_eq!(opens, [true, false, true, true]);
-        assert_eq!(i.files[2].path, d.path().join("a/deep/d.MD"));
+        assert_eq!(rels(&i), [".hidden.md", "a/deep/d.MD", "b.md"]);
+        assert_eq!(i.files[1].path, d.path().join("a/deep/d.MD"));
         assert!(!i.truncated);
     }
 
@@ -178,7 +164,7 @@ mod tests {
         ]);
         fs::write(d.path().join(".gitignore"), "node_modules/\nscratch.md\n").unwrap();
         let i = go(d.path(), MAX_FILES);
-        assert_eq!(rels(&i), [".gitignore", "keep.md"]);
+        assert_eq!(rels(&i), ["keep.md"]);
     }
 
     #[test]
@@ -204,16 +190,10 @@ mod tests {
     }
 
     #[test]
-    fn every_markdown_extension_opens() {
+    fn every_markdown_extension_is_listed() {
         let d = tree(&["a.md", "b.markdown", "c.MDOWN", "d.mkd", "e.mdx", "f.txt"]);
         let i = go(d.path(), MAX_FILES);
-        let opens: Vec<&str> = i
-            .files
-            .iter()
-            .filter(|f| f.opens)
-            .map(|f| f.rel.as_str())
-            .collect();
-        assert_eq!(opens, ["a.md", "b.markdown", "c.MDOWN", "d.mkd"]);
+        assert_eq!(rels(&i), ["a.md", "b.markdown", "c.MDOWN", "d.mkd"]);
     }
 
     #[test]
@@ -225,18 +205,11 @@ mod tests {
     }
 
     #[test]
-    fn markdown_files_are_listed_past_the_limit_of_other_files() {
+    fn other_files_do_not_count_towards_the_limit() {
         let d = tree(&["a.txt", "b.txt", "c.txt", "d.md", "e/f.md"]);
         let i = go(d.path(), 2);
-        assert!(i.truncated);
-        let md: Vec<&str> = i
-            .files
-            .iter()
-            .filter(|f| f.opens)
-            .map(|f| f.rel.as_str())
-            .collect();
-        assert_eq!(md, ["d.md", "e/f.md"]);
-        assert!(i.files.iter().filter(|f| !f.opens).count() <= 2);
+        assert!(!i.truncated);
+        assert_eq!(rels(&i), ["d.md", "e/f.md"]);
     }
 
     #[test]
@@ -260,7 +233,7 @@ mod tests {
         fs::write(d.path().join(".gitignore"), "*.md\n").unwrap();
         fs::write(d.path().join("folder/.gitignore"), "*.txt\n").unwrap();
         let i = go(&d.path().join("folder"), MAX_FILES);
-        assert_eq!(rels(&i), [".gitignore", "a.md"]);
+        assert_eq!(rels(&i), ["a.md"]);
     }
 
     #[cfg(unix)]

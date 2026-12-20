@@ -1042,6 +1042,7 @@ impl Editor {
             .aria_active_descendant()
             .flex_1()
             .min_h(px(0.))
+            .relative()
             .child(canvas)
             // Over the Document, drawing nothing and stopping nothing: its
             // id is the link's, so each link has a tooltip of its own.
@@ -1053,6 +1054,7 @@ impl Editor {
                     .inset_0()
                     .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
             }))
+            .children(self.empty_hint(window))
             // Files dragged from the OS: a drop caret where images would
             // go, and on drop, images there and Markdown files opened, in
             // this view: the pane the pointer is over.
@@ -1174,6 +1176,7 @@ impl Editor {
             .bg(appearance::current().background)
             .text_color(appearance::current().text)
             .text_size(px(14.0))
+            .children(self.read_only_banner())
             .children(self.banner(cx).map(|b| {
                 div()
                     .flex_shrink_0()
@@ -1192,9 +1195,74 @@ impl Editor {
 }
 
 impl Editor {
+    /// Why the Document is read-only, above it, for as long as it is.
+    fn read_only_banner(&self) -> Option<impl IntoElement> {
+        let why = self.read_only.as_ref()?;
+        Some(
+            div()
+                .debug_selector(|| "read-only-banner".into())
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .bg(appearance::current().banner_bg)
+                .text_size(px(12.0))
+                .child(notice::Announced::status(
+                    "read-only",
+                    format!("{why} You can read, search and copy it, but not change it."),
+                )),
+        )
+    }
+
+    /// Under the caret's place in an empty Untitled Document, until there is
+    /// text: what to do, as a first launch opens one.
+    fn empty_hint(&self, window: &Window) -> Option<impl IntoElement> {
+        use gpui_kit::component::kbd::Kbd;
+        use gpui_kit::prelude::FluentBuilder as _;
+        let empty = self.path.is_none()
+            && self.buffer.len_bytes() == 0
+            && self.view.marked.is_none()
+            && self.view.mode != live::ViewMode::Reading;
+        if !empty {
+            return None;
+        }
+        let key = |a: &dyn Action| Kbd::binding_for_action(a, Some("Workspace"), window);
+        let part = |text: &'static str| div().child(text);
+        Some(
+            div()
+                .debug_selector(|| "empty-hint".into())
+                .absolute()
+                .top(px(PAD))
+                .left_0()
+                .right_0()
+                .px(px(PAD))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .when(self.view.mode == live::ViewMode::Live, |d| {
+                            d.max_w(px(wrap::MEASURE))
+                        })
+                        // Clear of the caret.
+                        .pl(px(6.))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(px(6.))
+                        .min_h(px(LINE_H))
+                        .text_size(px(FONT_SIZE))
+                        .text_color(appearance::current().faint)
+                        .child(part("Start writing, or open a file"))
+                        .children(key(&workspace::OpenFile))
+                        .child(part("or a Folder"))
+                        .children(key(&workspace::OpenFolder)),
+                ),
+        )
+    }
+
     /// The View's status bar, a slim line under its canvas: the Document's
-    /// name and Dirty state, any problem (a read-only Document, a failed
-    /// save) as a status for assistive technology, then the caret's line
+    /// name and Dirty state, any problem (a failed save) as a status for
+    /// assistive technology, then the caret's line
     /// and column, the line count, the line endings and the View Mode.
     fn status_bar(
         &self,
@@ -1212,16 +1280,7 @@ impl Editor {
             markaround_text::LineEnding::Lf => "LF",
             markaround_text::LineEnding::CrLf => "CRLF",
         };
-        // A problem is never cut short: it takes a line of its own.
         let p = appearance::current();
-        let message = |id: &'static str, text: String, color: Rgba| {
-            div()
-                .id(id)
-                .role(Role::Status)
-                .aria_label(text.clone())
-                .text_color(color)
-                .child(text)
-        };
         // Before the name, whose end a narrow pane cuts off.
         let dirty = if self.buffer.is_dirty() { "• " } else { "" };
         let count = if lines == 1 {
@@ -1286,11 +1345,6 @@ impl Editor {
             )
             .text_size(px(11.0))
             .line_height(px(16.))
-            .children(
-                self.read_only
-                    .clone()
-                    .map(|n| message("read-only", n, p.error)),
-            )
             .children(self.status.get().map(|n| {
                 // The × goes, so the keyboard goes back to the Document.
                 let (me, focus) = (cx.entity().downgrade(), self.view.focus.clone());
