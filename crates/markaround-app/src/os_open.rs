@@ -16,6 +16,7 @@
 use crate::lifecycle::{canonical_path, editor_for};
 use crate::workspace::{self, Workspace};
 use gpui_kit::*;
+use markaround_text::journal::Journal;
 use std::path::{Path, PathBuf};
 
 /// The app's id for the desktop: the Linux `.desktop` file's name and the
@@ -105,6 +106,46 @@ fn open_one(path: PathBuf, cx: &mut App) -> Task<Result<()>> {
         })),
         None => opened(workspace::open_window(None, vec![path], cx), cx),
     }
+}
+
+/// Open the Document, of the file `doc` or Untitled, whose unsaved work an
+/// earlier launch left in `journal`: where `open` would open that file, but
+/// from this journal, whatever the file has become.
+pub(crate) fn reopen(doc: Option<PathBuf>, journal: Journal, cx: &mut App) -> Task<()> {
+    // The path recorded is canonical: named as the user would, links and
+    // images relative to it resolve on Windows too.
+    let doc = doc.map(|d| crate::lifecycle::plain(&d));
+    if let Some(id) = doc.as_deref().and_then(|d| editor_for(d, cx)) {
+        if workspace::reveal(id, cx) {
+            return Task::ready(());
+        }
+    }
+    let here = |doc: Option<PathBuf>, journal: Journal, cx: &mut App| {
+        let windows = windows_staying(cx);
+        let home = doc
+            .as_deref()
+            .and_then(|d| folder_window_for(d, &windows, cx))
+            .or_else(|| windows.first().cloned());
+        let Some((h, ws)) = home else {
+            return Some((doc, journal));
+        };
+        let opened = h.update(cx, |_, window, cx| {
+            ws.update(cx, |ws, cx| ws.reopen(doc, journal, window, cx));
+        });
+        if let Err(e) = opened {
+            eprintln!("markaround: could not reopen unsaved work: {e}");
+        }
+        None
+    };
+    let Some((doc, journal)) = here(doc, journal, cx) else {
+        return Task::ready(());
+    };
+    let opening = workspace::open_window_or_report(None, vec![], cx);
+    cx.spawn(async move |cx| {
+        opening.await;
+        // With no window its journal stays for the next launch.
+        cx.update(|cx| drop(here(doc, journal, cx)));
+    })
 }
 
 /// Done once the window `opening` has opened.

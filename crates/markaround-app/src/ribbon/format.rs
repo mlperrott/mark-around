@@ -11,8 +11,8 @@ pub(super) const LARGE_BLOCK: usize = 256 * 1024;
 pub(super) const NEAR_LINES: usize = 64;
 
 /// The edit a command makes to `buffer` at the selection: one range of the
-/// old text, its replacement, and the selection afterwards. `None` when the
-/// command changes nothing.
+/// old text, its replacement, and the selection afterwards. Both are empty
+/// when only the caret moves. `None` when the command changes nothing.
 ///
 /// The command sees the whole lines the selection touches, widened to
 /// `context` (the top-level blocks around the selection): inline syntax is
@@ -41,6 +41,9 @@ fn plan(
     let end = buffer.line_end(buffer.line_of(last)).max(e);
     let region = buffer.slice(start..end)?;
     let out = commands::apply(cmd, &region, start, anchor, caret)?;
+    if out.edits.is_empty() {
+        return Some((out.caret..out.caret, String::new(), out.anchor, out.caret));
+    }
     let (range, with) = out.splice(&region, start)?;
     Some((range, with, out.anchor, out.caret))
 }
@@ -101,6 +104,10 @@ impl Editor {
         ) else {
             return false;
         };
+        if range.is_empty() && with.is_empty() {
+            self.move_to(caret, false, false);
+            return false;
+        }
         self.apply_planned(range, &with, anchor, caret)
     }
 
