@@ -820,6 +820,7 @@ impl Editor {
         if self.write_to(&path) {
             // Its key moves with its journal's.
             self.claim_path(cx);
+            settings::saved(&path, cx);
             Ok(())
         } else {
             Err(self.status.text().unwrap_or("Save failed.").to_owned())
@@ -1421,6 +1422,7 @@ fn bind_all_keys(cx: &mut App) {
     bind_editor_keys(cx);
     workspace::bind_keys(cx);
     ribbon::bind_keys(cx);
+    settings::bind_keys(cx);
 }
 
 /// Open the windows this launch named, else an untitled one, as the first

@@ -125,6 +125,12 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([keytips_binding(cx)]);
 }
 
+/// Bind the KeyTips shortcut the settings name now.
+pub(crate) fn rebind_keytips(cx: &mut App) {
+    let binding = keytips_binding(cx);
+    cx.bind_keys([binding]);
+}
+
 /// The settings file's key for the KeyTips shortcut.
 const KEYTIPS_SETTING: &str = "keytips_shortcut";
 

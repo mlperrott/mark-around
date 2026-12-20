@@ -505,10 +505,20 @@ impl Editor {
         })
     }
 
+    /// The Document is a settings file (`.conf`, as MarkAround's own), not
+    /// Markdown: Source Mode does not draw its comments as headings.
+    fn is_conf(&self) -> bool {
+        let ext = self.path.as_deref().and_then(|p| p.extension());
+        ext.is_some_and(|e| e.eq_ignore_ascii_case("conf"))
+    }
+
     /// How `line` is drawn in the current View Mode.
     pub(crate) fn line_view(&mut self, line: usize) -> LineView {
         let text = self.buffer.line_text(line);
         let source = self.view.mode == ViewMode::Source;
+        if source && self.is_conf() {
+            return LineView::source(&text);
+        }
         self.refresh_live();
         let start = self.buffer.line_start(line);
         let end = start + text.len();

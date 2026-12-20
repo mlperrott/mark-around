@@ -13,13 +13,59 @@
 //! the file again and changes only the key set, so an edit made meanwhile
 //! by hand or by another MarkAround is kept; a file that exists but cannot
 //! be read is never overwritten.
+//!
+//! *Settings…* (Cmd/Ctrl+,) opens the file as a Document, in Source Mode,
+//! with a note on each setting (`GUIDE`) if it has none yet. Saving it
+//! there puts the settings to use at once (`saved`).
 
 use crate::paths::{write_whole, Durability};
-use gpui_kit::{App, Global};
+use gpui_kit::{actions, App, Global, KeyBinding};
 use std::path::{Path, PathBuf};
 
 /// The settings file's name in the config directory.
 const FILE: &str = "settings.conf";
+
+actions!(markaround, [OpenSettings]);
+
+/// The first line of `GUIDE`, by which it is known to be there.
+const GUIDE_TITLE: &str = "# MarkAround settings";
+
+/// What the settings are, at the top of the file once *Settings…* has been
+/// used. Every line is a comment: the file's own settings follow.
+const GUIDE: &str = "\
+# MarkAround settings
+#
+# One setting a line, as in the examples: without the # at the start, the
+# line is in use. Save this file to put your changes to use.
+#
+# How the app is drawn: system, light or dark.
+#   appearance = system
+#
+# The Ribbon: compact, classic, collapsed or hidden.
+#   ribbon_display = compact
+#
+# The keys that show KeyTips, such as f10 or cmd-alt-k.
+#   keytips_shortcut = f10
+#
+# The folder pasted images are saved in, beside the Document.
+#   attachments_folder = assets
+#
+# Whether Agents may read and change open Documents: on or off.
+#   agents = on
+#
+# The Outline in new windows: shown or hidden.
+#   outline_panel = hidden
+
+";
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    let keys = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+    cx.bind_keys([KeyBinding::new(keys, OpenSettings, None)]);
+}
 
 /// Where the settings file is. `None` in tests, which never touch the
 /// user's real settings (a test that saves passes its own path).
@@ -131,6 +177,57 @@ impl UserSettings {
     }
 }
 
+/// Make sure the settings file is there with its `GUIDE`, and say where it
+/// is. What it holds already is kept, after the guide.
+fn with_guide(path: &Path) -> std::io::Result<()> {
+    let has = read(path)?;
+    if has.lines.iter().any(|l| l.trim() == GUIDE_TITLE) {
+        return Ok(());
+    }
+    let mut lines: Vec<String> = GUIDE.lines().map(String::from).collect();
+    lines.extend(has.lines);
+    let guided = Settings { lines, ..has };
+    write_whole(path, guided.to_text().as_bytes(), Durability::Synced)
+}
+
+/// *Settings…*: open the settings file in a tab, as any file opens.
+pub(crate) fn open(cx: &mut App) {
+    let path = cx.default_global::<UserSettings>().path.clone();
+    let Some(path) = path else {
+        let why = "There is no home directory to keep the settings in.";
+        crate::workspace::alert_anywhere("Cannot open the settings", why.into(), cx);
+        return;
+    };
+    if let Err(e) = with_guide(&path) {
+        let why = format!("{}: {e}", path.display());
+        crate::workspace::alert_anywhere("Cannot open the settings", why, cx);
+        return;
+    }
+    crate::workspace::open_as_source(path, cx);
+}
+
+/// The Document at `path` was saved: if it is the settings file, put what
+/// it says to use. A KeyTips shortcut it no longer names still works until
+/// the app quits.
+pub(crate) fn saved(path: &Path, cx: &mut App) {
+    let Some(s) = cx.try_global::<UserSettings>() else {
+        return;
+    };
+    let canonical = crate::lifecycle::canonical_path;
+    let Some(own) = s.path.clone() else { return };
+    if own.file_name() != path.file_name() || canonical(&own) != canonical(path) {
+        return;
+    }
+    match read(&own) {
+        Ok(settings) => cx.global_mut::<UserSettings>().settings = settings,
+        // Just written: only another program can have taken it away.
+        Err(e) => return eprintln!("markaround: cannot read {}: {e}", own.display()),
+    }
+    crate::ribbon::rebind_keytips(cx);
+    crate::appearance::follow(cx.window_appearance(), cx);
+    cx.refresh_windows();
+}
+
 /// The settings in the file at `path`; none if there is no file.
 fn read(path: &Path) -> std::io::Result<Settings> {
     match std::fs::read_to_string(path) {
@@ -163,6 +260,56 @@ pub(crate) fn set(cx: &mut App, key: &str, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::{Settings, UserSettings};
+
+    /// *Settings…* opens the file in Source Mode, made with its guide if
+    /// there is none, once; what the file held stays in use. Saving it
+    /// puts a change to use at once.
+    #[gpui_kit::test]
+    fn settings_open_as_a_document_and_apply_when_saved(cx: &mut gpui_kit::TestAppContext) {
+        use crate::appearance::{self, Appearance};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("settings.conf");
+        std::fs::write(&path, "ribbon_display = classic\n").unwrap();
+        crate::ribbon::init_for_tests(cx);
+        cx.update(|cx| {
+            cx.set_global(UserSettings::load(Some(path.clone())));
+            crate::bind_all_keys(cx);
+            crate::app_menu::init(cx);
+        });
+        let (ws, mut vcx) = crate::test_support::open_workspace(cx, None, vec![]);
+        for _ in 0..2 {
+            vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-,"
+            } else {
+                "ctrl-,"
+            });
+            vcx.run_until_parked();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(super::GUIDE_TITLE).count(), 1);
+        assert!(text.ends_with("\n\nribbon_display = classic\n"), "{text}");
+        assert_eq!(
+            Settings::parse(&text).get("ribbon_display"),
+            Some("classic")
+        );
+        // The guide sets nothing.
+        assert_eq!(Settings::parse(&text).get("appearance"), None);
+        let e = ws.read_with(&vcx, |ws, _| {
+            assert_eq!(ws.editors().count(), 1, "one tab, however often asked");
+            ws.active_editor().cloned().unwrap()
+        });
+        assert_eq!(appearance::appearance(), Appearance::Light);
+        e.update(&mut vcx, |e, cx| {
+            assert_eq!(e.view.mode, crate::live::ViewMode::Source);
+            // Settings are not Markdown: a `#` is no heading.
+            assert_eq!(e.line_view(0).runs.len(), 1);
+            let end = e.buffer.len_bytes();
+            assert!(e.replace_range(end..end, "appearance = dark\n", true));
+            e.save(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(appearance::appearance(), Appearance::Dark);
+    }
 
     #[test]
     fn unknown_lines_and_comments_survive_a_set() {

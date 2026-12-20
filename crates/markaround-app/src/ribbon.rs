@@ -50,7 +50,7 @@ mod pickers;
 
 #[cfg(test)]
 pub(crate) use actions::default_keytips_shortcut;
-pub(crate) use actions::{bind_keys, on_actions, on_workspace_actions};
+pub(crate) use actions::{bind_keys, on_actions, on_workspace_actions, rebind_keytips};
 use buttons::*;
 pub(crate) use buttons::{
     alert_action, alert_label, heading_action, heading_label, HomeButton, CSV_TO_TABLE,

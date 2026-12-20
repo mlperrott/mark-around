@@ -490,6 +490,7 @@ impl Workspace {
                 Box::new(super::MoveTabToOtherPane),
                 tabs > 1 || (split && tabs > 0),
             ),
+            ("Settings", Box::new(crate::settings::OpenSettings), true),
             ("About MarkAround", Box::new(crate::about::About), true),
         ]
     }

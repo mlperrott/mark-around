@@ -30,8 +30,8 @@ use panes::{Pane, PaneView};
 pub(crate) use quit::{init as init_quit, quit, Quit};
 use windows::*;
 pub(crate) use windows::{
-    about_anywhere, alert_anywhere, all, new_window, open_anywhere, open_dropped_in_window,
-    open_in_window, open_window, open_window_or_report, reopen, reveal,
+    about_anywhere, alert_anywhere, all, new_window, open_anywhere, open_as_source,
+    open_dropped_in_window, open_in_window, open_window, open_window_or_report, reopen, reveal,
 };
 
 actions!(

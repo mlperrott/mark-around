@@ -25,6 +25,7 @@ use crate::edit::{
 };
 use crate::live::ViewMode;
 use crate::ribbon::{self, DisplayMode};
+use crate::settings::OpenSettings;
 use crate::workspace::{self as ws, Quit};
 use gpui_kit::*;
 use markaround_syntax::decorate::Alert;
@@ -43,6 +44,7 @@ pub(crate) fn init(cx: &mut App) {
     cx.on_action(|_: &ws::NewWindow, cx| ws::new_window(cx));
     cx.on_action(|_: &ws::OpenFile, cx| ws::open_anywhere(false, cx));
     cx.on_action(|_: &ws::OpenFolder, cx| ws::open_anywhere(true, cx));
+    cx.on_action(|_: &OpenSettings, cx| crate::settings::open(cx));
     // A Workspace chooses the Appearance (closing its Ribbon's overlay);
     // with no window, or a dialog over one, the app does.
     cx.on_action(|_: &ribbon::AppearanceSystem, cx| AppearanceSetting::System.choose(cx));
@@ -146,6 +148,7 @@ pub(crate) fn file_menu() -> Vec<MenuItem> {
     let mut items = file_items();
     items.extend([
         MenuItem::separator(),
+        item("Settings…", Box::new(OpenSettings)),
         item("About MarkAround", Box::new(About)),
         item("Quit", Box::new(Quit)),
     ]);
@@ -303,6 +306,7 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
         Menu::new("MarkAround").items([
             item("About MarkAround", Box::new(About)),
             MenuItem::separator(),
+            item("Settings…", Box::new(OpenSettings)),
             item(
                 "Install Command-Line Tool…",
                 Box::new(crate::cli_install::InstallCommandLineTool),
@@ -409,6 +413,7 @@ mod tests {
             "OpenFile",
             "OpenFolder",
             "CloseTab",
+            "OpenSettings",
             "InsertTable",
             "CsvToTable",
             "InsertCodeBlock",
