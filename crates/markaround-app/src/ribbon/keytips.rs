@@ -387,7 +387,9 @@ impl Ribbon {
                 let tips: Vec<_> = self.tab_tips().collect();
                 if let Some((tab, _)) = tips.iter().find(|(_, k)| *k == typed) {
                     self.keytips = KeyTips::Commands(String::new());
-                    if self.display.overlays() {
+                    // A tab that turns out not to fit opens as an overlay
+                    // once drawn (`set_cramped`).
+                    if self.display.overlays() || (self.cramped && self.tab == *tab) {
                         self.open_overlay(*tab, window, cx);
                     } else {
                         self.show_tab(*tab, cx);

@@ -12,7 +12,6 @@ use gpui_kit::*;
 use std::path::PathBuf;
 
 const ROW_H: f32 = 22.0;
-const WIDTH: f32 = 240.0;
 /// Indent per tree depth.
 const INDENT: f32 = 14.0;
 
@@ -139,7 +138,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let f = self.folder.as_ref().filter(|_| !self.tree.hidden)?;
+        let f = self.folder.as_ref()?;
+        let width = self.panels.tree?;
         let rows = f.rows();
         let (name, root_error, empty) =
             (f.name(), f.root_error().map(str::to_string), f.is_empty());
@@ -233,7 +233,7 @@ impl Workspace {
         .flex_1();
         Some(
             div()
-                .w(px(WIDTH))
+                .w(px(width))
                 .flex_shrink_0()
                 .tab_section(crate::tab_order::TREE)
                 .flex()

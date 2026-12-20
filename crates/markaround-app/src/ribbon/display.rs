@@ -289,7 +289,7 @@ impl Ribbon {
         cx: &mut Context<Self>,
     ) {
         self.show_tab(tab, cx);
-        if self.tab != tab || !self.display.overlays() {
+        if self.tab != tab || !(self.display.overlays() || self.cramped) {
             return;
         }
         if !self.overlay {
@@ -338,6 +338,7 @@ impl Ribbon {
         let was_open = self.overlay && self.tab == tab;
         self.keytips_off(true, window, cx);
         if !self.display.overlays() {
+            self.close_overlay(true, window, cx);
             self.show_tab(tab, cx);
             return;
         }
@@ -425,6 +426,92 @@ impl Ribbon {
         )
     }
 
+    /// The open tab's commands in the row that is left for them. Those that
+    /// do not fit are cut off, and a button at the row's end opens them all
+    /// as the Collapsed Ribbon does.
+    fn fitted(&self, bar: Option<Toolbar>, cx: &mut Context<Self>) -> Div {
+        let row = div().flex_1().min_w(px(0.)).flex().relative();
+        let more = self.cramped.then(|| {
+            Button::new("ribbon-more")
+                .ghost()
+                .debug_selector(|| "ribbon-more".into())
+                .icon(Icon::new(assets::IconName::ChevronsRight))
+                .accessibility_label("More Commands")
+                .tooltip("More Commands")
+                .selected(self.overlay)
+                .aria_expanded(self.overlay)
+                .on_click(cx.listener(|r, _, window, cx| {
+                    r.keytips_off(true, window, cx);
+                    if r.overlay {
+                        r.close_overlay(true, window, cx);
+                    } else {
+                        r.open_overlay(r.tab, window, cx);
+                    }
+                }))
+        });
+        let Some(bar) = bar else {
+            // They are in the overlay.
+            return row.items_center().justify_end().children(more);
+        };
+        let (width, seen) = (self.bar_width.clone(), self.bar_width.clone());
+        let (me, cramped) = (cx.entity().downgrade(), self.cramped);
+        row.items_stretch()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_x_hidden()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .relative()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .child(bar)
+                            .child(
+                                canvas(move |b, _, _| width.set(b.size.width), |_, _, _, _| {})
+                                    .absolute()
+                                    .size_full(),
+                            ),
+                    ),
+            )
+            .children(more.map(|b| div().flex_shrink_0().flex().items_center().child(b)))
+            // Measured after the commands, across the whole row, so the
+            // button itself makes no difference.
+            .child(
+                canvas(
+                    move |b, window, cx| {
+                        let now = seen.get() > b.size.width + px(0.5);
+                        if now != cramped {
+                            window.defer(cx, move |window, cx| {
+                                // Gone if the window closed meanwhile.
+                                let _ = me.update(cx, |r, cx| r.set_cramped(now, window, cx));
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+    }
+
+    /// The open tab's commands fit in the Ribbon, or do not.
+    fn set_cramped(&mut self, cramped: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cramped == cramped {
+            return;
+        }
+        self.cramped = cramped;
+        // KeyTips name commands by their buttons: all must show.
+        if cramped && matches!(self.keytips, keytips::KeyTips::Commands(_)) {
+            self.open_overlay(self.tab, window, cx);
+        }
+        cx.notify();
+    }
+
     /// The Ribbon's layout for its mode, around the tab strip, the open
     /// tab's bar and the switcher.
     pub(crate) fn layout(
@@ -452,17 +539,31 @@ impl Ribbon {
             .bg(crate::appearance::current().surface)
             .border_b_1()
             .border_color(crate::appearance::current().border);
+        // Where the tabs are, so a click on one does not count as a click
+        // away from the overlay.
+        let bounds = self.strip_bounds.clone();
+        let strip = canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {})
+            .absolute()
+            .size_full();
+        let (bar, overlay) = if self.overlay {
+            (None, Some(self.overlay_panel(bar, window, cx)))
+        } else {
+            (Some(bar), None)
+        };
         match self.display {
             DisplayMode::Compact => root
+                .relative()
                 .flex()
                 .items_center()
                 .px_2()
                 .child(tabs)
                 .child(sep())
-                .child(bar)
-                .child(div().flex_1())
-                .child(switcher),
+                .child(self.fitted(bar, cx))
+                .child(switcher)
+                .child(strip)
+                .children(overlay),
             DisplayMode::Classic => root
+                .relative()
                 .flex()
                 .flex_col()
                 .child(
@@ -484,41 +585,35 @@ impl Ribbon {
                         .px_2()
                         .border_t_1()
                         .border_color(crate::appearance::current().border_muted)
-                        .child(
-                            bar.h_full()
-                                .items_stretch()
-                                .pt(px(CLASSIC_PAD_TOP))
-                                .pb(px(CLASSIC_PAD_BOTTOM)),
-                        ),
-                ),
+                        .child(self.fitted(
+                            bar.map(|b| {
+                                b.h_full()
+                                    .items_stretch()
+                                    .pt(px(CLASSIC_PAD_TOP))
+                                    .pb(px(CLASSIC_PAD_BOTTOM))
+                            }),
+                            cx,
+                        )),
+                )
+                .child(strip)
+                .children(overlay),
             DisplayMode::Hidden if !self.revealed() => root.h(px(0.)).border_b_0(),
-            DisplayMode::Collapsed | DisplayMode::Hidden => {
-                let strip = self.strip_bounds.clone();
-                let mut root = root
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .child(tabs)
-                    .child(div().flex_1())
-                    .child(switcher)
-                    // Where the tab strip is, so a click on a tab does not
-                    // count as a click away from the overlay.
-                    .child(
-                        canvas(move |bounds, _, _| strip.set(Some(bounds)), |_, _, _, _| {})
-                            .absolute()
-                            .size_full(),
-                    );
-                if self.overlay {
-                    root = root.child(self.overlay_panel(bar, window, cx));
-                }
-                root
-            }
+            DisplayMode::Collapsed | DisplayMode::Hidden => root
+                .relative()
+                .flex()
+                .items_center()
+                .px_2()
+                .child(tabs)
+                .child(div().flex_1())
+                .child(switcher)
+                .child(strip)
+                .children(overlay),
         }
     }
 
-    /// The Collapsed overlay: the open tab's bar, drawn below the tab
-    /// strip over the Document.
+    /// The overlay of the Collapsed Ribbon, or of one too narrow for the
+    /// open tab's commands: all of them, drawn below the Ribbon over the
+    /// Document, in as many rows as they take.
     fn overlay_panel(
         &self,
         bar: Toolbar,
@@ -536,12 +631,13 @@ impl Ribbon {
             // rather than cutting across tabs or a banner.
             .w(window.viewport_size().width)
             // A little taller than the Compact row, for KeyTip badges.
-            .h(px(RIBBON_H + 6.))
+            .min_h(px(RIBBON_H + 6.))
+            .py(px(2.))
             .bg(crate::appearance::current().surface)
             .border_b_1()
             .border_color(crate::appearance::current().border)
             .shadow_md()
-            .child(bar)
+            .child(bar.flex_1().min_w(px(0.)).flex_wrap())
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(move |r, ev: &MouseUpEvent, window, cx| {
@@ -560,7 +656,7 @@ impl Ribbon {
         div()
             .absolute()
             .left_0()
-            .top(px(STRIP_H))
+            .top(px(self.height()))
             .child(deferred(anchored().snap_to_window().child(panel)).with_priority(1))
             .into_any_element()
     }

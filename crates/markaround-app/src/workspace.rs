@@ -13,6 +13,7 @@ use std::time::Duration;
 
 mod outline;
 mod overlays;
+mod panels;
 mod panes;
 mod quit;
 mod search;
@@ -20,6 +21,8 @@ mod tabs;
 mod tree;
 mod windows;
 
+use panels::{Panel, Panels};
+pub(crate) use panels::{WINDOW_MIN_H, WINDOW_MIN_W};
 pub(crate) use panes::{
     CloseSplit, FocusOtherPane, MoveTabToOtherPane, SplitAxis, SplitDown, SplitRight,
 };
@@ -158,6 +161,8 @@ pub(crate) struct Workspace {
     recent: Vec<PathBuf>,
     /// The Outline panel (`outline.rs`).
     outline: outline::OutlinePanel,
+    /// How wide the tree and the Outline are (`panels.rs`).
+    panels: Panels,
 }
 
 impl Workspace {
@@ -170,6 +175,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut ws = Self {
+            panels: Panels::default(),
             tabs: vec![],
             active: 0,
             find: None,
@@ -285,7 +291,15 @@ impl Workspace {
     /// the Editor if the tree had it.
     pub(crate) fn toggle_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.folder.is_some() {
-            self.tree.hidden = !self.tree.hidden;
+            if self.gave_way(Panel::Tree) {
+                // It is on, but the Outline has its place: take it.
+                if self.outline.focus.contains_focused(window, cx) {
+                    self.focus_editor(window, cx);
+                }
+            } else {
+                self.tree.hidden = !self.tree.hidden;
+            }
+            self.prefer(Panel::Tree);
             if self.tree.hidden && self.tree.focus.contains_focused(window, cx) {
                 self.focus_editor(window, cx);
             }
@@ -466,8 +480,8 @@ impl Workspace {
         crate::app_menu::MenuState {
             mode: editor.map(|e| e.view.mode),
             focus_mode: editor.is_some_and(|e| e.view.focus_mode),
-            tree: self.folder.is_some() && !self.tree.hidden,
-            outline: self.outline.shown,
+            tree: self.folder.is_some() && !self.tree.hidden && !self.gave_way(Panel::Tree),
+            outline: self.outline_pressed(),
             appearance: Some(crate::appearance::AppearanceSetting::current(cx)),
         }
     }
@@ -584,6 +598,18 @@ impl Workspace {
         };
         let ribbon = self.ribbon.clone();
         let focus = t.editor.read(cx).focus_of(t.view);
+        // The Pane's own remote images bar: one for the window would come
+        // and go as focus moves between Panes. Outside the Editor, so its
+        // buttons are in the focus order and Tab moves between them (in
+        // the Editor, Tab is a tab).
+        let remote = t.editor.clone().update(cx, |e, cx| {
+            e.remote_banner(cx).map(|b| {
+                div()
+                    .flex_shrink_0()
+                    .tab_section(crate::tab_order::REMOTE)
+                    .child(b)
+            })
+        });
         let me = cx.entity().downgrade();
         // The Pane's Find Bar, across the top of its editor, before the
         // View in the keyboard order. Its bounds are kept as it is drawn.
@@ -633,6 +659,7 @@ impl Workspace {
                     }
                 });
             })
+            .children(remote)
             .children(find)
             .child(
                 div()
@@ -878,6 +905,7 @@ impl Render for Workspace {
             self.edited = edited;
         }
         crate::ribbon::Ribbon::follow(&self.ribbon, self.active_editor(), window, cx);
+        self.lay_out_panels(window, cx);
         if window.is_window_active() {
             let state = self.menu_state(cx);
             crate::app_menu::sync(state, cx);
@@ -913,18 +941,6 @@ impl Render for Workspace {
             .text_size(px(12.0))
             .tab_section(crate::tab_order::NOTICE)
         });
-        // Outside the Editor, so its buttons are in the focus order
-        // and Tab moves between them (in the Editor, Tab is a tab).
-        let remote = self.active_editor().cloned().and_then(|e| {
-            e.update(cx, |e, cx| {
-                e.remote_banner(cx).map(|b| {
-                    div()
-                        .tab_section(crate::tab_order::REMOTE)
-                        .child(b)
-                        .into_any_element()
-                })
-            })
-        });
         let outline = self.outline_panel(window, cx);
         // The editor area: one pane's tabs (each pane has its own when
         // split), the notices, then the panes.
@@ -935,8 +951,7 @@ impl Render for Workspace {
             .flex_col()
             .tab_section(crate::tab_order::EDITOR_AREA)
             .when(!split, |d| d.child(self.tab_strip(false, cx)))
-            .children(notice)
-            .children(remote);
+            .children(notice);
         let main = if split {
             main.child(self.split_view(window, cx))
         } else {

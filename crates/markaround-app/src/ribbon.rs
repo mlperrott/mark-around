@@ -178,7 +178,8 @@ assets::icon_assets!(
         PanelRightClose,
         TableOfContents,
         Focus,
-        SunMoon
+        SunMoon,
+        ChevronsRight
     ]
 );
 
@@ -271,6 +272,11 @@ pub(crate) struct Ribbon {
     overlay: bool,
     /// Where the tab strip was last drawn (Collapsed mode).
     strip_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// The open tab's commands do not all fit in the Ribbon: a button at
+    /// their end opens them as an overlay (`display.rs`).
+    cramped: bool,
+    /// How wide those commands are, as last drawn in the Ribbon.
+    bar_width: std::rc::Rc<std::cell::Cell<Pixels>>,
     keytips: keytips::KeyTips,
     /// The Ribbon's own focus, which has the keyboard while KeyTips show or
     /// the Collapsed overlay is open; where focus was before; and the
@@ -346,6 +352,8 @@ impl Ribbon {
             settings_sub: None,
             overlay: false,
             strip_bounds: Default::default(),
+            cramped: false,
+            bar_width: Default::default(),
             keytips: Default::default(),
             focus: None,
             prev_focus: None,
@@ -546,6 +554,8 @@ impl Ribbon {
         }
         if self.tab != tab {
             self.tab = tab;
+            // Until its commands are drawn.
+            self.cramped = false;
             self.clear_keytip_prefix();
             // The pickers belong to the Insert tab.
             self.picker_open = false;

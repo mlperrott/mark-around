@@ -55,6 +55,7 @@ pub(crate) fn open_window(
         icon: crate::icon::window_icon(),
         window_bounds: placed.bounds,
         display_id: placed.display,
+        window_min_size: Some(size(px(WINDOW_MIN_W), px(WINDOW_MIN_H))),
         ..WindowOptions::default()
     };
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
