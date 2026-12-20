@@ -209,47 +209,66 @@ fn save_target(path: &std::path::Path) -> std::io::Result<PathBuf> {
     lifecycle::resolve_links(path)
 }
 
-/// Apply the recovery journal to a Document just opened from `bytes` (the
-/// file's, or none for a file not created yet): its unsaved work comes back
-/// if it was based on these bytes, and is kept aside if the file changed
-/// since.
-fn recover(
-    journal: Option<&Journal>,
-    bytes: &[u8],
-    buffer: &mut Buffer,
-    status: &mut notice::NoticeSlot,
-) {
-    let Some(j) = journal else { return };
-    let Ok(Some(rec)) = j.read() else { return };
-    // Keep the work aside, never apply it, and name where it went: the
-    // notice stays.
-    let keep_aside = |status: &mut notice::NoticeSlot, why: &str| {
-        let stale = j.path().with_extension("stale");
-        let _ = std::fs::rename(j.path(), &stale);
-        status.set(notice::Notice::error(format!(
-            "{why} kept in {}",
-            stale.display()
-        )));
-    };
-    if rec.bytes == bytes {
-        // Nothing unsaved; the journal is redundant.
-    } else if rec.base_hash == content_hash(bytes) {
-        match Buffer::open(&rec.bytes) {
-            Ok(b) => {
-                *buffer = b;
-                buffer.mark_unsaved();
-                status.set(notice::Notice::info("Recovered unsaved changes."));
-            }
-            // A NUL typed or pasted is kept as written, but opens only
-            // read-only: the work can't come back as editable text.
-            Err(_) => keep_aside(
-                status,
-                "Unsaved work holds a NUL character and can't come back as text;",
-            ),
+/// A Document's file, as found when it opens.
+enum OnDisk<'a> {
+    Bytes(&'a [u8]),
+    /// Deleted, or not created yet.
+    Missing,
+    /// There, but it can't be read for now.
+    Unreadable,
+}
+
+/// Unsaved work brought back from the recovery journal.
+struct Recovery {
+    buffer: Buffer,
+    /// What the work was based on: a save is refused while the file differs.
+    base_hash: u64,
+    /// The file is no longer what the work was based on.
+    external: Option<External>,
+}
+
+/// The unsaved work in `journal`, if any, for the Document just opened from
+/// `file`. Work the file has changed under comes back too, as it would be
+/// had the app not crashed: beside the Reload / Keep mine banner.
+fn recover(journal: &Journal, file: OnDisk, status: &mut notice::NoticeSlot) -> Option<Recovery> {
+    let rec = journal.read().ok().flatten()?;
+    let external = match file {
+        OnDisk::Bytes(b) if rec.bytes == b => {
+            // Nothing unsaved. Left there, it would come back as unsaved
+            // work once the file changes.
+            let _ = journal.clear();
+            return None;
         }
-    } else {
-        keep_aside(status, "File changed on disk; older unsaved work");
-    }
+        OnDisk::Missing if rec.bytes.is_empty() => return None,
+        OnDisk::Bytes(b) => Some(content_hash(b))
+            .filter(|&h| h != rec.base_hash)
+            .map(External::Changed),
+        OnDisk::Missing => (rec.base_hash != content_hash(b"")).then_some(External::Deleted),
+        // Compared once it can be read.
+        OnDisk::Unreadable => None,
+    };
+    let Ok(mut buffer) = Buffer::open(&rec.bytes) else {
+        // A NUL typed or pasted is kept as written, but opens only
+        // read-only: the work can't come back as editable text. Keep it
+        // aside and name where it went: the Notice stays.
+        let stale = journal.path().with_extension("stale");
+        let kept = match std::fs::rename(journal.path(), &stale) {
+            Ok(()) => stale.as_path(),
+            Err(_) => journal.path(),
+        };
+        status.set(notice::Notice::error(format!(
+            "Unsaved work holds a NUL character and can't come back as text; kept in {}",
+            kept.display()
+        )));
+        return None;
+    };
+    buffer.mark_unsaved();
+    status.set(notice::Notice::info("Recovered unsaved changes."));
+    Some(Recovery {
+        buffer,
+        base_hash: rec.base_hash,
+        external,
+    })
 }
 
 impl Editor {
@@ -258,41 +277,42 @@ impl Editor {
         let mut status = notice::NoticeSlot::default();
         let mut buffer = Buffer::new();
         let mut base_hash = content_hash(b"");
-        let disk = path.as_deref().and_then(|p| DiskStamp::of(p).ok());
+        let mut external = None;
+        let mut disk = path.as_deref().and_then(|p| DiskStamp::of(p).ok());
         // Keyed as everywhere else (`adopt_path`), so a file not created yet
         // finds its journal again, before and after its first save.
         let journal = path
             .as_ref()
             .map(|p| lifecycle::journal_at(&lifecycle::canonical_path(p)));
         if let Some(p) = &path {
-            match std::fs::read(p) {
+            let read = std::fs::read(p);
+            let file = match &read {
                 Ok(bytes) => {
-                    base_hash = content_hash(&bytes);
-                    let (b, not_text) = open_text(&bytes);
+                    base_hash = content_hash(bytes);
+                    let (b, not_text) = open_text(bytes);
                     buffer = b;
                     read_only = not_text.or_else(|| file_read_only(p));
-                    if read_only.is_none() {
-                        recover(
-                            journal.as_ref().map(JournalWriter::settled),
-                            &bytes,
-                            &mut buffer,
-                            &mut status,
-                        );
-                    }
+                    OnDisk::Bytes(bytes)
                 }
-                // A missing file is a new document to be created on save; its
-                // unsaved text may still be in the journal, based on no bytes.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    recover(
-                        journal.as_ref().map(JournalWriter::settled),
-                        b"",
-                        &mut buffer,
-                        &mut status,
-                    );
-                }
+                // A missing file is a new document to be created on save.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::Missing,
                 Err(e) => {
                     read_only = Some(format!("Cannot read file ({e}); read-only."));
+                    // So that it is read as soon as it can be.
+                    disk = None;
+                    OnDisk::Unreadable
                 }
+            };
+            let recovered = journal
+                .as_ref()
+                .and_then(|j| recover(j.settled(), file, &mut status));
+            if let Some(r) = recovered {
+                buffer = r.buffer;
+                base_hash = r.base_hash;
+                external = r.external;
+                // Unsaved changes stay editable whatever became of the file
+                // (`follow_access`): saving checks it.
+                read_only = None;
             }
         }
         // Text that is not valid UTF-8, or a file that can't be written,
@@ -316,7 +336,7 @@ impl Editor {
             live: live::LiveState::new(),
             images: Default::default(),
             disk,
-            external: None,
+            external,
             closing: false,
             saving_as: false,
             checking: false,
