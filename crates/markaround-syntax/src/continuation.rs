@@ -181,6 +181,11 @@ fn top_level_item(line: &str, kind: u8) -> bool {
             .is_some_and(|(m, _)| m.start == 0 && line.as_bytes().get(m.end - 1) == Some(&kind))
 }
 
+/// `line` holds nothing but quote markers and blanks.
+fn is_blank(line: &str) -> bool {
+    line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'>'))
+}
+
 /// Largest list number CommonMark allows: nine digits.
 const MAX_DIGITS: usize = 9;
 
@@ -195,10 +200,14 @@ const MAX_DIGITS: usize = 9;
 ///   that followed the caret. A caret inside the prefix breaks the line
 ///   where the text starts. A selection on the line is replaced; the
 ///   prefix never is.
-/// - On an empty item (only its marker): no new line. A nested item moves
-///   out a level, as Outdent does; otherwise the marker goes, leaving the
-///   line in the quote around it or blank. An empty quote line loses its
-///   innermost `>`.
+/// - On an empty item (only its marker): a nested item moves out a level,
+///   as Outdent does, with no new line. Otherwise the marker goes, and what
+///   is typed next is a new paragraph, in the quote around the list if there
+///   is one: the line is left blank and the caret goes to a new line under
+///   it. Without the blank line the paragraph would be a lazy continuation
+///   of the item above. An empty quote line loses its innermost `>` in the
+///   same way. Where `above`, the line above, is blank or there is none, no
+///   line is added.
 ///
 /// `role` is what [`role`] says the line is. As a `Quote` line, a list
 /// marker on it is text: the new line gets only the quote markers and
@@ -215,6 +224,7 @@ pub fn enter(
     caret: usize,
     eol: &str,
     role: Role,
+    above: Option<&str>,
 ) -> Option<Outcome> {
     if line.contains(['\n', '\r']) {
         return None;
@@ -251,6 +261,15 @@ pub fn enter(
         text,
     };
     if s == e && rest.trim_matches([' ', '\t']).is_empty() {
+        // The line keeps `kept` of its quote markers and loses the rest.
+        let leave = |kept: usize| -> Option<Vec<TextEdit>> {
+            let quote = line.get(..kept)?;
+            if above.is_none_or(is_blank) {
+                return Some(vec![at(kept..line.len(), String::new())]);
+            }
+            let blank = quote.trim_end_matches([' ', '\t']).len();
+            Some(vec![at(blank..line.len(), format!("{eol}{quote}"))])
+        };
         let edits = match &marker {
             Some(_) if a.indent_end > a.quote_end => {
                 let l = Line { start, text: line };
@@ -258,17 +277,14 @@ pub fn enter(
                 if out.is_empty() {
                     // Indented by something Outdent leaves alone: the
                     // indentation and marker go.
-                    vec![at(a.quote_end..line.len(), String::new())]
+                    leave(a.quote_end)?
                 } else {
                     out
                 }
             }
             // The marker goes; the quote markers stay.
-            Some(_) => vec![at(a.quote_end..line.len(), String::new())],
-            None => {
-                let gt = line.get(..a.quote_end)?.rfind('>')?;
-                vec![at(gt..line.len(), String::new())]
-            }
+            Some(_) => leave(a.quote_end)?,
+            None => leave(line.get(..a.quote_end)?.rfind('>')?)?,
         };
         let c = map(&edits, start + e, true);
         return Some(Outcome {
@@ -332,7 +348,7 @@ mod tests {
         caret: usize,
         eol: &str,
     ) -> Option<crate::commands::Outcome> {
-        super::enter(line, start, anchor, caret, eol, prefix(line)?)
+        super::enter(line, start, anchor, caret, eol, prefix(line)?, None)
     }
 
     /// Press Enter on `src`, one line with the caret at `|`, and give the
@@ -438,6 +454,57 @@ mod tests {
             ("> \t- |", "> - |"),
             (">   - [ ] |", "> - [ ] |"),
         ]);
+    }
+
+    /// Under a line of text, a blank line keeps what is typed next out of
+    /// the item or quote left: as GitHub reads it, the text after it is in
+    /// neither.
+    #[test]
+    fn leaving_under_text_leaves_a_blank_line() {
+        let leave = |src: &str, above: &str| {
+            let at = src.find('|').unwrap();
+            let line = src.replace('|', "");
+            let out =
+                super::enter(&line, 0, at, at, "\n", prefix(&line).unwrap(), Some(above)).unwrap();
+            let (r, with) = out.splice(&line, 0).unwrap();
+            let mut text = line.clone();
+            text.replace_range(r, &with);
+            text.insert(out.caret, '|');
+            text
+        };
+        for (src, above, want) in [
+            ("- |", "- a", "\n|"),
+            ("2. |", "1. a", "\n|"),
+            ("- [ ] |", "- [ ] a", "\n|"),
+            ("> - |", "> - a", ">\n> |"),
+            ("> |", "> a", "\n|"),
+            ("> > |", "> > a", ">\n> |"),
+            (">> |", ">> a", ">\n>|"),
+            // Out a level: still in the list.
+            ("  - |", "  - b", "- |"),
+            // A blank line is there already.
+            ("- |", "", "|"),
+            ("- |", "  ", "|"),
+            ("> - |", ">", "> |"),
+            ("> |", "> ", "|"),
+        ] {
+            assert_eq!(leave(src, above), want, "{src:?} under {above:?}");
+        }
+        // What is typed there is in no list or quote.
+        for (doc, depth) in [("- a\n- |", 0), ("> a\n> |", 0), ("> - a\n> - |", 1)] {
+            let (above, line) = doc.split_once('\n').unwrap();
+            let text = format!("{above}\n{}", leave(line, above).replace('|', "word"));
+            let mut open = 0;
+            for ev in pulldown_cmark::Parser::new(&text) {
+                use pulldown_cmark::{Event::*, Tag, TagEnd};
+                match ev {
+                    Start(Tag::Item | Tag::BlockQuote(_)) => open += 1,
+                    End(TagEnd::Item | TagEnd::BlockQuote(_)) => open -= 1,
+                    Text(t) if &*t == "word" => assert_eq!(open, depth, "{text:?}"),
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]
@@ -746,22 +813,22 @@ mod role_tests {
     #[test]
     fn a_quote_line_continues_only_its_quote() {
         let line = "> 2. not a list";
-        let out = enter(line, 0, line.len(), line.len(), "\n", Role::Quote).unwrap();
+        let out = enter(line, 0, line.len(), line.len(), "\n", Role::Quote, None).unwrap();
         assert_eq!(out.splice(line, 0).unwrap(), (15..15, "\n> ".into()));
         let line = ">   indented";
-        let out = enter(line, 0, line.len(), line.len(), "\n", Role::Quote).unwrap();
+        let out = enter(line, 0, line.len(), line.len(), "\n", Role::Quote, None).unwrap();
         assert_eq!(out.splice(line, 0).unwrap(), (12..12, "\n>   ".into()));
         // Empty: the innermost `>` goes, not a "marker".
         let line = "> > - ";
-        let out = enter(line, 0, line.len(), line.len(), "\n", Role::Quote);
+        let out = enter(line, 0, line.len(), line.len(), "\n", Role::Quote, None);
         assert!(out.is_some());
         let line = "> ";
-        let out = enter(line, 0, 2, 2, "\n", Role::Quote).unwrap();
+        let out = enter(line, 0, 2, 2, "\n", Role::Quote, None).unwrap();
         assert_eq!(out.splice(line, 0).unwrap(), (0..2, String::new()));
         // A line without quote markers is no quote line; one without a
         // marker no item.
-        assert_eq!(enter("- a", 0, 3, 3, "\n", Role::Quote), None);
-        assert_eq!(enter("> a", 0, 3, 3, "\n", Role::Item), None);
+        assert_eq!(enter("- a", 0, 3, 3, "\n", Role::Quote, None), None);
+        assert_eq!(enter("> a", 0, 3, 3, "\n", Role::Item, None), None);
     }
 
     /// Lines a long list is made of, and the things that may hide in it.
@@ -864,7 +931,7 @@ mod role_tests {
         for _ in 0..n {
             let r = role(&idx, &lines, line).unwrap();
             let t = lines.line_text(line);
-            std::hint::black_box(enter(&t, start, caret, caret, "\n", r));
+            std::hint::black_box(enter(&t, start, caret, caret, "\n", r, None));
         }
         let enter_per = clock.elapsed() / n;
         let clock = std::time::Instant::now();
@@ -890,7 +957,7 @@ mod role_tests {
         // The block index's upkeep after Enter's edit, which every
         // View Mode pays.
         let r = role(&idx, &lines, line).unwrap();
-        let out = enter(&text, start, caret, caret, "\n", r).unwrap();
+        let out = enter(&text, start, caret, caret, "\n", r, None).unwrap();
         let (range, with) = out.splice(&text, start).unwrap();
         let mut new = doc.clone();
         new.replace_range(range.clone(), &with);
