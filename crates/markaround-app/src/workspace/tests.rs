@@ -981,6 +981,19 @@ fn bound_to(bindings: &[gpui_kit::KeyBinding], keys: String) -> Option<&'static 
         .next_back()
 }
 
+/// Cmd+Shift+] and [ are the Mac's next and previous tab (#146); GPUI
+/// reports them as the characters they type. Nothing else gets them.
+#[test]
+fn the_macs_tab_keys_switch_tabs_on_macos_only() {
+    use gpui_kit::Action as _;
+    let mac = super::key_bindings(true);
+    assert_eq!(bound_to(&mac, "cmd-}".into()), Some(super::NextTab.name()));
+    assert_eq!(bound_to(&mac, "cmd-{".into()), Some(super::PrevTab.name()));
+    let other = super::key_bindings(false);
+    assert_eq!(bound_to(&other, "cmd-}".into()), None);
+    assert_eq!(bound_to(&other, "cmd-{".into()), None);
+}
+
 /// The OS and VS Code scheme, with macOS's modifiers and with Windows'
 /// and Linux's: Cmd/Ctrl+O opens a file, +Shift+O a Folder, +P is the
 /// Quick Switcher and +Shift+P the Command Palette. Obsidian's old keys
