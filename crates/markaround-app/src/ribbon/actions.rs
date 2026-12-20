@@ -15,8 +15,9 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(k("cmd-b", "ctrl-b"), Bold, ctx),
         KeyBinding::new(k("cmd-i", "ctrl-i"), Italic, ctx),
         KeyBinding::new(k("cmd-shift-x", "ctrl-shift-x"), Strikethrough, ctx),
-        // Cmd/Ctrl+E is Source Mode.
-        KeyBinding::new(k("cmd-`", "ctrl-`"), InlineCode, ctx),
+        // Cmd/Ctrl+E is Source Mode. Ctrl on macOS too: Cmd+` is the
+        // system's, to switch windows (#135).
+        KeyBinding::new("ctrl-`", InlineCode, ctx),
         KeyBinding::new(k("cmd-\\", "ctrl-\\"), ClearFormatting, ctx),
         KeyBinding::new(k("cmd-0", "ctrl-0"), Paragraph, ctx),
         KeyBinding::new(k("cmd-1", "ctrl-1"), Heading1, ctx),
