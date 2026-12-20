@@ -235,7 +235,7 @@ impl Summary {
     /// How many matching lines to look for in the next file, `limit` being
     /// the most in all: one more than can be given, to know of more.
     pub fn ask(&self, limit: usize) -> usize {
-        (limit - self.lines).min(MAX_PER_FILE) + 1
+        limit.saturating_sub(self.lines).min(MAX_PER_FILE) + 1
     }
 
     /// Count a file's matching lines, as many as `ask` said to look for,
@@ -243,13 +243,15 @@ impl Summary {
     /// the file has too many; with `truncated` set, the limit was reached
     /// and the search is over.
     pub fn count(&mut self, lines: &mut Vec<LineMatch>, limit: usize) -> Option<LineMatch> {
-        let left = limit - self.lines;
+        let left = limit.saturating_sub(self.lines);
         let give = left.min(MAX_PER_FILE);
         let more = (lines.len() > give).then(|| lines.swap_remove(give));
         lines.truncate(give);
         self.files += usize::from(!lines.is_empty());
         self.lines += lines.len();
         self.truncated |= more.is_some() && give == left;
+        // Cut short by the limit alone, the file had no more than its share.
+        let more = more.filter(|_| give == MAX_PER_FILE);
         self.capped |= more.is_some();
         more
     }
@@ -892,6 +894,9 @@ mod tests {
         assert_eq!(hits[1].lines.len(), 1);
         assert!(s.truncated);
         assert_eq!(s.lines, 4);
+        // A file the limit cuts short does not have too many itself.
+        let (hits, s) = go(d.path(), "x", 2);
+        assert!(hits[0].more.is_none() && !s.capped && s.truncated);
         // Exactly the limit is not "more".
         let (_, s) = go(d.path(), "x", 5);
         assert!(!s.truncated);
