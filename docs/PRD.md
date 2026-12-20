@@ -202,7 +202,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - The Ribbon spans the window, above the file tree, the Outline and every Pane's tabs.
 - **File menu (Windows, Linux):** with no menu bar, the tab strip starts with a *File* button opening a menu of New File, New Window, Open File, Open Folder, Save, Save As, Close Tab, About and Quit, each running the same Action as its shortcut. It works from the keyboard (Up, Down, Enter, Escape) and KeyTips open it with `F`.
 - **Tabs:**
-  - **Home:** Bold, Italic, Strikethrough, Inline Code and Clear Formatting; a heading dropdown; Blockquote; Alert; bulleted, numbered and task lists; Indent and Outdent.
+  - **Home:** Bold, Italic, Strikethrough, Inline Code and Clear Formatting; a heading dropdown; Blockquote; Alert; bulleted, numbered and task lists; Indent and Outdent. With nothing selected, Bold, Italic, Strikethrough and Inline Code act on the word at the caret. At the end of text that has the style, they end it instead: the text keeps it, and what is typed next does not have it.
   - **Insert:** a table grid picker; CSV/TSV to table (it acts on text that is not yet a table, so it cannot live on Table Tools); Link; Image; Horizontal Rule; Footnote; Code Block (with a language picker); Diagram (a type picker, each inserting a short working example); inline and block Math.
   - **View:** View Modes; file tree; Outline; Focus mode; Split pane; Appearance (System, Light or Dark).
   - **Table Tools (Contextual Tab):** insert or delete rows and columns, delete the table, alignment and sorting. It is the last tab, so the tabs before it never move, and no space is kept for it while no table is at the cursor.
