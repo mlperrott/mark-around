@@ -78,8 +78,8 @@ pub(crate) fn settings_path() -> Option<PathBuf> {
     crate::paths::config_dir().map(|d| d.join(FILE))
 }
 
-/// The file's lines, kept verbatim except for the values set, and
-/// whether it began with a byte order mark (kept too).
+/// The file's lines, each with its line ending, kept verbatim except for
+/// the values set, and whether it began with a byte order mark (kept too).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Settings {
     bom: bool,
@@ -101,15 +101,33 @@ impl Settings {
         let body = text.strip_prefix('\u{feff}');
         Self {
             bom: body.is_some(),
-            lines: body.unwrap_or(text).lines().map(String::from).collect(),
+            lines: lines(body.unwrap_or(text)),
         }
     }
 
     pub(crate) fn to_text(&self) -> String {
         let mut s = String::from(if self.bom { "\u{feff}" } else { "" });
-        s.push_str(&self.lines.join("\n"));
-        s.push('\n');
+        s.push_str(&self.lines.concat());
         s
+    }
+
+    /// The file's line ending: its first line's.
+    fn newline(&self) -> &'static str {
+        match self.lines.first().map(|l| ending(l)) {
+            Some("\r\n") => "\r\n",
+            _ => "\n",
+        }
+    }
+
+    /// Add `more` lines after those there.
+    fn extend(&mut self, more: impl IntoIterator<Item = String>) {
+        let newline = self.newline();
+        for line in more {
+            if let Some(last) = self.lines.last_mut().filter(|l| ending(l).is_empty()) {
+                last.push_str(newline);
+            }
+            self.lines.push(line);
+        }
     }
 
     /// The value of `key`: the last line that sets it wins.
@@ -126,7 +144,6 @@ impl Settings {
     /// guide shows it, else at the end. A line at the end
     /// would win over the guide's, were that put to use by hand.
     pub(crate) fn set(&mut self, key: &str, value: &str) {
-        let line = format!("{key} = {value}");
         let sets = |l: &String| entry(l).is_some_and(|(k, _)| k == key);
         let at = self
             .lines
@@ -134,9 +151,25 @@ impl Settings {
             .rposition(sets)
             .or_else(|| self.lines.iter().position(|l| example(l) == Some(key)));
         match at {
-            Some(i) => self.lines[i] = line,
-            None => self.lines.push(line),
+            Some(i) => self.lines[i] = format!("{key} = {value}{}", ending(&self.lines[i])),
+            None => self.extend([format!("{key} = {value}{}", self.newline())]),
         }
+    }
+}
+
+/// The lines of `text`, each with its line ending.
+fn lines(text: &str) -> Vec<String> {
+    text.split_inclusive('\n').map(String::from).collect()
+}
+
+/// The line ending of `line`; empty for a last line without one.
+fn ending(line: &str) -> &'static str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
     }
 }
 
@@ -197,14 +230,18 @@ fn with_guide(path: &Path) -> std::io::Result<()> {
     if has.lines.iter().any(|l| l.trim() == GUIDE_TITLE) {
         return Ok(());
     }
-    let guide = GUIDE.replace("KEYTIPS", crate::ribbon::default_keytips_shortcut());
-    let mut lines: Vec<String> = guide.lines().map(String::from).collect();
+    let guide = GUIDE
+        .replace("KEYTIPS", crate::ribbon::default_keytips_shortcut())
+        .replace('\n', has.newline());
     let shown = |l: &str| {
         let key = entry(l).map(|(k, _)| k);
         key.is_some() && guide.lines().any(|g| example(g) == key)
     };
-    lines.extend(has.lines.iter().filter(|l| !shown(l)).cloned());
-    let mut guided = Settings { lines, ..has };
+    let mut guided = Settings {
+        bom: has.bom,
+        lines: lines(&guide),
+    };
+    guided.extend(has.lines.iter().filter(|l| !shown(l)).cloned());
     for (key, value) in has
         .lines
         .iter()
@@ -377,6 +414,27 @@ mod tests {
             s.to_text(),
             "# About a.\na = 5\n#\n# Mine: b = 2\nc = 3\nb = 6\n"
         );
+    }
+
+    /// Found by the Codex review: the guide, and a setting made in the app,
+    /// gave the whole file LF line endings and a final one.
+    #[test]
+    fn the_files_line_endings_are_kept() {
+        let mut s = Settings::parse("# a\r\nx = 1\r\n# b\ny = 2");
+        s.set("y", "3");
+        assert_eq!(s.to_text(), "# a\r\nx = 1\r\n# b\ny = 3");
+        s.set("x", "4");
+        s.set("z", "5");
+        assert_eq!(s.to_text(), "# a\r\nx = 4\r\n# b\ny = 3\r\nz = 5\r\n");
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("settings.conf");
+        std::fs::write(&path, "# mine\r\nappearance = dark\r\nother = 1").unwrap();
+        super::with_guide(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(super::GUIDE_TITLE));
+        assert!(text.contains("\r\nappearance = dark\r\n"));
+        assert!(text.ends_with("\r\n# mine\r\nother = 1"));
+        assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
     }
 
     #[test]
