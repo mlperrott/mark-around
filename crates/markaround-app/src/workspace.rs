@@ -68,7 +68,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 pub(crate) fn key_bindings(mac: bool) -> Vec<KeyBinding> {
     let k = |m: &'static str, o: &'static str| if mac { m } else { o };
     let ctx = Some("Workspace");
-    vec![
+    let mut keys = vec![
         KeyBinding::new(k("cmd-o", "ctrl-o"), OpenFile, ctx),
         KeyBinding::new(k("cmd-shift-o", "ctrl-shift-o"), OpenFolder, ctx),
         KeyBinding::new(k("cmd-p", "ctrl-p"), crate::overlay::QuickSwitcher, ctx),
@@ -89,7 +89,16 @@ pub(crate) fn key_bindings(mac: bool) -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-tab", PrevTab, ctx),
         KeyBinding::new("ctrl-pagedown", NextTab, ctx),
         KeyBinding::new("ctrl-pageup", PrevTab, ctx),
-    ]
+    ];
+    // The Mac's own shortcuts for the next and previous tab (#146):
+    // Cmd+Shift+] and [, which GPUI reports as the characters they type.
+    if mac {
+        keys.extend([
+            KeyBinding::new("cmd-}", NextTab, ctx),
+            KeyBinding::new("cmd-{", PrevTab, ctx),
+        ]);
+    }
+    keys
 }
 
 struct Tab {
