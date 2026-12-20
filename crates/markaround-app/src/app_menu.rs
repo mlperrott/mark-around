@@ -27,6 +27,7 @@ use crate::live::ViewMode;
 use crate::ribbon::{self, DisplayMode};
 use crate::workspace::{self as ws, Quit};
 use gpui_kit::*;
+use markaround_syntax::decorate::Alert;
 
 actions!(markaround, [Hide, HideOthers, ShowAll, Minimize, Zoom]);
 
@@ -199,7 +200,14 @@ fn format_menu() -> Menu {
         MenuItem::separator(),
         MenuItem::submenu(headings),
     ]);
-    items.extend(home(ribbon::PARAGRAPH_BUTTONS));
+    for b in ribbon::PARAGRAPH_BUTTONS {
+        items.push(item(b.label, (b.action)()));
+        if b.label == "Blockquote" {
+            items.push(MenuItem::submenu(Menu::new("Alert").items(
+                Alert::ALL.map(|a| item(ribbon::alert_label(a), ribbon::alert_action(a))),
+            )));
+        }
+    }
     items.extend([
         MenuItem::separator(),
         MenuItem::submenu(Menu::new("Table").items(table)),
@@ -388,6 +396,7 @@ mod tests {
                     .map(|b| (b.action)()),
             )
             .chain(crate::ribbon::HEADING_LEVELS.map(crate::ribbon::heading_action))
+            .chain(markaround_syntax::decorate::Alert::ALL.map(crate::ribbon::alert_action))
             .chain(crate::edit::edit_commands().map(|c| c.1));
         for a in ribbon {
             assert!(names.contains(a.name()), "{} is in no menu", a.name());

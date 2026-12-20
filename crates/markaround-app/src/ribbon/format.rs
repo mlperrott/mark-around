@@ -104,6 +104,39 @@ impl Editor {
         self.apply_planned(range, &with, anchor, caret)
     }
 
+    /// Make the selected lines an alert of `kind`, or a quote again if they
+    /// are one already (`alerts::alert`), as one undo step.
+    pub(crate) fn run_alert(&mut self, kind: Alert) {
+        if self.locked() {
+            return;
+        }
+        self.end_composition();
+        // Not inside a table cell or a code block, as the Ribbon has it.
+        if self.cell_cursor().is_some() || self.format_flags().contains(F::CODE_BLOCK) {
+            return;
+        }
+        let sel = self.sel();
+        let buffer = &self.buffer;
+        let lines = alerts::context(
+            buffer.line_of(sel.start),
+            buffer.line_of(sel.end),
+            buffer.len_lines(),
+            |l| buffer.line_text(l),
+        );
+        let start = buffer.line_start(lines.start);
+        let end = buffer.line_end(lines.end - 1).max(sel.end);
+        let newline = buffer.line_ending().as_str();
+        let planned = buffer.slice(start..end).and_then(|region| {
+            let (anchor, caret) = (self.view.anchor, self.view.caret);
+            let out = alerts::alert(kind, &region, start, anchor, caret, newline)?;
+            let (range, with) = out.splice(&region, start)?;
+            Some((range, with, out.anchor, out.caret))
+        });
+        if let Some((range, with, anchor, caret)) = planned {
+            self.apply_planned(range, &with, anchor, caret);
+        }
+    }
+
     /// Replace `range` with `with` as one undo step, then select
     /// `anchor`/`caret`, offsets in the text as planned. Returns whether
     /// the text changed.

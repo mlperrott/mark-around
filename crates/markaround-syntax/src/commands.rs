@@ -166,18 +166,18 @@ pub(crate) struct Line<'a> {
 }
 
 impl Line<'_> {
-    fn end(&self) -> usize {
+    pub(crate) fn end(&self) -> usize {
         self.start + self.text.len()
     }
 
-    fn is_blank(&self) -> bool {
+    pub(crate) fn is_blank(&self) -> bool {
         self.text.bytes().all(|b| b == b' ' || b == b'\t')
     }
 }
 
 /// The region's lines that the selection touches. A non-empty selection
 /// ending at the very start of a line (a triple-click) leaves that line out.
-fn lines<'a>(region: &'a str, base: usize, sel: &Range<usize>) -> Vec<Line<'a>> {
+pub(crate) fn lines<'a>(region: &'a str, base: usize, sel: &Range<usize>) -> Vec<Line<'a>> {
     let mut out = vec![];
     let mut start = base;
     for raw in region.split('\n') {
@@ -302,7 +302,7 @@ fn edit(line: &Line, range: Range<usize>, text: impl Into<String>) -> TextEdit {
 
 /// The non-blank lines from the first to the last one selected, blank
 /// lines between them included.
-fn span<'a, 'b>(lines: &'b [Line<'a>]) -> &'b [Line<'a>] {
+pub(crate) fn span<'a, 'b>(lines: &'b [Line<'a>]) -> &'b [Line<'a>] {
     let first = lines.iter().position(|l| !l.is_blank());
     let last = lines.iter().rposition(|l| !l.is_blank());
     match (first, last) {

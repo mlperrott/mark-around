@@ -39,6 +39,28 @@ pub enum Alert {
     Caution,
 }
 
+impl Alert {
+    /// Every kind, in GitHub's order.
+    pub const ALL: [Alert; 5] = [
+        Alert::Note,
+        Alert::Tip,
+        Alert::Important,
+        Alert::Warning,
+        Alert::Caution,
+    ];
+
+    /// The word in its `[!KIND]` marker.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Alert::Note => "NOTE",
+            Alert::Tip => "TIP",
+            Alert::Important => "IMPORTANT",
+            Alert::Warning => "WARNING",
+            Alert::Caution => "CAUTION",
+        }
+    }
+}
+
 impl From<BlockQuoteKind> for Alert {
     fn from(k: BlockQuoteKind) -> Self {
         match k {

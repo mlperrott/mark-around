@@ -26,6 +26,38 @@ pub(crate) fn heading_label(level: u8) -> &'static str {
     }
 }
 
+pub(crate) fn alert_action(kind: Alert) -> Box<dyn Action> {
+    match kind {
+        Alert::Note => Box::new(AlertNote),
+        Alert::Tip => Box::new(AlertTip),
+        Alert::Important => Box::new(AlertImportant),
+        Alert::Warning => Box::new(AlertWarning),
+        Alert::Caution => Box::new(AlertCaution),
+    }
+}
+
+/// An alert kind's name in the Alert menu.
+pub(crate) fn alert_label(kind: Alert) -> &'static str {
+    match kind {
+        Alert::Note => "Note",
+        Alert::Tip => "Tip",
+        Alert::Important => "Important",
+        Alert::Warning => "Warning",
+        Alert::Caution => "Caution",
+    }
+}
+
+/// Its name in the Command Palette, where no menu says what it is.
+pub(crate) fn alert_command_label(kind: Alert) -> &'static str {
+    match kind {
+        Alert::Note => "Alert: Note",
+        Alert::Tip => "Alert: Tip",
+        Alert::Important => "Alert: Important",
+        Alert::Warning => "Alert: Warning",
+        Alert::Caution => "Alert: Caution",
+    }
+}
+
 /// One Table Tools button: its Action is the one its shortcut runs.
 pub(crate) struct TableButton {
     pub(super) id: &'static str,
@@ -404,7 +436,8 @@ pub(crate) const FONT_BUTTONS: &[HomeButton] = &[
     ),
 ];
 
-/// The Paragraph group after the heading dropdown, in order.
+/// The Paragraph group after the heading dropdown, then the Lists group, in
+/// order. The Alert menu follows Blockquote.
 pub(crate) const PARAGRAPH_BUTTONS: &[HomeButton] = &[
     block(home(
         "quote",

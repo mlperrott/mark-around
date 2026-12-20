@@ -254,6 +254,17 @@ pub(crate) fn on_actions<E: InteractiveElement>(el: E, cx: &mut Context<Editor>)
     let el = on::<TaskList, _>(el, cx, Command::TaskList);
     let el = on::<Indent, _>(el, cx, Command::Indent);
     let el = on::<Outdent, _>(el, cx, Command::Outdent);
+    fn alert<A: Action, E: InteractiveElement>(el: E, cx: &mut Context<Editor>, kind: Alert) -> E {
+        el.on_action(cx.listener(move |e, _: &A, _, cx| {
+            e.run_alert(kind);
+            cx.notify();
+        }))
+    }
+    let el = alert::<AlertNote, _>(el, cx, Alert::Note);
+    let el = alert::<AlertTip, _>(el, cx, Alert::Tip);
+    let el = alert::<AlertImportant, _>(el, cx, Alert::Important);
+    let el = alert::<AlertWarning, _>(el, cx, Alert::Warning);
+    let el = alert::<AlertCaution, _>(el, cx, Alert::Caution);
     fn table<A: Action, E: InteractiveElement>(
         el: E,
         cx: &mut Context<Editor>,

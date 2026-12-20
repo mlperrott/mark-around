@@ -31,7 +31,9 @@ use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use markaround_syntax::alerts;
 use markaround_syntax::commands::{self, Command};
+use markaround_syntax::decorate::Alert;
 use markaround_syntax::format::{ActiveFormatFlags as F, BlockFormat};
 use markaround_syntax::BlockKind;
 use markaround_table::Align;
@@ -51,8 +53,8 @@ pub(crate) use actions::default_keytips_shortcut;
 pub(crate) use actions::{bind_keys, on_actions, on_workspace_actions};
 use buttons::*;
 pub(crate) use buttons::{
-    heading_action, heading_label, HomeButton, CSV_TO_TABLE, FONT_BUTTONS, HEADING_LEVELS,
-    INSERT_GROUPS, PARAGRAPH_BUTTONS, TABLE_GROUPS,
+    alert_action, alert_label, heading_action, heading_label, HomeButton, CSV_TO_TABLE,
+    FONT_BUTTONS, HEADING_LEVELS, INSERT_GROUPS, PARAGRAPH_BUTTONS, TABLE_GROUPS,
 };
 pub(crate) use display::DisplayMode;
 pub(crate) use format::FormatCache;
@@ -74,6 +76,11 @@ actions!(
         Heading5,
         Heading6,
         Blockquote,
+        AlertNote,
+        AlertTip,
+        AlertImportant,
+        AlertWarning,
+        AlertCaution,
         BulletedList,
         NumberedList,
         TaskList,
@@ -143,6 +150,7 @@ assets::icon_assets!(
         Code,
         RemoveFormatting,
         TextQuote,
+        MessageSquareWarning,
         List,
         ListOrdered,
         ListTodo,
@@ -803,6 +811,30 @@ impl Ribbon {
         self.put(g, focus, "focus-mode")
     }
 
+    /// The Home tab's Alert: a menu of GitHub's five kinds. Its KeyTips run each one (`keytips.rs`).
+    fn alert_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let me = cx.entity().downgrade();
+        self.face(
+            Button::new("alert").ghost(),
+            assets::IconName::MessageSquareWarning,
+            "Alert",
+        )
+        .map(|b| with_caret(b, self.alert_enabled()))
+        .accessibility_label("Alert")
+        .tooltip("Alert")
+        .debug_selector(|| "ribbon-alert".into())
+        .disabled(!self.alert_enabled())
+        .dropdown_menu(move |mut menu, _, cx| {
+            if let Some(t) = me.upgrade().and_then(|r| r.read(cx).target.clone()) {
+                menu = menu.action_context(t);
+            }
+            for a in Alert::ALL {
+                menu = menu.menu(alert_label(a), alert_action(a));
+            }
+            menu
+        })
+    }
+
     /// The View tab's Appearance: a menu of System, Light and Dark, the
     /// user's checked. Its KeyTips run each one (`keytips.rs`).
     fn view_appearance(&self, cx: &App) -> ToolbarGroup {
@@ -978,13 +1010,24 @@ impl Ribbon {
                 let mut paragraph = ToolbarGroup::new("paragraph")
                     .label("Paragraph")
                     .content(heading);
+                // Two groups, so that a narrow overlay can wrap between them.
+                let mut lists = ToolbarGroup::new("lists").label("Lists");
                 for b in PARAGRAPH_BUTTONS {
-                    paragraph = self.put(paragraph, self.button(b, f, cx), b.id);
+                    let button = self.button(b, f, cx);
+                    if b.id == "quote" {
+                        paragraph = self
+                            .put(paragraph, button, b.id)
+                            .content(self.with_badge(self.alert_menu(cx), "alert"));
+                    } else {
+                        lists = self.put(lists, button, b.id);
+                    }
                 }
                 bar = bar
                     .content(self.group(font, "Font"))
                     .content(sep())
-                    .content(self.group(paragraph, "Paragraph"));
+                    .content(self.group(paragraph, "Paragraph"))
+                    .content(sep())
+                    .content(self.group(lists, "Lists"));
             }
         }
         bar
