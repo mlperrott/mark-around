@@ -6,6 +6,7 @@
 //! Only one tab asks at a time: other close requests wait for its answer.
 
 use super::*;
+use markaround_text::journal::Journal;
 
 fn header(e: &Editor) -> (String, bool) {
     (e.file_name(), e.buffer.is_dirty())
@@ -57,6 +58,8 @@ impl Workspace {
                 && !e.saving_as
                 && !e.closing
                 && e.images_pending == 0
+                // Such as where work that can't come back was kept.
+                && e.status.get().is_none()
         }
     }
 
@@ -83,9 +86,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_editor(|focus| Editor::open(path, focus), window, cx);
+    }
+
+    /// Open the Document, of the file `path` or Untitled, whose unsaved work
+    /// an earlier launch left in `journal`.
+    pub(crate) fn reopen(
+        &mut self,
+        path: Option<PathBuf>,
+        journal: Journal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_pristine(cx) {
+            self.tabs.clear();
+        }
+        self.add_editor(|focus| Editor::reopen(path, journal, focus), window, cx);
+    }
+
+    fn add_editor(
+        &mut self,
+        open: impl FnOnce(FocusHandle) -> Editor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let folder = self.folder_root().map(Path::to_path_buf);
         let editor = cx.new(|cx| {
-            let mut e = Editor::open(path, cx.focus_handle());
+            let mut e = open(cx.focus_handle());
             // For remote image consent "always for this Folder".
             e.images.folder = folder;
             e.watch(window, cx);

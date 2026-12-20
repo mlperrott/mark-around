@@ -659,3 +659,50 @@ fn view_shortcuts_switch_modes_and_focus(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(&format!("{m}-shift-e {m}-shift-e"));
     assert_eq!(mode(cx), (ViewMode::Live, true));
 }
+
+/// Issue #134: Cmd/Ctrl+B, a word, Cmd/Ctrl+B again took the bold away.
+/// It ends it, in both View Modes that edit and in a table cell.
+#[gpui_kit::test]
+fn the_same_key_starts_and_ends_bold_as_you_type(cx: &mut TestAppContext) {
+    let m = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    for (text, at, want) in [
+        ("", 0, "**word** plain"),
+        (
+            "| a |\n|---|\n|  |\n",
+            14,
+            "| a |\n|---|\n| **word** plain |\n",
+        ),
+    ] {
+        for mode in [ViewMode::Live, ViewMode::Source] {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("a.md");
+            std::fs::write(&path, text).unwrap();
+            crate::ribbon::init_for_tests(cx);
+            cx.update(crate::bind_all_keys);
+            let (ws, mut cx) = crate::test_support::open_workspace(cx, None, vec![path]);
+            let e = ws.read_with(&cx, |ws, _| ws.active_editor().cloned().unwrap());
+            let focus = e.read_with(&cx, |e, _| e.view.focus.clone());
+            cx.update(|window, cx| window.focus(&focus, cx));
+            e.update(&mut cx, |e, _| {
+                e.set_view_mode(mode);
+                e.move_to(at, false, false);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(&format!("{m}-b"));
+            cx.simulate_input("word");
+            cx.simulate_keystrokes(&format!("{m}-b"));
+            cx.simulate_input(" plain");
+            let squeezed = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+            e.read_with(&cx, |e, _| {
+                assert_eq!(squeezed(&e.buffer.text()), squeezed(want), "{mode:?}")
+            });
+            // Leaving it is no edit: one Undo takes back what came after.
+            cx.simulate_keystrokes(&format!("{m}-z"));
+            e.read_with(&cx, |e, _| assert!(e.buffer.text().contains("**word**")));
+        }
+    }
+}

@@ -279,8 +279,7 @@ fn trim_newlines(text: &str, r: Range<usize>) -> Range<usize> {
     a..b.max(a)
 }
 
-/// Runs of `c` at the start and end of `r` (backticks of a code span, the
-/// dollars of inline math).
+/// Runs of `c` at the start and end of `r` (backticks of a code span).
 fn delimiter_runs(text: &str, r: &Range<usize>, c: char) -> (Range<usize>, Range<usize>) {
     let s = text.get(r.clone()).unwrap_or("");
     let lead = s.len() - s.trim_start_matches(c).len();
@@ -558,16 +557,9 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
                 inline(&mut d, a, &r);
                 inline(&mut d, b, &r);
             }
-            Event::InlineMath(_) => {
-                d.spans.push(Span {
-                    range: r.clone(),
-                    style: Style::Math,
-                });
-                let (a, b) = delimiter_runs(text, &r, '$');
-                inline(&mut d, a, &r);
-                inline(&mut d, b, &r);
-            }
-            Event::DisplayMath(_) => d.spans.push(Span {
+            // Its dollars stay, inline as in a block: until math is drawn,
+            // the source without them reads as the author's own text.
+            Event::InlineMath(_) | Event::DisplayMath(_) => d.spans.push(Span {
                 range: r,
                 style: Style::Math,
             }),
@@ -1040,7 +1032,7 @@ mod tests {
         assert_eq!(hidden("`` co`de ``"), ["``", "``"]);
         assert_eq!(hidden("[label](http://x)"), ["[", "](http://x)"]);
         assert_eq!(hidden("<http://x>"), ["<", ">"]);
-        assert_eq!(hidden("$x^2$"), ["$", "$"]);
+        assert!(hidden("$x^2$").is_empty(), "math is not drawn yet");
         assert_eq!(hidden("***both***").len(), 4);
     }
 
