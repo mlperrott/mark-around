@@ -11,9 +11,9 @@ use std::time::SystemTime;
 pub struct Journal {
     path: PathBuf,
     /// The Document's file, written in the journal so that a launch can
-    /// find the Document again; empty for an Untitled Document, or for a
-    /// path that is not UTF-8.
-    doc: String,
+    /// find the Document again, as `path_bytes` has it; empty for an
+    /// Untitled Document.
+    doc: Vec<u8>,
 }
 
 /// A journal is this, the base hash (8 bytes), the length of the Document's
@@ -50,6 +50,24 @@ pub fn content_hash(bytes: &[u8]) -> u64 {
     })
 }
 
+/// `path` as a journal records it: its own bytes on Unix, where it need not
+/// be UTF-8. On Windows one with half a character in it (an unpaired
+/// surrogate) is not recorded: its work waits for the file to be opened.
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    path.to_str().unwrap_or_default().into()
+}
+
+/// The path recorded as `bytes`; `None` if they can't be one.
+fn path_from(bytes: Vec<u8>) -> Option<PathBuf> {
+    #[cfg(unix)]
+    return Some(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes).into());
+    #[cfg(not(unix))]
+    String::from_utf8(bytes).ok().map(PathBuf::from)
+}
+
 impl Journal {
     /// Journal for `doc`, stored in `dir` (created on first write).
     pub fn new(dir: &Path, doc: &Path) -> Self {
@@ -59,7 +77,7 @@ impl Journal {
         );
         Self {
             path: dir.join(name),
-            doc: doc.to_str().unwrap_or_default().to_owned(),
+            doc: path_bytes(doc),
         }
     }
 
@@ -77,21 +95,18 @@ impl Journal {
         );
         Self {
             path: dir.join(name),
-            doc: String::new(),
+            doc: vec![],
         }
     }
 
     /// The journal in the file `path`, left by an earlier process.
     pub(crate) fn at(path: PathBuf) -> Self {
-        Self {
-            path,
-            doc: String::new(),
-        }
+        Self { path, doc: vec![] }
     }
 
     /// Say in it, when next written, that it is for `doc`.
     pub(crate) fn belongs_to(&mut self, doc: &Path) {
-        self.doc = doc.to_str().unwrap_or_default().to_owned();
+        self.doc = path_bytes(doc);
     }
 
     pub(crate) fn is_untitled(&self) -> bool {
@@ -122,11 +137,11 @@ impl Journal {
             f.write_all(&base_hash.to_le_bytes())?;
             // No path is that long: an empty one is as good as none.
             let (len, doc) = match u32::try_from(self.doc.len()) {
-                Ok(n) => (n, self.doc.as_str()),
-                Err(_) => (0, ""),
+                Ok(n) => (n, self.doc.as_slice()),
+                Err(_) => (0, &[][..]),
             };
             f.write_all(&len.to_le_bytes())?;
-            f.write_all(doc.as_bytes())?;
+            f.write_all(doc)?;
             for chunk in text.saved_chunks() {
                 f.write_all(chunk)?;
             }
@@ -200,11 +215,11 @@ impl Journal {
             let Some(Ok(len)) = take(4)?.map(<[u8; 4]>::try_from) else {
                 return Ok(None);
             };
-            let Some(Ok(path)) = take(u32::from_le_bytes(len).into())?.map(String::from_utf8)
-            else {
+            let Some(path) = take(u32::from_le_bytes(len).into())?.map(path_from) else {
                 return Ok(None);
             };
-            doc = (!path.is_empty()).then(|| PathBuf::from(path));
+            let Some(path) = path else { return Ok(None) };
+            doc = (!path.as_os_str().is_empty()).then_some(path);
         }
         Ok(Some(Head {
             base_hash: u64::from_le_bytes(hash),

@@ -207,6 +207,20 @@ mod tests {
         assert!(dir.join("untitled-long.mdj").exists());
     }
 
+    /// Found by the Codex review: a path that is not UTF-8 was not recorded,
+    /// and its Document not reopened.
+    #[cfg(unix)]
+    #[test]
+    fn work_for_a_path_that_is_not_utf8_is_found() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("journal");
+        // Not made: macOS allows no such name.
+        let doc = d.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.md"));
+        write(&Journal::new(&dir, &doc), b"base", b"work");
+        assert_eq!(found(&dir), [(Some(doc), "work".to_string())]);
+    }
+
     #[test]
     fn a_journal_with_nothing_unsaved_is_removed() {
         let d = tempfile::tempdir().unwrap();
