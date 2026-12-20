@@ -25,9 +25,8 @@ use crate::live::ViewMode;
 use crate::Editor;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{
-    anchored, deferred, px, AnyElement, App, AsyncApp, BackgroundExecutor, ClipboardItem, Context,
-    DismissEvent, Entity, EntityId, Focusable as _, ForegroundExecutor, Global, Image, ImageFormat,
-    IntoElement as _, ParentElement as _, Pixels, Point, RenderImage, Rgba, Subscription, Window,
+    App, AsyncApp, BackgroundExecutor, ClipboardItem, Context, EntityId, ForegroundExecutor,
+    Global, Image, ImageFormat, Pixels, Point, RenderImage, Rgba, Window,
 };
 use markaround_mermaid::{raster, render, Cancel, Diagram, Failure, Fonts, Rgb, Theme};
 use markaround_syntax::decorate::{Decorations, FencedCode, Style};
@@ -795,14 +794,6 @@ pub(crate) enum CopyAs {
     Svg,
 }
 
-/// The menu opened from a Diagram's header row, where, and in which view.
-pub(crate) struct DiagramMenu {
-    menu: Entity<PopupMenu>,
-    at: Point<Pixels>,
-    view: crate::views::ViewId,
-    _dismiss: Subscription,
-}
-
 impl Editor {
     /// Copy the Diagram holding `offset`, in the colours it is drawn in and
     /// on its background. The caret and the Document are left alone. False,
@@ -893,8 +884,7 @@ impl Editor {
                             // The menu goes first, giving the keyboard back,
                             // without its dismissal taking it from the dialog;
                             // closing the dialog gives it back again.
-                            e.diagram_menu = None;
-                            window.focus(&e.view.focus, cx);
+                            e.close_menu(window, cx);
                             if e.buffer.revision() == revision {
                                 e.open_diagram(block, window, cx);
                             }
@@ -928,28 +918,7 @@ impl Editor {
             }
             m
         });
-        let sub = cx.subscribe_in(&menu, window, |e, _, _: &DismissEvent, window, cx| {
-            e.diagram_menu = None;
-            window.focus(&e.view.focus, cx);
-            cx.notify();
-        });
-        menu.focus_handle(cx).focus(window, cx);
-        self.diagram_menu = Some(DiagramMenu {
-            menu,
-            at,
-            view: self.view.id,
-            _dismiss: sub,
-        });
-    }
-
-    /// The open Diagram menu, over view `view`.
-    pub(crate) fn diagram_menu_element(&self, view: crate::views::ViewId) -> Option<AnyElement> {
-        let m = self.diagram_menu.as_ref().filter(|m| m.view == view)?;
-        let menu = anchored()
-            .position(m.at)
-            .snap_to_window_with_margin(px(8.))
-            .child(m.menu.clone());
-        Some(deferred(menu).with_priority(1).into_any_element())
+        self.show_menu(menu, at, window, cx);
     }
 
     /// The Diagrams drawn as pictures, for assistive technology: where each
@@ -1584,12 +1553,37 @@ mod tests {
             w.update(vcx, |e, window, _| e.view.focus.is_focused(window))
                 .unwrap()
         };
-        assert!(with(w, &mut vcx, |e| e.diagram_menu.is_some()));
+        assert!(with(w, &mut vcx, |e| e.open_menu.is_some()));
         assert!(!focused(&mut vcx));
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
-        assert!(with(w, &mut vcx, |e| e.diagram_menu.is_none()));
+        assert!(with(w, &mut vcx, |e| e.open_menu.is_none()));
         assert!(focused(&mut vcx));
+    }
+
+    /// A right click on a Diagram, picture or header row, opens its menu
+    /// and leaves the caret, so its source stays hidden.
+    #[gpui_kit::test]
+    fn a_right_click_opens_the_menu_and_keeps_the_caret(cx: &mut TestAppContext) {
+        crate::ribbon::init_for_tests(cx);
+        let (w, mut vcx) = editor(cx, &doc(FLOW), ViewMode::Live);
+        let header = with(w, &mut vcx, |e| {
+            let y = e.geometry_rc().y_of(2) + LINE_H / 2.0;
+            let l = e.view.layout.as_ref().unwrap();
+            point(l.text_left + px(60.), l.bounds.top() + px(crate::PAD + y))
+        });
+        let picture = header + point(px(0.), px(LINE_H * 1.5));
+        for p in [header, picture] {
+            vcx.simulate_mouse_down(p, gpui_kit::MouseButton::Right, Modifiers::none());
+            vcx.run_until_parked();
+            with(w, &mut vcx, |e| {
+                assert!(e.open_menu.is_some());
+                assert_eq!(e.view.caret, 0);
+                assert_eq!(e.hidden_diagram_block(p), Some(e.buffer.line_start(2)));
+            });
+            vcx.simulate_keystrokes("escape");
+            vcx.run_until_parked();
+        }
     }
 
     /// Neon: Open Diagram from the Diagram's menu leaves the keyboard in
@@ -1637,7 +1631,7 @@ mod tests {
             vcx.update(|window, cx| e.read(cx).view.focus.is_focused(window))
         };
         assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
-        assert!(e.read_with(&vcx, |e, _| e.diagram_menu.is_none()));
+        assert!(e.read_with(&vcx, |e, _| e.open_menu.is_none()));
         assert!(!focused(&mut vcx));
         vcx.simulate_keystrokes("= x");
         vcx.run_until_parked();

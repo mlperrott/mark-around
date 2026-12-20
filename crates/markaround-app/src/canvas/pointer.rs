@@ -47,7 +47,7 @@ impl Editor {
     /// off the line's text (padding, quote bars, past its end). Unlike
     /// `offset_at_point`, which places a caret between characters, this
     /// finds the character itself, for following a link.
-    pub(super) fn char_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
+    pub(crate) fn char_at_point(&mut self, p: Point<Pixels>) -> Option<usize> {
         let left = self.view.layout.as_ref()?.text_left;
         let (pl, row) = self.painted_line_at(p)?;
         let mut x = p.x - left - pl.indent;
@@ -190,6 +190,18 @@ impl Editor {
             .is_some_and(|l| l.hidden_diagram(p).is_some())
     }
 
+    /// The start of the Diagram at `p`, its header row included, whose
+    /// source is hidden.
+    pub(crate) fn hidden_diagram_block(&self, p: Point<Pixels>) -> Option<usize> {
+        let (block, _) = self.code_hover_at(p)?;
+        let line = self.buffer.line_of(block);
+        let l = self.view.layout.as_ref()?;
+        l.diagrams
+            .iter()
+            .any(|d| d.hidden && d.lines.start == line)
+            .then_some(block)
+    }
+
     /// The first line of the grid table at or near window position `p`.
     pub(super) fn table_hover_at(&self, p: Point<Pixels>) -> Option<usize> {
         let l = self.view.layout.as_ref()?;
@@ -309,7 +321,7 @@ impl Editor {
 
     /// A left click: place the caret, or select the word (double click) or
     /// line (triple click) under the pointer.
-    pub(super) fn click(&mut self, p: Point<Pixels>, count: usize, extend: bool) {
+    pub(crate) fn click(&mut self, p: Point<Pixels>, count: usize, extend: bool) {
         let Some(o) = self.offset_at_point(p) else {
             return;
         };
