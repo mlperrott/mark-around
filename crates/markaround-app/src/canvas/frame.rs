@@ -225,6 +225,7 @@ impl Editor {
             // block under the pointer moved with the text; the next mouse
             // move finds it again.
             self.view.code_hover = None;
+            self.view.link_hover = None;
         }
         self.view.scroll_anchor = Some(self.anchor_at(s.lines.start, view_h));
 

@@ -378,8 +378,8 @@ impl Editor {
                         .children(doc.map(|d| {
                             button(
                                 "remote-file",
-                                "Always for this file",
-                                "Always load remote images for this file",
+                                "Always for this Document",
+                                "Always load remote images for this Document",
                                 Some(Scope::File(d)),
                             )
                         }))

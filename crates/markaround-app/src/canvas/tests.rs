@@ -3136,3 +3136,48 @@ fn a_raw_tables_width_follows_what_shows(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// Issue #144: nothing said that a link can be followed, nor where it goes
+/// (PRD 4.3).
+#[gpui_kit::test]
+fn a_link_under_the_pointer_has_a_tooltip(cx: &mut TestAppContext) {
+    let doc = "a [one](one.md) and [two](https://example.com)\n";
+    let (w, mut vcx) = painted(cx, doc);
+    w.update(&mut vcx, |e, _, _| e.move_to(0, false, false))
+        .unwrap();
+    redraw(w, &mut vcx);
+    let mut hover = |text: &str| {
+        let o = doc.find(text).unwrap() + 1;
+        // Where that character is painted.
+        let p = w
+            .update(&mut vcx, |e, _, _| {
+                (0..600).find_map(|x| {
+                    let p = at(e, 0, None, x as f32);
+                    (e.char_at_point(p) == Some(o)).then_some(p)
+                })
+            })
+            .unwrap()
+            .expect("painted");
+        vcx.simulate_mouse_move(p, None, gpui_kit::Modifiers::none());
+        vcx.run_until_parked();
+        w.update(&mut vcx, |e, _, _| e.link_tip()).unwrap()
+    };
+    let how = if cfg!(target_os = "macos") {
+        "⌘-click"
+    } else {
+        "Ctrl+Click"
+    };
+    let start = |s: &str| doc.find(s).unwrap();
+    assert_eq!(
+        hover("one"),
+        Some((start("[one"), format!("{how} to follow: one.md")))
+    );
+    assert_eq!(
+        hover("two"),
+        Some((
+            start("[two"),
+            format!("{how} to follow: https://example.com")
+        ))
+    );
+    assert_eq!(hover(" and"), None);
+}

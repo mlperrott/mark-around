@@ -296,6 +296,30 @@ pub(crate) struct Ribbon {
     file_menu: Option<file_menu::FileMenu>,
 }
 
+/// A `Button`'s accessibility state that it has no builder for.
+struct Aria<'a>(&'a mut Button);
+
+impl InteractiveElement for Aria<'_> {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.0.interactivity()
+    }
+}
+
+impl StatefulInteractiveElement for Aria<'_> {}
+
+/// The line under the open tab and the current View Mode: the shade of a
+/// pressed button alone is hard to see, above all in dark.
+fn current_mark() -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(2.))
+        .rounded(px(1.))
+        .bg(crate::appearance::current().accent)
+}
+
 impl Ribbon {
     pub(crate) fn new() -> Self {
         Self {
@@ -635,9 +659,15 @@ impl Ribbon {
             .ghost()
             .label(label)
             .debug_selector(move || format!("ribbon-tab-{label}"))
-            .accessibility_label(format!("{label} tab"))
+            .accessibility_label(label)
+            .role(Role::Tab)
             .selected(on)
-            .toggled(on)
+            .when(on, |b| b.child(current_mark()))
+            .map(|mut b| {
+                // Only its side effect on `b` matters.
+                let _ = Aria(&mut b).aria_selected(on);
+                b
+            })
             .when(self.display.overlays(), |b| {
                 b.aria_expanded(self.overlay && self.tab == tab)
             })
@@ -690,6 +720,7 @@ impl Ribbon {
                     .tooltip_with_action(mode.label(), &*action, Some("Editor"))
                     .selected(current)
                     .toggled(current)
+                    .when(current, |b| b.child(current_mark()))
                     .disabled(!self.has_editor)
                     .on_click(cx.listener(move |r, _, window, cx| {
                         if !current {
@@ -986,12 +1017,20 @@ impl Render for Ribbon {
             .items_center()
             .flex_shrink_0()
             .when(file_menu::shown(), |d| d.child(self.file_button(cx)))
-            .child(self.tab_header("tab-home", "Home", RibbonTab::Home, cx))
-            .child(self.tab_header("tab-insert", "Insert", RibbonTab::Insert, cx))
-            .child(self.tab_header("tab-view", "View", RibbonTab::View, cx))
-            .when(self.table.is_some(), |d| {
-                d.child(self.tab_header("tab-table", "Table Tools", RibbonTab::Table, cx))
-            })
+            .child(
+                div()
+                    .id("ribbon-tabs")
+                    .role(Role::TabList)
+                    .aria_label("Ribbon tabs")
+                    .flex()
+                    .items_center()
+                    .child(self.tab_header("tab-home", "Home", RibbonTab::Home, cx))
+                    .child(self.tab_header("tab-insert", "Insert", RibbonTab::Insert, cx))
+                    .child(self.tab_header("tab-view", "View", RibbonTab::View, cx))
+                    .when(self.table.is_some(), |d| {
+                        d.child(self.tab_header("tab-table", "Table Tools", RibbonTab::Table, cx))
+                    }),
+            )
             .into_any_element();
         let bar = self.command_bar(window, cx);
         let label = self.keytips_label();

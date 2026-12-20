@@ -269,7 +269,7 @@ pub(super) fn block_image(
         }
         Look::Blocked => {
             let r = chip(
-                &format!("Remote image: {} \u{2014} Load remote images", label(b)),
+                &format!("{} \u{2014} Load remote images", label(b)),
                 pal().link,
                 pal().surface,
             );

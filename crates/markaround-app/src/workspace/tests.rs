@@ -1843,3 +1843,29 @@ fn html_pastes_in_the_focused_pane_and_the_other_follows(cx: &mut TestAppContext
     });
     crate::clipboard_html::set_for_test(None);
 }
+
+/// Issue #163: hiding the Ribbon hides the menu that did it, so a Notice
+/// names the shortcut that brings it back, and that shortcut does.
+#[gpui_kit::test]
+fn hiding_the_ribbon_says_how_to_get_it_back(cx: &mut TestAppContext) {
+    use crate::ribbon::DisplayMode;
+    let (_d, p) = files(&[("a.md", "a")]);
+    crate::ribbon::init_for_tests(cx);
+    cx.update(crate::bind_all_keys);
+    let (ws, mut cx) = crate::test_support::open_workspace(cx, None, p);
+    cx.update(|_, cx| DisplayMode::Hidden.choose(cx));
+    cx.run_until_parked();
+    let said = ws.read_with(&cx, |ws, _| ws.notice.text().map(str::to_owned));
+    let said = said.unwrap();
+    assert!(said.starts_with("The Ribbon is hidden. "), "{said}");
+    let key = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    };
+    assert!(said.contains(key), "{said}");
+    cx.update(|_, cx| {
+        assert_eq!(DisplayMode::Hidden.next(), DisplayMode::Compact);
+        DisplayMode::Compact.choose(cx);
+    });
+}

@@ -488,6 +488,7 @@ impl Editor {
         self.view.table_hover = None;
         self.view.chrome_hover = None;
         self.view.code_hover = None;
+        self.view.link_hover = None;
         self.code_copied = None;
     }
 
@@ -1042,6 +1043,16 @@ impl Editor {
             .flex_1()
             .min_h(px(0.))
             .child(canvas)
+            // Over the Document, drawing nothing and stopping nothing: its
+            // id is the link's, so each link has a tooltip of its own.
+            .children(self.link_tip().map(|(start, text)| {
+                use gpui_kit::component::tooltip::Tooltip;
+                div()
+                    .id(("link-tip", start))
+                    .absolute()
+                    .inset_0()
+                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+            }))
             // Files dragged from the OS: a drop caret where images would
             // go, and on drop, images there and Markdown files opened, in
             // this view: the pane the pointer is over.
@@ -1213,9 +1224,26 @@ impl Editor {
         };
         // Before the name, whose end a narrow pane cuts off.
         let dirty = if self.buffer.is_dirty() { "• " } else { "" };
+        let count = if lines == 1 {
+            "1 line".to_string()
+        } else {
+            format!("{lines} lines")
+        };
+        let unsaved = if self.buffer.is_dirty() {
+            ", unsaved changes"
+        } else {
+            ""
+        };
         // One line, which a narrow pane cuts short: the name first gives
-        // way, then the items at the end.
+        // way, then the items at the end. Plain text is not in the
+        // accessibility tree, so the line is one label there, whole.
         let stats = div()
+            .id("status-line")
+            .role(Role::Label)
+            .aria_label(format!(
+                "{name}{unsaved}, line {line}, column {col}, {}, {count}, {ending}",
+                self.view.mode.label()
+            ))
             .flex()
             .items_center()
             .gap_x(px(14.))
@@ -1230,11 +1258,7 @@ impl Editor {
             )
             .child(format!("Ln {line}, Col {col}"))
             .child(self.view.mode.label())
-            .child(if lines == 1 {
-                "1 line".to_string()
-            } else {
-                format!("{lines} lines")
-            })
+            .child(count)
             .child(ending);
         div()
             .id("status-bar")
