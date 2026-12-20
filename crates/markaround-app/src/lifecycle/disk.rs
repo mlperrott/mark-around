@@ -1,5 +1,5 @@
 //! Following the file on disk: checking it for external changes, taking
-//! them in, and the Reload / Keep mine banner.
+//! them in, and the Reload / Keep mine / Compare banner.
 
 use super::*;
 use markaround_text::journal::content_hash;
@@ -257,7 +257,7 @@ impl Editor {
 
     /// Banner action: keep this text, and let the next save replace the
     /// file as it is now.
-    pub(super) fn keep_mine(&mut self) {
+    pub(crate) fn keep_mine(&mut self) {
         match self.external.take() {
             Some(External::Changed(hash)) => self.base_hash = hash,
             Some(External::Deleted) => self.base_hash = content_hash(b""),
@@ -396,7 +396,18 @@ impl Editor {
                     "keep-mine",
                     if reload { "Keep mine" } else { "Dismiss" },
                     Self::keep_mine,
-                )),
+                ))
+                .children(reload.then(|| {
+                    Button::new("compare")
+                        .debug_selector(|| "compare".into())
+                        .label("Compare")
+                        .small()
+                        .outline()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|e, _, window, cx| {
+                            e.compare_with_file(window, cx);
+                        }))
+                })),
         )
     }
 }

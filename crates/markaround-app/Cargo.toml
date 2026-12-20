@@ -8,6 +8,9 @@ authors.workspace = true
 
 [dependencies]
 gpui-kit = "=0.13.0"
+# Compare, in the external-change banner (compare.rs). Already in the tree
+# through gpui-component.
+similar = "2.7"
 # Where soft wrap may break a line: grapheme clusters (wrap.rs). Already in
 # GPUI's tree, at this version.
 unicode-segmentation = "1.13"

@@ -79,7 +79,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - "Save changes?" on close.
   - A crash-recovery journal keeps unsaved work without touching the real file.
   - Autosave is an optional setting.
-- **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner above it with *Reload / Keep mine / Compare*, which has no **×**: the user must choose. Its buttons are in the focus order, so Shift+Tab from the Document reaches them.
+- **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner above it with *Reload / Keep mine / Compare*, which has no **×**: the user must choose. Its buttons are in the focus order, so Shift+Tab from the Document reaches them. *Compare* shows in a dialog, line by line, how the file and the Document's text differ, with the same two choices; if the file changes again meanwhile, choosing shows the new comparison first.
 - **Undo:**
   - Undo history survives saves within a session.
   - An external reload is one undoable step.

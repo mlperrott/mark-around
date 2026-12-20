@@ -703,14 +703,14 @@ mod tests {
             })
         };
 
-        // Shift+Tab from the Document: Keep mine, then Reload.
+        // Shift+Tab from the Document: Compare, Keep mine, then Reload.
         changed(&mut w, "theirs, longer\n");
-        w.keys("shift-tab space");
+        w.keys("shift-tab shift-tab space");
         assert_eq!(state(&mut w), ("text\nmine\n".into(), false, true));
         assert!(w.document_focused(), "the keyboard goes back");
 
         changed(&mut w, "theirs, longer still\n");
-        w.keys("shift-tab shift-tab enter");
+        w.keys("shift-tab shift-tab shift-tab enter");
         assert_eq!(
             state(&mut w),
             ("theirs, longer still\n".into(), false, false)
