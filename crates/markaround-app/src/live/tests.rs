@@ -48,6 +48,14 @@ fn source_mode_decorates_only_blocks_it_colours(cx: &mut TestAppContext) {
         assert_eq!(e.line_view(2).runs.len(), 1, "too long to colour");
     })
     .unwrap();
+    // Neon: nor for a fence in it, whose code alone is coloured.
+    let long = format!("{long}- ```rust\n  let a = 1;\n  ```\n");
+    let w = editor(cx, &long);
+    w.update(cx, |e, _, _| {
+        e.set_view_mode(ViewMode::Source);
+        assert_eq!(e.line_view(2).runs.len(), 1);
+    })
+    .unwrap();
 }
 
 /// Every line's drawn size agrees with its geometry.

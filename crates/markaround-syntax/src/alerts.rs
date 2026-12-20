@@ -101,7 +101,11 @@ pub fn alert(
     };
     // What was inserted before the text stays out of the selection, so the
     // text itself is what is typed over or formatted next.
-    let at = |p: usize| map(&edits, p, true);
+    let at = |p: usize| {
+        // Past the line break after the text, too, if it is after it.
+        let after = tail.as_ref().filter(|t| p > t.range.start);
+        map(&edits, p, true) + after.map_or(0, |t| t.text.len())
+    };
     let (anchor, caret) = (at(anchor), at(caret));
     let edits: Vec<TextEdit> = edits.into_iter().chain(tail).collect();
     (!edits.is_empty()).then_some(Outcome {
@@ -196,10 +200,15 @@ fn convert(kind: Alert, all: &[Line], first: usize, last: usize, newline: &str) 
                 text: kind.keyword().to_string(),
             }),
             Some(_) => {}
-            None => edits.push(TextEdit {
-                range: l.start..l.start,
-                text: format!("> [!{}]{newline}", kind.keyword()),
-            }),
+            None => {
+                // Indented as the quote is, or it would leave the list item
+                // the quote is in.
+                let lead = l.text.find('>').and_then(|gt| l.text.get(..gt));
+                edits.push(TextEdit {
+                    range: l.start..l.start,
+                    text: format!("{}> [!{}]{newline}", lead.unwrap_or(""), kind.keyword()),
+                });
+            }
         }
     }
     edits
@@ -294,6 +303,25 @@ mod tests {
         assert_eq!(run(Alert::Note, "> [!NOTE]|"), "> |");
         // Text after the marker: GitHub shows a plain quote.
         assert_eq!(run(Alert::Note, "> [!NOTE] t|"), "> [!NOTE]\n> [!NOTE] t|");
+    }
+
+    /// Neon: the marker went in column 0, taking the quote out of its item.
+    #[test]
+    fn a_quote_in_a_list_item_stays_in_it() {
+        let quote = "- item\n\n  > te|xt\n  > more\n";
+        let note = "- item\n\n  > [!NOTE]\n  > te|xt\n  > more\n";
+        assert_eq!(run(Alert::Note, quote), note);
+        assert_eq!(run(Alert::Note, note), quote);
+    }
+
+    /// Neon: a selection that reaches the next line, where a line break
+    /// goes in between, ended inside its CRLF.
+    #[test]
+    fn a_selection_to_the_next_line_stays_on_a_boundary() {
+        let text = "alpha\r\n> quoted\n";
+        let (new, a, c) = run_on(Alert::Note, text, 0, 7, "\n").unwrap();
+        assert_eq!(&new[a..c], "alpha\n\r\n");
+        assert!(new[c..].starts_with("> quoted"));
     }
 
     #[test]

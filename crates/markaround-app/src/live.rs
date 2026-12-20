@@ -519,6 +519,7 @@ impl Editor {
             // Raw text, coloured from the same parse as Live Preview, with
             // the code of fenced blocks highlighted.
             let mut ranges = vec![];
+            let mut coloured = vec![];
             let mut fenced = vec![];
             let mut row = None;
             for b in on_line {
@@ -526,7 +527,14 @@ impl Editor {
                 if fence {
                     fenced.push(b.range.clone());
                 }
-                if fence || colours_source(b) {
+                let colours = colours_source(b);
+                // Code has its own face; a long list is not coloured for
+                // the fence in it.
+                let code = matches!(b.kind, BlockKind::CodeBlock | BlockKind::FrontMatter(_));
+                if colours || (fence && code) {
+                    coloured.push(b.range.start);
+                }
+                if fence || colours {
                     ranges.push(b.range.clone());
                 }
                 if b.kind == BlockKind::Table {
@@ -538,9 +546,9 @@ impl Editor {
                 }
             }
             self.decorate_blocks(&ranges);
-            let decos: Vec<&Decorations> = ranges
+            let decos: Vec<&Decorations> = coloured
                 .iter()
-                .filter_map(|r| self.live.decos.get(&r.start))
+                .filter_map(|start| self.live.decos.get(start))
                 .collect();
             let mut v = LineView::source_styled(&text, start, &decos);
             if let Some(row) = row {

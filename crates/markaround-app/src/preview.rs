@@ -206,17 +206,44 @@ impl LineView {
             .collect();
         // Colours from the code's palette: prose has none of its own.
         let end = start + text.len();
-        let mut roles: Vec<(Range<usize>, Role)> = vec![];
-        for s in decos.iter().flat_map(|d| &d.spans) {
-            let role = match s.style {
-                Style::Heading(_) => Role::Constant,
-                Style::Math => Role::String,
-                Style::ListNumber => Role::Punctuation,
-                _ => continue,
-            };
+        let on_line = |s: &Span| {
             let (a, b) = (s.range.start.max(start), s.range.end.min(end));
-            if a < b {
-                roles.push((a - start..b - start, role));
+            (a < b).then(|| a - start..b - start)
+        };
+        let mut roles: Vec<(Range<usize>, Role)> = vec![];
+        let mut headings = vec![];
+        for d in decos {
+            // As `live` finds them.
+            let lo = d
+                .spans
+                .partition_point(|s| s.range.start + d.max_inline_len < start);
+            let hi = d.spans.partition_point(|s| s.range.start <= end);
+            for s in d.spans.get(lo..hi.max(lo)).unwrap_or_default() {
+                let role = match s.style {
+                    Style::Math => Role::String,
+                    Style::ListNumber => Role::Punctuation,
+                    _ => continue,
+                };
+                roles.extend(on_line(s).map(|r| (r, role)));
+            }
+            let heading = |s: &&Span| matches!(s.style, Style::Heading(_));
+            headings.extend(d.spans.iter().filter(heading).filter_map(on_line));
+        }
+        roles.sort_by_key(|r| r.0.start);
+        // A heading's colour goes around what has its own.
+        let inner = roles.clone();
+        for h in headings {
+            let mut at = h.start;
+            for (r, _) in &inner {
+                if r.start < h.end && r.end > at {
+                    if r.start > at {
+                        roles.push((at..r.start, Role::Constant));
+                    }
+                    at = r.end;
+                }
+            }
+            if at < h.end {
+                roles.push((at..h.end, Role::Constant));
             }
         }
         roles.sort_by_key(|r| r.0.start);
@@ -1319,7 +1346,14 @@ mod tests {
         assert_eq!(style("12. item", "12.").syntax, Some(Role::Punctuation));
         assert!(style("- [x] done", "- [x]").dim);
         assert!(style("---", "---").dim);
-        assert_eq!(style("$x$ y", "x").syntax, Some(Role::String));
+        let math = |text: &str| {
+            let runs = source_runs(text);
+            runs.iter().find(|r| r.0.contains('x')).unwrap().1.syntax
+        };
+        assert_eq!(math("$x$ y"), Some(Role::String));
+        // Neon: in a heading too, whose colour goes around it.
+        assert_eq!(math("# T $x$ y"), Some(Role::String));
+        assert_eq!(style("# T $x$ y", " y").syntax, Some(Role::Constant));
         // An image's text is not drawn as Live Preview's chip.
         assert!(!style("a ![alt](p.png)", "alt").image);
         // Plain text is.
