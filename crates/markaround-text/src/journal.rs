@@ -3,21 +3,44 @@
 
 use crate::Snapshot;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 pub struct Journal {
     path: PathBuf,
+    /// The Document's file, written in the journal so that a launch can
+    /// find the Document again, as `path_bytes` has it; empty for an
+    /// Untitled Document.
+    doc: Vec<u8>,
 }
 
-const MAGIC: &[u8; 4] = b"MDJ1";
+/// A journal is this, the base hash (8 bytes), the length of the Document's
+/// path (4 bytes), the path, then the text; numbers are little-endian.
+const MAGIC: &[u8; 4] = b"MDJ2";
+/// Before v0.1.8: as above, without the path and its length.
+const MAGIC_1: &[u8; 4] = b"MDJ1";
+
+/// The start of an Untitled Document's journal's file name.
+const UNTITLED: &str = "untitled-";
 
 /// Unsaved work recovered from a journal, with the hash of the file it was
-/// based on. Only offer it for recovery when that still matches the file.
+/// based on. When that no longer matches the file, the user must choose.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Recovered {
     pub base_hash: u64,
     pub bytes: Vec<u8>,
+}
+
+/// What a journal says before the text.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub(crate) base_hash: u64,
+    /// The Document's file, if it is recorded.
+    pub(crate) doc: Option<PathBuf>,
+    /// The length of the text.
+    pub(crate) len: u64,
 }
 
 /// Stable FNV-1a hash (journal file names and base-file fingerprints).
@@ -25,6 +48,24 @@ pub fn content_hash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
         (h ^ b as u64).wrapping_mul(0x100000001b3)
     })
+}
+
+/// `path` as a journal records it: its own bytes on Unix, where it need not
+/// be UTF-8. On Windows one with half a character in it (an unpaired
+/// surrogate) is not recorded: its work waits for the file to be opened.
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    path.to_str().unwrap_or_default().into()
+}
+
+/// The path recorded as `bytes`; `None` if they can't be one.
+fn path_from(bytes: Vec<u8>) -> Option<PathBuf> {
+    #[cfg(unix)]
+    return Some(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes).into());
+    #[cfg(not(unix))]
+    String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
 impl Journal {
@@ -36,7 +77,43 @@ impl Journal {
         );
         Self {
             path: dir.join(name),
+            doc: path_bytes(doc),
         }
+    }
+
+    /// A journal of its own, in `dir`, for an Untitled Document.
+    pub fn untitled(dir: &Path) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Unlike any other's, also one left behind by an earlier process.
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let name = format!(
+            "{UNTITLED}{now:x}-{:x}-{:x}.mdj",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        Self {
+            path: dir.join(name),
+            doc: vec![],
+        }
+    }
+
+    /// The journal in the file `path`, left by an earlier process.
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self { path, doc: vec![] }
+    }
+
+    /// Say in it, when next written, that it is for `doc`.
+    pub(crate) fn belongs_to(&mut self, doc: &Path) {
+        self.doc = path_bytes(doc);
+    }
+
+    pub(crate) fn is_untitled(&self) -> bool {
+        self.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(UNTITLED))
     }
 
     pub fn path(&self) -> &Path {
@@ -58,6 +135,13 @@ impl Journal {
             let mut f = io::BufWriter::with_capacity(1 << 16, fs::File::create(&tmp)?);
             f.write_all(MAGIC)?;
             f.write_all(&base_hash.to_le_bytes())?;
+            // No path is that long: an empty one is as good as none.
+            let (len, doc) = match u32::try_from(self.doc.len()) {
+                Ok(n) => (n, self.doc.as_slice()),
+                Err(_) => (0, &[][..]),
+            };
+            f.write_all(&len.to_le_bytes())?;
+            f.write_all(doc)?;
             for chunk in text.saved_chunks() {
                 f.write_all(chunk)?;
             }
@@ -76,21 +160,72 @@ impl Journal {
     /// Recovered work, if a well-formed journal exists. A malformed journal
     /// reads as absent.
     pub fn read(&self) -> io::Result<Option<Recovered>> {
-        let raw = match fs::read(&self.path) {
-            Ok(b) => b,
+        let Some((mut f, head)) = self.open()? else {
+            return Ok(None);
+        };
+        let mut bytes = vec![];
+        f.read_to_end(&mut bytes)?;
+        Ok(Some(Recovered {
+            base_hash: head.base_hash,
+            bytes,
+        }))
+    }
+
+    /// What the journal says before the text, without reading that.
+    pub(crate) fn head(&self) -> io::Result<Option<Head>> {
+        Ok(self.open()?.map(|(_, head)| head))
+    }
+
+    /// The journal read up to its text. `None` if there is none, or it is
+    /// malformed.
+    fn open(&self) -> io::Result<Option<(fs::File, Head)>> {
+        let mut f = match fs::File::open(&self.path) {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        // Header: magic, then the base hash; anything shorter or different
-        // reads as absent.
-        let parsed = raw.strip_prefix(MAGIC).and_then(|rest| {
-            let (hash, bytes) = rest.split_first_chunk::<8>()?;
-            Some(Recovered {
-                base_hash: u64::from_le_bytes(*hash),
-                bytes: bytes.to_vec(),
-            })
-        });
-        Ok(parsed)
+        let mut left = f.metadata()?.len();
+        let head = Self::read_head(&mut f, &mut left)?;
+        Ok(head.map(|head| (f, head)))
+    }
+
+    /// `left` is how many bytes the file has from here on: nothing is read,
+    /// nor room made for it, past that.
+    fn read_head(f: &mut fs::File, left: &mut u64) -> io::Result<Option<Head>> {
+        let mut take = |n: u64| -> io::Result<Option<Vec<u8>>> {
+            if n > *left {
+                return Ok(None);
+            }
+            let mut bytes = vec![];
+            *left -= n;
+            let got = io::Read::take(&mut *f, n).read_to_end(&mut bytes)?;
+            Ok((got as u64 == n).then_some(bytes))
+        };
+        let magic = take(4)?;
+        let has_path = match magic.as_deref() {
+            Some(m) if m == MAGIC => true,
+            Some(m) if m == MAGIC_1 => false,
+            _ => return Ok(None),
+        };
+        let Some(Ok(hash)) = take(8)?.map(<[u8; 8]>::try_from) else {
+            return Ok(None);
+        };
+        let mut doc = None;
+        if has_path {
+            let Some(Ok(len)) = take(4)?.map(<[u8; 4]>::try_from) else {
+                return Ok(None);
+            };
+            let Some(path) = take(u32::from_le_bytes(len).into())?.map(path_from) else {
+                return Ok(None);
+            };
+            let Some(path) = path else { return Ok(None) };
+            doc = (!path.as_os_str().is_empty()).then_some(path);
+        }
+        Ok(Some(Head {
+            base_hash: u64::from_le_bytes(hash),
+            doc,
+            len: *left,
+        }))
     }
 
     /// Remove the journal (after a save or a confirmed discard).
@@ -125,6 +260,14 @@ mod tests {
         j.write(base, &snapshot(b"unsaved 2")).unwrap();
         let r = j.read().unwrap().unwrap();
         assert_eq!((r.base_hash, r.bytes.as_slice()), (base, &b"unsaved 2"[..]));
+        // Cut short anywhere before the text, it is none.
+        let whole = fs::read(j.path()).unwrap();
+        let text = whole.len() - b"unsaved 2".len();
+        for n in 0..=text {
+            fs::write(j.path(), &whole[..n]).unwrap();
+            let read = j.read().unwrap().map(|r| r.bytes);
+            assert_eq!(read, (n == text).then(Vec::new), "{n}");
+        }
         fs::write(j.path(), b"garbage").unwrap();
         assert_eq!(j.read().unwrap(), None);
         assert_eq!(fs::read(&doc).unwrap(), b"saved");

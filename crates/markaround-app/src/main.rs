@@ -31,6 +31,7 @@ mod agents;
 mod app_menu;
 mod appearance;
 mod attach;
+mod bring_back;
 mod cancel;
 mod canvas;
 mod cells;
@@ -212,91 +213,123 @@ fn save_target(path: &std::path::Path) -> std::io::Result<PathBuf> {
     lifecycle::resolve_links(path)
 }
 
-/// Apply the recovery journal to a Document just opened from `bytes` (the
-/// file's, or none for a file not created yet): its unsaved work comes back
-/// if it was based on these bytes, and is kept aside if the file changed
-/// since.
-fn recover(
-    journal: Option<&Journal>,
-    bytes: &[u8],
-    buffer: &mut Buffer,
-    status: &mut notice::NoticeSlot,
-) {
-    let Some(j) = journal else { return };
-    let Ok(Some(rec)) = j.read() else { return };
-    // Keep the work aside, never apply it, and name where it went: the
-    // notice stays.
-    let keep_aside = |status: &mut notice::NoticeSlot, why: &str| {
-        let stale = j.path().with_extension("stale");
-        let _ = std::fs::rename(j.path(), &stale);
-        status.set(notice::Notice::error(format!(
-            "{why} kept in {}",
-            stale.display()
-        )));
+/// A Document's file, as found when it opens.
+enum OnDisk<'a> {
+    Bytes(&'a [u8]),
+    /// Deleted, or not created yet.
+    Missing,
+    /// There, but it can't be read for now.
+    Unreadable,
+}
+
+/// Unsaved work brought back from the recovery journal.
+struct Recovery {
+    buffer: Buffer,
+    /// What the work was based on: a save is refused while the file differs.
+    base_hash: u64,
+    /// The file is no longer what the work was based on.
+    external: Option<External>,
+}
+
+/// The unsaved work in `journal`, if any, for the Document just opened from
+/// `file`. Work the file has changed under comes back too, as it would be
+/// had the app not crashed: beside the Reload / Keep mine banner.
+fn recover(journal: &Journal, file: OnDisk, status: &mut notice::NoticeSlot) -> Option<Recovery> {
+    let rec = journal.read().ok().flatten()?;
+    // Based on no file, or an empty one.
+    let new = rec.base_hash == content_hash(b"");
+    let external = match file {
+        OnDisk::Bytes(b) if rec.bytes == b => None,
+        // A file not created yet, and nothing typed in it.
+        OnDisk::Missing if rec.bytes.is_empty() && new => None,
+        OnDisk::Bytes(b) => Some(
+            Some(content_hash(b))
+                .filter(|&h| h != rec.base_hash)
+                .map(External::Changed),
+        ),
+        OnDisk::Missing => Some((!new).then_some(External::Deleted)),
+        // Compared once it can be read.
+        OnDisk::Unreadable => Some(None),
     };
-    if rec.bytes == bytes {
-        // Nothing unsaved; the journal is redundant.
-    } else if rec.base_hash == content_hash(bytes) {
-        match Buffer::open(&rec.bytes) {
-            Ok(b) => {
-                *buffer = b;
-                buffer.mark_unsaved();
-                status.set(notice::Notice::info("Recovered unsaved changes."));
-            }
-            // A NUL typed or pasted is kept as written, but opens only
-            // read-only: the work can't come back as editable text.
-            Err(_) => keep_aside(
-                status,
-                "Unsaved work holds a NUL character and can't come back as text;",
-            ),
-        }
-    } else {
-        keep_aside(status, "File changed on disk; older unsaved work");
-    }
+    let Some(external) = external else {
+        // Nothing unsaved. Left there, it would come back as unsaved work
+        // once the file changes, or is created.
+        let _ = journal.clear();
+        return None;
+    };
+    let Ok(mut buffer) = Buffer::open(&rec.bytes) else {
+        // A NUL typed or pasted is kept as written, but opens only
+        // read-only: the work can't come back as editable text. Keep it
+        // aside and name where it went: the Notice stays.
+        let stale = journal.path().with_extension("stale");
+        let kept = match std::fs::rename(journal.path(), &stale) {
+            Ok(()) => stale.as_path(),
+            Err(_) => journal.path(),
+        };
+        status.set(notice::Notice::error(format!(
+            "Unsaved work holds a NUL character and can't come back as text; kept in {}",
+            kept.display()
+        )));
+        return None;
+    };
+    buffer.mark_unsaved();
+    status.set(notice::Notice::info("Recovered unsaved changes."));
+    Some(Recovery {
+        buffer,
+        base_hash: rec.base_hash,
+        external,
+    })
 }
 
 impl Editor {
     fn open(path: Option<PathBuf>, focus: FocusHandle) -> Self {
+        // Keyed as everywhere else (`adopt_path`), so a file not created yet
+        // finds its journal again, before and after its first save.
+        let journal = match &path {
+            Some(p) => lifecycle::journal_at(&lifecycle::canonical_path(p)),
+            None => JournalWriter::new(Journal::untitled(&journal_dir())),
+        };
+        Self::open_with(path, journal, focus)
+    }
+
+    /// The Document (of the file `path`, or Untitled) whose unsaved work is
+    /// in `journal`, left by an earlier launch. It goes on being kept there.
+    fn reopen(path: Option<PathBuf>, journal: Journal, focus: FocusHandle) -> Self {
+        Self::open_with(path, JournalWriter::new(journal), focus)
+    }
+
+    fn open_with(path: Option<PathBuf>, journal: JournalWriter, focus: FocusHandle) -> Self {
         let mut read_only = None;
         let mut status = notice::NoticeSlot::default();
         let mut buffer = Buffer::new();
         let mut base_hash = content_hash(b"");
-        let disk = path.as_deref().and_then(|p| DiskStamp::of(p).ok());
-        // Keyed as everywhere else (`adopt_path`), so a file not created yet
-        // finds its journal again, before and after its first save.
-        let journal = path
-            .as_ref()
-            .map(|p| lifecycle::journal_at(&lifecycle::canonical_path(p)));
-        if let Some(p) = &path {
-            match std::fs::read(p) {
-                Ok(bytes) => {
-                    base_hash = content_hash(&bytes);
-                    let (b, not_text) = open_text(&bytes);
-                    buffer = b;
-                    read_only = not_text.or_else(|| file_read_only(p));
-                    if read_only.is_none() {
-                        recover(
-                            journal.as_ref().map(JournalWriter::settled),
-                            &bytes,
-                            &mut buffer,
-                            &mut status,
-                        );
-                    }
-                }
-                // A missing file is a new document to be created on save; its
-                // unsaved text may still be in the journal, based on no bytes.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    recover(
-                        journal.as_ref().map(JournalWriter::settled),
-                        b"",
-                        &mut buffer,
-                        &mut status,
-                    );
-                }
-                Err(e) => {
-                    read_only = Some(format!("Cannot read file ({e}); read-only."));
-                }
+        let mut external = None;
+        let mut disk = path.as_deref().and_then(|p| DiskStamp::of(p).ok());
+        let read = path.as_ref().map(std::fs::read);
+        let file = match (&path, &read) {
+            (Some(p), Some(Ok(bytes))) => {
+                base_hash = content_hash(bytes);
+                let (b, not_text) = open_text(bytes);
+                buffer = b;
+                read_only = not_text.or_else(|| file_read_only(p));
+                OnDisk::Bytes(bytes)
             }
+            // A missing file is a new document to be created on save.
+            (_, Some(Err(e))) if e.kind() != std::io::ErrorKind::NotFound => {
+                read_only = Some(format!("Cannot read file ({e}); read-only."));
+                // So that it is read as soon as it can be.
+                disk = None;
+                OnDisk::Unreadable
+            }
+            _ => OnDisk::Missing,
+        };
+        if let Some(r) = recover(journal.settled(), file, &mut status) {
+            buffer = r.buffer;
+            base_hash = r.base_hash;
+            external = r.external;
+            // Unsaved changes stay editable whatever became of the file
+            // (`follow_access`): saving checks it.
+            read_only = None;
         }
         // Text that is not valid UTF-8, or a file that can't be written,
         // opens read-only in Source Mode.
@@ -311,7 +344,7 @@ impl Editor {
             base_hash,
             status,
             read_only,
-            journal,
+            journal: Some(journal),
             journal_failure: None,
             last_edit: Instant::now(),
             scrollbar_drag: None,
@@ -319,7 +352,7 @@ impl Editor {
             live: live::LiveState::new(),
             images: Default::default(),
             disk,
-            external: None,
+            external,
             closing: false,
             saving_as: false,
             checking: false,
@@ -1438,30 +1471,49 @@ fn bind_all_keys(cx: &mut App) {
     settings::bind_keys(cx);
 }
 
-/// Open the windows this launch named, else an untitled one, as the first
-/// step of the window queue; quit if none opened and nothing else will.
+/// Open the windows this launch named and the unsaved work left by the one
+/// before, else an untitled window, as the first step of the window queue;
+/// quit if none opened and nothing else will.
 fn open_at_launch(
+    left: bring_back::Work,
     folders: Vec<(PathBuf, Vec<PathBuf>)>,
     files: Vec<PathBuf>,
     sent: Vec<PathBuf>,
     cx: &mut App,
 ) {
     let nothing_named = folders.is_empty() && files.is_empty() && sent.is_empty();
+    let held_back = left.held_back();
     window_queue::queued(cx, move |cx| {
-        if nothing_named {
-            return workspace::open_window_or_report(None, vec![], cx);
+        if nothing_named && left.is_empty() {
+            let opening = workspace::open_window_or_report(None, vec![], cx);
+            if !held_back {
+                return opening;
+            }
+            return cx.spawn(async move |cx| {
+                opening.await;
+                cx.update(|cx| bring_back::tell(held_back, cx));
+            });
         }
         // One after another: a file opens in the window of a Folder named
         // before it, and windows open on a later turn of the foreground.
         cx.spawn(async move |cx| {
-            for (dir, inside) in folders {
+            // With work to open in between, the files named open after it.
+            let mut named = vec![];
+            for (dir, mut inside) in folders {
+                if !left.is_empty() {
+                    named.append(&mut inside);
+                }
                 cx.update(|cx| workspace::open_window_or_report(Some(dir), inside, cx))
                     .await;
             }
+            // Before the files, so that one named is the tab shown.
+            cx.update(|cx| bring_back::open(left, cx)).await;
             // The remaining files, Loose Documents, share the window used last,
             // or a new one.
-            cx.update(|cx| os_open::open(files, cx)).await;
+            named.extend(files);
+            cx.update(|cx| os_open::open(named, cx)).await;
             cx.update(|cx| os_open::open(sent, cx)).await;
+            cx.update(|cx| bring_back::tell(held_back, cx));
         })
     })
     .detach();
@@ -1547,6 +1599,7 @@ fn main() {
         app_menu::init(cx);
         cx.on_app_quit(|cx| {
             journal_writer::finish_all(LAST_WRITES);
+            bring_back::finish(cx);
             placement::flush(cx);
             async {}
         })
@@ -1554,7 +1607,10 @@ fn main() {
         cli_install::init(cx);
         // Startup's windows open first: an Agent or Finder asking during
         // startup waits for them (its socket is already bound).
-        open_at_launch(folders, files, sent, cx);
+        // No other MarkAround took this launch: what is in the journal is
+        // left behind, unless one that does not listen still runs.
+        let left = bring_back::look(&journal_dir(), cx);
+        open_at_launch(left, folders, files, sent, cx);
         if let Some(server) = agent_socket {
             agents::serve(server, cx);
         }
@@ -1619,6 +1675,63 @@ mod key_tests {
 
     fn norm(k: &Keystroke) -> String {
         format!("{:?} {}", k.modifiers, k.key)
+    }
+
+    /// No binding takes a key macOS keeps for itself: Close Split was once
+    /// Cmd+Alt+Shift+Q, which logs the user out without asking (#130), and
+    /// Inline Code Cmd+`, which switches windows (#135).
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn no_shortcut_is_one_of_the_systems(cx: &mut TestAppContext) {
+        let system: Vec<String> = [
+            "cmd-shift-q",     // Log Out
+            "cmd-alt-shift-q", // Log Out, without asking
+            "cmd-ctrl-q",      // Lock Screen
+            "cmd-`",           // the next window
+            "cmd-shift-`",     // the previous window, also
+            "cmd-~",           // as GPUI reports it
+            "cmd-alt-`",       // the window's drawer
+            "cmd-tab",         // switch apps
+            "cmd-shift-tab",
+            "cmd-space", // Spotlight
+            "cmd-alt-space",
+            "ctrl-space", // input sources
+            "ctrl-alt-space",
+            "cmd-ctrl-space", // emoji
+            "cmd-alt-d",      // the Dock
+            "cmd-alt-escape", // Force Quit
+            "cmd-alt-shift-escape",
+            "cmd-shift-3", // screenshots
+            "cmd-shift-4",
+            "cmd-shift-5",
+            "cmd-#", // as GPUI reports them
+            "cmd-$",
+            "cmd-%",
+            "cmd-ctrl-f", // full screen
+            "ctrl-up",    // Mission Control and spaces
+            "ctrl-down",
+            "ctrl-left",
+            "ctrl-right",
+        ]
+        .iter()
+        .map(|k| norm(&Keystroke::parse(k).unwrap()))
+        .collect();
+        cx.update(|cx| {
+            super::bind_all_keys(cx);
+            crate::app_menu::init(cx);
+            let keymap = cx.key_bindings();
+            for b in keymap.borrow().bindings() {
+                for k in b.keystrokes() {
+                    let name = b.action().name();
+                    // gpui-kit's own bindings are not ours to choose.
+                    assert!(
+                        !name.starts_with("markaround") || !system.contains(&norm(k.inner())),
+                        "{name} takes {:?}, which is macOS's",
+                        k.inner()
+                    );
+                }
+            }
+        });
     }
 
     /// No keystroke runs two different Actions where focus can be: in the
@@ -1793,7 +1906,7 @@ mod launch_tests {
         cx.update(gpui_kit::init);
         let answering: Task<Response> = cx.update(|cx| {
             let folders = folders.into_iter().map(|d| (d, vec![])).collect();
-            open_at_launch(folders, files, vec![], cx);
+            open_at_launch(Default::default(), folders, files, vec![], cx);
             agents::handle_in_turn(command, cx)
         });
         cx.run_until_parked();

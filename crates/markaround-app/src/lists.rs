@@ -62,9 +62,16 @@ impl Editor {
         };
         let start = self.buffer.line_start(line);
         let eol = self.buffer.line_ending().as_str();
-        let Some(out) =
-            continuation::enter(&text, start, self.view.anchor, self.view.caret, eol, role)
-        else {
+        let above = line.checked_sub(1).map(|l| self.buffer.line_text(l));
+        let Some(out) = continuation::enter(
+            &text,
+            start,
+            self.view.anchor,
+            self.view.caret,
+            eol,
+            role,
+            above.as_deref(),
+        ) else {
             return false;
         };
         let Some((range, with)) = out.splice(&text, start) else {
@@ -243,15 +250,18 @@ mod tests {
             cx,
             "enter",
             &[
-                ("- a\n- |\n", "- a\n|\n"),
-                ("1. a\n2. |\n", "1. a\n|\n"),
-                ("- [ ] a\n- [ ] |\n", "- [ ] a\n|\n"),
-                ("> a\n> |\n", "> a\n|\n"),
-                ("> > a\n> > |\n", "> > a\n> |\n"),
-                ("> - a\n> - |\n", "> - a\n> |\n"),
+                ("- a\n- |\n", "- a\n\n|\n"),
+                ("1. a\n2. |\n", "1. a\n\n|\n"),
+                ("- [ ] a\n- [ ] |\n", "- [ ] a\n\n|\n"),
+                ("> a\n> |\n", "> a\n\n|\n"),
+                ("> > a\n> > |\n", "> > a\n>\n> |\n"),
+                ("> - a\n> - |\n", "> - a\n>\n> |\n"),
                 // A nested item moves out a level first.
                 ("- a\n  - b\n  - |\n", "- a\n  - b\n- |\n"),
-                ("- a\n- |", "- a\n|"),
+                ("- a\n- |", "- a\n\n|"),
+                // Nothing above it to keep apart from.
+                ("- |\n", "|\n"),
+                ("- a\n\n- |\n", "- a\n\n|\n"),
             ],
         );
     }
@@ -266,9 +276,9 @@ mod tests {
             w.keys("enter");
             assert_eq!(w.shown(), "- one\n- |", "{mode:?}");
             w.keys("enter");
-            assert_eq!(w.shown(), "- one\n|", "{mode:?}");
-            w.keys("enter");
             assert_eq!(w.shown(), "- one\n\n|", "{mode:?}");
+            w.keys("enter");
+            assert_eq!(w.shown(), "- one\n\n\n|", "{mode:?}");
         }
     }
 
@@ -280,7 +290,7 @@ mod tests {
             &[
                 ("- a\r\n- b|\r\n", "- a\r\n- b\r\n- |\r\n"),
                 ("1. a|b\r\n", "1. a\r\n2. |b\r\n"),
-                ("- a\r\n- |\r\n", "- a\r\n|\r\n"),
+                ("- a\r\n- |\r\n", "- a\r\n\r\n|\r\n"),
             ],
         );
     }
@@ -462,7 +472,7 @@ mod tests {
             // Ending the list is one step too.
             w.put("1. a|\n");
             w.keys("enter enter");
-            assert_eq!(w.text(), "1. a\n\n");
+            assert_eq!(w.text(), "1. a\n\n\n");
             w.keys(&format!("{M}-z"));
             assert_eq!(w.text(), "1. a\n2. \n", "{mode:?}");
         }
