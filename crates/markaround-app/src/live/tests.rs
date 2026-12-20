@@ -6,10 +6,11 @@ use crate::{Editor, LINE_H};
 use gpui_kit::TestAppContext;
 use markaround_text::Buffer;
 
-/// Source Mode, which decorates blocks only to find fenced code,
-/// decorates only blocks that can hold it.
+/// Source Mode decorates the blocks whose Markdown it colours, and those
+/// that may hold fenced code: not indented code, nor a block so long that
+/// typing in it would wait for it.
 #[gpui_kit::test]
-fn source_mode_decorates_only_blocks_that_may_hold_code(cx: &mut TestAppContext) {
+fn source_mode_decorates_only_blocks_it_colours(cx: &mut TestAppContext) {
     let doc = "# Title\n\nProse.\n\n```rust\nlet a;\n```\n\n> ```rust\n> let b;\n> ```\n\n| a |\n|---|\n| b |\n\n\
                - x `c`\n\npara\n\n    indented\n";
     let w = editor(cx, doc);
@@ -23,7 +24,9 @@ fn source_mode_decorates_only_blocks_that_may_hold_code(cx: &mut TestAppContext)
         starts.sort();
         let code = doc.find("```").unwrap();
         let quote = doc.find("> ```").unwrap();
-        assert_eq!(starts, [code, quote]);
+        let starts_of = ["# Title", "Prose", "```", "> ```", "| a", "- x", "para\n"];
+        assert_eq!(starts, starts_of.map(|s| doc.find(s).unwrap()));
+        assert!(starts.contains(&code) && starts.contains(&quote));
         // Found by the Greptile review: a block with a fence was
         // searched again for each of its lines.
         let list = doc.find("- x").unwrap();
@@ -35,6 +38,14 @@ fn source_mode_decorates_only_blocks_that_may_hold_code(cx: &mut TestAppContext)
         e.line_view(line);
         assert!(e.live.decos.contains_key(&(x - 2)));
         assert!(!e.live.blocks().blocks().is_empty());
+    })
+    .unwrap();
+    let long = format!("# *T*\n\n{}", "- *x*\n".repeat(super::SOURCE_BLOCK / 6 + 1));
+    let w = editor(cx, &long);
+    w.update(cx, |e, _, _| {
+        e.set_view_mode(ViewMode::Source);
+        assert!(e.line_view(0).runs.len() > 1);
+        assert_eq!(e.line_view(2).runs.len(), 1, "too long to colour");
     })
     .unwrap();
 }

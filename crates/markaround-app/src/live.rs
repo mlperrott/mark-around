@@ -11,6 +11,7 @@
 use crate::diagrams::{names_mermaid, DiagramBlock};
 use crate::images::BlockImage;
 use crate::preview::{Cursor, LineView};
+use crate::tables::RowKind;
 use crate::{Editor, LINE_H};
 use markaround_syntax::decorate::{decorate, Decorations, FencedCode};
 use markaround_syntax::{BlockIndex, BlockKind};
@@ -75,7 +76,7 @@ pub(crate) struct LiveState {
     /// Decorations by block start; cleared on every edit.
     decos: HashMap<usize, Decorations>,
     /// Whether a block holds a fence, by its start, so Source Mode
-    /// decorates only those that do; cleared on every edit.
+    /// decorates a long one only if it does; cleared on every edit.
     fenced: HashMap<usize, bool>,
     /// Fenced code blocks' syntax highlights (`highlight.rs`).
     pub(crate) code: crate::highlight::CodeHighlights,
@@ -163,6 +164,20 @@ fn may_hold_fence(
         }
         _ => false,
     }
+}
+
+/// A block longer than this keeps plain text in Source Mode: every edit
+/// decorates the blocks in view again, and one list may be a whole 5 MB
+/// Document.
+const SOURCE_BLOCK: usize = 64 * 1024;
+
+/// Whether Source Mode colours `b`'s Markdown. Code and HTML are not it.
+fn colours_source(b: &markaround_syntax::Block) -> bool {
+    b.range.len() <= SOURCE_BLOCK
+        && !matches!(
+            b.kind,
+            BlockKind::CodeBlock | BlockKind::FrontMatter(_) | BlockKind::Html
+        )
 }
 
 impl LiveState {
@@ -501,21 +516,40 @@ impl Editor {
         let i = blocks.partition_point(|b| b.range.end <= start);
         let on_line = blocks[i..].iter().take_while(|b| b.range.start <= end);
         if source {
-            // Raw text, with the code of fenced blocks highlighted: only
-            // blocks that may hold one are decorated.
-            let mut v = LineView::source(&text);
+            // Raw text, coloured from the same parse as Live Preview, with
+            // the code of fenced blocks highlighted.
             let mut ranges = vec![];
+            let mut fenced = vec![];
+            let mut row = None;
             for b in on_line {
-                if may_hold_fence(b, &self.buffer, &mut self.live.fenced) {
+                let fence = may_hold_fence(b, &self.buffer, &mut self.live.fenced);
+                if fence {
+                    fenced.push(b.range.clone());
+                }
+                if fence || colours_source(b) {
                     ranges.push(b.range.clone());
                 }
-            }
-            if ranges.is_empty() {
-                return v;
+                if b.kind == BlockKind::Table {
+                    row = Some(match line - self.buffer.line_of(b.range.start).min(line) {
+                        0 => RowKind::Header,
+                        1 => RowKind::Delimiter,
+                        n => RowKind::Body(n - 2),
+                    });
+                }
             }
             self.decorate_blocks(&ranges);
-            let hl = self.code_on_line(&ranges, start, end);
-            v.apply_syntax(&hl);
+            let decos: Vec<&Decorations> = ranges
+                .iter()
+                .filter_map(|r| self.live.decos.get(&r.start))
+                .collect();
+            let mut v = LineView::source_styled(&text, start, &decos);
+            if let Some(row) = row {
+                v.style_table_source(row);
+            }
+            if !fenced.is_empty() {
+                let hl = self.code_on_line(&fenced, start, end);
+                v.apply_syntax(&hl);
+            }
             return v;
         }
         let ranges: Vec<_> = on_line.map(|b| b.range.clone()).collect();

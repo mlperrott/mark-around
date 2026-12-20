@@ -27,6 +27,8 @@ pub enum Style {
     Rule,
     /// The alt text of an inline image, drawn as a chip in its place.
     ImageAlt,
+    /// A numbered list item's marker (`1.`), coloured in Source Mode.
+    ListNumber,
 }
 
 /// The kind of a GitHub alert.
@@ -899,6 +901,17 @@ fn item_marks(text: &str, item: &Frame, d: &mut Decorations) {
             hide: false,
             glyph: Some(Glyph::Bullet),
         });
+    }
+    if matches!(item.tag, FrameTag::NumberedItem) {
+        let digits = text
+            .get(start..item.range.end)
+            .map_or(0, |s| s.bytes().take_while(u8::is_ascii_digit).count());
+        if digits > 0 && matches!(text.as_bytes().get(start + digits), Some(b'.' | b')')) {
+            d.spans.push(Span {
+                range: start..start + digits + 1,
+                style: Style::ListNumber,
+            });
+        }
     }
 }
 

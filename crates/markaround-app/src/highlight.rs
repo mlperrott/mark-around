@@ -802,7 +802,8 @@ mod tests {
 
     /// The text of `line` drawn with any syntax colour.
     fn any_colour(v: &LineView) -> bool {
-        v.runs.iter().any(|(_, st)| st.syntax.is_some())
+        // Code's: a heading in Source Mode has a colour too.
+        v.runs.iter().any(|(_, st)| st.mono && st.syntax.is_some())
     }
 
     /// Found by the Neon review: in a Document with Front Matter but no
