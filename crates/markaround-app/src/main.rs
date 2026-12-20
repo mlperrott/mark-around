@@ -232,20 +232,26 @@ struct Recovery {
 /// had the app not crashed: beside the Reload / Keep mine banner.
 fn recover(journal: &Journal, file: OnDisk, status: &mut notice::NoticeSlot) -> Option<Recovery> {
     let rec = journal.read().ok().flatten()?;
+    // Based on no file, or an empty one.
+    let new = rec.base_hash == content_hash(b"");
     let external = match file {
-        OnDisk::Bytes(b) if rec.bytes == b => {
-            // Nothing unsaved. Left there, it would come back as unsaved
-            // work once the file changes.
-            let _ = journal.clear();
-            return None;
-        }
-        OnDisk::Missing if rec.bytes.is_empty() => return None,
-        OnDisk::Bytes(b) => Some(content_hash(b))
-            .filter(|&h| h != rec.base_hash)
-            .map(External::Changed),
-        OnDisk::Missing => (rec.base_hash != content_hash(b"")).then_some(External::Deleted),
+        OnDisk::Bytes(b) if rec.bytes == b => None,
+        // A file not created yet, and nothing typed in it.
+        OnDisk::Missing if rec.bytes.is_empty() && new => None,
+        OnDisk::Bytes(b) => Some(
+            Some(content_hash(b))
+                .filter(|&h| h != rec.base_hash)
+                .map(External::Changed),
+        ),
+        OnDisk::Missing => Some((!new).then_some(External::Deleted)),
         // Compared once it can be read.
-        OnDisk::Unreadable => None,
+        OnDisk::Unreadable => Some(None),
+    };
+    let Some(external) = external else {
+        // Nothing unsaved. Left there, it would come back as unsaved work
+        // once the file changes, or is created.
+        let _ = journal.clear();
+        return None;
     };
     let Ok(mut buffer) = Buffer::open(&rec.bytes) else {
         // A NUL typed or pasted is kept as written, but opens only

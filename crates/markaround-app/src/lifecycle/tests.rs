@@ -951,6 +951,29 @@ fn a_journal_that_matches_its_file_is_removed(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// Neon: an empty journal for a file not created yet was left there, and
+/// emptied the file another program created later. Text the user took out
+/// of a file since deleted is still their work.
+#[gpui_kit::test]
+fn an_empty_journal_goes_with_a_new_file_only(cx: &mut TestAppContext) {
+    use markaround_text::journal::{content_hash, Journal};
+    crate::ribbon::init_for_tests(cx);
+    let dir = tempfile::tempdir().unwrap();
+    for (base, kept) in [(&b""[..], false), (&b"base"[..], true)] {
+        let path = dir.path().join(format!("{}.md", base.len()));
+        let journal = Journal::new(&crate::journal_dir(), &super::canonical_path(&path));
+        let empty = markaround_text::Buffer::new().snapshot();
+        journal.write(content_hash(base), &empty).unwrap();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(path), cx.focus_handle()));
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.external, kept.then_some(External::Deleted));
+            assert_eq!(e.buffer.is_dirty(), kept);
+        })
+        .unwrap();
+        assert_eq!(journal.path().exists(), kept);
+    }
+}
+
 /// Neon review: unsaved work holding a NUL (typed, pasted, an Agent
 /// Edit) was journaled, but after a crash it didn't open as text and
 /// was dropped without a word. It is kept aside, and the notice says
