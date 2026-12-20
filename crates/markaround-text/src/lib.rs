@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod journal;
 pub mod journal_writer;
+pub mod left_behind;
 
 use ropey::Rope;
 use std::collections::VecDeque;
