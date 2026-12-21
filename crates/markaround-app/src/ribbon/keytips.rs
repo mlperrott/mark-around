@@ -58,6 +58,11 @@ const HOME_TIPS: &[(&str, &str)] = &[
     ("heading-5", "5"),
     ("heading-6", "6"),
     ("quote", "Q"),
+    ("alert-note", "LN"),
+    ("alert-tip", "LT"),
+    ("alert-important", "LI"),
+    ("alert-warning", "LW"),
+    ("alert-caution", "LC"),
     ("bullets", "U"),
     ("numbers", "N"),
     ("tasks", "T"),
@@ -126,6 +131,10 @@ const HEADING_BADGE: &str = "0–6";
 const APPEARANCE_TIP: &str = "A";
 const APPEARANCE_BADGE: &str = "S L D";
 
+/// The Alert dropdown's KeyTips (`HOME_TIPS`), the same way.
+const ALERT_TIP: &str = "L";
+const ALERT_BADGE: &str = "N T I W C";
+
 /// Where KeyTips are.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum KeyTips {
@@ -182,6 +191,12 @@ impl Ribbon {
                 return Some(target(heading_action(level), self.heading_enabled()));
             }
         }
+        if let Some(kind) = id.strip_prefix("alert-") {
+            let kind = Alert::ALL
+                .into_iter()
+                .find(|k| k.keyword().eq_ignore_ascii_case(kind))?;
+            return Some(target(alert_action(kind), self.alert_enabled()));
+        }
         if let Some(b) = TABLE_GROUPS
             .iter()
             .flat_map(|g| g.2.iter())
@@ -224,6 +239,13 @@ impl Ribbon {
     /// table cell.
     pub(crate) fn heading_enabled(&self) -> bool {
         self.enabled && self.table.is_none()
+    }
+
+    /// The Alert dropdown is on: not in a table cell, like the other block
+    /// commands, nor in a code block, whose text an alert would break up
+    /// (`Editor::run_alert`).
+    pub(crate) fn alert_enabled(&self) -> bool {
+        self.enabled && self.table.is_none() && !self.flags.contains(F::CODE_BLOCK)
     }
 
     #[cfg(test)]
@@ -486,6 +508,13 @@ impl Ribbon {
             return match typed.as_str() {
                 "" => Some(badge(APPEARANCE_TIP, true)),
                 APPEARANCE_TIP => Some(badge(APPEARANCE_BADGE, true)),
+                _ => None,
+            };
+        }
+        if id == "alert" {
+            return match typed.as_str() {
+                "" => Some(badge(ALERT_TIP, self.alert_enabled())),
+                ALERT_TIP => Some(badge(ALERT_BADGE, self.alert_enabled())),
                 _ => None,
             };
         }

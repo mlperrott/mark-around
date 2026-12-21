@@ -1009,10 +1009,15 @@ mod tests {
         // the Appearances, a setting chosen once; nor Copy Code Block or
         // Wrap Code Block, whose buttons are on the block, or the Diagram
         // copies, in its menu; nor Insert Diagram, which opens a picker;
-        // nor New Window, whose usual Cmd/Ctrl+Shift+N is Numbered List.
+        // nor the Alerts, picked from a menu; nor New Window, whose usual Cmd/Ctrl+Shift+N is Numbered List.
         assert_eq!(
             missing,
             [
+                "Alert: Note",
+                "Alert: Tip",
+                "Alert: Important",
+                "Alert: Warning",
+                "Alert: Caution",
                 "Insert Diagram",
                 "Live Preview",
                 "Appearance: System",

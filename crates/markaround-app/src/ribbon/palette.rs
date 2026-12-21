@@ -56,6 +56,14 @@ impl Ribbon {
                 on && self.table.is_none(),
             )
         });
+        let alerts = Alert::ALL.map(|a| {
+            cmd(
+                "Home",
+                alert_command_label(a),
+                alert_action(a),
+                self.alert_enabled(),
+            )
+        });
         let tables = [
             cmd("Insert", "Insert Table", Box::new(InsertTable), on),
             cmd(
@@ -131,6 +139,7 @@ impl Ribbon {
             cmd("Table Tools", b.label, (b.action)(), enabled)
         });
         home.chain(headings)
+            .chain(alerts)
             .chain(tables)
             .chain(insert)
             .chain(modes)
@@ -273,6 +282,14 @@ mod tests {
                         }
                         continue;
                     }
+                    if label == "Alert" {
+                        for a in super::Alert::ALL {
+                            let name = super::alert_command_label(a);
+                            let c = commands.iter().find(|c| c.label == name).unwrap();
+                            assert_eq!(c.enabled, !disabled, "{name}");
+                        }
+                        continue;
+                    }
                     let Some(c) = commands.iter().find(|c| c.label == label) else {
                         panic!("{tab:?}: the Ribbon's {label:?} has no palette command");
                     };
@@ -309,13 +326,14 @@ mod tests {
                 checked.contains(c.label)
                     || c.label.starts_with("Heading")
                     || c.label.starts_with("Appearance")
+                    || c.label.starts_with("Alert: ")
                     || c.label == "Paragraph",
                 "{} is not on the Ribbon",
                 c.label
             );
         }
-        // Home, headings, Insert, View (with the Appearance's three),
+        // Home, headings, alerts, Insert, View (with the Appearance's three),
         // Table Tools.
-        assert_eq!(all.len(), 11 + 7 + 10 + 9 + 3 + 12);
+        assert_eq!(all.len(), 11 + 7 + 5 + 10 + 9 + 3 + 12);
     }
 }

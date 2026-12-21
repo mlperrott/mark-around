@@ -525,10 +525,10 @@ fn every_ribbon_button_has_a_keytip(cx: &mut TestAppContext) {
         }
         let labels = w.bar_buttons();
         let n = labels.len();
-        // The heading dropdown is one button for seven KeyTips, the
-        // Appearance dropdown one for three.
+        // The heading dropdown is one button for seven KeyTips, the Alert
+        // dropdown one for five, the Appearance dropdown one for three.
         let want = match tab {
-            RibbonTab::Home => ids.len() - 6,
+            RibbonTab::Home => ids.len() - 6 - 4,
             RibbonTab::View => ids.len() - 2,
             _ => ids.len(),
         };
@@ -839,7 +839,7 @@ fn the_file_tree_from_keytips_hides_and_shows_the_tree(cx: &mut TestAppContext) 
     assert_eq!(tree(&w), Some(true));
 }
 
-/// Compact's Code Block button is icon-only with a caret: it is wide
+/// Compact's Code Block and Alert buttons are icon-only with a caret: wide
 /// enough for both, so the caret does not spill over the next button.
 #[gpui_kit::test]
 fn the_code_block_button_has_room_for_its_caret(cx: &mut TestAppContext) {
@@ -849,6 +849,12 @@ fn the_code_block_button_has_room_for_its_caret(cx: &mut TestAppContext) {
         .vcx
         .debug_bounds("insert-code-block")
         .expect("the Code Block button");
+    assert!(
+        b.size.width >= b.size.height + gpui_kit::px(10.),
+        "no room for the caret: {b:?}"
+    );
+    w.click("ribbon-tab-Home");
+    let b = w.vcx.debug_bounds("ribbon-alert").expect("the Alert menu");
     assert!(
         b.size.width >= b.size.height + gpui_kit::px(10.),
         "no room for the caret: {b:?}"
@@ -1015,7 +1021,13 @@ fn a_narrow_ribbon_opens_what_does_not_fit(cx: &mut TestAppContext) {
             .update(&mut w.vcx, |e, _| e.move_to(2, false, false));
         w.vcx.simulate_resize(size(px(1200.), px(500.)));
         w.set_display(mode);
-        let commands = w.bar_buttons();
+        // By position, which wrapping changes: compared in any order.
+        let names = |w: &mut Win| {
+            let mut names = w.bar_buttons();
+            names.sort();
+            names
+        };
+        let commands = names(&mut w);
         assert!(w.vcx.debug_bounds("ribbon-more").is_none(), "all fit");
         w.vcx.simulate_resize(size(px(480.), px(500.)));
         w.vcx.run_until_parked();
@@ -1025,7 +1037,7 @@ fn a_narrow_ribbon_opens_what_does_not_fit(cx: &mut TestAppContext) {
         assert!(!more.intersects(&switcher), "{more:?} {switcher:?}");
         w.click("ribbon-more");
         assert!(w.overlay_open());
-        assert_eq!(w.bar_buttons(), commands);
+        assert_eq!(names(&mut w), commands);
         let all = w.vcx.update(|window, _| {
             window
                 .within("ribbon-tab")
@@ -1055,5 +1067,64 @@ fn a_narrow_ribbon_opens_what_does_not_fit(cx: &mut TestAppContext) {
         w.vcx.simulate_resize(size(px(1200.), px(500.)));
         w.vcx.run_until_parked();
         assert!(w.vcx.debug_bounds("ribbon-more").is_none());
+    }
+}
+
+/// The Home tab's Alert: its KeyTips (H, then L and a kind) and its
+/// Actions make the caret's paragraph an alert, change its kind, and make
+/// it a quote again, each one undo step, with the Document's line endings.
+#[gpui_kit::test]
+fn alert_keytips_make_change_and_remove_an_alert(cx: &mut TestAppContext) {
+    let (_d, mut w) = window(cx, "one\r\ntwo\r\n");
+    let text = |w: &mut Win| w.editor.read_with(&w.vcx, |e, _| e.buffer.text());
+    w.keys(shortcut());
+    w.keys("h");
+    assert!(w.badge("L"));
+    w.keys("l");
+    assert!(w.badge("N T I W C"));
+    w.keys("w");
+    assert!(w.keytips().is_off());
+    assert_eq!(text(&mut w), "> [!WARNING]\r\n> one\r\ntwo\r\n");
+    let run = |w: &mut Win, kind| {
+        w.vcx.update(|window, cx| {
+            window.dispatch_action(crate::ribbon::alert_action(kind), cx);
+        });
+        w.vcx.run_until_parked();
+    };
+    run(&mut w, super::Alert::Note);
+    assert_eq!(text(&mut w), "> [!NOTE]\r\n> one\r\ntwo\r\n");
+    run(&mut w, super::Alert::Note);
+    assert_eq!(text(&mut w), "> one\r\ntwo\r\n");
+    for want in ["> [!NOTE]\r\n> one", "> [!WARNING]\r\n> one", "one"] {
+        w.vcx
+            .update(|window, cx| window.dispatch_action(Box::new(crate::edit::Undo), cx));
+        w.vcx.run_until_parked();
+        assert_eq!(text(&mut w), format!("{want}\r\ntwo\r\n"));
+    }
+}
+
+/// Alert is off where it would break the Document: in a table cell and in
+/// a code block; neither its button nor its Action does anything there.
+#[gpui_kit::test]
+fn alert_is_off_in_a_table_and_in_code(cx: &mut TestAppContext) {
+    let doc = "p\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n";
+    let (_d, mut w) = window(cx, doc);
+    for (at, on) in [("p", true), ("1 |", false), ("code", false)] {
+        let p = doc.find(at).unwrap() + 1;
+        w.editor.update(&mut w.vcx, |e, cx| {
+            e.move_to(p, false, false);
+            cx.notify();
+        });
+        w.vcx.run_until_parked();
+        assert_eq!(
+            w.ribbon.read_with(&w.vcx, |r, _| r.alert_enabled()),
+            on,
+            "{at}"
+        );
+        if !on {
+            w.editor
+                .update(&mut w.vcx, |e, _| e.run_alert(super::Alert::Tip));
+            assert_eq!(w.editor.read_with(&w.vcx, |e, _| e.buffer.text()), doc);
+        }
     }
 }

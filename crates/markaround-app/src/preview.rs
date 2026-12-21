@@ -1,9 +1,9 @@
 //! What one line looks like: the text to draw, its style runs, and how
 //! display offsets map back to buffer offsets. In Live Preview, Markdown
 //! syntax away from the caret is hidden or dimmed; in Source Mode a line is
-//! drawn as it is. Pure logic, so it is tested without a window.
+//! drawn as it is, coloured. Pure logic, so it is tested without a window.
 
-use crate::tables::TableRow;
+use crate::tables::{RowKind, TableRow};
 use markaround_highlight::Role;
 use markaround_syntax::decorate::{Alert, Decorations, Glyph, Mark, Reveal, Span, Style};
 use std::ops::Range;
@@ -179,6 +179,101 @@ impl LineView {
             syntax: vec![],
             crossing: vec![],
         }
+    }
+
+    /// The line in Source Mode, its Markdown coloured: every byte shows as
+    /// itself, and what Live Preview would style or hide is told apart by
+    /// colour and weight alone. `start` is the line's document offset;
+    /// `decos` are the decorations of the blocks it belongs to.
+    pub(crate) fn source_styled(text: &str, start: usize, decos: &[&Decorations]) -> Self {
+        let mut v = Self::source(text);
+        // All of it selected, so that every mark shows as text.
+        let all = Cursor {
+            caret: start,
+            sel: 0..usize::MAX,
+        };
+        let live = Self::live(text, start, decos, &all);
+        if live.display != text {
+            return v;
+        }
+        v.runs = live
+            .runs
+            .into_iter()
+            .map(|(len, st)| {
+                // A chip is Live Preview's: here the alt text is text.
+                (len, RunStyle { image: false, ..st })
+            })
+            .collect();
+        // Colours from the code's palette: prose has none of its own.
+        let end = start + text.len();
+        let on_line = |s: &Span| {
+            let (a, b) = (s.range.start.max(start), s.range.end.min(end));
+            (a < b).then(|| a - start..b - start)
+        };
+        let mut roles: Vec<(Range<usize>, Role)> = vec![];
+        let mut headings = vec![];
+        for d in decos {
+            // As `live` finds them.
+            let lo = d
+                .spans
+                .partition_point(|s| s.range.start + d.max_inline_len < start);
+            let hi = d.spans.partition_point(|s| s.range.start <= end);
+            for s in d.spans.get(lo..hi.max(lo)).unwrap_or_default() {
+                let role = match s.style {
+                    Style::Math => Role::String,
+                    Style::ListNumber => Role::Punctuation,
+                    _ => continue,
+                };
+                roles.extend(on_line(s).map(|r| (r, role)));
+            }
+            let heading = |s: &&Span| matches!(s.style, Style::Heading(_));
+            headings.extend(d.spans.iter().filter(heading).filter_map(on_line));
+        }
+        roles.sort_by_key(|r| r.0.start);
+        // A heading's colour goes around what has its own.
+        let inner = roles.clone();
+        for h in headings {
+            let mut at = h.start;
+            for (r, _) in &inner {
+                if r.start < h.end && r.end > at {
+                    if r.start > at {
+                        roles.push((at..r.start, Role::Constant));
+                    }
+                    at = r.end;
+                }
+            }
+            if at < h.end {
+                roles.push((at..h.end, Role::Constant));
+            }
+        }
+        roles.sort_by_key(|r| r.0.start);
+        v.apply_syntax(&roles);
+        v
+    }
+
+    /// Tell a table's row apart in Source Mode: its pipes, or the whole of
+    /// its delimiter row, dimmed, and its header bold.
+    pub(crate) fn style_table_source(&mut self, row: RowKind) {
+        let mut runs: Vec<(usize, RunStyle)> = vec![];
+        let mut push = |len: usize, st: RunStyle| match runs.last_mut() {
+            Some((l, last)) if *last == st => *l += len,
+            _ => runs.push((len, st)),
+        };
+        // The style at each byte, by run; a pipe after an odd number of
+        // backslashes is text in its cell.
+        let mut styles = self
+            .runs
+            .iter()
+            .flat_map(|&(len, st)| std::iter::repeat_n(st, len));
+        let mut slashes = 0;
+        for b in self.display.bytes() {
+            let Some(mut st) = styles.next() else { break };
+            st.bold |= row == RowKind::Header;
+            st.dim |= row == RowKind::Delimiter || (b == b'|' && slashes % 2 == 0);
+            slashes = if b == b'\\' { slashes + 1 } else { 0 };
+            push(1, st);
+        }
+        self.runs = runs;
     }
 
     /// The line in Live Preview. `start` is its document offset; `decos`
@@ -402,7 +497,8 @@ impl LineView {
                         st.alert = Some(kind);
                     }
                     Style::ImageAlt => st.image = true,
-                    Style::Rule => {}
+                    // Source Mode's (`source_styled`).
+                    Style::ListNumber | Style::Rule => {}
                 }
             }
             v.push(a, b, text.get(a..b).unwrap_or(""), st, false);
@@ -1211,6 +1307,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What Source Mode draws of `text`'s only line, as (text, style).
+    fn source_runs(text: &str) -> Vec<(String, RunStyle)> {
+        let d = markaround_syntax::decorate::decorate(text, 0);
+        let v = LineView::source_styled(text, 0, &[&d]);
+        assert_eq!(v.display, text, "every byte shows as itself");
+        let mut at = 0;
+        v.runs
+            .iter()
+            .map(|&(len, st)| {
+                at += len;
+                (text.get(at - len..at).unwrap().to_string(), st)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn source_mode_tells_the_markdown_apart() {
+        let style = |text: &str, part: &str| {
+            let runs = source_runs(text);
+            let run = runs.iter().find(|r| r.0 == part);
+            run.unwrap_or_else(|| panic!("{part:?} in {runs:?}")).1
+        };
+        assert!(style("a **b** c", "b").bold && style("a **b** c", "**").dim);
+        assert!(style("a *b* c", "b").italic);
+        assert!(style("a ~~b~~ c", "b").strike);
+        assert!(style("a `b` c", "b").code);
+        assert!(style("[to](http://x.y) c", "to").link);
+        assert!(style("[to](http://x.y) c", "](http://x.y)").dim);
+        assert!(style("# Title", "# ").dim);
+        let title = style("# Title", "Title");
+        assert!(title.bold && title.syntax == Some(Role::Constant));
+        assert!(style("> said", "> ").dim && style("> said", "said").quote);
+        assert!(style("> [!TIP]", "TIP").alert.is_some());
+        assert!(style("- item", "-").dim);
+        assert_eq!(style("12. item", "12.").syntax, Some(Role::Punctuation));
+        assert!(style("- [x] done", "- [x]").dim);
+        assert!(style("---", "---").dim);
+        let math = |text: &str| {
+            let runs = source_runs(text);
+            runs.iter().find(|r| r.0.contains('x')).unwrap().1.syntax
+        };
+        assert_eq!(math("$x$ y"), Some(Role::String));
+        // Neon: in a heading too, whose colour goes around it.
+        assert_eq!(math("# T $x$ y"), Some(Role::String));
+        assert_eq!(style("# T $x$ y", " y").syntax, Some(Role::Constant));
+        // An image's text is not drawn as Live Preview's chip.
+        assert!(!style("a ![alt](p.png)", "alt").image);
+        // Plain text is.
+        assert_eq!(style("a *b* c", " c"), RunStyle::default());
+    }
+
+    #[test]
+    fn source_mode_dims_a_tables_lines_and_bolds_its_header() {
+        let text = r"| a \| b | c |";
+        let row = |kind| {
+            let mut v = LineView::source(text);
+            v.style_table_source(kind);
+            assert_eq!(v.runs.iter().map(|r| r.0).sum::<usize>(), text.len());
+            v.runs
+        };
+        let dim = |runs: &[(usize, RunStyle)]| -> usize {
+            runs.iter().filter(|r| r.1.dim).map(|r| r.0).sum()
+        };
+        assert_eq!(dim(&row(RowKind::Body(0))), 3, "not the escaped pipe");
+        assert!(row(RowKind::Header).iter().all(|r| r.1.bold));
+        assert_eq!(dim(&row(RowKind::Delimiter)), text.len());
     }
 
     #[test]

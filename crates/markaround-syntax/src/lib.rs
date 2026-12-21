@@ -1,6 +1,7 @@
 //! Dialect parser wrapper and top-level block index (ADR-0003).
 //! Ranges are byte offsets into the text; the text is never re-serialized.
 
+pub mod alerts;
 pub mod commands;
 pub mod continuation;
 pub mod decorate;
