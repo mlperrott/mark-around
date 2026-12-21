@@ -3258,3 +3258,31 @@ fn a_footnote_going_widens_its_column(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// Issue #136: a line right under a list is part of its last item, as on
+/// GitHub, and was drawn at the margin as text of its own. It starts under
+/// the item's text, and a click finds the character drawn there.
+#[gpui_kit::test]
+fn a_lazy_line_starts_under_its_items_text(cx: &mut TestAppContext) {
+    let doc = "- one\n  - nested\nplain\n\nafter\n";
+    let (w, mut vcx) = painted(cx, doc);
+    let at = |s: &str| doc.find(s).unwrap();
+    w.update(&mut vcx, |e, window, _| {
+        e.move_to(at("after"), false, false);
+        let x = |e: &mut Editor, line, o| f32::from(e.point_at(line, o, window).1);
+        let nested = x(e, 1, at("nested"));
+        assert!(nested > 0.);
+        assert!((x(e, 2, at("plain")) - nested).abs() < 0.5);
+        assert_eq!(x(e, 4, at("after")), 0.);
+        // Its room is what is left of the column.
+        let (view, _) = e.visual_line(2, window);
+        let wrap = f32::from(e.wrap_width(2, &view, window).unwrap());
+        assert!((wrap + nested - e.view.column.width).abs() < 0.5);
+        let mid = e.offset_in_row(2, 0, px(nested) + px(1.), window);
+        assert_eq!(mid, at("plain"));
+        // Source Mode shows it as it is.
+        e.set_view_mode(crate::live::ViewMode::Source);
+        assert_eq!(e.point_at(2, at("plain"), window).1, px(0.));
+    })
+    .unwrap();
+}

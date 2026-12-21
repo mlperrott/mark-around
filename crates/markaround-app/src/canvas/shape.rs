@@ -195,6 +195,12 @@ pub(super) fn shape(view: &LineView, window: &Window) -> ShapedLine {
     shape_runs(&view.display, &view.runs, view.prose, size, window)
 }
 
+/// How wide plain prose `text` is.
+pub(super) fn prose_width(text: &str, window: &Window) -> Pixels {
+    let runs = [(text.len(), RunStyle::default())];
+    shape_runs(text, &runs, true, px(FONT_SIZE), window).width
+}
+
 /// The lines a table cell's text is broken into by `<br>`, in display
 /// offsets: at least one.
 fn cell_pieces(view: &LineView, cell: &CellView) -> Vec<Range<usize>> {

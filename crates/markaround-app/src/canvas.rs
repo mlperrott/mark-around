@@ -57,9 +57,18 @@ pub(crate) const CELL_PAD: f32 = 8.0;
 /// The narrowest a table column's text area is drawn.
 pub(crate) const MIN_CELL_W: f32 = 16.0;
 
-/// How far a line's text is indented to make room for its quote bars.
-pub(crate) fn indent(view: &LineView) -> Pixels {
-    px(QUOTE_STEP * view.quotes.len() as f32)
+/// The most a lazy continuation line is indented to start under its list
+/// item's text: half of the least room a Document has.
+const MAX_LEAD: f32 = 160.0;
+
+/// How far a line's text is indented: to make room for its quote bars, and
+/// to start under its list item's text (`LineView::lead`).
+pub(crate) fn indent(view: &LineView, window: &Window) -> Pixels {
+    let bars = px(QUOTE_STEP * view.quotes.len() as f32);
+    if view.lead.is_empty() {
+        return bars;
+    }
+    bars + shape::prose_width(&view.lead, window).min(px(MAX_LEAD))
 }
 
 /// A Diagram as painted, for hit-testing: where its picture and error are.

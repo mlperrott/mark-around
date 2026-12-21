@@ -542,7 +542,7 @@ impl Editor {
         };
         let col = self.view.caret.saturating_sub(self.buffer.line_start(line));
         let (_, x) = rows.position(view.disp_of(col));
-        let shows = px(self.view.column.width) - indent(view);
+        let shows = px(self.view.column.width) - indent(view, window);
         if shows <= px(0.) {
             return false;
         }
@@ -572,7 +572,7 @@ impl Editor {
         let Some((key, lines)) = self.code_scroller(line, view) else {
             return px(0.);
         };
-        let shows = px(self.view.column.width) - indent(view);
+        let shows = px(self.view.column.width) - indent(view, window);
         if shows <= px(0.) {
             return px(0.);
         }

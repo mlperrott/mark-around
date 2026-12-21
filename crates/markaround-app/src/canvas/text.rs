@@ -81,12 +81,12 @@ impl Drawing {
         window: &Window,
     ) {
         let (h, row_h) = (px(s.geometry.height(line)), px(s.geometry.row_h(line)));
-        let indent = indent(&view);
+        let indent = indent(&view, window);
         let origin = point(s.text_left + indent, s.top(line));
         let width = rows.width();
         // A line that doesn't wrap is cut off: in a code block, at its
         // edges, as it is scrolled sideways; else short of the scrollbar.
-        let wrap = e.wrap_width(line, &view);
+        let wrap = e.wrap_width(line, &view, window);
         let side = if rows.count() == 1 && wrap.is_none() {
             self.code_side(e, s, line, &view, width, origin, row_h, window)
                 .map(|c| (c.scroll_x, c.left, c.right))
