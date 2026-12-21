@@ -77,7 +77,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - Explicit `Cmd/Ctrl+S`.
   - A Dirty indicator on the tab.
   - "Save changes?" on close.
-  - A crash-recovery journal keeps unsaved work without touching the real file.
+  - A crash-recovery journal keeps unsaved work without touching the real file. Opening the file after a crash brings the work back as unsaved changes. If the file changed or was deleted in the meantime, the banner for external changes shows above them.
   - Autosave is an optional setting.
 - **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner above it with *Reload / Keep mine / Compare*, which has no **×**: the user must choose. Its buttons are in the focus order, so Shift+Tab from the Document reaches them.
 - **Undo:**

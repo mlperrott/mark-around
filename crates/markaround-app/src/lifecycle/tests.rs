@@ -780,6 +780,200 @@ fn a_new_files_unsaved_text_is_recovered(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// Open the Document again, as the launch after a crash would: its window
+/// never closed.
+fn open_after_crash(cx: &mut TestAppContext, d: &Doc) -> WindowHandle<Editor> {
+    // The recovery Notice draws a themed button.
+    crate::ribbon::init_for_tests(cx);
+    with(cx, d, |e, _, _| {
+        e.sync_journal();
+        e.journal.as_ref().unwrap().settled();
+    });
+    let p = d.path.clone();
+    cx.add_window(move |_, cx| Editor::open(Some(p), cx.focus_handle()))
+}
+
+/// Issue #132: unsaved work on a file that changed after the crash was put
+/// in a `.stale` file only a Notice named. It comes back beside the banner,
+/// is never saved over the file unasked, and Reload can be undone.
+#[gpui_kit::test]
+fn work_on_a_file_changed_since_the_crash_comes_back(cx: &mut TestAppContext) {
+    // Bytes a save must keep: a BOM and mixed line endings.
+    let d = open(cx, b"\xEF\xBB\xBFone\r\ntwo\n");
+    let mine = b"\xEF\xBB\xBFone\r\ntwo\nMINE";
+    with(cx, &d, |e, _, _| type_at_end(e, "MINE"));
+    fs::write(&d.path, b"theirs\n").unwrap();
+    let w = open_after_crash(cx, &d);
+    w.update(cx, |e, _, cx| {
+        assert_eq!(e.buffer.save_bytes(), mine);
+        assert!(e.buffer.is_dirty());
+        assert_eq!(e.status.text(), Some("Recovered unsaved changes."));
+        assert!(matches!(e.external, Some(External::Changed(_))));
+        assert!(!e.check_disk(), "the banner is up already");
+        assert!(e.try_save(cx).is_err());
+        assert_eq!(fs::read(&d.path).unwrap(), b"theirs\n");
+        let journal = e.journal.as_ref().unwrap().settled().path().to_path_buf();
+        assert!(journal.exists(), "another crash loses nothing either");
+        e.reload();
+        assert_eq!(e.buffer.text(), "theirs\n");
+        assert!(!e.buffer.is_dirty() && e.external.is_none());
+        e.undo();
+        assert_eq!(e.buffer.save_bytes(), mine);
+        assert!(e.buffer.is_dirty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn keep_mine_after_a_crash_saves_the_recovered_bytes(cx: &mut TestAppContext) {
+    let d = open(cx, b"\xEF\xBB\xBFone\r\ntwo\n");
+    with(cx, &d, |e, _, _| type_at_end(e, "MINE"));
+    fs::write(&d.path, b"theirs\n").unwrap();
+    let w = open_after_crash(cx, &d);
+    w.update(cx, |e, _, cx| {
+        e.keep_mine();
+        assert!(e.try_save(cx).is_ok());
+        assert_eq!(fs::read(&d.path).unwrap(), b"\xEF\xBB\xBFone\r\ntwo\nMINE");
+        assert!(!e.buffer.is_dirty());
+        assert!(!e.journal.as_ref().unwrap().settled().path().exists());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_file_changed_back_takes_the_recovery_banner_down(cx: &mut TestAppContext) {
+    let d = open(cx, b"base");
+    with(cx, &d, |e, _, _| type_at_end(e, " mine"));
+    fs::write(&d.path, b"theirs").unwrap();
+    let w = open_after_crash(cx, &d);
+    w.update(cx, |e, _, _| {
+        assert!(e.external.is_some());
+        fs::write(&d.path, b"base").unwrap();
+        e.disk = None; // as if the mtime moved
+        assert!(e.check_disk());
+        assert_eq!(e.external, None);
+        assert_eq!(e.buffer.text(), "base mine");
+        assert!(e.buffer.is_dirty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn work_on_a_file_deleted_since_the_crash_comes_back(cx: &mut TestAppContext) {
+    let d = open(cx, b"base");
+    with(cx, &d, |e, _, _| type_at_end(e, " mine"));
+    fs::remove_file(&d.path).unwrap();
+    let w = open_after_crash(cx, &d);
+    w.update(cx, |e, _, cx| {
+        assert_eq!(e.buffer.text(), "base mine");
+        assert_eq!(e.external, Some(External::Deleted));
+        assert!(!e.check_disk(), "reported once");
+        assert!(e.try_save(cx).is_ok());
+        assert_eq!(fs::read(&d.path).unwrap(), b"base mine");
+    })
+    .unwrap();
+}
+
+/// Work on a file that is no longer text, or can't be written, was left in
+/// the journal without a word, and a later reload removed it.
+#[gpui_kit::test]
+fn work_on_a_file_now_read_only_comes_back_editable(cx: &mut TestAppContext) {
+    let d = open(cx, b"base");
+    with(cx, &d, |e, _, _| type_at_end(e, " mine"));
+    fs::write(&d.path, b"\xFFbad").unwrap();
+    let w = open_after_crash(cx, &d);
+    w.update(cx, |e, _, cx| {
+        assert_eq!(e.read_only, None);
+        assert_eq!(e.buffer.text(), "base mine");
+        assert!(matches!(e.external, Some(External::Changed(_))));
+        e.reload();
+        assert_eq!(e.buffer.text(), "base mine", "refused: it has no undo");
+        assert!(e.try_save(cx).is_err());
+    })
+    .unwrap();
+
+    let d = open(cx, b"base");
+    with(cx, &d, |e, _, _| type_at_end(e, " mine"));
+    let was = fs::metadata(&d.path).unwrap().permissions();
+    let mut locked = was.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(&d.path, locked).unwrap();
+    let w = open_after_crash(cx, &d);
+    w.update(cx, |e, _, cx| {
+        assert_eq!(e.buffer.text(), "base mine");
+        assert_eq!((&e.read_only, e.external), (&None, None));
+        assert!(e.try_save(cx).is_err());
+        assert_eq!(fs::read(&d.path).unwrap(), b"base");
+    })
+    .unwrap();
+    // Windows can't remove a read-only file.
+    fs::set_permissions(&d.path, was).unwrap();
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn work_on_a_file_that_cannot_be_read_comes_back(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let d = open(cx, b"base");
+    with(cx, &d, |e, _, _| type_at_end(e, " mine"));
+    fs::write(&d.path, b"theirs").unwrap();
+    fs::set_permissions(&d.path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&d.path).is_ok() {
+        return; // root reads anything
+    }
+    let w = open_after_crash(cx, &d);
+    w.update(cx, |e, _, cx| {
+        assert_eq!(e.buffer.text(), "base mine");
+        assert_eq!((&e.read_only, e.external), (&None, None));
+        assert!(e.try_save(cx).is_err());
+        fs::set_permissions(&d.path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(e.check_disk());
+        assert!(matches!(e.external, Some(External::Changed(_))));
+        assert_eq!(e.buffer.text(), "base mine");
+    })
+    .unwrap();
+}
+
+/// A crash between a save and the removal of its journal leaves one that
+/// matches the file. It must not come back as unsaved work once the file
+/// has changed.
+#[gpui_kit::test]
+fn a_journal_that_matches_its_file_is_removed(cx: &mut TestAppContext) {
+    let d = open(cx, b"base");
+    with(cx, &d, |e, _, _| type_at_end(e, " mine"));
+    fs::write(&d.path, b"base mine").unwrap();
+    let w = open_after_crash(cx, &d);
+    w.update(cx, |e, _, _| {
+        assert!(!e.buffer.is_dirty());
+        assert_eq!((e.external, e.status.text()), (None, None));
+        assert!(!e.journal.as_ref().unwrap().settled().path().exists());
+    })
+    .unwrap();
+}
+
+/// Neon: an empty journal for a file not created yet was left there, and
+/// emptied the file another program created later. Text the user took out
+/// of a file since deleted is still their work.
+#[gpui_kit::test]
+fn an_empty_journal_goes_with_a_new_file_only(cx: &mut TestAppContext) {
+    use markaround_text::journal::{content_hash, Journal};
+    crate::ribbon::init_for_tests(cx);
+    let dir = tempfile::tempdir().unwrap();
+    for (base, kept) in [(&b""[..], false), (&b"base"[..], true)] {
+        let path = dir.path().join(format!("{}.md", base.len()));
+        let journal = Journal::new(&crate::journal_dir(), &super::canonical_path(&path));
+        let empty = markaround_text::Buffer::new().snapshot();
+        journal.write(content_hash(base), &empty).unwrap();
+        let w = cx.add_window(move |_, cx| Editor::open(Some(path), cx.focus_handle()));
+        w.update(cx, |e, _, _| {
+            assert_eq!(e.external, kept.then_some(External::Deleted));
+            assert_eq!(e.buffer.is_dirty(), kept);
+        })
+        .unwrap();
+        assert_eq!(journal.path().exists(), kept);
+    }
+}
+
 /// Neon review: unsaved work holding a NUL (typed, pasted, an Agent
 /// Edit) was journaled, but after a crash it didn't open as text and
 /// was dropped without a word. It is kept aside, and the notice says
@@ -932,6 +1126,7 @@ fn a_permission_change_alone_is_followed(cx: &mut TestAppContext) {
         e.check_disk();
         assert_eq!(e.read_only, None);
         assert!(e.try_save(cx).is_err());
+        e.undo(); // else it would be recovered below
     });
     set_ro(&d.path, false);
     assert_eq!(fs::read(&d.path).unwrap(), b"a\n");
