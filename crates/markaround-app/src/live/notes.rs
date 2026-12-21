@@ -296,5 +296,14 @@ mod tests {
             assert!(e.live.notes.is_none(), "looked for again");
         })
         .unwrap();
+        // A label renamed on its line is not such an edit.
+        let w = editor(cx, "[^1]: text\n\nref[^1] [^2]\n");
+        w.update(cx, |e, _, _| {
+            e.move_to(0, false, false);
+            assert_eq!(e.line_view(2).display, "ref\u{b9} [^2]");
+            assert!(e.replace_range(2..3, "2", true));
+            assert_eq!(e.line_view(2).display, "ref[^1] \u{b2}");
+        })
+        .unwrap();
     }
 }
