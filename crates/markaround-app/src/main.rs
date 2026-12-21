@@ -1084,7 +1084,7 @@ impl Editor {
             .child(canvas)
             // Over the Document, drawing nothing and stopping nothing: its
             // id is the link's, so each link has a tooltip of its own.
-            .children(self.link_tip().map(|(start, text)| {
+            .children(self.view.link_hover.clone().map(|(start, text)| {
                 use gpui_kit::component::tooltip::Tooltip;
                 div()
                     .id(("link-tip", start))

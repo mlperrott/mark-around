@@ -3211,7 +3211,8 @@ fn a_link_under_the_pointer_has_a_tooltip(cx: &mut TestAppContext) {
             .expect("painted");
         vcx.simulate_mouse_move(p, None, gpui_kit::Modifiers::none());
         vcx.run_until_parked();
-        w.update(&mut vcx, |e, _, _| e.link_tip()).unwrap()
+        let hover = w.update(&mut vcx, |e, _, _| e.view.link_hover.clone());
+        hover.unwrap().map(|(at, tip)| (at, tip.to_string()))
     };
     let how = if cfg!(target_os = "macos") {
         "⌘-click"

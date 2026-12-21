@@ -8,6 +8,23 @@ use std::path::{Component, Path};
 /// The most of a link's destination its tooltip shows, in characters.
 const LINK_TIP: usize = 200;
 
+/// The first `max` characters of `text`, saying if there are more.
+pub(super) fn cut(text: &str, max: usize) -> String {
+    let mut cut: String = text.chars().take(max).collect();
+    if cut.len() < text.len() {
+        cut.push('\u{2026}');
+    }
+    cut
+}
+
+/// What can be followed in the text: a link, by its destination, or a
+/// footnote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    Link(String),
+    Note(markaround_syntax::decorate::Note),
+}
+
 /// Where following a link leads.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LinkTarget {
@@ -110,23 +127,43 @@ impl Editor {
             .map(|l| (l.range.clone(), l.dest.clone()))
     }
 
-    /// What the tooltip of the link under the pointer says: how to follow
-    /// it, where a click alone doesn't, and where it goes.
-    pub(crate) fn link_tip(&self) -> Option<(usize, String)> {
-        let (start, dest) = self.view.link_hover.as_ref()?;
-        // A `data:` link may be megabytes long.
-        let mut to: String = dest.chars().take(LINK_TIP).collect();
-        if to.len() < dest.len() {
-            to.push('\u{2026}');
+    /// What the link or footnote at `offset` leads to.
+    pub(crate) fn target_at(&mut self, offset: usize) -> Option<Target> {
+        match self.link_at(offset) {
+            Some(dest) => Some(Target::Link(dest)),
+            None => self.note_at(offset).map(Target::Note),
         }
+    }
+
+    /// Go where `target` leads.
+    pub(crate) fn follow(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            Target::Link(dest) => self.follow_link(dest, window, cx),
+            Target::Note(note) => {
+                self.follow_note(note);
+            }
+        }
+    }
+
+    /// Where the link or footnote at `offset` starts, and what its tooltip
+    /// says: how to follow it, and where it goes.
+    pub(crate) fn tip_at(&mut self, offset: usize) -> Option<(usize, String)> {
         let how = if self.view.mode == ViewMode::Reading {
-            "Click to follow"
+            "Click"
         } else if cfg!(target_os = "macos") {
-            "\u{2318}-click to follow"
+            "\u{2318}-click"
         } else {
-            "Ctrl+Click to follow"
+            "Ctrl+Click"
         };
-        Some((*start, format!("{how}: {to}")))
+        if let Some((r, dest)) = self.link_span_at(offset) {
+            // A `data:` link may be megabytes long.
+            return Some((
+                r.start,
+                format!("{how} to follow: {}", cut(&dest, LINK_TIP)),
+            ));
+        }
+        let note = self.note_at(offset)?;
+        Some((note.range.start, self.note_tip(&note, how)))
     }
 
     /// Follow a link the user Cmd/Ctrl+Clicked: web links open in the

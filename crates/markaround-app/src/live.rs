@@ -13,7 +13,7 @@ use crate::images::BlockImage;
 use crate::preview::{Cursor, LineView};
 use crate::tables::RowKind;
 use crate::{Editor, LINE_H};
-use markaround_syntax::decorate::{decorate, Decorations, FencedCode};
+use markaround_syntax::decorate::{decorate_with, Decorations, FencedCode};
 use markaround_syntax::{BlockIndex, BlockKind};
 use markaround_text::{Buffer, Replaced, TextChange};
 use std::collections::HashMap;
@@ -25,11 +25,12 @@ mod diagrams;
 mod geometry;
 mod links;
 mod modes;
+mod notes;
 mod tables;
 
 use diagrams::*;
 pub(crate) use geometry::GeometryKey;
-pub(crate) use links::percent_decode;
+pub(crate) use links::{percent_decode, Target};
 pub(crate) use modes::{FocusKey, ViewMode};
 pub(crate) use tables::GridTable;
 use tables::*;
@@ -78,6 +79,9 @@ pub(crate) struct LiveState {
     /// Whether a block holds a fence, by its start, so Source Mode
     /// decorates a long one only if it does; cleared on every edit.
     fenced: HashMap<usize, bool>,
+    /// The Document's footnotes (`notes.rs`), once asked for; dropped on
+    /// every edit.
+    notes: Option<notes::Definitions>,
     /// Fenced code blocks' syntax highlights (`highlight.rs`).
     pub(crate) code: crate::highlight::CodeHighlights,
     /// Lines of their own height (headings), from the block index.
@@ -187,6 +191,7 @@ impl LiveState {
             pending: Pending::Full,
             decos: HashMap::new(),
             fenced: HashMap::new(),
+            notes: None,
             code: Default::default(),
             sized: vec![],
             tables: vec![],
@@ -244,6 +249,7 @@ impl LiveState {
         };
         self.decos.clear();
         self.fenced.clear();
+        self.notes = None;
         self.code.edited();
         self.fresh = false;
     }
@@ -279,6 +285,7 @@ impl LiveState {
         self.mermaid = None;
         self.decos.clear();
         self.fenced.clear();
+        self.notes = None;
         self.code.edited();
         self.fresh = false;
     }
@@ -665,7 +672,11 @@ impl Editor {
                 let d = self
                     .buffer
                     .slice(from..r.end)
-                    .map(|t| decorate(&t, from))
+                    .map(|t| {
+                        let notes = self.defined_notes(&t, r);
+                        let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
+                        decorate_with(&t, from, &notes)
+                    })
                     .unwrap_or_default();
                 self.live.decos.insert(r.start, d);
             }

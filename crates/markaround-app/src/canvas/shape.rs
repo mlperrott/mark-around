@@ -402,7 +402,7 @@ pub(super) fn run_color(st: RunStyle) -> Rgba {
         alert_color(kind)
     } else if st.dim {
         pal().faint
-    } else if st.link {
+    } else if st.link || st.note {
         pal().link
     } else if let Some(role) = st.syntax {
         pal().syntax.of(role)

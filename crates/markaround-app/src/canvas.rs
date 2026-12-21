@@ -364,9 +364,9 @@ impl Element for EditorCanvas {
                     // In Reading Mode a click follows a link (PRD 4.3);
                     // checkboxes and table chrome are locked.
                     if plain && e.view.mode == crate::live::ViewMode::Reading {
-                        let dest = e.char_at_point(ev.position).and_then(|o| e.link_at(o));
-                        if let Some(dest) = dest {
-                            e.follow_link(&dest, window, cx);
+                        let to = e.char_at_point(ev.position).and_then(|o| e.target_at(o));
+                        if let Some(to) = to {
+                            e.follow(&to, window, cx);
                             cx.notify();
                             return;
                         }
@@ -394,9 +394,9 @@ impl Element for EditorCanvas {
                         }
                     }
                     if plain && ev.modifiers.secondary(cx) {
-                        let dest = e.char_at_point(ev.position).and_then(|o| e.link_at(o));
-                        if let Some(dest) = dest {
-                            e.follow_link(&dest, window, cx);
+                        let to = e.char_at_point(ev.position).and_then(|o| e.target_at(o));
+                        if let Some(to) = to {
+                            e.follow(&to, window, cx);
                             cx.notify();
                             return;
                         }
@@ -444,8 +444,8 @@ impl Element for EditorCanvas {
                         let code = e.code_hover_at(ev.position);
                         let link = e
                             .char_at_point(ev.position)
-                            .and_then(|o| e.link_span_at(o))
-                            .map(|(r, dest)| (r.start, dest.into()));
+                            .and_then(|o| e.tip_at(o))
+                            .map(|(start, tip)| (start, tip.into()));
                         if (hover, chrome, code)
                             != (e.view.table_hover, e.view.chrome_hover, e.view.code_hover)
                             || link != e.view.link_hover
