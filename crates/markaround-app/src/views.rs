@@ -117,7 +117,8 @@ pub(crate) struct ViewState {
     /// The fenced code block under the pointer, by its start, whose copy
     /// button shows; and whether the pointer is on the button.
     pub(crate) code_hover: Option<(usize, canvas::CodeHit)>,
-    /// The link under the pointer: the byte it starts at, and where it goes.
+    /// The link or footnote under the pointer: the byte it starts at, and
+    /// what its tooltip says.
     pub(crate) link_hover: Option<(usize, gpui_kit::SharedString)>,
     /// A row or column grip being dragged.
     pub(crate) grip_drag: Option<structure::GripDrag>,

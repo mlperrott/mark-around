@@ -2,7 +2,7 @@
 //! macOS), or `Shift+F10` and the Menu key at the caret.
 //!
 //! It holds the clipboard's commands and those for what is there: a link,
-//! a fenced code block, a Diagram, a table cell. Each runs the Action its
+//! a footnote, a fenced code block, a Diagram, a table cell. Each runs the Action its
 //! shortcut does. A click outside the selection moves the caret there
 //! first, so every command acts where the menu opened; on a Diagram drawn
 //! in place of its source the Diagram's own menu opens instead, and the caret stays.
@@ -10,6 +10,7 @@
 use crate::edit::{
     Copy, CopyCodeBlock, CopyDiagramPng, CopyDiagramSvg, Cut, OpenDiagram, SelectAll, WrapCodeBlock,
 };
+use crate::live::Target;
 use crate::ribbon::TABLE_GROUPS;
 use crate::{Editor, Paste, PasteAsPlainText};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -18,6 +19,7 @@ use gpui_kit::{
     Entity, EntityInputHandler as _, Focusable as _, IntoElement as _, KeyBinding, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, Point, Subscription, WeakEntity, Window,
 };
+use markaround_syntax::decorate::Note;
 
 actions!(markaround, [ShowContextMenu]);
 
@@ -41,6 +43,7 @@ pub(crate) struct OpenMenu {
 enum Item {
     Separator,
     OpenLink(String),
+    GoToNote(Note),
     CopyLink(String),
     /// Its label, the Action it runs, and whether it is on.
     Command(&'static str, Box<dyn Action>, bool),
@@ -147,7 +150,7 @@ impl Editor {
         };
         // What the pointer is on, not what is at the caret: a click past a
         // line's end puts the caret after a link it ends with.
-        let link = self.char_at_point(p).and_then(|o| self.link_at(o));
+        let link = self.char_at_point(p).and_then(|o| self.target_at(o));
         if !self.selection_holds(p, o) {
             self.click(p, 1, false);
         }
@@ -179,19 +182,23 @@ impl Editor {
         let mut at = c.bottom_left();
         at.x = at.x.max(bounds.left()).min(bounds.right());
         at.y = at.y.max(bounds.top()).min(bounds.bottom());
-        let link = self.link_at(caret);
+        let link = self.target_at(caret);
         self.open_context_menu(link, at, window, cx);
     }
 
     /// What the menu holds, for the caret and selection, and the link it
     /// opened on.
-    fn context_items(&mut self, link: Option<String>) -> Vec<Item> {
+    fn context_items(&mut self, link: Option<Target>) -> Vec<Item> {
         let editable = !self.locked();
         let selected = !self.sel().is_empty();
         let mut items = vec![];
-        if let Some(dest) = link {
-            items.extend([Item::OpenLink(dest.clone()), Item::CopyLink(dest)]);
-            items.push(Item::Separator);
+        match link {
+            Some(Target::Link(dest)) => {
+                items.extend([Item::OpenLink(dest.clone()), Item::CopyLink(dest)]);
+                items.push(Item::Separator);
+            }
+            Some(Target::Note(note)) => items.extend([Item::GoToNote(note), Item::Separator]),
+            None => {}
         }
         items.extend([
             Item::Command("Cut", Box::new(Cut), selected && editable),
@@ -241,7 +248,7 @@ impl Editor {
 
     fn open_context_menu(
         &mut self,
-        link: Option<String>,
+        link: Option<Target>,
         at: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -257,6 +264,16 @@ impl Editor {
                 Item::OpenLink(to) => m.item(item("Open Link", &me, move |e, window, cx| {
                     e.follow_link(&to, window, cx);
                 })),
+                Item::GoToNote(note) => {
+                    let label = if note.definition {
+                        "Go to Reference"
+                    } else {
+                        "Go to Footnote"
+                    };
+                    m.item(item(label, &me, move |e, _, _| {
+                        e.follow_note(&note);
+                    }))
+                }
                 Item::CopyLink(to) => m.item(item("Copy Link Address", &me, move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(to.clone()));
                 })),
@@ -270,7 +287,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::{Item, ShowContextMenu};
-    use crate::live::ViewMode;
+    use crate::live::{Target, ViewMode};
     use crate::Editor;
     use gpui_kit::{
         point, px, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext,
@@ -327,14 +344,17 @@ mod tests {
     /// The commands for the caret, with those that are off in brackets.
     fn labels(t: &mut Test, link: Option<&str>) -> Vec<String> {
         let items =
-            t.0.update(&mut t.1, |e, _, _| e.context_items(link.map(String::from)))
-                .unwrap();
+            t.0.update(&mut t.1, |e, _, _| {
+                e.context_items(link.map(|l| Target::Link(l.into())))
+            })
+            .unwrap();
         items
             .into_iter()
             .map(|i| match i {
                 Item::Separator => "-".into(),
                 Item::OpenLink(to) => format!("Open {to}"),
                 Item::CopyLink(to) => format!("Copy {to}"),
+                Item::GoToNote(n) => format!("Note {}", n.label),
                 Item::Command(l, _, true) => l.into(),
                 Item::Command(l, _, false) => format!("({l})"),
             })
@@ -397,6 +417,29 @@ mod tests {
         draw(t.0, &mut t.1);
         right_click(&mut t, p);
         assert_eq!(sel(&mut t), (11, 11));
+    }
+
+    /// On a footnote, the way to the other end of it.
+    #[gpui_kit::test]
+    fn a_footnote_can_be_gone_to(cx: &mut TestAppContext) {
+        let doc = "a[^1]\n\n[^1]: b\n";
+        let mut t = editor(cx, doc, ViewMode::Live);
+        let mut first = |o: usize| {
+            t.0.update(&mut t.1, |e, _, _| {
+                let to = e.target_at(o);
+                match e.context_items(to).swap_remove(0) {
+                    Item::GoToNote(n) => {
+                        assert!(e.follow_note(&n));
+                        Some(e.view.caret)
+                    }
+                    _ => None,
+                }
+            })
+            .unwrap()
+        };
+        assert_eq!(first(2), doc.find('b'));
+        assert_eq!(first(8), Some(1));
+        assert_eq!(first(0), None);
     }
 
     /// Neon: closing the menu took the keyboard from where a click outside

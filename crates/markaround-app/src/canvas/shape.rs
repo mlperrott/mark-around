@@ -292,6 +292,8 @@ fn row_widths(e: &mut Editor, line: usize, t: &TableRow, window: &Window) -> Rc<
 /// (`row_widths`), so typing in a cell re-measures its row alone.
 pub(super) fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Vec<f32> {
     let fit = |w: &[(f32, f32)], avail| crate::wrap::fit_columns(w, 2.0 * CELL_PAD, avail);
+    // Drops the widths kept when a footnote came or went.
+    e.note_definitions();
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -402,7 +404,7 @@ pub(super) fn run_color(st: RunStyle) -> Rgba {
         alert_color(kind)
     } else if st.dim {
         pal().faint
-    } else if st.link {
+    } else if st.link || st.note {
         pal().link
     } else if let Some(role) = st.syntax {
         pal().syntax.of(role)

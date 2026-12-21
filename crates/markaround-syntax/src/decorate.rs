@@ -29,6 +29,8 @@ pub enum Style {
     ImageAlt,
     /// A numbered list item's marker (`1.`), coloured in Source Mode.
     ListNumber,
+    /// A footnote's label, in a reference or at its definition's start.
+    Note,
 }
 
 /// The kind of a GitHub alert.
@@ -87,6 +89,8 @@ pub enum Glyph {
     Image,
     /// A `<br>` in a table cell: a line break.
     Break,
+    /// A digit of a footnote's number, raised.
+    Raised(u8),
 }
 
 /// A styled byte range. Ranges nest (bold inside a link inside a heading).
@@ -146,6 +150,15 @@ pub struct Image {
     pub link: Option<String>,
 }
 
+/// A footnote's reference (`[^1]`), or the start of its definition
+/// (`[^1]:`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub range: Range<usize>,
+    pub label: String,
+    pub definition: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Decorations {
     /// Sorted by start.
@@ -161,6 +174,8 @@ pub struct Decorations {
     pub images: Vec<Image>,
     /// Sorted by start.
     pub fences: Vec<FencedCode>,
+    /// Sorted by start.
+    pub notes: Vec<Note>,
 }
 
 /// A fenced code block: where its fences and code are, so Live Preview can
@@ -318,18 +333,27 @@ fn delimiter_runs(text: &str, r: &Range<usize>, c: char) -> (Range<usize>, Range
 /// document render as plain text. At `base` 0, `text` starts the Document,
 /// so it may start with Front Matter.
 pub fn decorate(text: &str, base: usize) -> Decorations {
+    decorate_with(text, base, &[])
+}
+
+/// [`decorate`], told the labels of footnotes defined elsewhere in the
+/// Document: `[^1]` is a reference only if its footnote is defined, and is
+/// text otherwise, as on GitHub. Only the labels in `text` matter
+/// ([`note_labels`]).
+pub fn decorate_with(text: &str, base: usize, labels: &[&str]) -> Decorations {
     let Some(fm) = front_matter(text).filter(|_| base == 0) else {
-        return decorate_fragment(text, base);
+        return decorate_fragment(text, base, labels);
     };
     let mut d = front_matter_decorations(text, &fm);
     let end = fm.range.end;
-    let rest = decorate_fragment(text.get(end..).unwrap_or_default(), end);
+    let rest = decorate_fragment(text.get(end..).unwrap_or_default(), end, labels);
     // The rest lies after the Front Matter, so each list stays sorted.
     d.spans.extend(rest.spans);
     d.marks.extend(rest.marks);
     d.links.extend(rest.links);
     d.images.extend(rest.images);
     d.fences.extend(rest.fences);
+    d.notes.extend(rest.notes);
     d.max_inline_len = rest.max_inline_len;
     d
 }
@@ -384,8 +408,55 @@ fn front_matter_decorations(text: &str, fm: &FrontMatter) -> Decorations {
     }
 }
 
-fn decorate_fragment(text: &str, base: usize) -> Decorations {
+/// The labels in `text` that may be a footnote's: what is in `[^...]`, as
+/// written.
+pub fn note_labels(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices("[^").filter_map(|(at, open)| {
+        let rest = text.get(at + open.len()..)?;
+        rest.get(..label_end(rest)?).filter(|l| !l.is_empty())
+    })
+}
+
+/// Where the `]` closing the label that `s` starts with is, on its line; one
+/// after a backslash is part of the label.
+fn label_end(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            '\r' | '\n' => return None,
+            ']' if !escaped => return Some(i),
+            _ => escaped = c == '\\' && !escaped,
+        }
+    }
+    None
+}
+
+/// How a footnote's label is matched: without regard to case.
+pub fn note_key(label: &str) -> String {
+    label.to_lowercase()
+}
+
+fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
     let mut d = Decorations::default();
+    if text.is_empty() {
+        return d;
+    }
+    // The parser is shown a definition of each label the text uses, after
+    // the text. Only then: a line break after the text's last line changes
+    // how that line reads (`* [ ]` becomes a task).
+    let here: std::collections::HashSet<String> = note_labels(text).map(note_key).collect();
+    let labels: Vec<&&str> = labels
+        .iter()
+        .filter(|l| here.contains(&note_key(l)))
+        .collect();
+    let defined = (!labels.is_empty()).then(|| {
+        let mut s = format!("{text}\n\n");
+        for l in labels {
+            s.push_str(&format!("[^{l}]: x\n\n"));
+        }
+        s
+    });
+    let parsed = defined.as_deref().unwrap_or(text);
     let mut stack: Vec<Frame> = vec![];
     let mut quote_depth = 0usize;
     // Every quote inside the current outermost quote, itself included.
@@ -405,7 +476,11 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
     let line_mark = |d: &mut Decorations, range: Range<usize>, hide: bool| {
         push_split(text, d, range, Reveal::Line, hide);
     };
-    for (ev, r) in Parser::new_ext(text, dialect_options()).into_offset_iter() {
+    for (ev, r) in Parser::new_ext(parsed, dialect_options()).into_offset_iter() {
+        if stack.is_empty() && r.start >= text.len() {
+            break;
+        }
+        let r = r.start.min(text.len())..r.end.min(text.len());
         // Every event widens its parent's child extent. An End event's
         // frame is its own, so it widens the frame below once popped.
         if !matches!(ev, Event::End(_)) {
@@ -451,6 +526,9 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
                         });
                     }
                     links.push((r.clone(), dest_url.to_string()));
+                }
+                if let Tag::FootnoteDefinition(label) = &tag {
+                    note_start(text, r.start, label, &mut d);
                 }
                 if let Tag::Image { dest_url, .. } = &tag {
                     images.push((dest_url.to_string(), String::new()));
@@ -609,6 +687,14 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
                     glyph: Some(Glyph::Checkbox { checked }),
                 });
             }
+            Event::FootnoteReference(label) if images.is_empty() => {
+                note_marks(text, &r, 1, Reveal::Token(r.clone()), &mut d);
+                d.notes.push(Note {
+                    range: r,
+                    label: label.to_string(),
+                    definition: false,
+                });
+            }
             Event::InlineHtml(tag) if is_br(&tag) => {
                 if let Some(cell) = &cell {
                     d.marks.push(Mark {
@@ -629,6 +715,11 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
             }
             _ => {}
         }
+    }
+    if defined.is_some() && d.fences.iter().any(|f| f.close.is_none()) {
+        // An unclosed fence took in the definitions after the text.
+        let plain = decorate_fragment(text, 0, &[]);
+        d.fences = plain.fences;
     }
     for s in &mut d.spans {
         s.range = s.range.start + base..s.range.end + base;
@@ -656,6 +747,10 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
             }
         }
     }
+    for n in &mut d.notes {
+        shift(&mut n.range);
+    }
+    d.notes.sort_by_key(|n| n.range.start);
     d.images.sort_by_key(|i| i.range.start);
     d.marks.sort_by_key(|m| m.range.start);
     d.links.sort_by_key(|l| l.range.start);
@@ -668,6 +763,63 @@ fn decorate_fragment(text: &str, base: usize) -> Decorations {
         .max()
         .unwrap_or(0);
     d
+}
+
+/// The start of a footnote's definition, `[^label]:`, in the line at
+/// `start`.
+fn note_start(text: &str, start: usize, label: &str, d: &mut Decorations) {
+    let Some(rest) = text.get(start..) else {
+        return;
+    };
+    let line = rest.split(['\r', '\n']).next().unwrap_or("");
+    let Some(open) = line.find("[^") else {
+        return;
+    };
+    let Some(close) = line.get(open..).and_then(label_end).map(|i| open + i) else {
+        return;
+    };
+    let range = start + open..start + close + 2;
+    note_marks(text, &range, 2, Reveal::Line, d);
+    d.notes.push(Note {
+        range,
+        label: label.to_owned(),
+        definition: true,
+    });
+}
+
+/// A footnote's label at `r`, between its `[^` and the `close` bytes that
+/// end it. A number is drawn raised, without its brackets; any other label
+/// keeps them, as few letters have a raised form.
+fn note_marks(text: &str, r: &Range<usize>, close: usize, reveal: Reveal, d: &mut Decorations) {
+    let label = r.start + 2..r.end.saturating_sub(close);
+    let Some(name) = text.get(label.clone()) else {
+        return;
+    };
+    d.spans.push(Span {
+        range: r.clone(),
+        style: Style::Note,
+    });
+    let mut mark = |range: Range<usize>, glyph: Option<Glyph>| {
+        if !range.is_empty() {
+            d.marks.push(Mark {
+                range,
+                reveal: reveal.clone(),
+                hide: true,
+                glyph,
+            });
+        }
+    };
+    if name.bytes().all(|b| b.is_ascii_digit()) {
+        mark(r.start..label.start, None);
+        for (i, b) in name.bytes().enumerate() {
+            let at = label.start + i;
+            mark(at..at + 1, Some(Glyph::Raised(b - b'0')));
+        }
+        mark(label.end..r.end, None);
+    } else {
+        mark(r.start + 1..label.start, None);
+        mark(label.end + 1..r.end, None);
+    }
 }
 
 /// `tag` is a line break: `<br>`, `<br/>` or `<br />`, in any case.
@@ -1724,7 +1876,76 @@ mod tests {
             "> [!NOTE]\n",
             "[!TIP]",
             "***\n",
+            "[^1]",
+            "[^n]: ",
+            "![^1]",
         ])
+    }
+
+    /// Issue #139: a reference is one only if its footnote is defined, be
+    /// that in another block.
+    /// Found by the property test on CI: the labels of footnotes defined
+    /// elsewhere made a last line without a line break read as a task.
+    #[test]
+    fn labels_not_used_change_nothing() {
+        for t in ["* [ ]", "- [x]", "1. [ ]", "a [^1]\n\n* [ ]"] {
+            assert_eq!(decorate(t, 0), decorate_with(t, 0, &["zz"]), "{t:?}");
+        }
+        // One used still counts, in any case.
+        let used = decorate_with("a [^N]", 0, &["n"]);
+        assert_eq!(used.notes.len(), 1);
+    }
+
+    #[test]
+    fn footnotes() {
+        let t = "a[^1] b[^note] `[^1]` [^2]\n";
+        assert!(decorate(t, 0).notes.is_empty());
+        assert_eq!(note_labels(t).collect::<Vec<_>>(), ["1", "note", "1", "2"]);
+        let d = decorate_with(t, 10, &["1", "NOTE"]);
+        let notes: Vec<_> = d
+            .notes
+            .iter()
+            .map(|n| &t[n.range.start - 10..n.range.end - 10])
+            .collect();
+        assert_eq!(notes, ["[^1]", "[^note]"]);
+        // An escaped bracket is part of the label.
+        assert_eq!(note_labels("[^a\\]:b]").collect::<Vec<_>>(), ["a\\]:b"]);
+        let escaped = decorate("[^a\\]:b]: text\n", 0).notes;
+        assert_eq!(escaped[0].range, 0..9);
+        // Front Matter alone, and nothing after it.
+        let front = decorate_with("---\na: \"[^1]\"\n---\n", 0, &["1"]);
+        assert!(front.notes.is_empty() && front.spans.len() == 1);
+        let marks: Vec<_> = d
+            .marks
+            .iter()
+            .filter(|m| !matches!(&m.reveal, Reveal::Token(r) if r.start > 30))
+            .map(|m| (&t[m.range.start - 10..m.range.end - 10], m.glyph))
+            .collect();
+        let want = [
+            ("[^", None),
+            ("1", Some(Glyph::Raised(1))),
+            ("]", None),
+            ("^", None),
+            ("`", None),
+            ("`", None),
+        ];
+        assert_eq!(marks, want);
+        // The definition itself, and a reference in one.
+        let t = "[^12]: See[^12] it.\n\n    More.\n";
+        let d = decorate(t, 0);
+        let notes: Vec<_> = d
+            .notes
+            .iter()
+            .map(|n| (&t[n.range.clone()], n.definition))
+            .collect();
+        assert_eq!(notes, [("[^12]:", true), ("[^12]", false)]);
+        assert!(d
+            .marks
+            .iter()
+            .any(|m| m.reveal == Reveal::Line && &t[m.range.clone()] == "]:"));
+        // In a quote, and escaped.
+        let d = decorate_with("> x[^1] \\[^1]\n", 0, &["1"]);
+        assert_eq!(d.notes.len(), 1);
     }
 
     proptest! {
@@ -1734,7 +1955,9 @@ mod tests {
         #[test]
         fn decorations_stay_in_the_text(parts in prop::collection::vec(piece(), 0..30), base in 0usize..5) {
             let t: String = parts.concat();
-            let d = decorate(&t, base);
+            // A label that is not in the text changes nothing.
+            prop_assert_eq!(&decorate(&t, base), &decorate_with(&t, base, &["zz"]), "{:?}", &t);
+            let d = decorate_with(&t, base, &["1", "n"]);
             let ok = |r: &Range<usize>| {
                 r.start >= base && r.start <= r.end && r.end <= base + t.len()
                     && t.is_char_boundary(r.start - base) && t.is_char_boundary(r.end - base)
@@ -1751,6 +1974,9 @@ mod tests {
                 prop_assert!(!t[m.range.start - base..m.range.end - base].contains(['\n', '\r']));
                 // A glyph replaces a non-empty prefix.
                 prop_assert!(m.glyph.is_none() || !m.range.is_empty());
+            }
+            for n in &d.notes {
+                prop_assert!(ok(&n.range), "note {:?} in {:?}", n, t);
             }
             for l in &d.links {
                 prop_assert!(ok(&l.range), "link {:?} in {:?}", l, t);

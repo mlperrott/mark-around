@@ -27,9 +27,17 @@ pub(crate) struct RunStyle {
     pub alert: Option<Alert>,
     /// An inline image's chip: its picture sign and alt text.
     pub image: bool,
+    /// A footnote's label.
+    pub note: bool,
     /// Highlighted code's role, for its colour.
     pub syntax: Option<Role>,
 }
+
+/// The raised digits a footnote's number is drawn in.
+const RAISED: [&str; 10] = [
+    "\u{2070}", "\u{b9}", "\u{b2}", "\u{b3}", "\u{2074}", "\u{2075}", "\u{2076}", "\u{2077}",
+    "\u{2078}", "\u{2079}",
+];
 
 /// What a task checkbox's `[ ]` is drawn as: a box over a placeholder.
 pub(crate) const CHECKBOX_TEXT: &str = "\u{2003}";
@@ -334,7 +342,12 @@ impl LineView {
             // starting inside it.
             let lo = d.marks.partition_point(|m| m.range.start < start);
             let hi = d.marks.partition_point(|m| m.range.start < end);
+            // A raised digit is a label's text, not syntax.
+            let raised = |m: &&Mark| matches!(m.glyph, Some(Glyph::Raised(_)));
             for m in d.marks.get(lo..hi.max(lo)).unwrap_or_default() {
+                if raised(&m) {
+                    continue;
+                }
                 if let Reveal::Token(t) = &m.reveal {
                     let token =
                         (t.start >= start && t.end <= end).then(|| t.start - start..t.end - start);
@@ -350,6 +363,7 @@ impl LineView {
                     .get(lo..hi.max(lo))
                     .unwrap_or_default()
                     .iter()
+                    .filter(|m| !(raised(m) && revealed(m)))
                     .map(|m| {
                         let show = match (revealed(m), m.glyph) {
                             (true, _) => Show::Dim,
@@ -467,6 +481,13 @@ impl LineView {
                             },
                         )
                     }
+                    Glyph::Raised(n) => (
+                        RAISED[usize::from(n) % RAISED.len()],
+                        RunStyle {
+                            note: true,
+                            ..RunStyle::default()
+                        },
+                    ),
                     Glyph::Image => (
                         IMAGE_TEXT,
                         RunStyle {
@@ -497,6 +518,7 @@ impl LineView {
                         st.alert = Some(kind);
                     }
                     Style::ImageAlt => st.image = true,
+                    Style::Note => st.note = true,
                     // Source Mode's (`source_styled`).
                     Style::ListNumber | Style::Rule => {}
                 }

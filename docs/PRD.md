@@ -141,7 +141,9 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
     - *Copy* copies the source. *Copy Diagram as PNG* (at twice its size) and *Copy Diagram as SVG* are in a menu beside it, the Edit menu and the Command Palette, and act on the Diagram at the caret.
     - In Reading Mode a Find match in a hidden source tints the whole picture. Assistive technology reads a Diagram as an image named by its type, described by its source.
   - Front Matter is drawn as a dimmed code block in its language, highlighted with the YAML or TOML grammar: monospace, both fences always shown dimmed (nothing hides, line heights never change), and a small `YAML` or `TOML` badge after the opening fence, in Live Preview and Reading Mode. The Ribbon treats the caret in it as in a code block, rich paste into it is plain text, and assistive technology sees a code node named "Front matter (YAML)" or "Front matter (TOML)".
-  - Blockquotes, alerts, horizontal rules, footnotes and math. Until math is drawn, it shows as its source, dollar signs included.
+  - Blockquotes, alerts and horizontal rules.
+  - Footnotes: a reference (`[^1]`) and the start of its definition (`[^1]:`) are drawn as a raised number in the link colour, or as the label in brackets when it is not a number, until the caret reaches them. The number is the one written, not GitHub's order of first use. As on GitHub, a reference with no definition in the Document is text. Following one, as a link is followed, puts the caret at the footnote's text, and from the definition at its first reference; its tooltip shows the footnote. The context menu has *Go to Footnote* and *Go to Reference*.
+  - Math. Until it is drawn, it shows as its source, dollar signs included.
 - **Links:**
   - In Live Preview, a click places the cursor and **Cmd/Ctrl+Click** follows the link, with a tooltip saying so and where the link goes.
   - In Reading Mode, a click follows the link.
