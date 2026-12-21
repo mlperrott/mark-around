@@ -39,6 +39,7 @@ mod cli_install;
 mod clipboard_html;
 mod code_font;
 mod compare;
+mod context_menu;
 mod diagram_view;
 mod diagrams;
 mod edit;
@@ -105,7 +106,7 @@ struct Editor {
     /// The app's drawn Diagrams (`diagrams.rs`), once painted.
     diagram_store: Option<std::rc::Rc<diagrams::DiagramStore>>,
     /// The open menu of a Diagram, if any.
-    diagram_menu: Option<diagrams::DiagramMenu>,
+    open_menu: Option<context_menu::OpenMenu>,
     /// The file as last read or saved; `None` if it did not exist.
     disk: Option<DiskStamp>,
     /// An external change waiting for the user (the banner).
@@ -359,7 +360,7 @@ impl Editor {
             subscriptions: vec![],
             code_copied: None,
             diagram_store: None,
-            diagram_menu: None,
+            open_menu: None,
             journal_held: false,
             images_pending: 0,
             // The Document is a tab stop: Tab from the controls before it
@@ -1177,6 +1178,14 @@ impl Editor {
                     cx.notify();
                 }
             }))
+            .on_action(
+                cx.listener(move |this, _: &context_menu::ShowContextMenu, window, cx| {
+                    if this.make_resident(view) {
+                        this.context_menu_at_caret(window, cx);
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &CellBack, _, cx| {
                 if this.cell_tab(true) || this.list_tab(true) {
                     cx.notify();
@@ -1198,7 +1207,7 @@ impl Editor {
             .flex()
             .flex_col()
             .child(document)
-            .children(self.diagram_menu_element(view))
+            .children(self.menu_element(view))
             .tab_section(tab_order::DOCUMENT);
         // The banner and the status bar are outside the Editor element, so
         // their buttons are in the focus order: in the Editor, Tab is a
@@ -1439,6 +1448,7 @@ fn bind_editor_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere.
     let k = |m: &'static str, o: &'static str| if cfg!(target_os = "macos") { m } else { o };
     edit::bind_keys(cx);
+    context_menu::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("tab", InsertTab, Some("Editor")),
         KeyBinding::new("shift-tab", CellBack, Some("Editor")),

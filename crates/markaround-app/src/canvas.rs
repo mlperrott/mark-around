@@ -303,10 +303,22 @@ impl Element for EditorCanvas {
 
         let (editor, hitbox) = (self.editor.clone(), prepaint.hitbox.clone());
         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble
-                && ev.button == MouseButton::Left
-                && hitbox.is_hovered(window)
-            {
+            if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                return;
+            }
+            if crate::context_menu::opens(ev) {
+                editor.update(cx, |e, cx| {
+                    if !e.make_resident(view) {
+                        return;
+                    }
+                    window.focus(&e.view.focus, cx);
+                    e.context_click(ev.position, window, cx);
+                    // Or the editor, focused by a click, would take the
+                    // keyboard from the menu.
+                    window.prevent_default();
+                    cx.notify();
+                });
+            } else if ev.button == MouseButton::Left {
                 editor.update(cx, |e, cx| {
                     // A click in a view makes it the focused one. A view
                     // closed since this frame was drawn takes no clicks.

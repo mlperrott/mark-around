@@ -66,7 +66,7 @@ pub(crate) struct TableButton {
     pub(super) turned: bool,
     pub(crate) label: &'static str,
     pub(crate) action: fn() -> Box<dyn Action>,
-    pub(super) enabled: fn(&TableState) -> bool,
+    pub(crate) enabled: fn(&TableState) -> bool,
     /// Shown pressed when this returns `Some(true)`.
     pub(super) active: fn(&TableState) -> Option<bool>,
 }
