@@ -13,7 +13,9 @@ fn look(display: bool) -> Look {
 }
 
 fn drawn(source: &str, look: Look) -> Result<Math, String> {
-    start(source, look).wait(LONG).expect("done in time")
+    let _one = crate::contain::ONE_AT_A_TIME.lock();
+    let drawing = start(source, look).expect("a thread to draw on");
+    drawing.wait(LONG).expect("done in time")
 }
 
 /// The pixels of row `y` that are not clear.
@@ -133,4 +135,38 @@ fn letters_stand_on_the_baseline() {
     assert_eq!(ink(&m, foot + 1), 0, "and none below it");
     assert!(m.descent < 1.0);
     assert!(drawn("y", look(false)).unwrap().descent > 2.0);
+}
+
+/// Neon: math too large for its row was drawn at an em of one pixel,
+/// taller than the row, and a very wide one with hardly any pixels.
+#[test]
+fn math_that_cannot_fit_its_room_is_not_drawn() {
+    let row = Look {
+        room: (1e6, 22.0),
+        ..look(false)
+    };
+    let rows = vec!["x"; 40].join(r" \\ ");
+    let tall = format!(r"\begin{{matrix}} {rows} \end{{matrix}}");
+    for source in [tall.as_str(), r"\rule{500000em}{0.01em}"] {
+        match drawn(source, row) {
+            Ok(m) => assert!(m.ascent + m.descent <= 23.0, "{source}: {m:?}"),
+            Err(e) => assert!(e.contains("too large"), "{source}: {e}"),
+        }
+    }
+    assert!(drawn(&tall, row).is_err());
+    for bad in [f32::NAN, 0.0, -1.0, f32::INFINITY] {
+        let odd = [
+            Look { size: bad, ..row },
+            Look { scale: bad, ..row },
+            Look {
+                room: (bad, 22.0),
+                ..row
+            },
+        ];
+        for l in odd {
+            // Endless room is room enough.
+            let endless = l.room.0 == f32::INFINITY;
+            assert_eq!(drawn("x", l).is_err(), !endless, "{l:?}");
+        }
+    }
 }

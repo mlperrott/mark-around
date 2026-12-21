@@ -121,6 +121,13 @@ impl CanvasLayout {
             .iter()
             .find(|d| d.hidden && d.bounds.contains(&p))
     }
+
+    /// The middles of the pictures whose source is hidden.
+    #[cfg(test)]
+    pub(crate) fn hidden_pictures(&self) -> Vec<Point<Pixels>> {
+        let hidden = self.diagrams.iter().filter(|d| d.hidden);
+        hidden.map(|d| d.bounds.center()).collect()
+    }
 }
 
 /// The canvas of one view of a Document (`views.rs`).

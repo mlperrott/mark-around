@@ -16,7 +16,11 @@ fn main() {
         color: Rgb(0, 0, 0),
     };
     let t = Instant::now();
-    match start(source, look).wait(Duration::from_secs(30)) {
+    let Some(drawing) = start(source, look) else {
+        eprintln!("no thread to draw on");
+        return;
+    };
+    match drawing.wait(Duration::from_secs(30)) {
         Some(Ok(m)) => {
             println!(
                 "{:?}, {} x {}+{}",

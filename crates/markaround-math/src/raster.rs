@@ -18,6 +18,8 @@ const MAX_PIXELS: f32 = 3.0 * 1024.0 * 1024.0;
 const MAX_SIDE: f32 = 4096.0;
 /// Room around the math, in ems, for glyphs that lean out of their boxes.
 const PAD_EM: f32 = 0.15;
+/// The fewest device pixels a logical pixel is drawn with.
+const MIN_SCALE: f32 = 0.25;
 
 pub(crate) fn color(Rgb(r, g, b): Rgb) -> Color {
     let c = |v: u8| f32::from(v) / 255.0;
@@ -27,6 +29,10 @@ pub(crate) fn color(Rgb(r, g, b): Rgb) -> Color {
 /// Draw `list`, laid out in ems, as `look` says.
 pub(crate) fn raster(list: &DisplayList, look: &Look) -> Result<Math, String> {
     const TOO_LARGE: &str = "The math is too large to draw.";
+    let fine = |v: f32| v.is_finite() && v > 0.0;
+    if !(fine(look.size) && fine(look.scale) && look.room.0 > 0.0 && look.room.1 > 0.0) {
+        return Err("The math has no room.".into());
+    }
     let (w, up, down) = (list.width as f32, list.height as f32, list.depth as f32);
     let up = up.max(0.0);
     let down = down.max(0.0);
@@ -37,12 +43,12 @@ pub(crate) fn raster(list: &DisplayList, look: &Look) -> Result<Math, String> {
     if w <= 0.0 || tall <= 0.0 {
         return Err("The math shows nothing.".into());
     }
-    // An em in logical pixels, once it fits its room.
-    let em = look
-        .size
-        .min(look.room.0 / w)
-        .min(look.room.1 / tall)
-        .max(1.0);
+    // An em in logical pixels, once it fits its room. Under a pixel, it is
+    // past reading: its source is better.
+    let em = look.size.min(look.room.0 / w).min(look.room.1 / tall);
+    if em < 1.0 {
+        return Err(TOO_LARGE.into());
+    }
     let pad = (PAD_EM * em).ceil();
     let (box_w, box_h) = (w * em + 2.0 * pad, tall * em + 2.0 * pad);
     if box_w > 1e6 || box_h > 1e6 {
@@ -55,6 +61,11 @@ pub(crate) fn raster(list: &DisplayList, look: &Look) -> Result<Math, String> {
         .min((MAX_PIXELS / (box_w * box_h)).sqrt())
         .min(MAX_SIDE / box_w)
         .min(MAX_SIDE / box_h);
+    // Fewer pixels than that and the picture is a smear, and its box, on
+    // whole device pixels, strays from the math's.
+    if scale < MIN_SCALE {
+        return Err(TOO_LARGE.into());
+    }
     let px = em * scale;
     let above = ((up * em + pad) * scale).ceil();
     let below = ((down * em + pad) * scale).ceil();
@@ -178,18 +189,29 @@ impl Pen<'_> {
 
     /// A horizontal rule `t` thick with its middle at `y`, on whole pixels.
     fn rule(&mut self, (x, y): (f32, f32), w: f32, t: f32, dashed: bool, color: &Color) {
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && t.is_finite()) {
+            return;
+        }
         let t = t.round().max(1.0);
         let top = (y - t / 2.0).round();
         if !dashed {
             return self.rect(Rect::from_xywh(x, top, w, t), color);
         }
-        let dash = 4.0 * t;
-        // No more dashes than there are pixels to show them in.
+        let (dash, step) = (4.0 * t, 8.0 * t);
+        // No more dashes than there are pixels to show them in, on either
+        // side.
         let end = (x + w).min(self.map.width() as f32);
         let mut at = x;
+        if at < -dash {
+            at += ((-dash - at) / step).ceil() * step;
+        }
         while at < end {
             self.rect(Rect::from_xywh(at, top, dash.min(end - at), t), color);
-            at += 2.0 * dash;
+            let next = at + step;
+            if next <= at {
+                break;
+            }
+            at = next;
         }
     }
 
@@ -346,5 +368,31 @@ impl<F: Fn(f32, f32) -> (f32, f32)> OutlinePen for Outline<F> {
     }
     fn close(&mut self) {
         self.path.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Neon: a dashed rule far to the left never ended.
+    #[test]
+    fn a_dashed_rule_far_off_the_left_ends() {
+        let mut map = Pixmap::new(40, 10).unwrap();
+        let mut pen = Pen {
+            map: &mut map,
+            px: 10.0,
+            x: 0.0,
+            y: 0.0,
+            faces: HashMap::new(),
+        };
+        let black = Color::rgb(0.0, 0.0, 0.0);
+        for x in [-1e9, -1e12, -50.0, f32::NEG_INFINITY] {
+            pen.rule((x, 5.0), 1e12, 1.0, true, &black);
+        }
+        // Dashes from a far start keep their places: 4 on, 4 off.
+        pen.rule((-800.0, 5.0), 900.0, 1.0, true, &black);
+        let on = |x: u32| map.pixel(x, 5).is_some_and(|p| p.alpha() > 0);
+        assert!(on(0) && on(3) && on(8));
     }
 }

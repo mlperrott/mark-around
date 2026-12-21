@@ -100,8 +100,10 @@ impl Editor {
             return Some(self.buffer.len_bytes());
         }
         if let Some(d) = l.hidden_diagram(p) {
-            // On a picture: the start of its source.
-            let first = (d.lines.start + 1).min(n_lines.saturating_sub(1));
+            // On a picture: the start of its source, after a fence, but in
+            // the picture's lines (`$$x$$` has just one).
+            let last = d.lines.end.saturating_sub(1).max(d.lines.start);
+            let first = (d.lines.start + 1).min(last).min(n_lines.saturating_sub(1));
             return Some(self.buffer.line_start(first));
         }
         let Some(pl) = l.lines.iter().find(|pl| pl.line == line) else {

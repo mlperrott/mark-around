@@ -127,6 +127,9 @@ pub(crate) struct MathStore {
     /// Counts math finished in the background: widths measured before it
     /// are out of date.
     late: Cell<u64>,
+    /// The windows will be drawn again, to start math there was no thread
+    /// for.
+    retrying: Cell<bool>,
     patience: Cell<Duration>,
     bg: BackgroundExecutor,
     fg: ForegroundExecutor,
@@ -148,6 +151,7 @@ impl MathStore {
         let store = Rc::new(MathStore {
             inner: RefCell::default(),
             late: Cell::new(0),
+            retrying: Cell::new(false),
             patience: Cell::new(PATIENCE),
             bg: cx.background_executor().clone(),
             fg: cx.foreground_executor().clone(),
@@ -204,8 +208,21 @@ impl MathStore {
             scale,
             color: Rgb(c(text.r), c(text.g), c(text.b)),
         };
-        let drawing = markaround_math::start(source, look);
-        let done = drawing.wait(patience);
+        // As much math may be being drawn as may be at once: wait for a
+        // place while there is patience, then try again later.
+        let drawing = loop {
+            if let Some(d) = markaround_math::start(source, look) {
+                break d;
+            }
+            if now.elapsed() >= patience {
+                inner.waited += now.elapsed();
+                drop(inner);
+                self.retry();
+                return None;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        };
+        let done = drawing.wait(patience.saturating_sub(now.elapsed()));
         inner.waited += now.elapsed();
         if let Some(done) = done {
             drop(inner);
@@ -240,6 +257,25 @@ impl MathStore {
                 me.keep(key, done).ok();
                 me.late.set(me.late.get() + 1);
                 me.app.update(|cx| cx.refresh_windows());
+            })
+            .detach();
+    }
+
+    /// Draw the windows again soon, once.
+    fn retry(&self) {
+        if self.retrying.replace(true) {
+            return;
+        }
+        let (me, bg) = (self.app.clone(), self.bg.clone());
+        self.fg
+            .spawn(async move {
+                bg.timer(POLL).await;
+                me.update(|cx| {
+                    if let Some(g) = cx.try_global::<StoreGlobal>() {
+                        g.0.retrying.set(false);
+                    }
+                    cx.refresh_windows();
+                });
             })
             .detach();
     }
@@ -746,6 +782,27 @@ mod tests {
         });
     }
 
+    /// Neon: clicking `$$x$$`, on one line, put the caret on the next.
+    #[gpui_kit::test]
+    fn clicking_a_picture_shows_its_source(cx: &mut TestAppContext) {
+        let text = "$$x$$\n\nnext\n\n$$\ny\n$$\n\nend\n";
+        let (w, mut vcx) = painted(cx, text);
+        for (i, line) in [(0, 0), (1, 5)] {
+            with(w, &mut vcx, |e, _| {
+                e.move_to(e.buffer.len_bytes(), false, false);
+            });
+            settle(w, &mut vcx);
+            with(w, &mut vcx, |e, _| {
+                let middles = e.view.layout.as_ref().unwrap().hidden_pictures();
+                assert_eq!(middles.len(), 2);
+                let o = e.offset_at_point(middles[i]).unwrap();
+                assert_eq!(e.buffer.line_of(o), line);
+                e.move_to(o, false, false);
+                assert!(!e.math_looks()[i].hidden);
+            });
+        }
+    }
+
     #[gpui_kit::test]
     fn a_block_that_cannot_be_drawn_says_why(cx: &mut TestAppContext) {
         let text = "$$\nx^2\n$$\n\n$$\n\n$$\n\nend\n";
@@ -833,6 +890,25 @@ mod tests {
             }
         }
         panic!("never drawn");
+    }
+
+    /// Neon: each formula started a thread, however many there were; now
+    /// those there is no thread for yet wait their turn.
+    #[gpui_kit::test]
+    fn much_math_at_once_is_all_drawn(cx: &mut TestAppContext) {
+        let store = cx.update(MathStore::global);
+        store.patience.set(Duration::ZERO);
+        let line: String = (0..40).map(|i| format!("${i}x$ ")).collect();
+        let (w, mut vcx) = painted(cx, &format!("{line}\n\nend\n"));
+        for _ in 0..400 {
+            std::thread::sleep(Duration::from_millis(5));
+            vcx.executor().advance_clock(POLL * 2);
+            settle(w, &mut vcx);
+            if with(w, &mut vcx, |e, _| e.line_view(0).maths.len() == 40) {
+                return;
+            }
+        }
+        panic!("never all drawn");
     }
 
     #[gpui_kit::test]

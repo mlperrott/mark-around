@@ -64,10 +64,11 @@ pub struct Pixels {
 /// Math being drawn.
 pub struct Drawing(contain::Work<Result<Math, String>>);
 
-/// Start drawing `source`, the TeX without its dollars.
-pub fn start(source: &str, look: Look) -> Drawing {
+/// Start drawing `source`, the TeX without its dollars. None while as
+/// much math is being drawn as may be at once: try again later.
+pub fn start(source: &str, look: Look) -> Option<Drawing> {
     let source = source.to_string();
-    Drawing(contain::start(TIME, move || draw(&source, &look)))
+    contain::start(TIME, move || draw(&source, &look)).map(Drawing)
 }
 
 impl Drawing {
