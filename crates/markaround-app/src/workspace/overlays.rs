@@ -1037,7 +1037,7 @@ mod tests {
                 "Compact Ribbon",
                 "Classic Ribbon",
                 "Collapsed Ribbon",
-                "Hide Ribbon",
+                "Hidden Ribbon",
                 "New Window",
                 "About MarkAround",
                 "Copy Code Block",

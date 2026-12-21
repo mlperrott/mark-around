@@ -30,6 +30,7 @@
 use crate::cancel::CancelOnDrop;
 use crate::find::{FindMarks, Replaced};
 use crate::notice::Announced;
+use crate::tab_order::TabSection as _;
 use crate::views::ViewId;
 use crate::Editor;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -804,6 +805,7 @@ impl Render for FindBar {
         });
         // An invalid query is shown in its field: a red border.
         let field = div()
+            .tab_section(crate::tab_order::FIND_FIELD)
             .flex_1()
             .min_w(px(80.))
             .rounded(px(4.))
@@ -858,6 +860,7 @@ impl Render for FindBar {
                 .pl(px(26.))
                 .child(
                     div()
+                        .tab_section(crate::tab_order::REPLACE_FIELD)
                         .flex_1()
                         .min_w(px(80.))
                         .border_1()

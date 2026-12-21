@@ -82,7 +82,7 @@ impl DisplayMode {
             DisplayMode::Compact => "Compact Ribbon",
             DisplayMode::Classic => "Classic Ribbon",
             DisplayMode::Collapsed => "Collapsed Ribbon",
-            DisplayMode::Hidden => "Hide Ribbon",
+            DisplayMode::Hidden => "Hidden Ribbon",
         }
     }
 

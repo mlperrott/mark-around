@@ -56,10 +56,22 @@ fn an_untitled_document_has_one_name(cx: &mut TestAppContext) {
     let w = cx.add_window(|_, cx| Editor::open(None, cx.focus_handle()));
     w.update(cx, |e, _, _| {
         assert_eq!(e.file_name(), "Untitled.md");
-        assert_eq!(e.window_title(), "Untitled.md — MarkAround");
+        assert_eq!(e.window_title(), super::title("Untitled.md", false));
         assert_eq!(e.status_path(), "Untitled.md");
     })
     .unwrap();
+}
+
+/// Issue #154: Mac apps leave their own name out of the title, and show
+/// unsaved changes in the close button.
+#[test]
+fn window_titles_follow_the_platform() {
+    let shown = [super::title("a.md", false), super::title("a.md", true)];
+    if cfg!(target_os = "macos") {
+        assert_eq!(shown, ["a.md", "a.md"]);
+    } else {
+        assert_eq!(shown, ["a.md — MarkAround", "a.md • — MarkAround"]);
+    }
 }
 
 /// The window title names the file, never its folders; the status bar
@@ -69,9 +81,9 @@ fn the_title_names_the_file_and_the_status_bar_its_folder_path(cx: &mut TestAppC
     let d = open(cx, b"x");
     with(cx, &d, |e, _, _| {
         assert_eq!(e.file_name(), "doc.md");
-        assert_eq!(e.window_title(), "doc.md — MarkAround");
+        assert_eq!(e.window_title(), super::title("doc.md", false));
         type_at_end(e, "y");
-        assert_eq!(e.window_title(), "doc.md • — MarkAround");
+        assert_eq!(e.window_title(), super::title("doc.md", true));
         let folder = fs::canonicalize(d.path.parent().unwrap()).unwrap();
         e.images.folder = Some(folder.join("nope"));
         assert!(e.status_path().ends_with("doc.md"));

@@ -1244,11 +1244,8 @@ impl Editor {
                 .text_color(color)
                 .child(text)
         };
-        let dirty = if self.buffer.is_dirty() {
-            " (modified)"
-        } else {
-            ""
-        };
+        // Before the name, whose end a narrow pane cuts off.
+        let dirty = if self.buffer.is_dirty() { "• " } else { "" };
         // One line, which a narrow pane cuts short: the name first gives
         // way, then the items at the end.
         let stats = div()
@@ -1262,7 +1259,7 @@ impl Editor {
                     .flex_1()
                     .min_w(px(40.))
                     .truncate()
-                    .child(format!("{name}{dirty}")),
+                    .child(format!("{dirty}{name}")),
             )
             .child(format!("Ln {line}, Col {col}"))
             .child(self.view.mode.label())

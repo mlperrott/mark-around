@@ -81,13 +81,13 @@ impl Ribbon {
         });
         // The View Modes: each runs the Action that leads to it from the
         // current mode, as its button does; the current one does nothing.
-        let modes = VIEW_MODES.iter().map(|(_, label, _, mode)| {
+        let modes = VIEW_MODES.iter().map(|(_, _, _, mode)| {
             let action: Box<dyn Action> = if *mode == self.mode {
                 Box::new(NoAction)
             } else {
                 mode_action(self.mode, *mode)
             };
-            cmd("View", label, action, self.has_editor)
+            cmd("View", mode.label(), action, self.has_editor)
         });
         let toggles = [
             // Off in a Loose Document's window: no Folder to show.
@@ -288,8 +288,9 @@ mod tests {
             // A View Mode entry runs what its button runs; the current
             // one runs nothing.
             let commands = ribbon.read_with(&vcx, |r: &Ribbon, _| r.commands(false));
-            for (_, label, _, to) in super::VIEW_MODES {
-                let c = commands.iter().find(|c| c.label == *label).unwrap();
+            for (_, _, _, to) in super::VIEW_MODES {
+                let label = to.label();
+                let c = commands.iter().find(|c| c.label == label).unwrap();
                 if *to == mode {
                     assert!(gpui_kit::is_no_action(&*c.action), "{label}");
                 } else {

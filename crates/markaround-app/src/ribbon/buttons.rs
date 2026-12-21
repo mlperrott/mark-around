@@ -159,7 +159,8 @@ pub(crate) const INSERT_GROUPS: &[(&str, &str, &[CommandButton])] = &[
     ),
 ];
 
-/// The View Modes, in the View tab's order: (id, label, icon, mode).
+/// The View Modes, in the View tab's order: (id, the button's text, icon,
+/// mode). Elsewhere a mode goes by its full name (`ViewMode::label`).
 pub(super) const VIEW_MODES: &[(&str, &str, assets::IconName, ViewMode)] = &[
     (
         "mode-live",

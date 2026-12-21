@@ -30,6 +30,11 @@ pub(crate) const PANE_VIEW: isize = 1;
 pub(crate) const FIND_BAR: isize = 0;
 pub(crate) const VIEW: isize = 1;
 
+/// The Find Bar's: Tab goes from Find to Replace, then to the buttons,
+/// which are in no section (so 0).
+pub(crate) const FIND_FIELD: isize = -2;
+pub(crate) const REPLACE_FIELD: isize = -1;
+
 /// A View's: the external-change banner, the status bar's Notice, then
 /// the Document.
 pub(crate) const BANNER: isize = 0;
