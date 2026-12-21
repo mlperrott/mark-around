@@ -30,8 +30,8 @@ use panes::{Pane, PaneView};
 pub(crate) use quit::{init as init_quit, quit, Quit};
 use windows::*;
 pub(crate) use windows::{
-    about_anywhere, alert_anywhere, all, new_window, open_anywhere, open_dropped_in_window,
-    open_in_window, open_window, open_window_or_report, reopen, reveal,
+    about_anywhere, alert_anywhere, all, new_window, open_anywhere, open_as_source, open_chosen,
+    open_dropped_in_window, open_in_window, open_window, open_window_or_report, reopen, reveal,
 };
 
 actions!(
@@ -266,6 +266,7 @@ impl Workspace {
     /// Show `dir` as this window's Folder and keep it current.
     pub(crate) fn set_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
         let root = canonical_path(dir);
+        crate::recent::note(&root, true, cx);
         self.folder = Some(FolderTree::new(root.clone()));
         // Open tabs follow the window's new Folder, for remote image
         // consent "always for this Folder"; their blocked images may now
@@ -566,10 +567,13 @@ impl Workspace {
     }
 }
 
+/// How many recent files and Folders an empty pane offers.
+const EMPTY_RECENT: usize = 5;
+
 impl Workspace {
     /// What a pane shows with no Document open (only a Folder's window
     /// has none): the Critter and the ways to open one.
-    fn empty_pane(&self, second: bool, window: &Window) -> Stateful<Div> {
+    fn empty_pane(&self, second: bool, window: &Window, cx: &App) -> Stateful<Div> {
         let empty = self.folder.as_ref().is_some_and(FolderTree::is_empty);
         let (title, hint) = if empty {
             (
@@ -591,7 +595,17 @@ impl Workspace {
             actions.insert(0, ("Go to File", Box::new(crate::overlay::QuickSwitcher)));
         }
         let id = if second { "empty-pane-2" } else { "empty-pane" };
-        crate::about::empty_state(id, title, hint, actions, window)
+        // The files and Folders opened last, but for the one shown.
+        let recent = crate::recent::list(cx)
+            .iter()
+            .filter(|r| self.folder_root() != Some(r.path.as_path()))
+            .take(EMPTY_RECENT)
+            .map(|r| {
+                let path = r.path.clone();
+                (r.label(), crate::recent::OpenRecent { path })
+            })
+            .collect();
+        crate::about::empty_state(id, title, hint, actions, recent, window)
     }
 }
 
@@ -613,7 +627,7 @@ impl Workspace {
                 .min_h(px(0.))
                 .min_w(px(0.))
                 .tab_section(section)
-                .child(self.empty_pane(second, window))
+                .child(self.empty_pane(second, window, cx))
                 .into_any_element();
         };
         let ribbon = self.ribbon.clone();

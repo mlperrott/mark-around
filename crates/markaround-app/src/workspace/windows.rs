@@ -227,6 +227,54 @@ pub(crate) fn open_anywhere(folder: bool, cx: &mut App) {
     });
 }
 
+/// Open `path`, which the user chose from a list, as the OS's open would.
+/// Not while a window has a dialog or a "Save changes?" up.
+pub(crate) fn open_chosen(path: PathBuf, cx: &mut App) {
+    // As `open_anywhere`: the Action runs inside a window's update.
+    cx.defer(move |cx| {
+        if !busy_anywhere(cx) {
+            crate::os_open::open_in_turn(vec![path], cx);
+        }
+    });
+}
+
+/// Open `path` as the OS's open would, in Source Mode (the settings file,
+/// which is not Markdown); one already open keeps its View Mode. Not while
+/// a window has a dialog or a "Save changes?" up.
+pub(crate) fn open_as_source(path: PathBuf, cx: &mut App) {
+    // As `open_anywhere`: the Action runs inside a window's update.
+    cx.defer(move |cx| {
+        if busy_anywhere(cx) {
+            return;
+        }
+        let was_open = crate::lifecycle::editor_for(&path, cx).is_some();
+        crate::window_queue::queued(cx, move |cx| {
+            let opening = crate::os_open::open(vec![path.clone()], cx);
+            cx.spawn(async move |cx| {
+                opening.await;
+                if was_open {
+                    return;
+                }
+                cx.update(|cx| {
+                    let Some(id) = crate::lifecycle::editor_for(&path, cx) else {
+                        return;
+                    };
+                    let editor = all(cx).into_iter().find_map(|(_, ws)| {
+                        ws.read(cx).editors().find(|e| e.entity_id() == id).cloned()
+                    });
+                    if let Some(e) = editor {
+                        e.update(cx, |e, cx| {
+                            e.set_view_mode(crate::live::ViewMode::Source);
+                            cx.notify();
+                        });
+                    }
+                });
+            })
+        })
+        .detach();
+    });
+}
+
 /// Some window has a dialog up, or is asking "Save changes?" (or the Save
 /// As it led to). Call it outside any window's update.
 fn busy_anywhere(cx: &mut App) -> bool {

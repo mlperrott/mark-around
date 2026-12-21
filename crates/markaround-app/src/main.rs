@@ -38,6 +38,7 @@ mod cells;
 mod cli_install;
 mod clipboard_html;
 mod code_font;
+mod compare;
 mod diagram_view;
 mod diagrams;
 mod edit;
@@ -54,6 +55,7 @@ mod paste;
 mod paths;
 mod placement;
 mod preview;
+mod recent;
 mod settings;
 mod structure;
 mod tab_order;
@@ -853,6 +855,8 @@ impl Editor {
         if self.write_to(&path) {
             // Its key moves with its journal's.
             self.claim_path(cx);
+            settings::saved(&path, cx);
+            recent::note(&path, false, cx);
             Ok(())
         } else {
             Err(self.status.text().unwrap_or("Save failed.").to_owned())
@@ -1454,6 +1458,7 @@ fn bind_all_keys(cx: &mut App) {
     bind_editor_keys(cx);
     workspace::bind_keys(cx);
     ribbon::bind_keys(cx);
+    settings::bind_keys(cx);
 }
 
 /// Open the windows this launch named and the unsaved work left by the one
@@ -1566,6 +1571,7 @@ fn main() {
         gpui_kit::init(cx);
         // Before the bindings: the KeyTips shortcut is the user's.
         cx.set_global(settings::UserSettings::load(settings::settings_path()));
+        cx.set_global(recent::Recents::load(recent::file()));
         // The user's Appearance, until each window tells the system's.
         appearance::follow(cx.window_appearance(), cx);
         // Documents macOS sent with the launch count as named: no

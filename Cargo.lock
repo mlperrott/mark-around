@@ -4493,6 +4493,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "serde_json",
+ "similar",
  "tempfile",
  "unicode-segmentation",
  "ureq",

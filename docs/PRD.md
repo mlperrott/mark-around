@@ -80,7 +80,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - A crash-recovery journal keeps unsaved work without touching the real file. Opening the file after a crash brings the work back as unsaved changes. If the file changed or was deleted in the meantime, the banner for external changes shows above them.
     - The next launch reopens every Document left with unsaved work, Untitled ones included, as tabs; a file named on the launch is the one shown. It leaves alone the work of another MarkAround still running. If the app ends while reopening the work, the next launch leaves it and says so, and the one after tries again.
   - Autosave is an optional setting.
-- **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner above it with *Reload / Keep mine / Compare*, which has no **×**: the user must choose. Its buttons are in the focus order, so Shift+Tab from the Document reaches them.
+- **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner above it with *Reload / Keep mine / Compare*, which has no **×**: the user must choose. Its buttons are in the focus order, so Shift+Tab from the Document reaches them. *Compare* shows in a dialog, line by line, how the file and the Document's text differ, with the same two choices; if the file changes again meanwhile, choosing shows the new comparison first.
 - **Undo:**
   - Undo history survives saves within a session.
   - An external reload is one undoable step.
@@ -95,6 +95,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - **Open File** (`Cmd/Ctrl+O`) opens the file the user picks, whatever its extension.
 - **Open Folder** (`Cmd/Ctrl+Shift+O`) gives a live-watched file tree. It shows all files except `.git` and `.DS_Store`, but only Markdown files (`.md`, `.markdown`, `.mdown` and `.mkd`, in any case) open in the editor; the Quick Switcher, full-text search, drag-and-drop and links use the same rule.
   - The tree works from the keyboard as the Outline panel does: *Focus File Tree* (`Cmd/Ctrl+Alt+Shift+X`, or the Command Palette) gives it the keyboard, showing it if hidden; Up, Down, Home and End move; Right expands a folder or goes into it, Left collapses it or goes to its parent; `Enter` opens a file or toggles a folder; `Escape` returns to the Document. For assistive technology it is a tree whose active descendant is the keyboard's row.
+- **Open Recent** (the File menu) lists the last 12 files and Folders opened, most recent first, across launches, and *Clear Recent* empties it. A Folder's window with no Document open offers the last five. One that is gone is said to be, and dropped from the list. The list is kept on this computer only.
 - **Quick Switcher** (`Cmd/Ctrl+P`): fuzzy search over the Folder's Markdown files by name.
 - **Command Palette** (`Cmd/Ctrl+Shift+P`): fuzzy search over commands.
 - **Full-text search** (`Cmd/Ctrl+Shift+F`): across the Folder's Markdown files, with match previews: the first 200 in all and the first 20 in a file, then a row that opens the file at its next match.
@@ -202,7 +203,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 ### 4.5 Ribbon
 
 - The Ribbon spans the window, above the file tree, the Outline and every Pane's tabs. In a window too narrow for a tab's commands, a button at their end opens them all over the Document, as the Collapsed Ribbon does; KeyTips open them the same way.
-- **File menu (Windows, Linux):** with no menu bar, the tab strip starts with a *File* button opening a menu of New File, New Window, Open File, Open Folder, Save, Save As, Close Tab, About and Quit, each running the same Action as its shortcut. It works from the keyboard (Up, Down, Enter, Escape) and KeyTips open it with `F`.
+- **File menu (Windows, Linux):** with no menu bar, the tab strip starts with a *File* button opening a menu of New File, New Window, Open File, Open Folder, Open Recent, Save, Save As, Close Tab, Settings, About and Quit, each running the same Action as its shortcut. It works from the keyboard (Up, Down, Enter, Escape) and KeyTips open it with `F`.
 - **Tabs:**
   - **Home:** Bold, Italic, Strikethrough, Inline Code and Clear Formatting; a heading dropdown; Blockquote; Alert; bulleted, numbered and task lists; Indent and Outdent. With nothing selected, Bold, Italic, Strikethrough and Inline Code act on the word at the caret. At the end of text that has the style, they end it instead: the text keeps it, and what is typed next does not have it.
   - **Insert:** a table grid picker; CSV/TSV to table (it acts on text that is not yet a table, so it cannot live on Table Tools); Link; Image; Horizontal Rule; Footnote; Code Block (with a language picker); Diagram (a type picker, each inserting a short working example); inline and block Math.
@@ -221,6 +222,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - Dropping an image copies it to a configurable attachments folder and inserts a link. An image pasted from the clipboard (a screenshot, a browser's Copy Image) is written there too, as `pasted-YYYYMMDD-HHMMSS.png` (BMP and TIFF re-encoded as PNG; PNG, JPEG, GIF and WebP as they are), and linked the same way; it needs a saved Document. When the clipboard also holds text or HTML that says more than the image (a spreadsheet's cells), the text pastes. On macOS GPUI gives no image when the pasteboard also holds text.
 - **Appearance:** the app follows the system's light and dark appearance live, in every window: the Document, the Ribbon, tabs, panels, dialogs and status bar together. The user can pick Light or Dark instead (System is the default) from the View tab's Appearance menu, its KeyTips, the View menu or the Command Palette; the choice is remembered per user and applies to every window. MarkAround ships one Theme per Appearance; more themes are later work.
 - MarkAround registers as a handler for `.md` files.
+- **Settings** (`Cmd/Ctrl+,`, the app menu on macOS, the File menu elsewhere, or the Command Palette) opens the user's settings file, `settings.conf`, as a Document in Source Mode, with a note on each setting. Saving it puts the changes to use at once. The file's own lines and comments are never lost.
 - **macOS menu bar:** the app menu, File, Edit, Format, Insert, View, Window and Help. Every item dispatches the Action its shortcut, Ribbon button and Command Palette entry run, so the menus hold no command logic; the Edit menu's items also work in text fields. Window has Minimize (`Cmd+M`) and Zoom.
 
 ### 4.7 Accessibility

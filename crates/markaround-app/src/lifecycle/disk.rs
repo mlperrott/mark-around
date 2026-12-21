@@ -1,5 +1,5 @@
 //! Following the file on disk: checking it for external changes, taking
-//! them in, and the Reload / Keep mine banner.
+//! them in, and the Reload / Keep mine / Compare banner.
 
 use super::*;
 use markaround_text::journal::content_hash;
@@ -244,20 +244,23 @@ impl Editor {
         };
         let stamp = DiskStamp::of(&path).ok();
         match std::fs::read(&path) {
-            Ok(bytes) => {
-                if self.apply_disk(&bytes) {
-                    self.disk = stamp;
-                }
-            }
+            Ok(bytes) => self.reload_from(&bytes, stamp),
             Err(e) => self
                 .status
                 .set(crate::notice::Notice::error(format!("Cannot reload: {e}"))),
         }
     }
 
+    /// Reload from `bytes`, read from the file just after its `stamp`.
+    pub(crate) fn reload_from(&mut self, bytes: &[u8], stamp: Option<DiskStamp>) {
+        if self.apply_disk(bytes) {
+            self.disk = stamp;
+        }
+    }
+
     /// Banner action: keep this text, and let the next save replace the
     /// file as it is now.
-    pub(super) fn keep_mine(&mut self) {
+    pub(crate) fn keep_mine(&mut self) {
         match self.external.take() {
             Some(External::Changed(hash)) => self.base_hash = hash,
             Some(External::Deleted) => self.base_hash = content_hash(b""),
@@ -396,7 +399,18 @@ impl Editor {
                     "keep-mine",
                     if reload { "Keep mine" } else { "Dismiss" },
                     Self::keep_mine,
-                )),
+                ))
+                .children(reload.then(|| {
+                    Button::new("compare")
+                        .debug_selector(|| "compare".into())
+                        .label("Compare")
+                        .small()
+                        .outline()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|e, _, window, cx| {
+                            e.compare_with_file(window, cx);
+                        }))
+                })),
         )
     }
 }
