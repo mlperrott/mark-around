@@ -3,6 +3,7 @@
 //! syntax away from the caret is hidden or dimmed; in Source Mode a line is
 //! drawn as it is, coloured. Pure logic, so it is tested without a window.
 
+use crate::math::Spot;
 use crate::tables::{RowKind, TableRow};
 use markaround_highlight::Role;
 use markaround_syntax::decorate::{Alert, Decorations, Glyph, Mark, Reveal, Span, Style};
@@ -29,6 +30,8 @@ pub(crate) struct RunStyle {
     pub image: bool,
     /// A footnote's label.
     pub note: bool,
+    /// The character a picture of math stands for ([`MATH_TEXT`]).
+    pub math: bool,
     /// Highlighted code's role, for its colour.
     pub syntax: Option<Role>,
 }
@@ -44,6 +47,19 @@ pub(crate) const CHECKBOX_TEXT: &str = "\u{2003}";
 pub(crate) const BULLET_TEXT: &str = "\u{2022}";
 /// The picture sign an inline image's chip starts with, for its `![`.
 pub(crate) const IMAGE_TEXT: &str = "\u{25A3}";
+
+/// What math drawn in a line stands as in its display: one character that is
+/// a word of its own, made as wide as the picture drawn over it
+/// (`canvas/shape.rs`).
+pub(crate) const MATH_TEXT: &str = "\u{FFFC}";
+
+/// A picture of math on a line, and the display offset of its
+/// [`MATH_TEXT`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MathAt {
+    pub disp: usize,
+    pub picture: std::rc::Rc<crate::math::Picture>,
+}
 
 /// What a line break in a table cell (`<br>`) stands as in a line's
 /// display. A cell's rows are cut there (`LineView::breaks`), so it is only
@@ -88,6 +104,8 @@ enum Show {
     Dim,
     Hidden,
     Glyph(Glyph),
+    /// As the picture of the math of this index.
+    Math(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +144,8 @@ pub(crate) struct LineView {
     /// What a lazy continuation line of a list item is indented by, to
     /// start under the item's text: as wide as this text, as prose.
     pub lead: String,
+    /// The math drawn in the line, in order.
+    pub maths: Vec<MathAt>,
 }
 
 /// What deleting a drawn range of a line takes (`LineView::deletion`).
@@ -190,6 +210,7 @@ impl LineView {
             syntax: vec![],
             crossing: vec![],
             lead: String::new(),
+            maths: vec![],
         }
     }
 
@@ -291,6 +312,17 @@ impl LineView {
     /// The line in Live Preview. `start` is its document offset; `decos`
     /// are the decorations of the blocks it belongs to.
     pub(crate) fn live(text: &str, start: usize, decos: &[&Decorations], cur: &Cursor) -> Self {
+        Self::live_with(text, start, decos, cur, &[])
+    }
+
+    /// [`Self::live`], with `maths` shown as pictures.
+    pub(crate) fn live_with(
+        text: &str,
+        start: usize,
+        decos: &[&Decorations],
+        cur: &Cursor,
+        maths: &[Spot],
+    ) -> Self {
         let end = start + text.len();
         let on_line = cur.caret >= start && cur.caret <= end;
         let selected = |r: &Range<usize>| cur.sel.start < r.end && cur.sel.end > r.start;
@@ -388,6 +420,16 @@ impl LineView {
             );
         }
 
+        // Before any other mark in it, such as an escaped pipe's `\`. Math
+        // over several lines is drawn on its first, and its others hide.
+        let math = maths.iter().enumerate().filter(|(_, m)| overlaps(&m.range));
+        let math = math.map(|(i, m)| {
+            let r = m.range.start.max(start)..m.range.end.min(end);
+            let first = m.range.start >= start && m.picture.is_some();
+            (r, if first { Show::Math(i) } else { Show::Hidden })
+        });
+        marks.splice(0..0, math);
+
         let mut heading = None;
         let mut code_block = false;
         let mut rule = false;
@@ -438,6 +480,7 @@ impl LineView {
             syntax,
             crossing,
             lead,
+            maths: vec![],
         };
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
@@ -458,6 +501,21 @@ impl LineView {
                 .filter(|(r, _)| inside(r))
                 .find(|m| m.1 != Show::Dim && !revealed_around(&m.0));
             if show.is_some_and(|m| m.1 == Show::Hidden) {
+                continue;
+            }
+            if let Some(&(ref r, Show::Math(i))) = show {
+                // One picture, whatever spans cut its source.
+                if let Some(p) = maths[i].picture.as_ref().filter(|_| da == r.start) {
+                    v.maths.push(MathAt {
+                        disp: v.display.len(),
+                        picture: p.clone(),
+                    });
+                    let st = RunStyle {
+                        math: true,
+                        ..RunStyle::default()
+                    };
+                    v.push(a, r.end - start, MATH_TEXT, st, true);
+                }
                 continue;
             }
             if let Some(&(ref r, Show::Glyph(g))) = show {
@@ -782,6 +840,28 @@ impl LineView {
             }
         }
         self.display.len()
+    }
+
+    /// The display offset a range that ends at line offset `buf` ends at: as
+    /// [`Self::disp_of`], but past a picture of math it ends inside, so the
+    /// whole of it is marked.
+    pub(crate) fn disp_end(&self, buf: usize) -> usize {
+        let d = self.disp_of(buf);
+        let within = |m: &&MathAt| {
+            let mut segs = self.segs.iter();
+            m.disp == d && segs.any(|s| s.disp == d && s.glyph && s.buf < buf)
+        };
+        match self.maths.iter().find(within) {
+            Some(_) => d + MATH_TEXT.len(),
+            None => d,
+        }
+    }
+
+    /// The pictures of math in display range `disp`.
+    pub(crate) fn maths_in(&self, disp: &Range<usize>) -> &[MathAt] {
+        let from = self.maths.partition_point(|m| m.disp < disp.start);
+        let to = self.maths.partition_point(|m| m.disp < disp.end);
+        self.maths.get(from..to).unwrap_or_default()
     }
 
     /// Line offset of display offset `disp`. At a boundary with hidden text

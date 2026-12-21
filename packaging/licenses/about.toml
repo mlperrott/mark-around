@@ -46,3 +46,15 @@ license = "ISC AND (Apache-2.0 OR ISC)"
 path = "LICENSE"
 license = "ISC"
 checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
+
+# The KaTeX fonts math is drawn with are under the OFL, which deny.toml
+# allows for this crate only (ADR-0006). The crate's own `license` names
+# only its code's.
+[ratex-katex-fonts]
+accepted = ["OFL-1.1"]
+[ratex-katex-fonts.clarify]
+license = "MIT AND OFL-1.1"
+[[ratex-katex-fonts.clarify.files]]
+path = "fonts/OFL.txt"
+license = "OFL-1.1"
+checksum = "f19c674290e5dc79f02e8efe16139ab56a06a7128876f5b1579ffd0db5bc897e"

@@ -43,6 +43,12 @@ impl GridRow<'_> {
             .disp_of(o.clamp(self.start, self.end) - self.start)
     }
 
+    /// The display offset a range ending at `o` ends at.
+    fn disp_end(&self, o: usize) -> usize {
+        self.view
+            .disp_end(o.clamp(self.start, self.end) - self.start)
+    }
+
     /// The whole of cell `c`.
     fn cell_box(&self, c: &PaintedCell) -> Bounds<Pixels> {
         Bounds::new(point(self.left + c.x, self.top), size(c.w, self.h))
@@ -90,7 +96,7 @@ impl Drawing {
         let shows = r.right - r.left;
         let (under_from, quads_from) = (self.layers.under.len(), self.layers.quads.len());
         table_quads(&r, &mut self.layers);
-        self.cell_text(&r, scroll_x, max_x);
+        self.cell_text(&r, scroll_x, max_x, window);
         self.table_box(e, &r, scroll_x, max_x);
         self.cell_marks(s, &r);
         self.cell_selection(s, &r);
@@ -118,8 +124,24 @@ impl Drawing {
 
     /// The cells' text, faded into the row's own fill where there is more
     /// to scroll to.
-    fn cell_text(&mut self, r: &GridRow, scroll_x: Pixels, max_x: Pixels) {
+    fn cell_text(&mut self, r: &GridRow, scroll_x: Pixels, max_x: Pixels, window: &Window) {
         for c in r.cells {
+            let maths = r.view.maths_in(&c.disp);
+            if !maths.is_empty() {
+                let at = |i: usize| point(r.left + c.row_x(i), r.top + px(LINE_H) * i as f32);
+                let cut = Some((r.left, r.right));
+                let layers = &mut self.layers;
+                paint_math(
+                    maths,
+                    &c.rows,
+                    c.disp.start,
+                    at,
+                    px(LINE_H),
+                    cut,
+                    window,
+                    layers,
+                );
+            }
             for (i, _, text) in c.rows.iter() {
                 let at = point(r.left + c.row_x(i), r.top + px(LINE_H) * i as f32);
                 let cut = Some((r.left, r.right));
@@ -180,7 +202,7 @@ impl Drawing {
     /// cover.
     fn cell_marks(&mut self, s: &FrameView, r: &GridRow) {
         for ((m, tint), fades) in s.marks(r.start, r.end, true) {
-            let (from, to) = (r.disp(m.start), r.disp(m.end));
+            let (from, to) = (r.disp(m.start), r.disp_end(m.end));
             for c in r.cells {
                 let (a, b) = (from.max(c.disp.start), to.min(c.disp.end));
                 if a >= b {
@@ -214,7 +236,7 @@ impl Drawing {
         if !s.reading || sel.is_empty() || sel.start > r.end || r.start > sel.end {
             return;
         }
-        let (from, to) = (r.disp(sel.start), r.disp(sel.end));
+        let (from, to) = (r.disp(sel.start), r.disp_end(sel.end));
         for c in r.cells {
             let through = from <= c.disp.start
                 && c.disp.end <= to

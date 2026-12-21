@@ -41,6 +41,8 @@ use frame::*;
 use paint::*;
 use scroll::*;
 pub(crate) use scroll::{ScrollAnchor, ScrollDrag};
+#[cfg(test)]
+pub(crate) use shape::table_columns as column_widths;
 use shape::*;
 use sideways::*;
 pub(crate) use sideways::{SideBarDrag, SideScrolls};

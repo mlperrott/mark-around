@@ -237,6 +237,17 @@ impl Rows {
         (row, self.row_x(row) + x)
     }
 
+    /// The row, x on it and row's text of the glyph drawn for the character
+    /// at display offset `d`, wherever in a row of mixed directions it is.
+    pub(crate) fn glyph_at(&self, d: usize) -> Option<(usize, Pixels, &ShapedLine)> {
+        let row = self.row_of(d);
+        let shaped = self.rows.get(row)?;
+        let i = d.checked_sub(self.range(row).start)?;
+        let mut glyphs = shaped.runs.iter().flat_map(|r| &r.glyphs);
+        let x = glyphs.find(|g| g.index == i)?.position.x;
+        Some((row, self.row_x(row) + x, shaped))
+    }
+
     /// The widest row's right edge.
     pub(crate) fn width(&self) -> Pixels {
         self.iter()

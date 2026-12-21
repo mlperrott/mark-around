@@ -1,7 +1,7 @@
 name: size
 # PRD 3 binary-size and idle-memory gates, only when dependencies or build
-# settings change, or the highlighter or the Diagram renderer, which hold
-# most of both: other changes barely move either, and the weekly workflow
+# settings change, or the highlighter, or the Diagram or math renderer, which
+# hold most of both: other changes barely move either, and the weekly workflow
 # checks main anyway. One dist build (fat LTO), so Ubuntu only; the memory
 # job runs the binary the size job built. Pushes to main run them too,
 # under the same condition, to save the dist cache PRs start from.
@@ -42,7 +42,7 @@ jobs:
         run: |
           # Any Cargo.toml (dependencies, [profile.dist]), Cargo.lock, build
           # scripts, cargo config, the toolchain, markaround-highlight,
-          # markaround-mermaid and the gates themselves (with the memory
+          # markaround-mermaid, markaround-math and the gates themselves (with the memory
           # gate's baseline and Document, and this workflow).
           if [[ "$EVENT" == "pull_request" ]]; then
             range="origin/$BASE_REF...HEAD"
@@ -56,7 +56,7 @@ jobs:
           # An unknown base (a force push past it): check to be safe.
           if ! changed=$(git diff --name-only "$range" 2>/dev/null); then
             echo "run=true" >> "$GITHUB_OUTPUT"
-          elif grep -qE '(^|/)(Cargo\.toml|Cargo\.lock|build\.rs)$|^\.cargo/|^rust-toolchain|^scripts/budget-(size|memory)|^scripts/fixtures/budget-memory\.md$|^crates/markaround-(highlight|mermaid)/|^\.github/workflows/size\.yml$' <<<"$changed"; then
+          elif grep -qE '(^|/)(Cargo\.toml|Cargo\.lock|build\.rs)$|^\.cargo/|^rust-toolchain|^scripts/budget-(size|memory)|^scripts/fixtures/budget-memory\.md$|^crates/markaround-(highlight|mermaid|math)/|^\.github/workflows/size\.yml$' <<<"$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

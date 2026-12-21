@@ -55,6 +55,14 @@ pub(crate) struct GridTable {
     pub model: Rc<TableModel>,
 }
 
+impl LiveState {
+    /// `line` is in a top-level table, as of the last refresh.
+    pub(crate) fn in_table(&self, line: usize) -> bool {
+        let i = self.tables.partition_point(|t| t.lines.end <= line);
+        self.tables.get(i).is_some_and(|t| t.lines.start <= line)
+    }
+}
+
 impl Editor {
     /// The tables (a range of indices into `tables`) shown as raw text:
     /// those a selection or IME composition reaches into, unless it stays
@@ -121,9 +129,7 @@ impl Editor {
             return false;
         }
         self.refresh_live();
-        let t = &self.live.tables;
-        let i = t.partition_point(|t| t.lines.end <= line);
-        t.get(i).is_some_and(|t| t.lines.start <= line)
+        self.live.in_table(line)
     }
 
     /// The lines of the table, grid or raw, `line` is in. None in Source

@@ -51,6 +51,7 @@ mod images;
 mod insert;
 mod lists;
 mod live;
+mod math;
 mod notice;
 mod paste;
 mod paths;
@@ -105,6 +106,8 @@ struct Editor {
     images: images::EditorImages,
     /// The app's drawn Diagrams (`diagrams.rs`), once painted.
     diagram_store: Option<std::rc::Rc<diagrams::DiagramStore>>,
+    /// The app's drawn math (`math.rs`), once painted.
+    math_store: Option<std::rc::Rc<math::MathStore>>,
     /// The open menu of a Diagram, if any.
     open_menu: Option<context_menu::OpenMenu>,
     /// The file as last read or saved; `None` if it did not exist.
@@ -360,6 +363,7 @@ impl Editor {
             subscriptions: vec![],
             code_copied: None,
             diagram_store: None,
+            math_store: None,
             open_menu: None,
             journal_held: false,
             images_pending: 0,
@@ -1538,13 +1542,13 @@ fn quit_unless_a_window_opens(cx: &mut App) {
 
 /// End the app on a panic, once it is reported: carrying on with state half
 /// changed could harm the user's file, and the recovery journal has their
-/// edits. Only a panic while drawing a Diagram is let through, to become
-/// that Diagram's error (ADR-0005): it holds none of the app's state.
+/// edits. Only a panic while drawing a Diagram or math is let through, to
+/// become its error (ADR-0005, ADR-0006): it holds none of the app's state.
 fn abort_on_panic() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         report(info);
-        if !markaround_mermaid::contained() {
+        if !markaround_mermaid::contained() && !markaround_math::contained() {
             journal_writer::finish_all(LAST_WRITES);
             std::process::abort();
         }

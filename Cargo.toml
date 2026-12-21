@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/markaround-text", "crates/markaround-syntax", "crates/markaround-highlight", "crates/markaround-table", "crates/markaround-search", "crates/markaround-html", "crates/markaround-app", "crates/markaround-ipc", "crates/markaround-cli", "crates/markaround-icons", "crates/markaround-mermaid"]
+members = ["crates/markaround-text", "crates/markaround-syntax", "crates/markaround-highlight", "crates/markaround-table", "crates/markaround-search", "crates/markaround-html", "crates/markaround-app", "crates/markaround-ipc", "crates/markaround-cli", "crates/markaround-icons", "crates/markaround-mermaid", "crates/markaround-math"]
 
 [workspace.package]
 version = "0.1.7"

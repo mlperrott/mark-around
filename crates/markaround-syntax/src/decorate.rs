@@ -159,6 +159,22 @@ pub struct Note {
     pub definition: bool,
 }
 
+/// Math: `$…$` in a line, or `$$…$$`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Math {
+    /// Its dollars included.
+    pub range: Range<usize>,
+    /// The TeX between them, without the prefixes of the quotes or list
+    /// items holding it.
+    pub source: String,
+    /// Between `$$`s.
+    pub display: bool,
+    /// It has its lines to itself, but for the markers of the quotes and
+    /// list items holding it: drawn as a block in their place. Otherwise it
+    /// is drawn in its line of text.
+    pub block: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Decorations {
     /// Sorted by start.
@@ -178,6 +194,8 @@ pub struct Decorations {
     pub notes: Vec<Note>,
     /// Sorted by start.
     pub lazy: Vec<LazyLine>,
+    /// Sorted by start.
+    pub maths: Vec<Math>,
 }
 
 /// A line of a list item's paragraph that is not indented as the item's
@@ -370,6 +388,7 @@ pub fn decorate_with(text: &str, base: usize, labels: &[&str]) -> Decorations {
     d.fences.extend(rest.fences);
     d.notes.extend(rest.notes);
     d.lazy.extend(rest.lazy);
+    d.maths.extend(rest.maths);
     d.max_inline_len = rest.max_inline_len;
     d
 }
@@ -686,12 +705,21 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
                 inline(&mut d, a, &r);
                 inline(&mut d, b, &r);
             }
-            // Its dollars stay, inline as in a block: until math is drawn,
-            // the source without them reads as the author's own text.
-            Event::InlineMath(_) | Event::DisplayMath(_) => d.spans.push(Span {
-                range: r,
-                style: Style::Math,
-            }),
+            // Its dollars are part of it: it is drawn whole, or shows as
+            // its source.
+            Event::InlineMath(ref t) | Event::DisplayMath(ref t) => {
+                let display = matches!(ev, Event::DisplayMath(_));
+                d.maths.push(Math {
+                    source: t.to_string(),
+                    display,
+                    block: display && alone(text, &r, stack.last()),
+                    range: r.clone(),
+                });
+                d.spans.push(Span {
+                    range: r,
+                    style: Style::Math,
+                });
+            }
             Event::TaskListMarker(checked) => {
                 // The range can start with the spaces after the list
                 // marker; the checkbox is the `[ ]` alone.
@@ -783,6 +811,10 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
     for l in &mut d.lazy {
         l.start += base;
     }
+    for m in &mut d.maths {
+        shift(&mut m.range);
+    }
+    d.maths.sort_by_key(|m| m.range.start);
     d.notes.sort_by_key(|n| n.range.start);
     d.images.sort_by_key(|i| i.range.start);
     d.marks.sort_by_key(|m| m.range.start);
@@ -796,6 +828,21 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
         .max()
         .unwrap_or(0);
     d
+}
+
+/// The math at `r`, in the block `parent`, has its lines to itself.
+fn alone(text: &str, r: &Range<usize>, parent: Option<&Frame>) -> bool {
+    let Some(parent) = parent.filter(|p| p.paragraph || p.tag.is_container()) else {
+        return false;
+    };
+    let line = |s: &str| s.rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let before = text.get(..r.start).map(|s| s.get(line(s)..).unwrap_or(""));
+    let first = parent.inner.as_ref().is_some_and(|i| i.start == r.start)
+        // A quote's markers, or an indent.
+        || before.is_some_and(|b| b.chars().all(|c| matches!(c, ' ' | '\t' | '>')));
+    let after = text.get(r.end..).unwrap_or("");
+    let after = after.split(['\n', '\r']).next().unwrap_or("");
+    first && after.trim().is_empty()
 }
 
 /// The line after the break at `at`, if it is a lazy continuation of the
@@ -1297,6 +1344,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn maths_and_whether_they_have_their_lines_to_themselves() {
+        let maths = |t: &str| -> Vec<(String, bool, bool)> {
+            let d = decorate(t, 0);
+            for m in &d.maths {
+                let s = &t[m.range.clone()];
+                assert!(s.starts_with('$') && s.ends_with('$'), "{s}");
+            }
+            let m = d.maths.into_iter();
+            m.map(|m| (m.source, m.display, m.block)).collect()
+        };
+        let one = |t: &str, source: &str, display, block| {
+            assert_eq!(maths(t), [(source.to_string(), display, block)], "{t:?}");
+        };
+        one("a $x^2$ b", "x^2", false, false);
+        one("$x$", "x", false, false);
+        one("$$x$$", "x", true, true);
+        one("$$\nx\n$$\n", "\nx\n", true, true);
+        one("$$\r\nx\r\n$$\r\n", "\r\nx\r\n", true, true);
+        one("text\n$$\nx\n$$\nmore", "\nx\n", true, true);
+        one("text $$x$$", "x", true, false);
+        one("$$x$$.", "x", true, false);
+        one("text $$\nx\n$$", "\nx\n", true, false);
+        one("> $$\n> x\n> $$", "\nx\n", true, true);
+        one("> a\n> $$x$$", "x", true, true);
+        one("- $$\n  x\n  $$", "\nx\n", true, true);
+        one("- a\n\n  $$x$$", "x", true, true);
+        one("- [ ] $$x$$", "x", true, false);
+        one("# $$x$$", "x", true, false);
+        one("| a |\n|---|\n| $\\|x\\|$ |", "|x|", false, false);
+        one("| a |\n|---|\n| $$x$$ |", "x", true, false);
+        assert!(maths("`$x$` and $5 or $6").is_empty());
+        assert!(maths("```\n$$x$$\n```").is_empty());
+        let d = decorate("a $x$", 10);
+        assert_eq!(d.maths[0].range, 12..15, "in document offsets");
+    }
+
+    #[test]
     fn escaped_pipes_in_tables_hide_their_backslash() {
         let t = "| a\\|b | `\\|` |\n|---|---|\n| \\\\ |\n";
         let d = decorate(t, 10);
@@ -1345,7 +1429,7 @@ mod tests {
         assert_eq!(hidden("`` co`de ``"), ["``", "``"]);
         assert_eq!(hidden("[label](http://x)"), ["[", "](http://x)"]);
         assert_eq!(hidden("<http://x>"), ["<", ">"]);
-        assert!(hidden("$x^2$").is_empty(), "math is not drawn yet");
+        assert!(hidden("$x^2$").is_empty(), "math is drawn whole, or not");
         assert_eq!(hidden("***both***").len(), 4);
     }
 

@@ -20,6 +20,8 @@ markaround-syntax = { path = "../markaround-syntax" }
 markaround-highlight = { path = "../markaround-highlight" }
 # Draws Mermaid Diagrams (diagrams.rs, ADR-0005).
 markaround-mermaid = { path = "../markaround-mermaid" }
+# Draws math (math.rs, ADR-0006).
+markaround-math = { path = "../markaround-math" }
 markaround-table = { path = "../markaround-table" }
 markaround-search = { path = "../markaround-search" }
 markaround-html = { path = "../markaround-html" }

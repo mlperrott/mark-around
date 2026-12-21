@@ -143,7 +143,12 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - Front Matter is drawn as a dimmed code block in its language, highlighted with the YAML or TOML grammar: monospace, both fences always shown dimmed (nothing hides, line heights never change), and a small `YAML` or `TOML` badge after the opening fence, in Live Preview and Reading Mode. The Ribbon treats the caret in it as in a code block, rich paste into it is plain text, and assistive technology sees a code node named "Front matter (YAML)" or "Front matter (TOML)".
   - Blockquotes, alerts and horizontal rules.
   - Footnotes: a reference (`[^1]`) and the start of its definition (`[^1]:`) are drawn as a raised number in the link colour, or as the label in brackets when it is not a number, until the caret reaches them. The number is the one written, not GitHub's order of first use. As on GitHub, a reference with no definition in the Document is text. Following one, as a link is followed, puts the caret at the footnote's text, and from the definition at its first reference; its tooltip shows the footnote. The context menu has *Go to Footnote* and *Go to Reference*.
-  - Math. Until it is drawn, it shows as its source, dollar signs included.
+  - **Math ([ADR-0006](./adr/0006-native-math-with-ratex-and-katex-fonts.md)):** `$…$` and `$$…$$` are drawn as KaTeX draws them in Live Preview and Reading Mode, in the colour of the text around them. Source Mode shows the source.
+    - Math in a line stands in the text as one character, never taller than its row, so line heights don't change. With the caret or a selection in it, its source shows.
+    - `$$…$$` on lines of its own is drawn centered in place of its lines. With the caret or a selection there, its source shows with the picture under it, as for a Diagram, redrawn as it is edited. Clicking the picture puts the caret in the source.
+    - Math that cannot be drawn, or that uses a character the math fonts lack, shows as its source, dollar signs included; on lines of its own, with a one-line reason under it.
+    - Typing and scrolling never wait long on math: what takes longer is drawn in the background, with a time limit, and one that fails cannot take the app down.
+    - Not drawn: ```` ```math ```` blocks (they are code blocks) and chemistry (`\ce`).
 - **Links:**
   - In Live Preview, a click places the cursor and **Cmd/Ctrl+Click** follows the link, with a tooltip saying so and where the link goes.
   - In Reading Mode, a click follows the link.
@@ -321,6 +326,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 | `markaround-syntax` | Dialect parser wrapper, block index | No |
 | `markaround-highlight` | Fenced code blocks' syntax highlighting (tree-sitter) | No |
 | `markaround-mermaid` | Diagrams: Mermaid source to SVG and pixels (merman, resvg) | No |
+| `markaround-math` | Math: TeX to pixels (RaTeX, KaTeX's fonts) | No |
 | `markaround-table` | Grid model, row and whole-table serialization | No |
 | `markaround-search` | Fuzzy matching, the Folder's file index, full-text search, Find in a Document | No |
 | `markaround-html` | Pasted HTML to Markdown | No |
@@ -332,7 +338,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
 - **Testing:**
   - Core crates use `cargo test`, plus property-based round-trip tests for lossless saving.
   - The UI uses gpui-kit's headless test harness, with 100+ scenarios covering the caret, selection, IME and undo around hidden syntax and table boundaries.
-- **Licensing:** the project is Apache-2.0 (`LICENSE`), with attribution to Mark Perrott in `NOTICE`. Dependencies are permissive or MPL-2.0 only, with no GPL or AGPL, enforced in CI with `cargo-deny`.
+- **Licensing:** the project is Apache-2.0 (`LICENSE`), with attribution to Mark Perrott in `NOTICE`. Dependencies are permissive or MPL-2.0 only, with no GPL or AGPL and one exception, the KaTeX fonts (OFL-1.1, [ADR-0006](./adr/0006-native-math-with-ratex-and-katex-fonts.md)), enforced in CI with `cargo-deny`.
 
 ## 6. Roadmap
 
