@@ -88,7 +88,7 @@ pub(crate) struct CanvasLayout {
     lines: Vec<PaintedLine>,
     /// The geometry these lines were painted with. Moving the caret into or
     /// out of a table changes the current one; hit-tests use this.
-    geometry: Rc<Geometry>,
+    pub(crate) geometry: Rc<Geometry>,
     /// The scroll offset these lines were painted at.
     scroll_y: Pixels,
     max_scroll: Pixels,

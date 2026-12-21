@@ -146,6 +146,9 @@ pub(crate) struct LineView {
     pub lead: String,
     /// The math drawn in the line, in order.
     pub maths: Vec<MathAt>,
+    /// The pictures of math reaching past the line: what each stands for
+    /// here, in line offsets, and all of it, in document offsets.
+    math_reach: Vec<(Range<usize>, Range<usize>)>,
 }
 
 /// What deleting a drawn range of a line takes (`LineView::deletion`).
@@ -156,6 +159,9 @@ pub(crate) struct Deletion {
     /// Tokens reaching past the line (document offsets) one of whose
     /// shown delimiters goes: their delimiters on other lines go too.
     pub partners: Vec<Range<usize>>,
+    /// Math reaching past the line whose picture goes: all of it goes
+    /// (document offsets).
+    pub whole: Vec<Range<usize>>,
 }
 
 /// A line of a fenced code block, fences included.
@@ -211,6 +217,7 @@ impl LineView {
             crossing: vec![],
             lead: String::new(),
             maths: vec![],
+            math_reach: vec![],
         }
     }
 
@@ -481,6 +488,7 @@ impl LineView {
             crossing,
             lead,
             maths: vec![],
+            math_reach: vec![],
         };
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
@@ -515,6 +523,10 @@ impl LineView {
                         ..RunStyle::default()
                     };
                     v.push(a, r.end - start, MATH_TEXT, st, true);
+                    if maths[i].range.end > end {
+                        let here = a..r.end - start;
+                        v.math_reach.push((here, maths[i].range.clone()));
+                    }
                 }
                 continue;
             }
@@ -737,6 +749,7 @@ impl LineView {
             return Deletion {
                 bytes: del,
                 partners: vec![],
+                whole: vec![],
             };
         }
         // Each token with its marks, in line order.
@@ -803,9 +816,13 @@ impl LineView {
             }
         }
         merge(&mut del);
+        let whole = self.math_reach.iter();
+        let whole = whole.filter(|(here, _)| touched(&del, here));
+        let whole = whole.map(|(_, all)| all.clone()).collect();
         Deletion {
             bytes: del,
             partners,
+            whole,
         }
     }
 

@@ -64,22 +64,24 @@ impl Editor {
         if !self.says_mermaid() {
             return;
         }
-        let (mut new, spans) =
-            self.look_again(&old, &old_spans, edit, may_hold_diagram, Self::diagrams_in);
+        let blocks = self.live.blocks.blocks().iter();
+        let blocks = blocks.filter(|b| may_hold_diagram(b.kind));
+        let blocks = blocks.map(|b| b.range.clone()).collect();
+        let (mut new, spans) = self.look_again(&old, &old_spans, edit, blocks, Self::diagrams_in);
         self.live.diagram_spans = spans;
         DiagramBlock::inherit(&mut new, &old);
         self.live.diagrams = new;
     }
 
-    /// What `find` finds in each top-level block that `may_hold` any, after
-    /// the block index changed: a block `edit` did not touch keeps what it
-    /// had among `old`, found in `old_spans`.
+    /// What `find` finds in each of the top-level `blocks` that may hold
+    /// any, after the block index changed: a block `edit` did not touch
+    /// keeps what it had among `old`, found in `old_spans`.
     pub(super) fn look_again<T: OnLines>(
         &mut self,
         old: &[T],
         old_spans: &[PictureSpan],
         edit: Option<(usize, usize, usize)>,
-        may_hold: fn(BlockKind) -> bool,
+        blocks: Vec<Range<usize>>,
         find: fn(&mut Self, Range<usize>) -> Vec<T>,
     ) -> (Vec<T>, Vec<PictureSpan>) {
         // By where each is now: its end, its line before and what it had.
@@ -92,14 +94,6 @@ impl Editor {
                 kept.insert(now.start, (now.end, s.line, its));
             }
         }
-        let blocks: Vec<Range<usize>> = self
-            .live
-            .blocks
-            .blocks()
-            .iter()
-            .filter(|b| may_hold(b.kind))
-            .map(|b| b.range.clone())
-            .collect();
         let (mut new, mut spans) = (vec![], vec![]);
         for b in blocks {
             let line = self.buffer.line_of(b.start);

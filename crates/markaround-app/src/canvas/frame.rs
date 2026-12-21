@@ -239,7 +239,12 @@ impl Editor {
         let mut frame = Frame::new();
         self.settle_scroll(view_h, window, &mut frame);
         if self.want_math_near(view_h) {
-            // It scrolled to math not drawn before: the next frame has it.
+            // It scrolled to math not drawn before, which changed the
+            // heights of lines just measured: measure them again.
+            drop(self.geometry_rc());
+            frame = Frame::new();
+            self.settle_scroll(view_h, window, &mut frame);
+            // Math that is still not drawn: the next frame has it.
             window.request_animation_frame();
         }
 

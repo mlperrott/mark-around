@@ -50,6 +50,9 @@ const PIXELS_CAP: usize = 16 * 1024 * 1024;
 const IN_USE: Duration = Duration::from_secs(2);
 /// Room without end.
 const ANY: f32 = 1e6;
+/// The text column's width, as math too wide for it is shrunk to, is a
+/// multiple of this.
+const ROOM_STEP: f32 = 16.0;
 
 /// Drawn math. Lengths are in logical pixels, as `markaround_math::Math`.
 pub(crate) struct Picture {
@@ -119,6 +122,9 @@ struct Inner {
     /// How long drawing has held up the UI thread since when.
     waited: Duration,
     since: Option<Instant>,
+    /// When nothing could be forgotten, as all was in use: not looked at
+    /// again until something may no longer be.
+    all_in_use: Option<Instant>,
 }
 
 /// Every Document's drawn math.
@@ -334,6 +340,12 @@ impl Inner {
             return vec![];
         }
         let now = Instant::now();
+        if self
+            .all_in_use
+            .is_some_and(|t| now.saturating_duration_since(t) < IN_USE)
+        {
+            return vec![];
+        }
         let mut old: Vec<(Instant, Key)> = self
             .slots
             .iter()
@@ -341,6 +353,7 @@ impl Inner {
             .filter(|(_, s)| now.saturating_duration_since(s.used) >= IN_USE)
             .map(|(k, s)| (s.used, k.clone()))
             .collect();
+        self.all_in_use = old.is_empty().then_some(now);
         old.sort_by_key(|o| o.0);
         let mut out = vec![];
         // Well under the limits, so this is not done again at once.
@@ -488,9 +501,12 @@ impl Editor {
                     let room = (w, LINE_H * scale);
                     store.get(&source, m.display, SIZE * scale, room, display)
                 };
+                // A column resized a pixel at a time draws it again only
+                // now and then.
+                let room = (column / ROOM_STEP).floor() * ROOM_STEP;
                 let drawn = match draw(ANY) {
                     // Too wide for the text column: smaller.
-                    Some(Ok(p)) if p.width > column && column > 0.0 && !in_table => draw(column),
+                    Some(Ok(p)) if p.width > room && room > 0.0 && !in_table => draw(room),
                     d => d,
                 };
                 if let Some(Ok(p)) = drawn {
@@ -713,6 +729,21 @@ mod tests {
         });
     }
 
+    /// Neon: deleting the picture of math over lines left its last lines.
+    #[gpui_kit::test]
+    fn deleting_math_over_lines_takes_all_of_it(cx: &mut TestAppContext) {
+        let text = "a $x +\ny$ b\n\nend\n";
+        let (w, mut vcx) = painted(cx, text);
+        w.update(&mut vcx, |e, window, _| {
+            e.move_to(0, false, false);
+            e.delete_by(true, crate::text_keys::Reach::RowEdge, Some(window));
+            assert_eq!(e.buffer.text(), " b\n\nend\n");
+            assert!(e.buffer.undo().is_some());
+            assert_eq!(e.buffer.text(), text, "one step");
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn math_in_headings_and_tables(cx: &mut TestAppContext) {
         let wide = "x + ".repeat(20) + "y";
@@ -803,6 +834,28 @@ mod tests {
         }
     }
 
+    /// Neon: scrolled straight to math not drawn before, the frame drew its
+    /// picture over lines measured as shown.
+    #[gpui_kit::test]
+    fn a_jump_to_math_measures_it_as_drawn(cx: &mut TestAppContext) {
+        let text = "para\n\n".repeat(400) + "$$\n\\sum_i i\n$$\n\n" + &"end\n\n".repeat(50);
+        let (w, mut vcx) = painted(cx, &text);
+        // As Find or the Outline does: the caret there, the view after it.
+        w.update(&mut vcx, |e, _, cx| {
+            e.move_to(text.find("end").unwrap(), false, false);
+            e.view.follow_caret = true;
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        with(w, &mut vcx, |e, _| {
+            let look = e.math_looks().remove(0);
+            assert!(look.hidden);
+            let painted = e.view.layout.as_ref().unwrap();
+            assert!(painted.geometry.hidden(801), "measured as drawn");
+        });
+    }
+
     #[gpui_kit::test]
     fn a_block_that_cannot_be_drawn_says_why(cx: &mut TestAppContext) {
         let text = "$$\nx^2\n$$\n\n$$\n\n$$\n\nend\n";
@@ -829,9 +882,9 @@ mod tests {
     /// Every edit leaves the same math as reading the text afresh.
     #[gpui_kit::test]
     fn math_is_followed_through_edits(cx: &mut TestAppContext) {
-        let text = "a\n\n$$\nx\n$$\n\npara\n$$y$$\nmore\n\n- $$z$$\n\nend\n";
+        let text = "a\n\n$$\nx\n$$\n\npara\n$$y$$\nmore\n\n- $$z$$\n\nq1\nzz\nq3\n\nend\n";
         let (w, mut vcx) = painted(cx, text);
-        let edits: [(&str, &str, &str); 9] = [
+        let edits: [(&str, &str, &str); 11] = [
             ("a\n", "a", "ab"),
             ("more", "more", "mo\nre"),
             ("$$y$$", "$$y$$", "$$yy$$"),
@@ -841,6 +894,9 @@ mod tests {
             ("```", "```", "para"),
             ("end", "end", "$$w$$"),
             ("x\n$$", "x\n$$", "x\n"),
+            // The first `$$` of a paragraph, with math elsewhere.
+            ("zz", "zz", "$$z$$"),
+            ("$$z$$", "$$z$$", "$z$$"),
         ];
         for (find, old, new) in edits {
             with(w, &mut vcx, |e, _| {
@@ -857,6 +913,21 @@ mod tests {
             settle(w, &mut vcx);
         }
         with(w, &mut vcx, |e, _| while e.buffer.undo().is_some() {});
+    }
+
+    /// Edits without a `$`, one after the other, that make a block's first
+    /// `$$`, then math on a line of its own.
+    #[gpui_kit::test]
+    fn dollars_joined_by_deleting(cx: &mut TestAppContext) {
+        let (w, mut vcx) = painted(cx, "$$\nx\n$$\n\nr1\n$A$rr$B$\nr3\n\nend\n");
+        with(w, &mut vcx, |e, _| {
+            for gone in ["A", "B"] {
+                let at = e.buffer.text().find(gone).unwrap();
+                assert!(e.replace_range(at..at + 1, "", true));
+                e.maths();
+            }
+            assert_eq!(e.maths().len(), 2);
+        });
     }
 
     /// The first `$$` typed in a Document that had none.
@@ -921,6 +992,8 @@ mod tests {
             assert!(inner.make_room().is_empty());
             inner.bytes += PIXELS_CAP;
             assert!(inner.make_room().is_empty(), "just used");
+            assert!(inner.all_in_use.is_some(), "not looked at again at once");
+            inner.all_in_use = None;
             let long_ago = Instant::now() - IN_USE * 2;
             inner.slots.values_mut().for_each(|s| s.used = long_ago);
             assert_eq!(inner.make_room().len(), 1);

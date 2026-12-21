@@ -33,7 +33,6 @@ mod tables;
 use diagrams::*;
 pub(crate) use geometry::GeometryKey;
 pub(crate) use links::{percent_decode, Target};
-use maths::*;
 pub(crate) use modes::{FocusKey, ViewMode};
 pub(crate) use tables::GridTable;
 use tables::*;
@@ -110,8 +109,9 @@ pub(crate) struct LiveState {
     /// blocks looked at for it.
     pub(crate) maths: Vec<MathBlock>,
     math_spans: Vec<PictureSpan>,
-    /// The Document says `$$` somewhere, as `mermaid` below.
-    dollars: Option<bool>,
+    /// Where the Document says `$$`: only blocks that do may hold math on
+    /// lines of their own.
+    dollars: maths::Dollars,
     /// Blocks looked at for Diagrams (for tests of the above).
     #[cfg(test)]
     pub(crate) diagram_scans: usize,
@@ -215,7 +215,7 @@ impl LiveState {
             diagram_spans: vec![],
             maths: vec![],
             math_spans: vec![],
-            dollars: None,
+            dollars: Default::default(),
             #[cfg(test)]
             diagram_scans: 0,
             mermaid: None,
@@ -256,12 +256,8 @@ impl LiveState {
                 .take(inserted_len + start.min(6) + 6);
             self.mermaid = Some(names_mermaid(near));
         }
-        if self.dollars == Some(false) {
-            let near = buffer
-                .bytes_from(start.saturating_sub(1))
-                .take(inserted_len + start.min(1) + 1);
-            self.dollars = Some(says_dollars(near));
-        }
+        self.dollars
+            .edited(buffer, start, removed.len(), inserted_len);
         self.outline_changes
             .edit(start, removed.len(), inserted_len);
         self.pending = match self.pending {
@@ -303,7 +299,7 @@ impl LiveState {
         self.pending = Pending::Full;
         self.outline_changes = markaround_syntax::outline::Changes::All;
         self.mermaid = None;
-        self.dollars = None;
+        self.dollars = Default::default();
         self.decos.clear();
         self.fenced.clear();
         self.notes = None;

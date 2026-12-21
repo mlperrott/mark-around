@@ -21,13 +21,10 @@ struct Place;
 
 impl Place {
     fn take() -> Option<Place> {
-        let more = |n: usize| (n < MAX_THREADS).then_some(n + 1);
-        let taken = LIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, more);
-        // Not `then_some(Place)`: a Place made and dropped gives one back.
-        match taken {
-            Ok(_) => Some(Place),
-            Err(_) => None,
-        }
+        // Taken, then given back at once if there was none to take.
+        let place = Place;
+        let before = LIVE.fetch_add(1, Ordering::AcqRel);
+        (before < MAX_THREADS).then_some(place)
     }
 }
 
