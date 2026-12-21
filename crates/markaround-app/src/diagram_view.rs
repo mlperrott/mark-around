@@ -11,7 +11,7 @@
 //! as the About dialog is; the drawing in it uses core GPUI only.
 
 use crate::appearance::current as pal;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use markaround_mermaid::{parse, raster_part, Diagram, Parsed, Part};
@@ -383,10 +383,12 @@ impl Render for DiagramView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let me = cx.entity();
         let height = (window.viewport_size().height * VIEW_SHARE).max(px(160.));
-        let button = |id: &'static str, label: &'static str, run: fn(&mut Self)| {
+        let button = |id: &'static str, label: &'static str, key: &str, run: fn(&mut Self)| {
             Button::new(id)
                 .label(label)
-                .ghost()
+                .outline()
+                // The view's keys (`key`), which are not bindings.
+                .tooltip(format!("{label} ({key})"))
                 .on_click(cx.listener(move |v, _, window, cx| {
                     run(v);
                     window.focus(&v.focus, cx);
@@ -476,12 +478,19 @@ impl Render for DiagramView {
                 .flex_row()
                 .gap_1()
                 .items_center()
-                .child(button("diagram-zoom-out", "Zoom Out", |v| {
+                .child(button("diagram-zoom-out", "Zoom Out", "−", |v| {
                     v.zoom_by(1.0 / STEP)
                 }))
-                .child(button("diagram-zoom-in", "Zoom In", |v| v.zoom_by(STEP)))
-                .child(button("diagram-fit", "Fit", Self::fit))
-                .child(button("diagram-actual", "Actual Size", Self::actual_size))
+                .child(button("diagram-zoom-in", "Zoom In", "+", |v| {
+                    v.zoom_by(STEP)
+                }))
+                .child(button("diagram-fit", "Fit", "0", Self::fit))
+                .child(button(
+                    "diagram-actual",
+                    "Actual Size",
+                    "1",
+                    Self::actual_size,
+                ))
                 .child(div().ml_2().text_sm().child(self.zoom_label()))
                 .children(self.failed.as_ref().map(|(_, why)| {
                     div()

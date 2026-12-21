@@ -36,6 +36,9 @@ use std::sync::Arc;
 
 /// The most matching lines a search gives, across the Folder.
 pub const MAX_RESULTS: usize = 200;
+/// The most matching lines given for one file, so one file with many does
+/// not leave the others out.
+pub const MAX_PER_FILE: usize = 20;
 /// Larger files are skipped: not notes, and slow to search per keystroke.
 pub const MAX_FILE_BYTES: u64 = 4 << 20;
 /// The most chars a preview shows, past its `…` marks.
@@ -208,6 +211,8 @@ pub struct FileHits {
     pub rel: String,
     /// In line order; never empty.
     pub lines: Vec<LineMatch>,
+    /// The first matching line past `MAX_PER_FILE`, if there are more.
+    pub more: Option<LineMatch>,
 }
 
 /// How a whole-Folder search went.
@@ -219,9 +224,37 @@ pub struct Summary {
     pub lines: usize,
     /// There were more matching lines than the limit.
     pub truncated: bool,
+    /// Some file had more than `MAX_PER_FILE`.
+    pub capped: bool,
     /// Markdown files not searched: too large, binary, not UTF-8 or
     /// unreadable.
     pub skipped: usize,
+}
+
+impl Summary {
+    /// How many matching lines to look for in the next file, `limit` being
+    /// the most in all: one more than can be given, to know of more.
+    pub fn ask(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.lines).min(MAX_PER_FILE) + 1
+    }
+
+    /// Count a file's matching lines, as many as `ask` said to look for,
+    /// and cut them to those to give. Returns the first left out because
+    /// the file has too many; with `truncated` set, the limit was reached
+    /// and the search is over.
+    pub fn count(&mut self, lines: &mut Vec<LineMatch>, limit: usize) -> Option<LineMatch> {
+        let left = limit.saturating_sub(self.lines);
+        let give = left.min(MAX_PER_FILE);
+        let more = (lines.len() > give).then(|| lines.swap_remove(give));
+        lines.truncate(give);
+        self.files += usize::from(!lines.is_empty());
+        self.lines += lines.len();
+        self.truncated |= more.is_some() && give == left;
+        // Cut short by the limit alone, the file had no more than its share.
+        let more = more.filter(|_| give == MAX_PER_FILE);
+        self.capped |= more.is_some();
+        more
+    }
 }
 
 /// The lines of `text` that match, at most `limit` of them.
@@ -403,12 +436,11 @@ pub fn search_folder(
                 Err(_) => path.to_path_buf(),
             }
         };
-        let left = limit - summary.lines;
-        // One more than fits, to know whether there were more.
-        let lines = match open(&key) {
-            Some(text) => search_cancellable(&mut searcher, query, &text, left + 1, cancel),
+        let ask = summary.ask(limit);
+        let mut lines = match open(&key) {
+            Some(text) => search_cancellable(&mut searcher, query, &text, ask, cancel),
             None => match read(path) {
-                Some(text) => search_cancellable(&mut searcher, query, &text, left + 1, cancel),
+                Some(text) => search_cancellable(&mut searcher, query, &text, ask, cancel),
                 None => {
                     summary.skipped += 1;
                     continue;
@@ -421,14 +453,8 @@ pub fn search_folder(
         if lines.is_empty() {
             continue;
         }
-        let mut lines = lines;
-        if lines.len() > left {
-            lines.truncate(left);
-            summary.truncated = true;
-        }
+        let more = summary.count(&mut lines, limit);
         if !lines.is_empty() {
-            summary.files += 1;
-            summary.lines += lines.len();
             let rel = path
                 .strip_prefix(root)
                 .map(index::rel_string)
@@ -437,6 +463,7 @@ pub fn search_folder(
                 path: path.to_path_buf(),
                 rel,
                 lines,
+                more,
             });
         }
         if summary.truncated {
@@ -818,6 +845,7 @@ mod tests {
                 files: 3,
                 lines: 4,
                 truncated: false,
+                capped: false,
                 skipped: 0
             }
         );
@@ -836,6 +864,28 @@ mod tests {
         assert_eq!(rels, ["a.markdown", "b.MDOWN", "c.mkd"]);
     }
 
+    /// A file with many matches gives its first ones and where the next is,
+    /// and leaves room for the files after it.
+    #[test]
+    fn one_file_cannot_take_every_result() {
+        let many = "x\n".repeat(MAX_RESULTS * 2);
+        let exact = "x\n".repeat(MAX_PER_FILE);
+        let d = tree(&[("a.md", &many), ("b.md", &exact), ("c.md", "x\n")]);
+        let (hits, s) = go(d.path(), "x", MAX_RESULTS);
+        let given: Vec<usize> = hits.iter().map(|h| h.lines.len()).collect();
+        assert_eq!(given, [MAX_PER_FILE, MAX_PER_FILE, 1]);
+        assert_eq!(hits[0].more.as_ref().unwrap().line, MAX_PER_FILE);
+        assert!(hits[1].more.is_none() && hits[2].more.is_none());
+        assert!(s.capped && !s.truncated);
+        assert_eq!((s.files, s.lines), (3, 2 * MAX_PER_FILE + 1));
+        // The limit in all still ends the search, also at a file's own.
+        for limit in [MAX_PER_FILE - 1, MAX_PER_FILE, MAX_PER_FILE + 5] {
+            let (_, s) = go(d.path(), "x", limit);
+            assert_eq!(s.lines, limit);
+            assert!(s.truncated, "{limit}");
+        }
+    }
+
     #[test]
     fn stops_at_the_limit_and_says_so() {
         let d = tree(&[("a.md", "x\nx\nx\n"), ("b.md", "x\n"), ("c.md", "x\n")]);
@@ -844,6 +894,9 @@ mod tests {
         assert_eq!(hits[1].lines.len(), 1);
         assert!(s.truncated);
         assert_eq!(s.lines, 4);
+        // A file the limit cuts short does not have too many itself.
+        let (hits, s) = go(d.path(), "x", 2);
+        assert!(hits[0].more.is_none() && !s.capped && s.truncated);
         // Exactly the limit is not "more".
         let (_, s) = go(d.path(), "x", 5);
         assert!(!s.truncated);

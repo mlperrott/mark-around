@@ -4,8 +4,9 @@
 //! before it is cancelled at once; after a pause in typing (`DEBOUNCE`),
 //! `markaround_search::fulltext` searches the Folder's Markdown files on a
 //! background thread, and each file's matching lines are listed as they
-//! come, under the file's heading, up to `MAX_RESULTS` in all (the footer
-//! says when there were more). Closing the overlay, or switching to another,
+//! come, under the file's heading, up to `MAX_PER_FILE` each, then a row
+//! that opens the file at the next, and up to `MAX_RESULTS` in all (the
+//! footer says when there were more). Closing the overlay, or switching to another,
 //! cancels the search; results only ever go to a Folder search overlay.
 //!
 //! The open Documents the Folder reaches (through a link too), in every
@@ -33,7 +34,7 @@ use super::*;
 use crate::cancel::CancelOnDrop;
 use crate::overlay::{Entry, Kind, Overlay, Spot, Target};
 use markaround_search::fulltext::{
-    self, FileHits, LineMatch, Query, QueryError, QueryOptions, Summary, MAX_RESULTS,
+    self, FileHits, LineMatch, Query, QueryError, QueryOptions, Summary, MAX_PER_FILE, MAX_RESULTS,
 };
 use markaround_search::fuzzy::Candidate;
 use markaround_text::Snapshot;
@@ -78,7 +79,7 @@ impl OpenText {
 /// A document's matching lines, as the background search finds them.
 enum Found {
     File(FileHits),
-    Untitled(EntityId, String, Vec<LineMatch>),
+    Untitled(EntityId, String, Vec<LineMatch>, Option<LineMatch>),
 }
 
 impl Workspace {
@@ -207,17 +208,11 @@ impl Workspace {
                     if stop.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let left = MAX_RESULTS - before.lines;
-                    let mut lines =
-                        fulltext::search_text_until(&query, &text.text(), left + 1, &stop)?;
-                    if lines.len() > left {
-                        lines.truncate(left);
-                        before.truncated = true;
-                    }
+                    let ask = before.ask(MAX_RESULTS);
+                    let mut lines = fulltext::search_text_until(&query, &text.text(), ask, &stop)?;
+                    let more = before.count(&mut lines, MAX_RESULTS);
                     if !lines.is_empty() {
-                        before.files += 1;
-                        before.lines += lines.len();
-                        send(Found::Untitled(*id, heading.clone(), lines));
+                        send(Found::Untitled(*id, heading.clone(), lines, more));
                     }
                     if before.truncated {
                         return Some(before);
@@ -232,6 +227,7 @@ impl Workspace {
                     files: before.files + s.files,
                     lines: before.lines + s.lines,
                     truncated: s.truncated,
+                    capped: before.capped || s.capped,
                     skipped: s.skipped,
                 })
             });
@@ -267,19 +263,23 @@ impl Workspace {
             .flat_map(|f| match f {
                 Found::File(hits) => {
                     let (path, rel) = (hits.path.clone(), hits.rel.clone());
-                    result_entries(rel, &hits.lines, move |spot| {
+                    result_entries(rel, &hits.lines, hits.more.as_ref(), move |spot| {
                         Target::OpenAt(path.clone(), spot)
                     })
                 }
-                Found::Untitled(id, heading, lines) => {
+                Found::Untitled(id, heading, lines, more) => {
                     let id = *id;
-                    result_entries(heading.clone(), lines, move |spot| {
+                    result_entries(heading.clone(), lines, more.as_ref(), move |spot| {
                         Target::RevealAt(id, spot)
                     })
                 }
             })
             .collect();
-        self.search.lines += entries.len();
+        let lines = |f: &Found| match f {
+            Found::File(hits) => hits.lines.len(),
+            Found::Untitled(_, _, lines, _) => lines.len(),
+        };
+        self.search.lines += batch.iter().map(lines).sum::<usize>();
         let hint = format!("Searching… {}", matches(self.search.lines));
         view.update(cx, |o, cx| {
             if first {
@@ -383,10 +383,19 @@ impl Editor {
 fn result_entries<'a>(
     file: String,
     lines: &'a [LineMatch],
+    more: Option<&'a LineMatch>,
     to: impl Fn(Spot) -> Target + 'a,
 ) -> Box<dyn Iterator<Item = Entry> + 'a> {
     let file: SharedString = file.into();
-    Box::new(lines.iter().map(move |m| {
+    // The row after the last says there are more, and leads to the next.
+    let rows = lines.iter().map(|m| (m, false));
+    Box::new(rows.chain(more.map(|m| (m, true))).map(move |(m, more)| {
+        if more {
+            return Entry {
+                title: MORE_IN_FILE.into(),
+                ..entry_of(m, vec![], &file, &to)
+            };
+        }
         // The marked byte ranges as char positions, as the overlay marks.
         let marks = m
             .preview
@@ -395,23 +404,36 @@ fn result_entries<'a>(
             .filter(|(_, (b, _))| m.marked.iter().any(|r| r.contains(b)))
             .map(|(i, _)| i)
             .collect();
-        Entry {
-            candidate: Candidate::text(""),
-            title: m.preview.clone().into(),
-            title_at: 0,
-            subtitle: (m.line + 1).to_string().into(),
-            subtitle_at: None,
-            shortcut: None,
-            disabled_note: "",
-            group: Some(file.clone()),
-            marks,
-            target: to(Spot {
-                line: m.line,
-                range: m.range.clone(),
-                matched: m.matched.clone(),
-            }),
-        }
+        entry_of(m, marks, &file, &to)
     }))
+}
+
+/// The title of the row for a file's matches past `MAX_PER_FILE`.
+const MORE_IN_FILE: &str = "More matches in this file…";
+
+/// The row for matching line `m` of `file`, its `marks` as char positions.
+fn entry_of(
+    m: &LineMatch,
+    marks: Vec<usize>,
+    file: &SharedString,
+    to: &impl Fn(Spot) -> Target,
+) -> Entry {
+    Entry {
+        candidate: Candidate::text(""),
+        title: m.preview.clone().into(),
+        title_at: 0,
+        subtitle: (m.line + 1).to_string().into(),
+        subtitle_at: None,
+        shortcut: None,
+        disabled_note: "",
+        group: Some(file.clone()),
+        marks,
+        target: to(Spot {
+            line: m.line,
+            range: m.range.clone(),
+            matched: m.matched.clone(),
+        }),
+    }
 }
 
 /// The first line of a message (a regular expression's error can run to
@@ -438,7 +460,12 @@ fn summary_hint(s: &Summary) -> String {
         )
     } else {
         let files = if s.files == 1 { "file" } else { "files" };
-        format!("{} in {} {files}", matches(s.lines), s.files)
+        let shown = if s.capped {
+            format!(", up to {MAX_PER_FILE} from each")
+        } else {
+            String::new()
+        };
+        format!("{} in {} {files}{shown}", matches(s.lines), s.files)
     };
     if s.skipped > 0 {
         let files = if s.skipped == 1 { "file" } else { "files" };
@@ -965,6 +992,7 @@ mod tests {
                 "needle\n",
                 10,
             ),
+            more: None,
         };
         ws.update(&mut cx, |ws, cx| {
             ws.search_found(vec![super::Found::File(hits)], true, cx);
@@ -993,10 +1021,44 @@ mod tests {
         assert_eq!(selected(&ws, &mut cx), "found");
     }
 
+    /// A file with many matches lists its first ones, then a row that opens
+    /// it at the next; the files after it are listed too.
+    #[gpui_kit::test]
+    fn one_files_many_matches_end_with_a_row_that_opens_the_next(cx: &mut TestAppContext) {
+        let many = "x\n".repeat(super::MAX_RESULTS * 2);
+        let d = folder(&[("a.md", many.as_str()), ("b.md", "x\n")]);
+        let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
+        cx.simulate_keystrokes(&format!("{M}-shift-f"));
+        search(&mut cx, "x");
+        let listed = rows(&ws, &mut cx);
+        assert_eq!(listed.len(), super::MAX_PER_FILE + 2);
+        let next = (super::MAX_PER_FILE + 1).to_string();
+        let more = ("a.md".to_string(), next, super::MORE_IN_FILE.to_string());
+        assert_eq!(listed[super::MAX_PER_FILE], more);
+        assert_eq!(listed[super::MAX_PER_FILE + 1].0, "b.md");
+        assert_eq!(
+            hint(&ws, &mut cx),
+            "21 matches in 2 files, up to 20 from each"
+        );
+        for _ in 0..super::MAX_PER_FILE {
+            cx.simulate_keystrokes("down");
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let (name, anchor, _, _) = active(&ws, &mut cx);
+        assert_eq!((name.as_str(), anchor), ("a.md", 2 * super::MAX_PER_FILE));
+        assert_eq!(selected(&ws, &mut cx), "x");
+    }
+
     #[gpui_kit::test]
     fn results_stop_at_the_cap_and_say_there_are_more(cx: &mut TestAppContext) {
-        let many = "x\n".repeat(super::MAX_RESULTS + 5);
-        let d = folder(&[("a.md", many.as_str()), ("b.md", "x\n")]);
+        // Enough files, each giving as many as a file may.
+        let many = "x\n".repeat(super::MAX_PER_FILE);
+        let names: Vec<String> = (0..=super::MAX_RESULTS / super::MAX_PER_FILE)
+            .map(|i| format!("f{i:02}.md"))
+            .collect();
+        let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), many.as_str())).collect();
+        let d = folder(&files);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
         cx.simulate_keystrokes(&format!("{M}-shift-f"));
         search(&mut cx, "x");

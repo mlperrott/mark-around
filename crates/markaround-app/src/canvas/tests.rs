@@ -2921,7 +2921,7 @@ fn a_code_block_that_fits_offers_no_wrap(cx: &mut TestAppContext) {
 /// A narrow pane drops the Wrap button before the Copy button.
 #[test]
 fn a_narrow_header_drops_wrap_before_copy() {
-    let place = |w: f32| {
+    let place = |w: f32, open| {
         let mut b = super::CodeBox {
             block: 0..10,
             left: px(0.),
@@ -2930,15 +2930,26 @@ fn a_narrow_header_drops_wrap_before_copy() {
             bottom: px(22.),
             button: None,
             menu: None,
+            open: None,
             wrap: None,
             wraps: false,
         };
-        b.place_buttons(px(0.), px(22.), px(50.), Some(px(60.)), false);
-        (b.button.is_some(), b.wrap.is_some())
+        b.place_buttons(px(0.), px(22.), px(50.), Some(px(60.)), open);
+        let all = [b.wrap, b.open, b.button, b.menu];
+        let shown: Vec<_> = all.into_iter().flatten().collect();
+        assert!(shown.iter().all(|b| b.left() >= px(0.)), "{shown:?}");
+        assert!(shown.is_sorted_by(|a, b| a.right() < b.left()), "{shown:?}");
+        all.map(|b| b.is_some())
     };
-    assert_eq!(place(200.), (true, true));
-    assert_eq!(place(80.), (true, false));
-    assert_eq!(place(40.), (false, false));
+    // A Diagram: Wrap goes first, then Open, then the menu.
+    let (drawn, plain) = (Some(px(40.)), None);
+    assert_eq!(place(220., drawn), [true, true, true, true]);
+    assert_eq!(place(150., drawn), [false, true, true, true]);
+    assert_eq!(place(100., drawn), [false, false, true, true]);
+    assert_eq!(place(60., drawn), [false, false, true, false]);
+    assert_eq!(place(200., plain), [true, false, true, false]);
+    assert_eq!(place(80., plain), [false, false, true, false]);
+    assert_eq!(place(40., plain), [false; 4]);
 }
 
 #[gpui_kit::test]

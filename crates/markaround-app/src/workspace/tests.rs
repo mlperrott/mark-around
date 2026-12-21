@@ -1243,6 +1243,39 @@ fn the_panels_give_way_to_the_document(cx: &mut TestAppContext) {
     assert_eq!(shown(&ws, &mut vcx), (true, false));
 }
 
+/// PRD 4.1: a Document that is read-only says so above its text.
+#[gpui_kit::test]
+fn a_read_only_document_has_a_banner_above_it(cx: &mut TestAppContext) {
+    let (d, _) = files(&[]);
+    let p = d.path().join("latin1.md");
+    fs::write(&p, b"caf\xe9\n").unwrap();
+    let (ws, mut vcx) = root_window(cx, None, vec![p]);
+    let v = ws.read_with(&vcx, |ws, _| ws.tabs[0].view);
+    let doc = vcx.debug_bounds(format!("document-{v:?}").leak()).unwrap();
+    let banner = vcx.debug_bounds("read-only-banner").expect("a banner");
+    assert!(banner.bottom() <= doc.top(), "{banner:?} {doc:?}");
+}
+
+/// An empty Untitled Document says what to do, until there is text.
+#[gpui_kit::test]
+fn an_empty_untitled_document_has_a_hint(cx: &mut TestAppContext) {
+    let (_d, p) = files(&[("empty.md", "")]);
+    let (ws, mut vcx) = root_window(cx, None, vec![]);
+    assert!(vcx.debug_bounds("empty-hint").is_some());
+    let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+    // It takes no clicks: one on it focuses the Document.
+    let at = vcx.debug_bounds("empty-hint").unwrap().center();
+    vcx.simulate_click(at, gpui_kit::Modifiers::none());
+    assert!(vcx.update(|w, cx| e.read(cx).view.focus.is_focused(w)));
+    vcx.simulate_input("a");
+    vcx.run_until_parked();
+    assert_eq!(e.read_with(&vcx, |e, _| e.buffer.text()), "a");
+    assert!(vcx.debug_bounds("empty-hint").is_none());
+    // An empty file is not a blank page to start from.
+    let (_ws, mut vcx) = root_window(cx, None, p);
+    assert!(vcx.debug_bounds("empty-hint").is_none());
+}
+
 /// A middle click on a tab closes it, as its × does: a clean one at
 /// once, a Dirty one after asking, in either pane. Other buttons don't.
 #[gpui_kit::test]

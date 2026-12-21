@@ -332,6 +332,13 @@ impl Element for EditorCanvas {
                             cx.notify();
                             return;
                         }
+                        Some((start, CodeHit::Open)) => {
+                            e.open_diagram(start, window, cx);
+                            // The keyboard is in the dialog: as below.
+                            window.prevent_default();
+                            cx.notify();
+                            return;
+                        }
                         Some((start, CodeHit::Menu)) => {
                             e.open_diagram_menu(start, ev.position, window, cx);
                             // Or the editor, focused by a click, would take

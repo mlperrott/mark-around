@@ -66,6 +66,13 @@ pub(crate) struct FolderTree {
 /// (`None`: read it whatever it says).
 pub(crate) type ReadRequest = (PathBuf, Option<SystemTime>);
 
+/// Never the user's own files: what Git keeps (a directory, or a file in
+/// a worktree) and the Finder's notes. Other names that start with a dot
+/// are shown.
+fn hidden(name: &std::ffi::OsStr) -> bool {
+    name == ".git" || name == ".DS_Store"
+}
+
 /// Read one directory: directories first, then files, each by name
 /// ignoring case. Blocking: call it off the UI thread.
 pub(crate) fn read_dir(dir: &Path) -> Read {
@@ -75,6 +82,7 @@ pub(crate) fn read_dir(dir: &Path) -> Read {
         let read = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
         let mut entries: Vec<Entry> = read
             .filter_map(Result::ok)
+            .filter(|d| !hidden(&d.file_name()))
             .map(|d| {
                 let path = d.path();
                 let name = d.file_name();
@@ -348,6 +356,24 @@ mod tests {
         assert!(rows[2].entry.opens(), "extension case doesn't matter");
         assert!(!rows[4].entry.opens(), "only Markdown opens");
         assert!(!rows[1].entry.opens());
+    }
+
+    #[test]
+    fn git_and_finder_files_are_left_out() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in [".git", ".github", "sub"] {
+            std::fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        std::fs::write(d.path().join("sub/.git"), "gitdir: x\n").unwrap();
+        for f in [".DS_Store", ".gitignore", "a.md"] {
+            std::fs::write(d.path().join(f), "x\n").unwrap();
+        }
+        let listed = |dir: &Path| -> Vec<String> {
+            let read = read_dir(dir).listing.unwrap();
+            read.into_iter().map(|e| e.name).collect()
+        };
+        assert_eq!(listed(d.path()), [".github", "sub", ".gitignore", "a.md"]);
+        assert!(listed(&d.path().join("sub")).is_empty());
     }
 
     #[test]

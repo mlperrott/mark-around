@@ -326,6 +326,16 @@ fn current_mark() -> Div {
         .bg(crate::appearance::current().accent)
 }
 
+/// A menu button's caret, dimmed with the button: gpui-kit's own keeps
+/// the colour of a button that is on.
+fn with_caret(b: Button, on: bool) -> Button {
+    if on {
+        b.dropdown_caret(true)
+    } else {
+        b.child(Icon::new(assets::IconName::ChevronDown))
+    }
+}
+
 impl Ribbon {
     pub(crate) fn new() -> Self {
         Self {
@@ -931,7 +941,7 @@ impl Ribbon {
                 let heading = Button::new("heading")
                     .ghost()
                     .label(heading_label(level))
-                    .dropdown_caret(true)
+                    .map(|b| with_caret(b, self.heading_enabled()))
                     .accessibility_label(format!("Heading level: {}", heading_label(level)))
                     .tooltip("Heading level")
                     .debug_selector(|| "ribbon-heading".into())

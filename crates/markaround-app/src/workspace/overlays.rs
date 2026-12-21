@@ -1,6 +1,6 @@
 //! The Quick Switcher and the Command Palette in a window (PRD 4.2).
 //!
-//! The Quick Switcher lists the Folder's every file, from an index read on
+//! The Quick Switcher lists the Folder's every Markdown file, from an index read on
 //! a background thread (`markaround_search::index`), with its candidates
 //! made there too: kept between uses, and read again each time the
 //! switcher opens, and on each poll of the Folder while it is up, so it
@@ -12,9 +12,8 @@
 //! goes. Until the first
 //! read is done, it lists what the Folder tree has read. A file chosen
 //! after it was deleted is not opened (as a new, empty Document): a notice
-//! says so, and the index is dropped. Every file is listed, as in the tree;
-//! those that do not open (not Markdown) are dimmed, cannot be chosen and
-//! rank after the ones that can. Open and recently shown Documents rank
+//! says so, and the index is dropped. Files that do not open (not Markdown)
+//! are in the tree only. Open and recently shown Documents rank
 //! higher; the one already shown does not. Without a Folder (a Loose
 //! Document's window), it lists the Documents open in every window.
 //!
@@ -77,7 +76,7 @@ impl Prepared {
         let candidates = index
             .files
             .iter()
-            .map(|f| Candidate::path(&f.rel).enabled(f.opens))
+            .map(|f| Candidate::path(&f.rel))
             .collect();
         Self {
             root,
@@ -260,13 +259,12 @@ impl Workspace {
                 let rows = self.folder.as_ref().map(|f| f.rows()).unwrap_or_default();
                 let mut files: Vec<IndexedFile> = rows
                     .iter()
-                    .filter(|r| !r.entry.is_dir)
+                    .filter(|r| r.entry.opens())
                     .filter_map(|r| {
                         let rel = r.entry.path.strip_prefix(root).ok()?;
                         Some(IndexedFile {
                             rel: rel_string(rel),
                             path: r.entry.path.clone(),
-                            opens: r.entry.opens(),
                         })
                     })
                     .collect();
@@ -627,7 +625,7 @@ fn file_entry(f: &IndexedFile, candidate: &Candidate) -> Entry {
         subtitle: dir.trim_end_matches('/').to_string().into(),
         subtitle_at: Some(0),
         shortcut: None,
-        disabled_note: "only Markdown files open",
+        disabled_note: "",
         group: None,
         marks: vec![],
         // The path as read, not `rel`, which is lossy for a name that is
@@ -746,11 +744,8 @@ mod tests {
         cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
         assert_eq!(open_kind(&ws, &mut cx), Some(Kind::Switcher));
-        // Every file, as in the tree; the one that doesn't open is last.
-        assert_eq!(
-            shown(&ws, &mut cx),
-            ["guide.md", "todo.md", "readme.md", "-logo.png"]
-        );
+        // Every file that opens: not the picture.
+        assert_eq!(shown(&ws, &mut cx), ["guide.md", "todo.md", "readme.md"]);
         type_query(&mut cx, "gui");
         assert_eq!(shown(&ws, &mut cx), ["guide.md"]);
         cx.simulate_keystrokes("enter");
@@ -873,40 +868,29 @@ mod tests {
         assert!(dialog, "a dialog named for what it is");
         assert_eq!(
             options,
-            [
-                ("a.md".to_string(), true),
-                ("b.md".to_string(), false),
-                ("c.png, only Markdown files open".to_string(), false),
-            ]
+            [("a.md".to_string(), true), ("b.md".to_string(), false),]
         );
-        assert_eq!(status, "a.md, 1 of 3");
+        assert_eq!(status, "a.md, 1 of 2");
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
         let (_, options, status) = tree(&mut cx);
         assert!(options[1].1, "b.md is active: {options:?}");
-        assert_eq!(status, "b.md, 2 of 3");
+        assert_eq!(status, "b.md, 2 of 2");
     }
 
     #[gpui_kit::test]
-    fn arrows_move_the_highlight_past_files_that_do_not_open(cx: &mut TestAppContext) {
-        let d = folder(&["a.md", "b.png", "c.md"]);
+    fn files_that_do_not_open_are_not_listed(cx: &mut TestAppContext) {
+        let d = folder(&["a.md", "b.png", "c.md", ".git/d.md"]);
         let (ws, mut cx) = window(cx, Some(d.path().to_path_buf()), vec![]);
         cx.simulate_keystrokes(&format!("{M}-p"));
         cx.run_until_parked();
-        assert_eq!(shown(&ws, &mut cx), ["a.md", "c.md", "-b.png"]);
-        // Down to c.md; down again skips b.png and wraps to a.md; up: c.md.
-        cx.simulate_keystrokes("down down up");
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
-        assert_eq!(tab_names(&ws, &mut cx), (vec!["c.md".into()], 0));
-        // Enter on a file that does not open does nothing.
-        cx.simulate_keystrokes(&format!("{M}-p"));
+        assert_eq!(shown(&ws, &mut cx), ["a.md", "c.md"]);
         type_query(&mut cx, "png");
-        assert_eq!(shown(&ws, &mut cx), ["-b.png"]);
+        assert!(shown(&ws, &mut cx).is_empty());
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(open_kind(&ws, &mut cx), Some(Kind::Switcher));
-        assert_eq!(tab_names(&ws, &mut cx).0.len(), 1);
+        assert!(tab_names(&ws, &mut cx).0.is_empty());
     }
 
     #[gpui_kit::test]
@@ -1515,7 +1499,6 @@ mod tests {
                 let rel = format!("dir{}/note-{i}.md", i % 100);
                 IndexedFile {
                     path: root.join(&rel),
-                    opens: i % 10 != 5,
                     rel,
                 }
             })
