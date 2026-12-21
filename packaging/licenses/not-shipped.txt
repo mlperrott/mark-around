@@ -138,8 +138,6 @@ phf_codegen 0.11.3
 phf_codegen 0.13.1
 phf_codegen 0.14.0
 phf_generator 0.11.3
-phf_generator 0.13.1
-phf_macros 0.13.1
 pkg-config 0.3.34
 plotters 0.3.7
 plotters-backend 0.3.7

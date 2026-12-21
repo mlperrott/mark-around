@@ -207,6 +207,8 @@ impl Editor {
         for t in &d.partners {
             del.extend(self.token_marks(t));
         }
+        // Math over lines, drawn on this one: its source on the others too.
+        del.extend(d.whole);
         crate::preview::merge(&mut del);
         self.delete_ranges(&del);
         true

@@ -124,7 +124,48 @@ pub(super) fn chip_fade(b: Bounds<Pixels>, cut: Pixels, bg: Rgba) -> Option<Pain
     (q.bounds.right() > q.bounds.left()).then_some(q)
 }
 
-/// Draw what is under a Diagram's line, as `d` says: its picture and why
+/// `p` moved to the nearest device pixel, so a picture drawn for this
+/// display is shown as sharp as it is.
+fn on_pixels(p: Point<Pixels>, window: &Window) -> Point<Pixels> {
+    let k = window.scale_factor();
+    let snap = |v: Pixels| px((f32::from(v) * k).round() / k);
+    point(snap(p.x), snap(p.y))
+}
+
+/// The pictures of `maths`, each a character of text shaped as `rows` from
+/// display offset `from`, whose row `r` starts at `row_at(r)` and is `row_h`
+/// tall: on the text's baseline, or as near as keeps them in their row.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_math(
+    maths: &[crate::preview::MathAt],
+    rows: &Rows,
+    from: usize,
+    row_at: impl Fn(usize) -> Point<Pixels>,
+    row_h: Pixels,
+    cut: Option<(Pixels, Pixels)>,
+    window: &Window,
+    layers: &mut Layers,
+) {
+    for m in maths {
+        let Some((row, x, shaped)) = m.disp.checked_sub(from).and_then(|d| rows.glyph_at(d)) else {
+            continue;
+        };
+        let (p, at) = (&m.picture, row_at(row));
+        let (up, down) = (px(p.ascent), px(p.descent));
+        // As GPUI places a line's text in its row.
+        let base = (row_h - shaped.ascent - shaped.descent) / 2. + shaped.ascent;
+        let base = base.min(row_h - down).max(up);
+        let pad = px(p.pad);
+        let corner = point(at.x + x - pad, at.y + base - up - pad);
+        let b = Bounds::new(
+            on_pixels(corner, window),
+            size(px(p.width) + pad * 2., up + down + pad * 2.),
+        );
+        layers.images.push((b, p.image.clone(), cut));
+    }
+}
+
+/// Draw what is under a Diagram's or math's line, as `d` says: its picture and why
 /// its source can't be drawn, in `at`, the block's background there. The
 /// block's text starts at `left`. `tint` covers a picture that holds a match
 /// or is selected. A picture wider than its place is scrolled sideways and
@@ -144,7 +185,7 @@ pub(super) fn paint_diagram(
     use crate::diagrams::{ERROR_H, PAD};
     let mut wide = None;
     // No room at all in a pane too narrow: as a code line, nothing shows.
-    if d.picture.is_some() && at.right() > at.left() {
+    if d.picture_h() > 0.0 && at.right() > at.left() {
         let (w, h) = d.size;
         let x = left + px(d.x);
         // Room past its right edge, as before its left; none to scroll in
@@ -167,12 +208,29 @@ pub(super) fn paint_diagram(
             ),
             None => place,
         };
-        layers
-            .images
-            .extend(e.diagram_pixels(d).map(|image| (place, image, sides)));
+        if let Some(source) = &d.math {
+            layers
+                .images
+                .extend(e.math_pixels(source, d.size).map(|(image, pad)| {
+                    let grown = size(
+                        place.size.width + px(2. * pad),
+                        place.size.height + px(2. * pad),
+                    );
+                    let at = point(place.left() - px(pad), place.top() - px(pad));
+                    (Bounds::new(on_pixels(at, window), grown), image, sides)
+                }));
+        } else {
+            layers
+                .images
+                .extend(e.diagram_pixels(d).map(|image| (place, image, sides)));
+        }
         if shown.size.width > px(0.) {
             if d.stale {
-                let veil: Hsla = pal().code_block_bg.into();
+                let veil: Hsla = if d.math.is_some() {
+                    pal().background.into()
+                } else {
+                    pal().code_block_bg.into()
+                };
                 layers.over.push(fill(shown, veil.opacity(STALE_ALPHA)));
             }
             layers.over.extend(tint.map(|t| fill(shown, t)));

@@ -125,7 +125,7 @@ impl FrameView {
             drop_hint: e.view.drop_hint,
             finds,
             tints,
-            looks: e.diagram_looks(),
+            looks: e.block_looks(),
         }
     }
 
@@ -191,6 +191,18 @@ impl Drawing {
 }
 
 impl Editor {
+    /// Draw the math on lines of its own in view, or a view's height from
+    /// it: true if any was not drawn before.
+    fn want_math_near(&mut self, view_h: Pixels) -> bool {
+        let g = self.geometry_rc();
+        let n_lines = self.buffer.len_lines();
+        let y = self.view.scroll_y;
+        let (near, _) = painted_range(&g, y - view_h, view_h, n_lines);
+        let (_, far) = painted_range(&g, y + view_h, view_h, n_lines);
+        drop(g);
+        self.want_math(near..far)
+    }
+
     /// Draw the view `view`, which is resident, in `bounds`.
     pub(super) fn draw_frame(
         &mut self,
@@ -202,6 +214,7 @@ impl Editor {
     ) -> Prepaint {
         self.attach_images(cx);
         self.attach_diagrams(cx);
+        self.attach_math(cx);
         // A file drag that left the window, or was dropped elsewhere,
         // sends this Editor nothing more.
         if !cx.has_active_drag() {
@@ -216,8 +229,24 @@ impl Editor {
         let painted_at = self.view.layout.take().map(|l| l.scroll_y);
         drop(self.geometry_rc());
         let view_h = bounds.size.height;
+        // Math about to be in view, before anything is measured: its lines
+        // change height once it is drawn.
+        for _ in 0..3 {
+            if !self.want_math_near(view_h) {
+                break;
+            }
+        }
         let mut frame = Frame::new();
         self.settle_scroll(view_h, window, &mut frame);
+        if self.want_math_near(view_h) {
+            // It scrolled to math not drawn before, which changed the
+            // heights of lines just measured: measure them again.
+            drop(self.geometry_rc());
+            frame = Frame::new();
+            self.settle_scroll(view_h, window, &mut frame);
+            // Math that is still not drawn: the next frame has it.
+            window.request_animation_frame();
+        }
 
         let s = FrameView::new(self, bounds, window);
         if painted_at.is_some_and(|y| y != s.scroll_y) {

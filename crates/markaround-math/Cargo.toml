@@ -1,0 +1,26 @@
+[package]
+name = "markaround-math"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Lays TeX math out as KaTeX does (ADR-0006). Pinned: upgrade them together
+# and deliberately, with the tests in src/tests.rs. Without their default
+# feature, mhchem's chemistry, which GitHub does not turn on.
+ratex-parser = { version = "=0.1.16", default-features = false }
+ratex-layout = { version = "=0.1.16", default-features = false }
+ratex-types = "=0.1.16"
+ratex-font = "=0.1.16"
+# KaTeX's fonts, whose licence is OFL-1.1: the one exception to
+# "permissive or MPL-2.0" (ADR-0006, deny.toml).
+ratex-katex-fonts = "=0.1.16"
+# Reads the fonts' outlines and fills them. Both are already in the tree
+# through resvg, at these versions.
+skrifa = "0.44"
+tiny-skia = "0.12"
+
+[lints]
+workspace = true

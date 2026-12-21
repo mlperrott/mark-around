@@ -34,6 +34,12 @@ impl TextLine<'_> {
             .disp_of(o.clamp(self.start, self.end) - self.start)
     }
 
+    /// The display offset a range ending at `o` ends at.
+    fn disp_end(&self, o: usize) -> usize {
+        self.view
+            .disp_end(o.clamp(self.start, self.end) - self.start)
+    }
+
     /// Where offset `o` is: its x, and its row's top.
     fn at(&self, o: usize) -> Point<Pixels> {
         let (r, x) = self.rows.position(self.disp(o));
@@ -56,7 +62,7 @@ impl TextLine<'_> {
 
     /// The part of each row inside `r`: (row, from x, to x), from `origin`.
     fn spans(&self, r: &Range<usize>) -> Vec<(usize, Pixels, Pixels)> {
-        self.rows.spans(self.disp(r.start), self.disp(r.end))
+        self.rows.spans(self.disp(r.start), self.disp_end(r.end))
     }
 
     /// The box of one of those.
@@ -167,6 +173,17 @@ impl Drawing {
                     .push(cut_fade_left(left, origin.y, row_h, bg));
             }
         }
+        let row_at = |r: usize| point(l.text_x(), l.row_top(r));
+        paint_math(
+            &view.maths,
+            &rows,
+            0,
+            row_at,
+            row_h,
+            cut,
+            window,
+            &mut self.layers,
+        );
         for (i, x, row) in rows.iter() {
             let p = point(l.text_x() + x, l.row_top(i));
             self.layers.lines.push((p, row_h, row.clone(), cut));
@@ -179,7 +196,10 @@ impl Drawing {
         }
         if let Some(d) = look {
             let at = Bounds::from_corners(
-                point(origin.x - px(CODE_INSET), origin.y + text_h),
+                point(
+                    origin.x - px(CODE_INSET),
+                    origin.y + if d.over() { px(0.) } else { text_h },
+                ),
                 point(s.col_right, origin.y + h),
             );
             let tint = s.diagram_tint(e, d);

@@ -18,7 +18,7 @@ pub(crate) struct GeometryKey {
     raw: Range<usize>,
     /// The block image line heights.
     images: Vec<(usize, f32)>,
-    /// The Diagrams' lines, whether their source is hidden, and the height
+    /// The lines of Diagrams and of math on lines of its own, whether their source is hidden, and the height
     /// under them.
     diagrams: Vec<(Range<usize>, bool, f32)>,
     /// The lines of the top-level code blocks the view wraps.
@@ -63,7 +63,7 @@ impl Editor {
             (
                 self.raw_tables(),
                 self.image_line_heights(),
-                self.diagram_looks()
+                self.block_looks()
                     .iter()
                     .map(|d: &DiagramLook| (d.lines.clone(), d.hidden, d.under()))
                     .collect(),

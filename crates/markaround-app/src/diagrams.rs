@@ -53,7 +53,7 @@ pub(crate) const PAD: f32 = 8.0;
 /// The height of the line saying why a Diagram can't be drawn.
 pub(crate) const ERROR_H: f32 = 24.0;
 /// How far one column of a list item's indent moves its picture.
-const COLUMN_W: f32 = 8.0;
+pub(crate) const COLUMN_W: f32 = 8.0;
 /// A picture's place is never narrower than this.
 const MIN_W: f32 = 40.0;
 /// A picture is never shrunk smaller than this, so its labels stay
@@ -517,6 +517,25 @@ pub(crate) struct DiagramBlock {
     last: Option<Rc<Picture>>,
 }
 
+/// How deep in quotes `at` is, in a block decorated as `d`, and in how many
+/// columns of list items, `before` being its line up to it.
+pub(crate) fn nesting(before: &str, at: usize, d: &Decorations) -> (usize, usize) {
+    let quotes = d
+        .spans
+        .iter()
+        .filter(|s| matches!(s.style, Style::Quote(_)))
+        .filter(|s| s.range.start <= at && at < s.range.end)
+        .count();
+    let item = before.rsplit('>').next().unwrap_or_default();
+    let columns = item
+        .chars()
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum::<usize>()
+        .saturating_sub(usize::from(quotes > 0))
+        .min(40);
+    (quotes, columns)
+}
+
 impl DiagramBlock {
     /// The Diagram in fenced block `f` of a block decorated as `d`, if it
     /// is one. An empty one is a code block like any other.
@@ -528,20 +547,8 @@ impl DiagramBlock {
         if source.trim().is_empty() {
             return None;
         }
-        let quotes = d
-            .spans
-            .iter()
-            .filter(|s| matches!(s.style, Style::Quote(_)))
-            .filter(|s| s.range.start <= f.open.start && f.open.start < s.range.end)
-            .count();
         let before = buffer.slice(f.range.start..f.open.start)?;
-        let item = before.rsplit('>').next().unwrap_or_default();
-        let columns = item
-            .chars()
-            .map(|c| if c == '\t' { 4 } else { 1 })
-            .sum::<usize>()
-            .saturating_sub(usize::from(quotes > 0))
-            .min(40);
+        let (quotes, columns) = nesting(&before, f.open.start, d);
         let first = buffer.line_of(f.range.start);
         let last = buffer.line_of(f.range.end.max(f.range.start));
         Some(Self {
@@ -571,13 +578,15 @@ impl DiagramBlock {
     }
 }
 
-/// How a Diagram is drawn now.
+/// How a Diagram, or math on lines of its own (`math.rs`), is drawn now.
 #[derive(Debug, Clone)]
 pub(crate) struct DiagramLook {
     pub lines: Range<usize>,
     /// Its source is hidden: only its header row and picture show.
     pub hidden: bool,
     pub picture: Option<Rc<Picture>>,
+    /// Math: the source its picture is of. It has no header row.
+    pub math: Option<Arc<str>>,
     /// The picture is of the source as it is now.
     pub current: bool,
     /// The picture is of an earlier source: this one has an error.
@@ -601,15 +610,25 @@ impl DiagramLook {
 
     /// The height of the picture's row, its padding included.
     pub(crate) fn picture_h(&self) -> f32 {
-        match &self.picture {
-            Some(_) => self.size.1 + 2.0 * PAD,
-            None => 0.0,
+        if self.picture.is_some() || self.math.is_some() {
+            self.size.1 + 2.0 * PAD
+        } else {
+            0.0
         }
     }
 
-    /// The height under that line.
+    /// The height under that line's text.
     pub(crate) fn under(&self) -> f32 {
+        if self.over() {
+            // At least something: it is drawn with what is under its line.
+            return (self.picture_h() - crate::LINE_H).max(1.0);
+        }
         self.picture_h() + if self.error.is_some() { ERROR_H } else { 0.0 }
+    }
+
+    /// The picture is drawn from the top of its line, not under its text.
+    pub(crate) fn over(&self) -> bool {
+        self.hidden && self.math.is_some()
     }
 }
 
@@ -658,10 +677,15 @@ impl Editor {
             return false;
         }
         // As its fences do (`FencedCode::holds`).
-        let start = self.buffer.line_start(b.lines.start);
+        self.touches_lines(&b.lines)
+    }
+
+    /// The caret or selection is in `lines`.
+    pub(crate) fn touches_lines(&self, lines: &Range<usize>) -> bool {
+        let start = self.buffer.line_start(lines.start);
         let end = self
             .buffer
-            .line_end(b.lines.end.saturating_sub(1).max(b.lines.start));
+            .line_end(lines.end.saturating_sub(1).max(lines.start));
         let sel = self.sel();
         (start <= self.view.caret && self.view.caret <= end) || (sel.start < end && sel.end > start)
     }
@@ -690,10 +714,28 @@ impl Editor {
 
     /// The width a picture in `b` has.
     fn room(&self, b: &DiagramBlock) -> f32 {
+        self.picture_room(b.quotes, b.columns)
+    }
+
+    /// The width a picture has in `quotes` quotes and `columns` columns of
+    /// list items.
+    pub(crate) fn picture_room(&self, quotes: usize, columns: usize) -> f32 {
         self.view.column.width
-            - crate::canvas::QUOTE_STEP * b.quotes as f32
-            - COLUMN_W * b.columns as f32
+            - crate::canvas::QUOTE_STEP * quotes as f32
+            - COLUMN_W * columns as f32
             - crate::canvas::CODE_INSET
+    }
+
+    /// How each Diagram and math on lines of its own is drawn now, in
+    /// order.
+    pub(crate) fn block_looks(&mut self) -> Vec<DiagramLook> {
+        let mut looks = self.diagram_looks();
+        let maths = self.math_looks();
+        if !maths.is_empty() {
+            looks.extend(maths);
+            looks.sort_by_key(|l| l.lines.start);
+        }
+        looks
     }
 
     /// How each Diagram is drawn now, in order; none in Source Mode.
@@ -733,6 +775,7 @@ impl Editor {
                     current,
                     stale: error.is_some(),
                     picture,
+                    math: None,
                     error,
                     x: COLUMN_W * b.columns as f32,
                     size,

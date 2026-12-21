@@ -10,6 +10,7 @@
 
 use crate::diagrams::{names_mermaid, DiagramBlock};
 use crate::images::BlockImage;
+use crate::math::MathBlock;
 use crate::preview::{Cursor, LineView};
 use crate::tables::RowKind;
 use crate::{Editor, LINE_H};
@@ -24,6 +25,7 @@ use std::rc::Rc;
 mod diagrams;
 mod geometry;
 mod links;
+mod maths;
 mod modes;
 mod notes;
 mod tables;
@@ -102,7 +104,14 @@ pub(crate) struct LiveState {
     /// The Diagrams (`crate::diagrams`), in order, nested ones too.
     pub(crate) diagrams: Vec<DiagramBlock>,
     /// The top-level blocks looked at for them, in order.
-    diagram_spans: Vec<DiagramSpan>,
+    diagram_spans: Vec<PictureSpan>,
+    /// The math on lines of its own (`crate::math`), in order, and the
+    /// blocks looked at for it.
+    pub(crate) maths: Vec<MathBlock>,
+    math_spans: Vec<PictureSpan>,
+    /// Where the Document says `$$`: only blocks that do may hold math on
+    /// lines of their own.
+    dollars: maths::Dollars,
     /// Blocks looked at for Diagrams (for tests of the above).
     #[cfg(test)]
     pub(crate) diagram_scans: usize,
@@ -204,6 +213,9 @@ impl LiveState {
             images: vec![],
             diagrams: vec![],
             diagram_spans: vec![],
+            maths: vec![],
+            math_spans: vec![],
+            dollars: Default::default(),
             #[cfg(test)]
             diagram_scans: 0,
             mermaid: None,
@@ -244,6 +256,8 @@ impl LiveState {
                 .take(inserted_len + start.min(6) + 6);
             self.mermaid = Some(names_mermaid(near));
         }
+        self.dollars
+            .edited(buffer, start, removed.len(), inserted_len);
         self.outline_changes
             .edit(start, removed.len(), inserted_len);
         self.pending = match self.pending {
@@ -285,6 +299,7 @@ impl LiveState {
         self.pending = Pending::Full;
         self.outline_changes = markaround_syntax::outline::Changes::All;
         self.mermaid = None;
+        self.dollars = Default::default();
         self.decos.clear();
         self.fenced.clear();
         self.notes = None;
@@ -381,6 +396,8 @@ impl Editor {
             self.live.images.clear();
             self.live.diagrams.clear();
             self.live.diagram_spans.clear();
+            self.live.maths.clear();
+            self.live.math_spans.clear();
             self.view.geometry_key = None;
             self.live.generation += 1;
             return;
@@ -444,6 +461,7 @@ impl Editor {
             .filter_map(|l| self.find_block_image(l))
             .collect();
         self.refresh_diagrams(edit);
+        self.refresh_maths(edit);
     }
 
     /// Follow an edit (start, removed length, inserted length) that changed
@@ -479,6 +497,7 @@ impl Editor {
                 s.span = span;
             }
         }
+        self.move_maths(edit);
     }
 
     /// The block image on `line`: a top-level paragraph of that one line
@@ -601,7 +620,8 @@ impl Editor {
                 sel: self.sel(),
             }
         };
-        let mut v = LineView::live(&text, start, &decos, &cur);
+        let maths = self.math_in(line, start, end, &decos, &cur);
+        let mut v = LineView::live_with(&text, start, &decos, &cur, &maths);
         v.table = self.table_row(line, &v);
         if v.fence.is_some() {
             let hl = self.code_on_line(&ranges, start, end);

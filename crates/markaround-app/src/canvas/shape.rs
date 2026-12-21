@@ -192,13 +192,27 @@ pub(super) fn cells_rows(cells: &[PaintedCell]) -> usize {
 /// heading's size.
 pub(super) fn shape(view: &LineView, window: &Window) -> ShapedLine {
     let size = px(FONT_SIZE * heading_scale(view.heading));
-    shape_runs(&view.display, &view.runs, view.prose, size, window)
+    shape_runs(
+        &view.display,
+        &view.runs,
+        &wide(&view.maths, 0),
+        view.prose,
+        size,
+        window,
+    )
+}
+
+/// The characters pictures of `maths` stand for, from display offset `from`,
+/// and how wide each is.
+fn wide(maths: &[crate::preview::MathAt], from: usize) -> Vec<(usize, Pixels)> {
+    let at = |m: &crate::preview::MathAt| (m.disp - from, px(m.picture.width));
+    maths.iter().map(at).collect()
 }
 
 /// How wide plain prose `text` is.
 pub(super) fn prose_width(text: &str, window: &Window) -> Pixels {
     let runs = [(text.len(), RunStyle::default())];
-    shape_runs(text, &runs, true, px(FONT_SIZE), window).width
+    shape_runs(text, &runs, &[], true, px(FONT_SIZE), window).width
 }
 
 /// The lines a table cell's text is broken into by `<br>`, in display
@@ -218,11 +232,12 @@ fn cell_pieces(view: &LineView, cell: &CellView) -> Vec<Range<usize>> {
 /// its line's view. Header cells are bold.
 fn shape_piece(view: &LineView, piece: Range<usize>, header: bool, window: &Window) -> ShapedLine {
     let text = view.display.get(piece.clone()).unwrap_or("");
+    let maths = wide(view.maths_in(&piece), piece.start);
     let mut runs = view.runs_in(piece);
     if header {
         runs.iter_mut().for_each(|r| r.1.bold = true);
     }
-    shape_runs(text, &runs, true, px(FONT_SIZE), window)
+    shape_runs(text, &runs, &maths, true, px(FONT_SIZE), window)
 }
 
 /// How wide a table cell's text is unwrapped, and the least it wraps to.
@@ -239,7 +254,17 @@ fn cell_widths(view: &LineView, cell: &CellView, header: bool, window: &Window) 
         let least = crate::wrap::least_width(&shaped.text, glyphs, f32::from(shaped.width));
         word = word.max(least.ceil());
     }
+    // Math does not break, however wide it is.
+    for m in view.maths_in(&cell.disp) {
+        word = word.max(m.picture.width.ceil());
+    }
     (widest, word)
+}
+
+/// What the widths of cells holding math depend on besides their text: it is
+/// drawn for this display, and may be drawn late.
+fn math_key(e: &Editor) -> (u64, u32) {
+    (e.late_math(), e.view.metrics.1.to_bits())
 }
 
 /// What shaping a table row's cells reads, as a key for their widths.
@@ -260,10 +285,14 @@ fn row_key(e: &mut Editor, line: usize, t: &TableRow) -> u64 {
         v.breaks.hash(&mut h);
         for c in v.table.iter().flat_map(|t| &t.cells) {
             (v.display.get(c.disp.clone()), v.runs_in(c.disp.clone())).hash(&mut h);
+            for m in v.maths_in(&c.disp) {
+                (m.disp, m.picture.width.to_bits()).hash(&mut h);
+            }
         }
     } else {
         (false, header, e.buffer.line_text(line)).hash(&mut h);
     }
+    math_key(e).hash(&mut h);
     h.finish()
 }
 
@@ -296,7 +325,7 @@ fn row_widths(e: &mut Editor, line: usize, t: &TableRow, window: &Window) -> Rc<
 /// table's content and the caret line's `row_key`, before fitting, so a
 /// resize only fits them again; on a miss (an edit), only rows not measured before are shaped
 /// (`row_widths`), so typing in a cell re-measures its row alone.
-pub(super) fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Vec<f32> {
+pub(crate) fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> Vec<f32> {
     let fit = |w: &[(f32, f32)], avail| crate::wrap::fit_columns(w, 2.0 * CELL_PAD, avail);
     // Drops the widths kept when a footnote came or went.
     e.note_definitions();
@@ -304,7 +333,7 @@ pub(super) fn table_columns(e: &mut Editor, row: &TableRow, window: &Window) -> 
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let caret = row.caret_line.map(|l| (l, row_key(e, l, row)));
-        (row.key, caret).hash(&mut h);
+        (row.key, caret, math_key(e)).hash(&mut h);
         h.finish()
     };
     if let Some(w) = e.live.col_widths.get(&key) {
@@ -404,7 +433,13 @@ pub(super) fn cell_index_for_x(
 
 /// The colour of text drawn in style `st`, in the Appearance drawn now.
 pub(super) fn run_color(st: RunStyle) -> Rgba {
-    if st.image {
+    if st.math {
+        // Its picture is drawn in its place.
+        Rgba {
+            a: 0.,
+            ..pal().text
+        }
+    } else if st.image {
         pal().quote_text
     } else if let Some(kind) = st.alert {
         alert_color(kind)
@@ -421,10 +456,12 @@ pub(super) fn run_color(st: RunStyle) -> Rgba {
     }
 }
 
-/// Shape `text` with style `runs` (covering it) at font `size`.
+/// Shape `text` with style `runs` (covering it) at font `size`. Each
+/// character at a byte of `wide` stands for a picture, and is made as wide.
 fn shape_runs(
     text: &str,
     runs: &[(usize, RunStyle)],
+    wide: &[(usize, Pixels)],
     prose_text: bool,
     size: Pixels,
     window: &Window,
@@ -473,6 +510,27 @@ fn shape_runs(
             }
         })
         .collect();
+    if !wide.is_empty() {
+        // As a tab below: shaped as an em space, which any font has and
+        // which is as many bytes long, then widened.
+        let mut spaced = text.to_string();
+        for &(at, _) in wide {
+            let place = at..at + crate::preview::MATH_TEXT.len();
+            if spaced.get(place.clone()) == Some(crate::preview::MATH_TEXT) {
+                spaced.replace_range(place, "\u{2003}");
+            }
+        }
+        let ts = window.text_system();
+        let mut shaped = ts.shape_line(spaced.replace('\t', " ").into(), size, &runs, None);
+        let layout: &mut std::sync::Arc<LineLayout> = &mut shaped;
+        let mut widened = widen(layout, wide);
+        if text.contains('\t') {
+            widened = with_tab_stops(&widened, &tabs_in(text), tab_stop(&code, size, window));
+        }
+        *layout = std::sync::Arc::new(widened);
+        shaped.text = text.to_string().into();
+        return shaped;
+    }
     if !text.contains('\t') {
         return window
             .text_system()
@@ -483,13 +541,78 @@ fn shape_runs(
     // font draws a raw tab with no width. The file's bytes are untouched.
     let ts = window.text_system();
     let mut shaped = ts.shape_line(text.replace('\t', " ").into(), size, &runs, None);
-    let code = ts.resolve_font(&font(code));
-    let column = ts.advance(code, size, ' ').map_or(size * 0.6, |a| a.width);
-    let tabs: Vec<usize> = text.match_indices('\t').map(|(i, _)| i).collect();
+    let stop = tab_stop(&code, size, window);
     let layout: &mut std::sync::Arc<LineLayout> = &mut shaped;
-    *layout = std::sync::Arc::new(with_tab_stops(layout, &tabs, column * TAB_COLUMNS));
+    *layout = std::sync::Arc::new(with_tab_stops(layout, &tabs_in(text), stop));
     shaped.text = text.to_string().into();
     shaped
+}
+
+fn tabs_in(text: &str) -> Vec<usize> {
+    text.match_indices('\t').map(|(i, _)| i).collect()
+}
+
+/// How far apart tab stops are at font `size`, in the code font `code`.
+fn tab_stop(code: &SharedString, size: Pixels, window: &Window) -> Pixels {
+    let ts = window.text_system();
+    let code = ts.resolve_font(&font(code.clone()));
+    let column = ts.advance(code, size, ' ').map_or(size * 0.6, |a| a.width);
+    column * TAB_COLUMNS
+}
+
+/// `layout` with the glyph at each byte of `wide` made as wide as is said
+/// there, and everything drawn to its right moved along, in whichever
+/// direction the text runs.
+fn widen(layout: &LineLayout, wide: &[(usize, Pixels)]) -> LineLayout {
+    // The glyphs in the order they are drawn: (x, byte).
+    let mut drawn: Vec<(Pixels, usize)> = layout
+        .runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter().map(|g| (g.position.x, g.index)))
+        .collect();
+    drawn.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // What is drawn right of each x given moves by so much more.
+    let mut moves: Vec<(Pixels, Pixels)> = vec![];
+    for (i, &(x, byte)) in drawn.iter().enumerate() {
+        let Ok(w) = wide.binary_search_by_key(&byte, |w| w.0) else {
+            continue;
+        };
+        let end = drawn[i..]
+            .iter()
+            .map(|g| g.0)
+            .find(|&n| n > x)
+            .unwrap_or(layout.width);
+        moves.push((x, wide[w].1 - (end - x)));
+    }
+    let shift = |x: Pixels| {
+        let n = moves.partition_point(|m| m.0 < x);
+        moves[..n].iter().fold(px(0.), |a, m| a + m.1)
+    };
+    let runs = layout
+        .runs
+        .iter()
+        .map(|run| ShapedRun {
+            font_id: run.font_id,
+            glyphs: ShapedGlyphs::from_vec(
+                run.glyphs
+                    .iter()
+                    .map(|g| {
+                        let mut g = g.clone();
+                        g.position.x += shift(g.position.x);
+                        g
+                    })
+                    .collect(),
+            ),
+        })
+        .collect();
+    LineLayout {
+        font_size: layout.font_size,
+        width: layout.width + moves.iter().fold(px(0.), |a, m| a + m.1),
+        ascent: layout.ascent,
+        descent: layout.descent,
+        runs,
+        len: layout.len,
+    }
 }
 
 /// Columns between tab stops: CommonMark's tab stop (spec 2.2), in the

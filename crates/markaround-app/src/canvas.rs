@@ -41,6 +41,8 @@ use frame::*;
 use paint::*;
 use scroll::*;
 pub(crate) use scroll::{ScrollAnchor, ScrollDrag};
+#[cfg(test)]
+pub(crate) use shape::table_columns as column_widths;
 use shape::*;
 use sideways::*;
 pub(crate) use sideways::{SideBarDrag, SideScrolls};
@@ -86,7 +88,7 @@ pub(crate) struct CanvasLayout {
     lines: Vec<PaintedLine>,
     /// The geometry these lines were painted with. Moving the caret into or
     /// out of a table changes the current one; hit-tests use this.
-    geometry: Rc<Geometry>,
+    pub(crate) geometry: Rc<Geometry>,
     /// The scroll offset these lines were painted at.
     scroll_y: Pixels,
     max_scroll: Pixels,
@@ -118,6 +120,13 @@ impl CanvasLayout {
         self.diagrams
             .iter()
             .find(|d| d.hidden && d.bounds.contains(&p))
+    }
+
+    /// The middles of the pictures whose source is hidden.
+    #[cfg(test)]
+    pub(crate) fn hidden_pictures(&self) -> Vec<Point<Pixels>> {
+        let hidden = self.diagrams.iter().filter(|d| d.hidden);
+        hidden.map(|d| d.bounds.center()).collect()
     }
 }
 
