@@ -140,7 +140,37 @@ impl DisplayMode {
     /// Make `self` the user's mode: saved, and shown in every window.
     pub(crate) fn choose(self, cx: &mut App) {
         settings::set(cx, SETTING, self.key());
+        if self == DisplayMode::Hidden {
+            // Once the window that asked can be updated.
+            cx.defer(tell_hidden);
+        }
     }
+}
+
+/// Say how to get the Ribbon back: the menu that hid it went with it.
+fn tell_hidden(cx: &mut App) {
+    use gpui_kit::component::kbd::Kbd;
+    let Some((window, ws)) = crate::agents::windows_by_use(cx).into_iter().next() else {
+        return;
+    };
+    let _ = window.update(cx, |_, window, cx| {
+        let context = KeyContext::parse("Workspace").unwrap_or_default();
+        let key = window
+            .highest_precedence_binding_for_action_in_context(&CycleRibbonDisplayMode, context)
+            .and_then(|b| {
+                let k = b.keystrokes().first()?;
+                Some(Kbd::format(&Keystroke {
+                    modifiers: *k.modifiers(),
+                    key: k.key().into(),
+                    key_char: None,
+                }))
+            });
+        if let Some(key) = key {
+            ws.update(cx, |ws, cx| {
+                ws.inform(format!("The Ribbon is hidden. {key} shows it again."), cx)
+            });
+        }
+    });
 }
 
 impl Ribbon {
@@ -489,7 +519,12 @@ impl Ribbon {
 
     /// The Collapsed overlay: the open tab's bar, drawn below the tab
     /// strip over the Document.
-    fn overlay_panel(&self, bar: Toolbar, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn overlay_panel(
+        &self,
+        bar: Toolbar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let strip = self.strip_bounds.clone();
         let panel = div()
             .id("ribbon-overlay")
@@ -497,12 +532,14 @@ impl Ribbon {
             .flex()
             .items_center()
             .px_2()
+            // As wide as the window, so it covers the row below whole
+            // rather than cutting across tabs or a banner.
+            .w(window.viewport_size().width)
             // A little taller than the Compact row, for KeyTip badges.
             .h(px(RIBBON_H + 6.))
             .bg(crate::appearance::current().surface)
-            .border_1()
+            .border_b_1()
             .border_color(crate::appearance::current().border)
-            .rounded_b(px(4.))
             .shadow_md()
             .child(bar)
             .on_mouse_up_out(

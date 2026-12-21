@@ -142,7 +142,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - Front Matter is drawn as a dimmed code block in its language, highlighted with the YAML or TOML grammar: monospace, both fences always shown dimmed (nothing hides, line heights never change), and a small `YAML` or `TOML` badge after the opening fence, in Live Preview and Reading Mode. The Ribbon treats the caret in it as in a code block, rich paste into it is plain text, and assistive technology sees a code node named "Front matter (YAML)" or "Front matter (TOML)".
   - Blockquotes, alerts, horizontal rules, footnotes and math. Until math is drawn, it shows as its source, dollar signs included.
 - **Links:**
-  - In Live Preview, a click places the cursor and **Cmd/Ctrl+Click** follows the link, with a tooltip saying so.
+  - In Live Preview, a click places the cursor and **Cmd/Ctrl+Click** follows the link, with a tooltip saying so and where the link goes.
   - In Reading Mode, a click follows the link.
   - Relative links to Markdown files open as tabs.
 - **Images:**
@@ -195,7 +195,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
 - **Smart paste:** TSV/CSV copied from spreadsheets creates or fills a table.
 - **Serialization ([ADR-0002](./adr/0002-lossless-save-policy.md)):**
   - A **Cell Edit** rewrites only its row and keeps that row's pipe style, padding and Overflow Cells.
-  - A **Structural Table Edit** rewrites the whole table in padded, rectangular form. It asks for confirmation before dropping any Overflow Cells.
+  - A **Structural Table Edit** rewrites the whole table in padded, rectangular form. It asks for confirmation before dropping any Overflow Cells, quoting their text.
   - A typed `|` is written as `\|`.
 
 ### 4.5 Ribbon

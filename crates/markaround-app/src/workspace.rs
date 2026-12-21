@@ -240,6 +240,12 @@ impl Workspace {
         ws
     }
 
+    /// Show `text` under the tabs for a while.
+    pub(crate) fn inform(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice.set(crate::notice::Notice::info(text));
+        cx.notify();
+    }
+
     /// Show `text` under the tabs until it is dismissed.
     pub(crate) fn tell(&mut self, text: &'static str, cx: &mut Context<Self>) {
         self.notice.set(crate::notice::Notice::error(text));

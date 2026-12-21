@@ -71,8 +71,48 @@ pub(crate) struct PendingStructural {
     edit: Structural,
     place: (usize, usize),
     select: Option<(Range<usize>, Range<usize>)>,
-    /// How many Overflow Cells it drops, for the dialog.
-    dropped: usize,
+    /// The text of the Overflow Cells it drops, for the dialog.
+    dropped: Vec<String>,
+}
+
+/// The dialog's question about dropping the Overflow Cells `dropped`: its
+/// title, and what it says. It quotes their text, which nothing else in
+/// Live Preview shows.
+fn drop_question(dropped: &[String]) -> (String, String) {
+    /// How many cells are quoted, and how much of each, in characters.
+    const CELLS: usize = 5;
+    const CHARS: usize = 60;
+    let n = dropped.len();
+    let title = if n == 1 {
+        "Drop 1 Overflow Cell?".to_string()
+    } else {
+        format!("Drop {n} Overflow Cells?")
+    };
+    let texts: Vec<&String> = dropped.iter().filter(|t| !t.is_empty()).collect();
+    let mut quoted: Vec<String> = texts
+        .iter()
+        .take(CELLS)
+        .map(|t| {
+            let cut: String = t.chars().take(CHARS).collect();
+            let more = if cut.len() < t.len() { "…" } else { "" };
+            format!("“{cut}{more}”")
+        })
+        .collect();
+    if texts.len() > CELLS {
+        quoted.push(format!("and {} more", texts.len() - CELLS));
+    }
+    let lost = if quoted.is_empty() {
+        "They are empty.".to_string()
+    } else {
+        format!("This text will be lost: {}.", quoted.join(", "))
+    };
+    (
+        title,
+        format!(
+            "This change rewrites the table without the cells past its last \
+             column, which GitHub does not show. {lost}"
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,13 +326,15 @@ impl Editor {
         let new = match t.structural_edit(&edit, eol, drop_overflow) {
             Ok(new) => new,
             Err(EditError::DropsOverflow(n)) => {
+                let dropped = t.overflow_dropped_by(&edit);
+                let dropped = dropped.into_iter().map(str::to_owned).collect();
                 self.view.pending_table = Some(PendingStructural {
                     span,
                     revision: self.buffer.revision(),
                     edit,
                     place,
                     select,
-                    dropped: n,
+                    dropped,
                 });
                 return Outcome::Confirm(n);
             }
@@ -363,7 +405,7 @@ impl Editor {
         if window.root::<gpui_kit::base::Root>().flatten().is_none() {
             self.view.pending_table = None;
             self.status.set(crate::notice::Notice::error(format!(
-                "Not changed: the edit would drop {n} hidden Overflow Cell{}.",
+                "Not changed: the edit would drop {n} Overflow Cell{}.",
                 if n == 1 { "" } else { "s" }
             )));
             return;
@@ -387,7 +429,7 @@ impl Editor {
     /// the edit now held. The answer acts on the view that asked.
     fn open_drop_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.view_id();
-        let Some(n) = self.pending_current().map(|p| p.dropped) else {
+        let Some((title, says)) = self.pending_current().map(|p| drop_question(&p.dropped)) else {
             self.view.pending_table = None;
             return;
         };
@@ -398,12 +440,8 @@ impl Editor {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (ok, cancel) = (me.clone(), me.clone());
             alert
-                .title("Drop hidden cells?")
-                .description(format!(
-                    "This change rewrites the table and drops {n} Overflow Cell{} \
-                     (text past the header's last column, which GitHub does not show).",
-                    if n == 1 { "" } else { "s" }
-                ))
+                .title(title.clone())
+                .description(says.clone())
                 .show_cancel(true)
                 .ok_text("Drop and Change")
                 .on_ok(move |_, window, cx| {
@@ -787,6 +825,25 @@ mod tests {
             assert_eq!(cell(e), Some((0, 0)));
         })
         .unwrap();
+    }
+
+    /// Issue #150: the dialog gave only a count of what would be lost.
+    #[test]
+    fn the_drop_dialog_quotes_what_is_lost() {
+        let ask = |cells: &[&str]| {
+            let cells: Vec<String> = cells.iter().map(|c| c.to_string()).collect();
+            super::drop_question(&cells)
+        };
+        let (title, says) = ask(&["3"]);
+        assert_eq!(title, "Drop 1 Overflow Cell?");
+        assert!(says.ends_with("This text will be lost: “3”."), "{says}");
+        let long = "é".repeat(61);
+        let (title, says) = ask(&[&long, "", "b", "c", "d", "e", "f", "g"]);
+        assert_eq!(title, "Drop 8 Overflow Cells?");
+        let cut = format!("“{}…”, “b”", "é".repeat(60));
+        assert!(says.contains(&cut), "{says}");
+        assert!(says.ends_with("“e”, and 2 more."), "{says}");
+        assert!(ask(&["", ""]).1.ends_with("They are empty."));
     }
 
     #[gpui_kit::test]

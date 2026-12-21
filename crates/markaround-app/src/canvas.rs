@@ -423,9 +423,15 @@ impl Element for EditorCanvas {
                         let hover = e.table_hover_at(ev.position);
                         let chrome = e.chrome_at(ev.position).map(|(ls, _, c)| (ls, c));
                         let code = e.code_hover_at(ev.position);
+                        let link = e
+                            .char_at_point(ev.position)
+                            .and_then(|o| e.link_span_at(o))
+                            .map(|(r, dest)| (r.start, dest.into()));
                         if (hover, chrome, code)
                             != (e.view.table_hover, e.view.chrome_hover, e.view.code_hover)
+                            || link != e.view.link_hover
                         {
+                            e.view.link_hover = link;
                             e.view.table_hover = hover;
                             e.view.chrome_hover = chrome;
                             e.view.code_hover = code;
@@ -500,6 +506,7 @@ impl Element for EditorCanvas {
                             e.view.table_hover = None;
                             e.view.chrome_hover = None;
                             e.view.code_hover = None;
+                            e.view.link_hover = None;
                             cx.notify();
                         }
                     })

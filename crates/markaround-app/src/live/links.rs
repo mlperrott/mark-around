@@ -5,6 +5,9 @@ use gpui_kit::{Context, Window};
 use markaround_search::index::is_markdown;
 use std::path::{Component, Path};
 
+/// The most of a link's destination its tooltip shows, in characters.
+const LINK_TIP: usize = 200;
+
 /// Where following a link leads.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LinkTarget {
@@ -84,6 +87,14 @@ pub(crate) fn percent_decode(s: &str) -> String {
 impl Editor {
     /// Where the link at `offset` points, in Live Preview or Reading Mode.
     pub(crate) fn link_at(&mut self, offset: usize) -> Option<String> {
+        self.link_span_at(offset).map(|(_, dest)| dest)
+    }
+
+    /// `link_at`, with the link's range.
+    pub(crate) fn link_span_at(
+        &mut self,
+        offset: usize,
+    ) -> Option<(std::ops::Range<usize>, String)> {
         if !self.view.mode.rendered() {
             return None;
         }
@@ -96,7 +107,26 @@ impl Editor {
             .links
             .iter()
             .find(|l| l.range.start <= offset && offset < l.range.end)
-            .map(|l| l.dest.clone())
+            .map(|l| (l.range.clone(), l.dest.clone()))
+    }
+
+    /// What the tooltip of the link under the pointer says: how to follow
+    /// it, where a click alone doesn't, and where it goes.
+    pub(crate) fn link_tip(&self) -> Option<(usize, String)> {
+        let (start, dest) = self.view.link_hover.as_ref()?;
+        // A `data:` link may be megabytes long.
+        let mut to: String = dest.chars().take(LINK_TIP).collect();
+        if to.len() < dest.len() {
+            to.push('\u{2026}');
+        }
+        let how = if self.view.mode == ViewMode::Reading {
+            "Click to follow"
+        } else if cfg!(target_os = "macos") {
+            "\u{2318}-click to follow"
+        } else {
+            "Ctrl+Click to follow"
+        };
+        Some((*start, format!("{how}: {to}")))
     }
 
     /// Follow a link the user Cmd/Ctrl+Clicked: web links open in the

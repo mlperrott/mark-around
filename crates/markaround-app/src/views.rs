@@ -117,6 +117,8 @@ pub(crate) struct ViewState {
     /// The fenced code block under the pointer, by its start, whose copy
     /// button shows; and whether the pointer is on the button.
     pub(crate) code_hover: Option<(usize, canvas::CodeHit)>,
+    /// The link under the pointer: the byte it starts at, and where it goes.
+    pub(crate) link_hover: Option<(usize, gpui_kit::SharedString)>,
     /// A row or column grip being dragged.
     pub(crate) grip_drag: Option<structure::GripDrag>,
     /// Where a mouse drag that may select cells started.
@@ -180,6 +182,7 @@ impl ViewState {
             table_hover: None,
             chrome_hover: None,
             code_hover: None,
+            link_hover: None,
             grip_drag: None,
             drag_cell: None,
             drop_hint: None,

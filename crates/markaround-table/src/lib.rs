@@ -564,9 +564,9 @@ impl Table {
         }
     }
 
-    /// How many Overflow Cells `edit` would drop: those in the rows it
-    /// keeps. (A row the edit deletes goes whole, by the user's choice.)
-    pub fn overflow_dropped_by(&self, edit: &Structural) -> usize {
+    /// The text of each Overflow Cell `edit` would drop: those in the rows
+    /// it keeps. (A row the edit deletes goes whole, by the user's choice.)
+    pub fn overflow_dropped_by(&self, edit: &Structural) -> Vec<&str> {
         self.rows
             .iter()
             .enumerate()
@@ -574,8 +574,9 @@ impl Table {
                 Structural::DeleteRows(r) => !r.contains(i),
                 _ => true,
             })
-            .map(|(_, r)| r.segs.len().saturating_sub(self.cols))
-            .sum()
+            .flat_map(|(_, r)| r.segs.iter().skip(self.cols))
+            .map(|s| trim(s))
+            .collect()
     }
 
     /// A Structural Table Edit: the whole table rewritten in padded,
@@ -683,7 +684,7 @@ impl Table {
         if al == self.aligns && g == self.grid() {
             return Err(EditError::NoChange);
         }
-        let n = self.overflow_dropped_by(edit);
+        let n = self.overflow_dropped_by(edit).len();
         if n > 0 && !drop_overflow {
             return Err(EditError::DropsOverflow(n));
         }
@@ -1214,7 +1215,7 @@ mod tests {
     fn structural_edits_report_overflow_and_drop_it_once_confirmed() {
         let t = Table::parse(T).unwrap();
         let edit = Structural::InsertRow(1);
-        assert_eq!(t.overflow_dropped_by(&edit), 1);
+        assert_eq!(t.overflow_dropped_by(&edit), ["z"]);
         assert_eq!(
             t.structural_edit(&edit, "\n", false),
             Err(EditError::DropsOverflow(1))
@@ -1223,7 +1224,7 @@ mod tests {
         assert!(out.contains("| x   |  y  |") && !out.contains('z'));
         // Deleting the row that holds them drops nothing the user kept.
         let del = Structural::DeleteRows(2..3);
-        assert_eq!(t.overflow_dropped_by(&del), 0);
+        assert!(t.overflow_dropped_by(&del).is_empty());
         assert_eq!(
             t.structural_edit(&del, "\n", false).unwrap(),
             "| a   |  b  |\n| --- | :-: |\n| 1   |  2  |"
@@ -1807,7 +1808,7 @@ mod props {
                     }
                 }
             }
-            let dropped = t.overflow_dropped_by(&edit);
+            let dropped = t.overflow_dropped_by(&edit).len();
             let out = match t.structural_edit(&edit, eol, confirm) {
                 // Refused only when the cells and alignment would stay.
                 Err(EditError::NoChange) => {

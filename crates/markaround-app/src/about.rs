@@ -71,21 +71,21 @@ pub(crate) fn empty_state(
 ) -> Stateful<Div> {
     let rows = actions.into_iter().enumerate().map(|(i, (label, action))| {
         let kbd = Kbd::binding_for_action(&*action, Some("Workspace"), window);
-        div()
+        // The button is the whole row, its shortcut included.
+        Button::new((id, i))
+            .ghost()
             .w(px(300.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
+            .accessibility_label(label)
             .child(
-                Button::new((id, i))
-                    .label(label)
-                    .ghost()
-                    .on_click(move |_, window, cx| {
-                        window.dispatch_action(action.boxed_clone(), cx)
-                    }),
+                div()
+                    .w(px(276.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(label)
+                    .children(kbd),
             )
-            .children(kbd)
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
     });
     div()
         .id(id)
