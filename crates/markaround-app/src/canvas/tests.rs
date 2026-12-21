@@ -3233,3 +3233,28 @@ fn a_link_under_the_pointer_has_a_tooltip(cx: &mut TestAppContext) {
     );
     assert_eq!(hover(" and"), None);
 }
+
+/// A footnote's reference in a table is narrower than its source: a
+/// definition elsewhere coming or going measures the table again.
+#[gpui_kit::test]
+fn a_footnote_going_widens_its_column(cx: &mut TestAppContext) {
+    let doc = "| a[^12345] | b |\n|---|---|\n| x | y |\n\nz\n\n[^12345]: foot\n";
+    let (w, mut vcx) = painted(cx, doc);
+    let width = |e: &mut Editor, window: &gpui_kit::Window| {
+        let t = e.line_view(0).table.unwrap();
+        super::table_columns(e, &t, window)[0]
+    };
+    w.update(&mut vcx, |e, window, _| {
+        e.move_to(doc.find('z').unwrap(), false, false);
+        let narrow = width(e, window);
+        let at = doc.find("[^12345]:").unwrap();
+        assert!(e.replace_range(at..doc.len(), "", true));
+        e.move_to(doc.find('z').unwrap(), false, false);
+        let wide = width(e, window);
+        assert!(wide > narrow, "{wide} {narrow}");
+        e.undo();
+        e.move_to(doc.find('z').unwrap(), false, false);
+        assert_eq!(width(e, window), narrow);
+    })
+    .unwrap();
+}

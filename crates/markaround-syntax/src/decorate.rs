@@ -413,9 +413,22 @@ fn front_matter_decorations(text: &str, fm: &FrontMatter) -> Decorations {
 pub fn note_labels(text: &str) -> impl Iterator<Item = &str> {
     text.match_indices("[^").filter_map(|(at, open)| {
         let rest = text.get(at + open.len()..)?;
-        let label = rest.get(..rest.find([']', '\r', '\n'])?)?;
-        (!label.is_empty() && rest.get(label.len()..)?.starts_with(']')).then_some(label)
+        rest.get(..label_end(rest)?).filter(|l| !l.is_empty())
     })
+}
+
+/// Where the `]` closing the label that `s` starts with is, on its line; one
+/// after a backslash is part of the label.
+fn label_end(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            '\r' | '\n' => return None,
+            ']' if !escaped => return Some(i),
+            _ => escaped = c == '\\' && !escaped,
+        }
+    }
+    None
 }
 
 /// How a footnote's label is matched: without regard to case.
@@ -425,6 +438,9 @@ pub fn note_key(label: &str) -> String {
 
 fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
     let mut d = Decorations::default();
+    if text.is_empty() {
+        return d;
+    }
     // The parser is shown a definition of each label, after the text.
     let defined = (!labels.is_empty()).then(|| {
         let mut s = format!("{text}\n\n");
@@ -454,7 +470,7 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
         push_split(text, d, range, Reveal::Line, hide);
     };
     for (ev, r) in Parser::new_ext(parsed, dialect_options()).into_offset_iter() {
-        if stack.is_empty() && !text.is_empty() && r.start >= text.len() {
+        if stack.is_empty() && r.start >= text.len() {
             break;
         }
         let r = r.start.min(text.len())..r.end.min(text.len());
@@ -693,7 +709,7 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
             _ => {}
         }
     }
-    if defined.is_some() && !d.fences.is_empty() {
+    if defined.is_some() && d.fences.iter().any(|f| f.close.is_none()) {
         // An unclosed fence took in the definitions after the text.
         let plain = decorate_fragment(text, 0, &[]);
         d.fences = plain.fences;
@@ -749,12 +765,12 @@ fn note_start(text: &str, start: usize, label: &str, d: &mut Decorations) {
         return;
     };
     let line = rest.split(['\r', '\n']).next().unwrap_or("");
-    let Some((open, close)) = line.find("[^").zip(line.find("]:")) else {
+    let Some(open) = line.find("[^") else {
         return;
     };
-    if open > close {
+    let Some(close) = line.get(open..).and_then(label_end).map(|i| open + i) else {
         return;
-    }
+    };
     let range = start + open..start + close + 2;
     note_marks(text, &range, 2, Reveal::Line, d);
     d.notes.push(Note {
@@ -1873,6 +1889,13 @@ mod tests {
             .map(|n| &t[n.range.start - 10..n.range.end - 10])
             .collect();
         assert_eq!(notes, ["[^1]", "[^note]"]);
+        // An escaped bracket is part of the label.
+        assert_eq!(note_labels("[^a\\]:b]").collect::<Vec<_>>(), ["a\\]:b"]);
+        let escaped = decorate("[^a\\]:b]: text\n", 0).notes;
+        assert_eq!(escaped[0].range, 0..9);
+        // Front Matter alone, and nothing after it.
+        let front = decorate_with("---\na: \"[^1]\"\n---\n", 0, &["1"]);
+        assert!(front.notes.is_empty() && front.spans.len() == 1);
         let marks: Vec<_> = d
             .marks
             .iter()

@@ -82,6 +82,8 @@ pub(crate) struct LiveState {
     /// The Document's footnotes (`notes.rs`), once asked for; dropped on
     /// every edit.
     notes: Option<notes::Definitions>,
+    /// Their labels when the widths of tables were last measured.
+    note_labels: std::collections::BTreeSet<String>,
     /// Fenced code blocks' syntax highlights (`highlight.rs`).
     pub(crate) code: crate::highlight::CodeHighlights,
     /// Lines of their own height (headings), from the block index.
@@ -192,6 +194,7 @@ impl LiveState {
             decos: HashMap::new(),
             fenced: HashMap::new(),
             notes: None,
+            note_labels: Default::default(),
             code: Default::default(),
             sized: vec![],
             tables: vec![],
@@ -249,7 +252,6 @@ impl LiveState {
         };
         self.decos.clear();
         self.fenced.clear();
-        self.notes = None;
         self.code.edited();
         self.fresh = false;
     }
@@ -356,12 +358,20 @@ impl Editor {
                     len,
                 );
                 let one = (start, removed.len(), len);
+                if same_lines {
+                    self.move_notes(one);
+                } else {
+                    self.live.notes = None;
+                }
                 if same_lines && drawing && !started {
                     return self.move_drawn(one);
                 }
                 edit = (!started).then_some(one);
             }
-            Pending::Full => self.live.blocks = BlockIndex::parse(&buffer.text()),
+            Pending::Full => {
+                self.live.blocks = BlockIndex::parse(&buffer.text());
+                self.live.notes = None;
+            }
         }
         if !drawing {
             // Only the index is kept.

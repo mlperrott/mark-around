@@ -3,6 +3,7 @@
 
 use super::*;
 use markaround_syntax::decorate::{note_key, note_labels, Note};
+use std::collections::BTreeSet;
 
 /// Where each footnote's definition is (its block's range), by label
 /// (`note_key`). GitHub uses the first of two with the same label.
@@ -13,12 +14,16 @@ const NOTE_TIP: usize = 200;
 
 impl Editor {
     /// The footnotes defined at the top level of the Document.
-    fn note_definitions(&mut self) -> &Definitions {
+    pub(crate) fn note_definitions(&mut self) -> &Definitions {
+        self.refresh_live();
         let live = &mut self.live;
         let buffer = &self.buffer;
-        live.notes.get_or_insert_with(|| {
+        let blocks = &live.blocks;
+        let mut found = false;
+        let notes = live.notes.get_or_insert_with(|| {
+            found = true;
             let mut all = Definitions::new();
-            for b in live.blocks.blocks() {
+            for b in blocks.blocks() {
                 if b.kind != BlockKind::Footnote {
                     continue;
                 }
@@ -29,7 +34,26 @@ impl Editor {
                 }
             }
             all
-        })
+        });
+        if found {
+            let labels: BTreeSet<String> = notes.keys().cloned().collect();
+            if labels != live.note_labels {
+                // A reference is drawn narrower than its source.
+                live.note_labels = labels;
+                live.col_widths.clear();
+                live.row_widths.clear();
+            }
+        }
+        notes
+    }
+
+    /// Follow an edit that made, changed and removed no footnote.
+    pub(super) fn move_notes(&mut self, edit: (usize, usize, usize)) {
+        for r in self.live.notes.iter_mut().flat_map(|n| n.values_mut()) {
+            if let Some(now) = moved(r, edit) {
+                *r = now;
+            }
+        }
     }
 
     /// The labels in `text`, the block at `block`, of footnotes the
@@ -42,7 +66,10 @@ impl Editor {
         let code = self.live.blocks.block_at(block.start).is_some_and(|b| {
             matches!(
                 b.kind,
-                BlockKind::CodeBlock | BlockKind::Html | BlockKind::MathBlock
+                BlockKind::CodeBlock
+                    | BlockKind::Html
+                    | BlockKind::MathBlock
+                    | BlockKind::FrontMatter(_)
             )
         });
         if code {
@@ -83,33 +110,34 @@ impl Editor {
     /// The start of what `note` leads to: its footnote's text, or from a
     /// definition the first reference to it.
     fn note_target(&mut self, note: &Note) -> Option<usize> {
+        // It may have been found before an edit, by a menu still open.
+        self.refresh_live();
         let key = note_key(&note.label);
         if note.definition {
             // Only blocks that say it are decorated to find it.
-            let blocks: Vec<Range<usize>> = {
-                let buffer = &self.buffer;
-                let says = |r: &Range<usize>| {
-                    let text = buffer.slice(r.clone()).unwrap_or_default();
-                    let mut labels = note_labels(&text);
-                    labels.any(|l| note_key(l) == key)
-                };
-                let all = self.live.blocks.blocks().iter().map(|b| b.range.clone());
-                all.filter(says).collect()
-            };
-            return blocks.iter().find_map(|b| {
-                let mut notes = self.notes_in(b).iter();
-                notes
-                    .find(|n| !n.definition && note_key(&n.label) == key)
-                    .map(|n| n.range.start)
-            });
+            for i in 0..self.live.blocks.blocks().len() {
+                let block = self.live.blocks.blocks()[i].range.clone();
+                let text = self.buffer.slice(block.clone()).unwrap_or_default();
+                let labels = self.defined_notes(&text, &block);
+                if !labels.iter().any(|l| note_key(l) == key) {
+                    continue;
+                }
+                let mut notes = self.notes_in(&block).iter();
+                let found = notes.find(|n| !n.definition && note_key(&n.label) == key);
+                if let Some(n) = found {
+                    return Some(n.range.start);
+                }
+            }
+            return None;
         }
         // In the same block (a quote's own), or anywhere.
-        let own = self.live.blocks.block_at(note.range.start)?.range.clone();
-        let nested = self
-            .notes_in(&own)
-            .iter()
-            .find(|n| n.definition && note_key(&n.label) == key)
-            .map(|n| n.range.end);
+        let own = self.live.blocks.block_at(note.range.start);
+        let nested = own.map(|b| b.range.clone()).and_then(|own| {
+            self.notes_in(&own)
+                .iter()
+                .find(|n| n.definition && note_key(&n.label) == key)
+                .map(|n| n.range.end)
+        });
         let end = match nested {
             Some(end) => end,
             None => {
@@ -230,11 +258,42 @@ mod tests {
             assert_eq!(e.note_at(at("[^1]")), None);
         })
         .unwrap();
+        // From a menu opened before an edit moved everything.
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            let n = e.note_at(DOC.find("[^1]").unwrap()).unwrap();
+            assert!(e.replace_range(0..0, "pad\n\n", true));
+            assert!(e.follow_note(&n));
+            assert_eq!(e.view.caret, DOC.find("The first").unwrap() + 5);
+            assert_eq!(e.line_view(2).display, "One\u{b9} and[Long] not[^x].");
+            let end = e.buffer.len_bytes();
+            assert!(e.replace_range(0..end - 20, "", true));
+            e.follow_note(&n);
+        })
+        .unwrap();
         // One nobody refers to.
         let w = editor(cx, "[^1]: Alone.\n");
         w.update(cx, |e, _, _| {
             let n = e.note_at(1).unwrap();
             assert!(!e.follow_note(&n));
+        })
+        .unwrap();
+    }
+
+    /// Typing in a paragraph moves what is known of the footnotes, and does
+    /// not look for them again.
+    #[gpui_kit::test]
+    fn typing_keeps_the_footnotes(cx: &mut TestAppContext) {
+        let w = editor(cx, DOC);
+        w.update(cx, |e, _, _| {
+            let before = e.note_definitions()["1"].clone();
+            assert!(e.replace_range(1..1, "xy", true));
+            e.block_index();
+            assert!(e.live.notes.is_some(), "kept");
+            assert_eq!(e.note_definitions()["1"], before.start + 2..before.end + 2);
+            assert!(e.replace_range(0..0, "a\n\n", true));
+            e.block_index();
+            assert!(e.live.notes.is_none(), "looked for again");
         })
         .unwrap();
     }
