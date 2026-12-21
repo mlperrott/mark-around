@@ -432,6 +432,51 @@ impl MathBlock {
     }
 }
 
+/// How deep in quotes the text of `line` starts, and in how many columns
+/// of list items: their markers, task boxes and indents.
+fn line_lead(line: &str) -> (usize, usize) {
+    let (mut quotes, mut columns) = (0, 0);
+    let mut rest = line;
+    loop {
+        let before = rest.len();
+        rest = rest.trim_start_matches(|c: char| {
+            match c {
+                '>' => quotes += 1,
+                ' ' => columns += 1,
+                '\t' => columns += 4,
+                _ => return false,
+            }
+            true
+        });
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let marker = if rest.starts_with(['-', '*', '+']) {
+            1
+        } else if (1..10).contains(&digits)
+            && rest
+                .get(digits..)
+                .is_some_and(|r| r.starts_with(['.', ')']))
+        {
+            digits + 1
+        } else {
+            0
+        };
+        if marker > 0
+            && rest
+                .get(marker..)
+                .is_some_and(|r| r.starts_with([' ', '\t']))
+        {
+            columns += marker;
+            rest = rest.get(marker..).unwrap_or_default();
+        } else if ["[ ] ", "[x] ", "[X] "].iter().any(|b| rest.starts_with(b)) {
+            columns += 4;
+            rest = rest.get(4..).unwrap_or_default();
+        }
+        if rest.len() == before {
+            return (quotes, columns.min(80));
+        }
+    }
+}
+
 impl Editor {
     /// Use the app's store; done on each paint, which has the app.
     pub(crate) fn attach_math(&mut self, cx: &mut App) {
@@ -460,6 +505,7 @@ impl Editor {
             return vec![];
         };
         let mut out = vec![];
+        let mut lead = None;
         // A table too wide for the text column scrolls instead.
         let in_table = self.live.in_table(line);
         for d in decos {
@@ -501,9 +547,17 @@ impl Editor {
                     let room = (w, LINE_H * scale);
                     store.get(&source, m.display, SIZE * scale, room, display)
                 };
-                // A column resized a pixel at a time draws it again only
-                // now and then.
-                let room = (column / ROOM_STEP).floor() * ROOM_STEP;
+                // The line's room, past its quotes and list items. A column
+                // resized a pixel at a time draws it again only now and
+                // then.
+                let room = *lead.get_or_insert_with(|| {
+                    let text = self.buffer.slice(start..end).unwrap_or_default();
+                    let (quotes, columns) = line_lead(&text);
+                    let room = column
+                        - crate::canvas::QUOTE_STEP * quotes as f32
+                        - crate::diagrams::COLUMN_W * columns as f32;
+                    (room / ROOM_STEP).floor() * ROOM_STEP
+                });
                 let drawn = match draw(ANY) {
                     // Too wide for the text column: smaller.
                     Some(Ok(p)) if p.width > room && room > 0.0 && !in_table => draw(room),
@@ -758,6 +812,35 @@ mod tests {
             let cols = crate::canvas::column_widths(e, &t, window);
             assert!(cols[1] >= need, "{cols:?} {need}");
             assert!(cols[0] < need);
+        });
+    }
+
+    #[test]
+    fn where_a_lines_text_starts() {
+        assert_eq!(line_lead("text $x$"), (0, 0));
+        assert_eq!(line_lead("> > - [ ] $x$"), (2, 8));
+        assert_eq!(line_lead("  12. a"), (0, 6));
+        assert_eq!(line_lead("\t- a"), (0, 6));
+        assert_eq!(line_lead("-a $x$"), (0, 0));
+        assert_eq!(line_lead("1234567890. a"), (0, 0));
+    }
+
+    /// Neon and Codex: wide math in quotes and lists was shrunk to the
+    /// whole column, and ran past its line.
+    #[gpui_kit::test]
+    fn wide_math_in_quotes_and_lists_fits_its_line(cx: &mut TestAppContext) {
+        let wide = "x + ".repeat(60) + "y";
+        let text = format!("> > - [ ] ${wide}$\n\n1. ${wide}$\n\nend\n");
+        let (w, mut vcx) = painted(cx, &text);
+        with(w, &mut vcx, |e, window| {
+            for line in [0, 2] {
+                let (view, rows) = e.visual_line(line, window);
+                let m = &view.maths[0];
+                let (_, x, _) = rows.glyph_at(m.disp).expect("on a row");
+                let left = crate::canvas::indent(&view, window);
+                let width = px(e.view.column.width);
+                assert!(left + x + px(m.picture.width) <= width + px(1.0), "{line}");
+            }
         });
     }
 
