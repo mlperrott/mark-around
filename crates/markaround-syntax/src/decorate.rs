@@ -441,7 +441,14 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
     if text.is_empty() {
         return d;
     }
-    // The parser is shown a definition of each label, after the text.
+    // The parser is shown a definition of each label the text uses, after
+    // the text. Only then: a line break after the text's last line changes
+    // how that line reads (`* [ ]` becomes a task).
+    let here: std::collections::HashSet<String> = note_labels(text).map(note_key).collect();
+    let labels: Vec<&&str> = labels
+        .iter()
+        .filter(|l| here.contains(&note_key(l)))
+        .collect();
     let defined = (!labels.is_empty()).then(|| {
         let mut s = format!("{text}\n\n");
         for l in labels {
@@ -1877,6 +1884,18 @@ mod tests {
 
     /// Issue #139: a reference is one only if its footnote is defined, be
     /// that in another block.
+    /// Found by the property test on CI: the labels of footnotes defined
+    /// elsewhere made a last line without a line break read as a task.
+    #[test]
+    fn labels_not_used_change_nothing() {
+        for t in ["* [ ]", "- [x]", "1. [ ]", "a [^1]\n\n* [ ]"] {
+            assert_eq!(decorate(t, 0), decorate_with(t, 0, &["zz"]), "{t:?}");
+        }
+        // One used still counts, in any case.
+        let used = decorate_with("a [^N]", 0, &["n"]);
+        assert_eq!(used.notes.len(), 1);
+    }
+
     #[test]
     fn footnotes() {
         let t = "a[^1] b[^note] `[^1]` [^2]\n";
