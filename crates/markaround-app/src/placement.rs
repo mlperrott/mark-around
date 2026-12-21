@@ -48,8 +48,8 @@ const FILE: &str = "window.conf";
 /// How long a window rests before where it is is written.
 const SETTLE: Duration = Duration::from_millis(500);
 /// A restored window is never smaller than this, nor than its display.
-const MIN_W: f32 = 320.0;
-const MIN_H: f32 = 240.0;
+const MIN_W: f32 = crate::workspace::WINDOW_MIN_W;
+const MIN_H: f32 = crate::workspace::WINDOW_MIN_H;
 /// With no place kept, a window takes this much of each side of the usable
 /// area, up to this size.
 const DEFAULT_SHARE: f32 = 0.8;
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn the_default_place_is_centred_on_a_tiny_display() {
         let at = |w, h| default_bounds(area(0.0, 0.0, w, h));
-        assert_eq!(at(380.0, 280.0), [30.0, 20.0, MIN_W, MIN_H]);
+        assert_eq!(at(540.0, 360.0), [30.0, 20.0, MIN_W, MIN_H]);
         assert_eq!(at(300.0, 200.0), [0.0, 0.0, 300.0, 200.0]);
     }
 

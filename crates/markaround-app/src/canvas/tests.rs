@@ -1761,6 +1761,46 @@ fn a_resize_rewraps_and_keeps_the_top_line_in_place(cx: &mut TestAppContext) {
     }
 }
 
+/// A banner that makes the view shorter does not cover the caret's line; a
+/// caret scrolled out of view is not scrolled back to.
+#[gpui_kit::test]
+fn a_view_made_shorter_keeps_the_carets_line_in_view(cx: &mut TestAppContext) {
+    let (w, mut vcx) = painted(cx, &"line\n".repeat(200));
+    let caret_y = |e: &Editor| {
+        let l = e.view.layout.as_ref().unwrap();
+        let line = e.buffer.line_of(e.view.caret);
+        let top = px(l.geometry.y_of(line) + PAD) - l.scroll_y;
+        (top, top + px(crate::LINE_H), l.bounds.size.height)
+    };
+    let mut shorter = |w: WindowHandle<Editor>, h: f32| {
+        vcx.simulate_resize(gpui_kit::size(px(800.), px(h)));
+        vcx.run_until_parked();
+        redraw(w, &mut vcx);
+        w.update(&mut vcx, |e, _, _| (caret_y(e), e.view.scroll_y))
+            .unwrap()
+    };
+    shorter(w, 600.);
+    for h in [570., 400., 200.] {
+        let ((top, bottom, view_h), _) = shorter(w, h);
+        assert!(
+            top >= px(0.) && bottom <= view_h,
+            "{h}: {top:?} {bottom:?} {view_h:?}"
+        );
+    }
+    shorter(w, 600.);
+    w.update(cx, |e, _, cx| {
+        e.view.scroll_y = px(0.);
+        cx.notify();
+    })
+    .unwrap();
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    redraw(w, &mut vcx);
+    vcx.simulate_resize(gpui_kit::size(px(800.), px(400.)));
+    vcx.run_until_parked();
+    let y = w.update(&mut vcx, |e, _, _| e.view.scroll_y).unwrap();
+    assert_eq!(y, px(0.), "the user scrolled away");
+}
+
 #[gpui_kit::test]
 fn the_scrollbar_drags_and_pages(cx: &mut TestAppContext) {
     let doc = "line\n".repeat(500);

@@ -1154,6 +1154,95 @@ fn a_narrow_remote_images_bar_keeps_its_close_button(cx: &mut TestAppContext) {
     assert!(load.right() <= close.left(), "{load:?} {close:?}");
 }
 
+/// Each Pane has its own remote images bar: moving the keyboard between a
+/// Pane with one and a Pane without moves neither Document, and the bar's
+/// answer is for its own Pane's Document.
+#[gpui_kit::test]
+fn each_pane_has_its_own_remote_images_bar(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (_d, p) = files(&[
+        ("a.md", "![far](https://example.com/far.png)\n"),
+        ("b.md", "plain\n"),
+    ]);
+    let (ws, mut vcx) = root_window(cx, None, p);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(600.)));
+    ws.update_in(&mut vcx, |ws, window, cx| {
+        ws.activate(1, window, cx);
+        ws.split(super::SplitAxis::Right, window, cx);
+        ws.focus_pane(false, window, cx);
+        ws.activate(0, window, cx);
+    });
+    vcx.run_until_parked();
+    let views = ws.read_with(&vcx, |ws, _| {
+        let other = ws.other.as_ref().unwrap();
+        [ws.tabs[0].view, other.tabs[other.active].view]
+    });
+    let mut tops = vec![];
+    for second in [false, true] {
+        ws.update_in(&mut vcx, |ws, window, cx| ws.focus_pane(second, window, cx));
+        vcx.run_until_parked();
+        let bars = vcx.update(|w, _| w.find_all_by_label("Load remote images").len());
+        assert_eq!(bars, 1, "second focused: {second}");
+        tops.push(views.map(|v| {
+            vcx.debug_bounds(format!("document-{v:?}").leak())
+                .unwrap()
+                .top()
+        }));
+    }
+    assert_eq!(tops[0], tops[1], "nothing moves as focus does");
+    let [with, without] = tops[0];
+    assert!(with > without, "the bar is in its own Pane only");
+}
+
+/// In a window too narrow for both panels the Document keeps its room: the
+/// panel asked for last is shown, and the other comes back when there is
+/// room.
+#[gpui_kit::test]
+fn the_panels_give_way_to_the_document(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let (d, p) = files(&[("a.md", "# One\n\n## Two\n")]);
+    let (ws, mut vcx) = root_window(cx, Some(d.path().to_path_buf()), p);
+    let shown = |ws: &gpui_kit::Entity<Workspace>, vcx: &mut gpui_kit::VisualTestContext| {
+        vcx.run_until_parked();
+        let on = ws.read_with(vcx, |ws, cx| {
+            let drawn = (ws.panels.tree.is_some(), ws.panels.outline.is_some());
+            // The Ribbon and the menu show what is drawn.
+            let menu = ws.menu_state(cx);
+            assert_eq!((menu.tree, menu.outline), drawn);
+            let r = ws.ribbon.read(cx);
+            assert_eq!((r.view_state().3 == Some(true), r.outline_shown()), drawn);
+            drawn
+        });
+        let v = ws.read_with(vcx, |ws, _| ws.tabs[0].view);
+        let doc = vcx.debug_bounds(format!("document-{v:?}").leak()).unwrap();
+        assert!(doc.size.width >= px(300.), "{doc:?}");
+        on
+    };
+    vcx.simulate_resize(size(px(1000.), px(600.)));
+    ws.update_in(&mut vcx, |ws, window, cx| ws.toggle_outline(window, cx));
+    assert_eq!(shown(&ws, &mut vcx), (true, true));
+    // The Outline has the keyboard, so the tree goes.
+    vcx.simulate_resize(size(px(500.), px(600.)));
+    assert_eq!(shown(&ws, &mut vcx), (false, true));
+    // Asked for, the tree takes its place, and the keyboard is not left in
+    // what went.
+    ws.update_in(&mut vcx, |ws, window, cx| ws.toggle_tree(window, cx));
+    assert_eq!(shown(&ws, &mut vcx), (true, false));
+    ws.update_in(&mut vcx, |ws, window, cx| {
+        assert!(!ws.outline.focus.contains_focused(window, cx));
+        assert!(!ws.tree.hidden && ws.outline.shown);
+    });
+    // And back: one press, not two.
+    ws.update_in(&mut vcx, |ws, window, cx| ws.toggle_outline(window, cx));
+    assert_eq!(shown(&ws, &mut vcx), (false, true));
+    vcx.simulate_resize(size(px(1000.), px(600.)));
+    assert_eq!(shown(&ws, &mut vcx), (true, true));
+    // Turned off, it is off.
+    ws.update_in(&mut vcx, |ws, window, cx| ws.toggle_outline(window, cx));
+    vcx.simulate_resize(size(px(500.), px(600.)));
+    assert_eq!(shown(&ws, &mut vcx), (true, false));
+}
+
 /// A middle click on a tab closes it, as its × does: a clean one at
 /// once, a Dirty one after asking, in either pane. Other buttons don't.
 #[gpui_kit::test]

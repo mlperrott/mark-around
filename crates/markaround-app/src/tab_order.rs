@@ -18,17 +18,18 @@ pub(crate) const EDITOR_AREA: isize = 2;
 pub(crate) const OUTLINE: isize = 3;
 
 /// The editor area's: one pane's tab strip (it is in no section), the
-/// window's Notice, the remote images bar, then the pane or panes.
+/// window's Notice, then the pane or panes.
 pub(crate) const NOTICE: isize = 1;
-pub(crate) const REMOTE: isize = 2;
-pub(crate) const PANES: isize = 3;
+pub(crate) const PANES: isize = 2;
 
 /// A split pane's: its tab strip (in no section), then its View.
 pub(crate) const PANE_VIEW: isize = 1;
 
-/// A pane's editor area: its Find Bar, then its View.
-pub(crate) const FIND_BAR: isize = 0;
-pub(crate) const VIEW: isize = 1;
+/// A pane's editor area: its remote images bar, its Find Bar, then its
+/// View.
+pub(crate) const REMOTE: isize = 0;
+pub(crate) const FIND_BAR: isize = 1;
+pub(crate) const VIEW: isize = 2;
 
 /// The Find Bar's: Tab goes from Find to Replace, then to the buttons,
 /// which are in no section (so 0).

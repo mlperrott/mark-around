@@ -76,6 +76,8 @@ pub(crate) struct ScrollAnchor {
     /// The scroll offset the frame ended with: anything since was the
     /// user scrolling.
     pub(super) scroll_y: Pixels,
+    /// How tall the view was.
+    pub(super) view_h: Pixels,
     /// The start of the caret's line, if it was in view, and `dy` for it:
     /// an edit at the caret holds that line instead, so what is typed
     /// stays put when it changes the height of the lines above.
@@ -111,6 +113,13 @@ impl Editor {
     /// measure the lines in view into `frame`.
     pub(super) fn settle_scroll(&mut self, view_h: Pixels, window: &mut Window, frame: &mut Frame) {
         let before = self.view.scroll_y;
+        // How tall the view was, if nothing has scrolled it since and the
+        // caret's line was in it.
+        let was = self
+            .view
+            .scroll_anchor
+            .filter(|a| a.caret.is_some() && a.scroll_y == before)
+            .map(|a| a.view_h);
         let mut keep = self.hold_anchor();
         // With a line held, not clamped until what is in view is measured:
         // by the estimates, the held line may seem to need a scroll offset
@@ -122,6 +131,9 @@ impl Editor {
         // (`follow_caret` cleared) must not apply to a later one.
         if !self.view.follow_caret {
             self.view.reveal_top = false;
+        }
+        if was.is_some_and(|was| self.caret_cut_off(was, view_h, window, frame)) {
+            self.view.follow_caret = true;
         }
         let mut scrolled_x = false;
         // Wait for a real viewport before consuming the request.
@@ -139,6 +151,32 @@ impl Editor {
         if self.view.marked.is_some() && (scrolled_x || self.view.scroll_y != before) {
             window.invalidate_character_coordinates();
         }
+    }
+
+    /// The caret's row was in the view while it was `was` tall, and is not
+    /// now it is `view_h`: a banner, a Notice or the Find Bar came up, or
+    /// the window was made shorter.
+    fn caret_cut_off(
+        &mut self,
+        was: Pixels,
+        view_h: Pixels,
+        window: &Window,
+        frame: &mut Frame,
+    ) -> bool {
+        if view_h >= was || view_h <= px(0.) {
+            return false;
+        }
+        let line = self
+            .view
+            .geometry
+            .shown_line(self.buffer.line_of(self.view.caret));
+        self.measure(line, window, frame);
+        let row = self.caret_row(line, frame);
+        let g = &self.view.geometry;
+        let row_h = g.row_h(line);
+        let top = px(g.y_of(line) + PAD + row_h * row as f32) - self.view.scroll_y;
+        let bottom = top + px(row_h);
+        top >= px(0.) && bottom <= was && bottom > view_h
     }
 
     /// The line that was at the top stays there, through edits and lines
@@ -212,6 +250,7 @@ impl Editor {
             revision: b.revision(),
             dy,
             scroll_y,
+            view_h,
             caret: self
                 .line_in_view(caret_line, view_h)
                 .then(|| held(caret_line)),

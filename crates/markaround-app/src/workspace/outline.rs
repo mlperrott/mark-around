@@ -1,7 +1,7 @@
 //! The Outline panel itself: the window's state, its rows and its keys
 //! (see `crate::outline`).
 
-use super::Workspace;
+use super::{Panel, Workspace};
 use crate::outline::{OutlineView, Row};
 use crate::tab_order::TabSection as _;
 use crate::views::ViewId;
@@ -12,7 +12,6 @@ use gpui_kit::*;
 /// The settings file's key for whether new windows show the Outline.
 pub(crate) const SETTING: &str = "outline_panel";
 const ROW_H: f32 = 22.0;
-const WIDTH: f32 = 240.0;
 /// Indent per tree depth.
 const INDENT: f32 = 14.0;
 
@@ -51,8 +50,11 @@ impl Workspace {
         // keyboard elsewhere.
         self.close_overlay(window, cx);
         let has_doc = self.active_editor().is_some();
+        // On, but the tree has its place: take it.
+        let shown = !self.outline.shown || self.gave_way(Panel::Outline);
+        self.prefer(Panel::Outline);
         let p = &mut self.outline;
-        p.shown = !p.shown;
+        p.shown = shown;
         if p.shown {
             p.cursor = None;
             // Without a Document there is no panel to take it.
@@ -197,7 +199,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let target = self.outline_target().filter(|_| self.outline.shown);
+        let target = self.outline_target();
+        let width = self.panels.outline?;
         let (editor, view_id) = target?;
         let view = self.outline_rows(cx)?;
         let focused = self.outline.focus.contains_focused(window, cx);
@@ -307,7 +310,7 @@ impl Workspace {
         Some(
             div()
                 .debug_selector(|| "outline-panel".into())
-                .w(px(WIDTH))
+                .w(px(width))
                 .flex_shrink_0()
                 .tab_section(crate::tab_order::OUTLINE)
                 .flex()

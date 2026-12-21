@@ -1003,3 +1003,57 @@ fn an_appearance_picked_from_the_overlay_closes_it(cx: &mut TestAppContext) {
     assert_eq!(height(&w), 0.0);
     assert!(w.in_document());
 }
+
+/// In a window too narrow for the open tab's commands a button at their
+/// end opens them all over the Document, and so do KeyTips.
+#[gpui_kit::test]
+fn a_narrow_ribbon_opens_what_does_not_fit(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    for mode in [DisplayMode::Compact, DisplayMode::Classic] {
+        let (_d, mut w) = window(cx, "word\n");
+        w.editor
+            .update(&mut w.vcx, |e, _| e.move_to(2, false, false));
+        w.vcx.simulate_resize(size(px(1200.), px(500.)));
+        w.set_display(mode);
+        let commands = w.bar_buttons();
+        assert!(w.vcx.debug_bounds("ribbon-more").is_none(), "all fit");
+        w.vcx.simulate_resize(size(px(480.), px(500.)));
+        w.vcx.run_until_parked();
+        let more = w.vcx.debug_bounds("ribbon-more").expect("the button");
+        let switcher = w.vcx.debug_bounds("ribbon-display").expect("the switcher");
+        assert!(more.right() <= px(480.) && switcher.right() <= px(480.));
+        assert!(!more.intersects(&switcher), "{more:?} {switcher:?}");
+        w.click("ribbon-more");
+        assert!(w.overlay_open());
+        assert_eq!(w.bar_buttons(), commands);
+        let all = w.vcx.update(|window, _| {
+            window
+                .within("ribbon-tab")
+                .find_all_by_role(Role::Button)
+                .into_iter()
+                .map(|b| b.bounds())
+                .collect::<Vec<_>>()
+        });
+        for b in all {
+            assert!(
+                b.left() >= px(0.) && b.right() <= px(480.),
+                "{mode:?} {b:?}"
+            );
+        }
+        // The button closes it again, with the keyboard in the Document.
+        w.click("ribbon-more");
+        assert!(!w.overlay_open() && w.in_document());
+        // KeyTips: every command has its badge, and runs.
+        w.keys(shortcut());
+        w.keys("h");
+        assert!(w.overlay_open());
+        assert!(w.badge("B") && w.badge("0–6"));
+        w.keys("b");
+        assert_eq!(w.text(), "**word**\n");
+        assert!(!w.overlay_open() && w.in_document());
+        // With room again the button goes.
+        w.vcx.simulate_resize(size(px(1200.), px(500.)));
+        w.vcx.run_until_parked();
+        assert!(w.vcx.debug_bounds("ribbon-more").is_none());
+    }
+}
