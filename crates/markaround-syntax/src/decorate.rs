@@ -176,6 +176,19 @@ pub struct Decorations {
     pub fences: Vec<FencedCode>,
     /// Sorted by start.
     pub notes: Vec<Note>,
+    /// Sorted by start.
+    pub lazy: Vec<LazyLine>,
+}
+
+/// A line of a list item's paragraph that is not indented as the item's
+/// text is, but is part of it all the same (a lazy continuation line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LazyLine {
+    /// The start of the line.
+    pub start: usize,
+    /// What it lacks before it to line up with the item's text: the item's
+    /// indent and marker, or its checkbox (`[ ]`) alone.
+    pub lead: String,
 }
 
 /// A fenced code block: where its fences and code are, so Live Preview can
@@ -285,8 +298,10 @@ struct Frame {
 }
 
 enum FrameTag {
-    /// A block quote or list.
-    Container,
+    /// A block quote.
+    Quote,
+    /// A list.
+    List,
     /// A list item in a bullet (not numbered) list.
     BulletItem,
     /// A list item in a numbered list.
@@ -354,6 +369,7 @@ pub fn decorate_with(text: &str, base: usize, labels: &[&str]) -> Decorations {
     d.images.extend(rest.images);
     d.fences.extend(rest.fences);
     d.notes.extend(rest.notes);
+    d.lazy.extend(rest.lazy);
     d.max_inline_len = rest.max_inline_len;
     d
 }
@@ -488,6 +504,16 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
                 widen(&mut parent.inner, &r);
             }
         }
+        // Line breaks inside these come as no event of their own.
+        if matches!(
+            ev,
+            Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) | Event::InlineHtml(_)
+        ) {
+            let source = text.get(r.clone()).unwrap_or("");
+            let breaks = source.match_indices('\n').map(|(i, _)| r.start + i);
+            d.lazy
+                .extend(breaks.filter_map(|at| lazy_line(text, at, &stack)));
+        }
         match ev {
             Event::Start(tag) => {
                 if let Tag::BlockQuote(_) = tag {
@@ -502,7 +528,8 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
                 let nested = stack.iter().any(|f| f.tag.is_container());
                 let tag_kind = match &tag {
                     Tag::BlockQuote(Some(k)) => FrameTag::Alert((*k).into()),
-                    Tag::BlockQuote(None) | Tag::List(_) => FrameTag::Container,
+                    Tag::BlockQuote(None) => FrameTag::Quote,
+                    Tag::List(_) => FrameTag::List,
                     // The list's own frame records whether it is numbered.
                     Tag::Item if numbered.last() == Some(&false) => FrameTag::BulletItem,
                     Tag::Item => FrameTag::NumberedItem,
@@ -705,6 +732,9 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
                     });
                 }
             }
+            Event::SoftBreak | Event::HardBreak => {
+                d.lazy.extend(lazy_line(text, r.start, &stack));
+            }
             Event::Rule => {
                 let r = trim_newlines(text, r);
                 d.spans.push(Span {
@@ -750,6 +780,9 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
     for n in &mut d.notes {
         shift(&mut n.range);
     }
+    for l in &mut d.lazy {
+        l.start += base;
+    }
     d.notes.sort_by_key(|n| n.range.start);
     d.images.sort_by_key(|i| i.range.start);
     d.marks.sort_by_key(|m| m.range.start);
@@ -763,6 +796,99 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
         .max()
         .unwrap_or(0);
     d
+}
+
+/// The line after the break at `at`, if it is a lazy continuation of the
+/// innermost list item of `stack`, the frames open there.
+fn lazy_line(text: &str, at: usize, stack: &[Frame]) -> Option<LazyLine> {
+    let i = stack
+        .iter()
+        .rposition(|f| matches!(f.tag, FrameTag::BulletItem | FrameTag::NumberedItem))?;
+    let (item, outside) = (&stack[i], &stack[..i]);
+    let quotes = outside
+        .iter()
+        .filter(|f| matches!(f.tag, FrameTag::Quote | FrameTag::Alert(_)))
+        .count();
+    let rest = text.get(at..)?;
+    let eol = rest.find(['\n', '\r'])?;
+    let crlf = rest.get(eol..)?.starts_with("\r\n");
+    let start = at + eol + 1 + usize::from(crlf);
+    let line = past_quotes(text.get(start..)?, quotes);
+    let own = line.len() - line.trim_start_matches(' ').len();
+
+    let in_item = item.range.start;
+    let item_start = text
+        .get(..in_item)?
+        .rfind(['\n', '\r'])
+        .map_or(0, |i| i + 1);
+    // A quote in the item that starts on a later line: its lines are drawn
+    // at its bar, without the item's indent (`quote_marks`).
+    let mut quoted = stack[i + 1..].iter();
+    let later = |f: &Frame| {
+        let before = text.get(in_item..f.range.start);
+        matches!(f.tag, FrameTag::Quote | FrameTag::Alert(_))
+            && before.is_some_and(|b| b.contains(['\n', '\r']))
+    };
+    if quoted.any(later) {
+        return None;
+    }
+    let text_start = item.inner.as_ref()?.start;
+    // An item whose first line has only its marker.
+    let first = |r: Range<usize>| text.get(r)?.split(['\n', '\r']).next();
+    let plain = |s: &str| s.replace("> ", "").replace('>', "");
+    let outer = past_quotes(first(item_start..in_item)?, quotes);
+    if outer.trim_start().starts_with("[^") {
+        // On the line of a footnote's label, whose width as drawn is not
+        // known here.
+        return None;
+    }
+    let mut lead = plain(outer);
+    // An item's range starts at its line's indent, before the marker.
+    let marker = first(in_item..text_start)?;
+    let marker = if lead.is_empty() {
+        past_quotes(marker, quotes)
+    } else {
+        marker
+    };
+    let spaces = marker.len() - marker.trim_start_matches(' ').len();
+    lead.push_str(marker.get(..spaces)?);
+    lead.push_str(&match item.task {
+        // Its marker is hidden (`item_marks`).
+        Some(_) => "[ ] ".to_owned(),
+        None => plain(marker.get(spaces..)?),
+    });
+    if !lead.ends_with([' ', '\t']) {
+        lead.push(' ');
+    }
+    // How far the item's text is indented in the file.
+    let columns = past_quotes(first(item_start..text_start)?, quotes);
+    let columns = plain(columns).chars().count();
+    if line.get(own..)?.starts_with('\t') || own >= columns {
+        return None;
+    }
+    let indent = lead.len() - lead.trim_start_matches(' ').len();
+    // The spaces it has are drawn: first those it shares with the indent.
+    lead.drain(..own.min(indent));
+    for _ in indent..own {
+        // Never part of a checkbox, which is one character as drawn.
+        if lead.ends_with(']') {
+            break;
+        }
+        lead.pop();
+    }
+    Some(LazyLine { start, lead })
+}
+
+/// `line` after the markers of up to `n` block quotes.
+fn past_quotes(line: &str, n: usize) -> &str {
+    let mut s = line;
+    for _ in 0..n {
+        let Some(t) = s.trim_start_matches(' ').strip_prefix('>') else {
+            break;
+        };
+        s = t.strip_prefix(' ').unwrap_or(t);
+    }
+    s
 }
 
 /// The start of a footnote's definition, `[^label]:`, in the line at
@@ -1882,6 +2008,54 @@ mod tests {
         ])
     }
 
+    /// Issue #136: a line right under a list item is part of it.
+    #[test]
+    fn lazy_lines() {
+        let lazy = |t: &str| -> Vec<(String, String)> {
+            let lines = decorate(t, 0).lazy;
+            let line = |s: usize| t[s..].lines().next().unwrap().to_string();
+            lines.into_iter().map(|l| (line(l.start), l.lead)).collect()
+        };
+        let one = |t: &str, line: &str, lead: &str| {
+            assert_eq!(lazy(t), [(line.to_string(), lead.to_string())], "{t:?}");
+        };
+        one("- one\n- two\n  - nested\nplain\n", "plain", "  - ");
+        one("- one\r\nplain\r\n", "plain", "- ");
+        one("12. one\nplain", "plain", "12. ");
+        one("- [ ] one\nplain", "plain", "[ ] ");
+        one("  1. [x] one\nplain", "plain", "  [ ] ");
+        one("- one  \nplain", "plain", "- ");
+        one("- *one\nplain* x", "plain* x", "- ");
+        // Its own spaces count.
+        one("- one\n plain", " plain", "-");
+        one("- a\n  - b\n  plain", "  plain", "- ");
+        // In quotes, and out of them.
+        one("> - one\n> plain", "> plain", "- ");
+        one("> - one\nplain", "plain", "- ");
+        one("- > one\nplain", "plain", "- ");
+        // Spaces under a checkbox, and items that start on one line.
+        one("1. [ ] one\n  plain", "  plain", "[ ]");
+        one("100. [ ] one\n   plain", "   plain", "[ ]");
+        one("1. - [ ] task\nplain", "plain", "1. [ ] ");
+        one("- - [x] task\nplain", "plain", "- [ ] ");
+        // Breaks inside code and math.
+        one("- `one\ntwo`", "two`", "- ");
+        one("- $a +\nb$", "b$", "- ");
+        // Indented as the item is, after a blank line, or no list.
+        for t in [
+            "- one\n  more\n",
+            "- one\n\nplain\n",
+            "a\nb\n",
+            "> a\nb\n",
+            "- a\n\tb\n",
+            // In a quote of its own line, which has no indent as drawn.
+            "- first\n\n  > quote\nlazy\n",
+            "[^1]: - one\nplain\n",
+        ] {
+            assert_eq!(lazy(t), [], "{t:?}");
+        }
+    }
+
     /// Issue #139: a reference is one only if its footnote is defined, be
     /// that in another block.
     /// Found by the property test on CI: the labels of footnotes defined
@@ -1977,6 +2151,10 @@ mod tests {
             }
             for n in &d.notes {
                 prop_assert!(ok(&n.range), "note {:?} in {:?}", n, t);
+            }
+            for l in &d.lazy {
+                prop_assert!(ok(&(l.start..l.start)), "lazy {:?} in {:?}", l, t);
+                prop_assert!(t[..l.start - base].ends_with(['\n', '\r']));
             }
             for l in &d.links {
                 prop_assert!(ok(&l.range), "link {:?} in {:?}", l, t);

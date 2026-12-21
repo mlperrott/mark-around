@@ -8,7 +8,12 @@ impl Editor {
     /// doesn't wrap: in rendered views, table rows (a grid's cells
     /// wrap by themselves), code blocks and block images' lines are kept
     /// whole.
-    pub(crate) fn wrap_width(&mut self, line: usize, view: &LineView) -> Option<Pixels> {
+    pub(crate) fn wrap_width(
+        &mut self,
+        line: usize,
+        view: &LineView,
+        window: &Window,
+    ) -> Option<Pixels> {
         if view.table.is_some() {
             return None;
         }
@@ -19,7 +24,7 @@ impl Editor {
         {
             return None;
         }
-        Some((px(self.view.column.width) - indent(view)).max(px(1.)))
+        Some((px(self.view.column.width) - indent(view, window)).max(px(1.)))
     }
 
     /// Line `line`, whose view is `view`, shaped and cut into rows.
@@ -32,7 +37,7 @@ impl Editor {
         } else {
             crate::wrap::hang_at(&view.display)
         };
-        match self.wrap_width(line, view) {
+        match self.wrap_width(line, view, window) {
             Some(w) => Rows::wrap(shaped, w, hang),
             None => Rows::single(shaped),
         }
@@ -175,7 +180,7 @@ impl Editor {
 
     /// `line`'s rows, `view` being its current view (`visual_line`).
     fn visual_rows(&mut self, line: usize, view: &LineView, window: &Window) -> Rows {
-        let wrap = self.wrap_width(line, view);
+        let wrap = self.wrap_width(line, view, window);
         if let Some(r) = self.kept_rows(line, view, wrap) {
             return r.clone();
         }
@@ -232,7 +237,7 @@ impl Editor {
         // As it shows, in a code block scrolled sideways.
         (
             row,
-            indent(&view) + x - self.side_scroll(line, &view, rows.width(), window),
+            indent(&view, window) + x - self.side_scroll(line, &view, rows.width(), window),
         )
     }
 
@@ -245,7 +250,7 @@ impl Editor {
             let cells = lay_out_cells(self, &view, t, window);
             return cell_under(&cells, x).map_or(1, |c| c.rows.count());
         }
-        let wrap = self.wrap_width(line, &view);
+        let wrap = self.wrap_width(line, &view, window);
         if let Some(r) = self.kept_rows(line, &view, wrap) {
             return r.count().max(1);
         }
@@ -273,7 +278,7 @@ impl Editor {
         // The inverse of `point_at`: a caret scrolled out of view to the
         // left keeps its column.
         let scrolled = self.side_scroll(line, &view, rows.width(), window);
-        let x = (x - indent(&view) + scrolled).max(px(0.));
+        let x = (x - indent(&view, window) + scrolled).max(px(0.));
         let d = rows.closest_index(row, x);
         self.line_offset(line, view.buf_of(d))
     }

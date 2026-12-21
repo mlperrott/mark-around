@@ -123,6 +123,9 @@ pub(crate) struct LineView {
     /// The marks of tokens reaching past the line, in line offsets, with
     /// each token in document offsets.
     crossing: Vec<(Range<usize>, Range<usize>)>,
+    /// What a lazy continuation line of a list item is indented by, to
+    /// start under the item's text: as wide as this text, as prose.
+    pub lead: String,
 }
 
 /// What deleting a drawn range of a line takes (`LineView::deletion`).
@@ -186,6 +189,7 @@ impl LineView {
             fence: None,
             syntax: vec![],
             crossing: vec![],
+            lead: String::new(),
         }
     }
 
@@ -305,7 +309,15 @@ impl LineView {
         let mut fence = None;
         let mut syntax = vec![];
         let mut crossing = vec![];
+        let mut lead = String::new();
         for d in decos {
+            if let Ok(i) = d.lazy.binary_search_by_key(&start, |l| l.start) {
+                // As the item's own line draws them.
+                lead = d.lazy[i]
+                    .lead
+                    .replace("[ ]", CHECKBOX_TEXT)
+                    .replace(['-', '*', '+'], BULLET_TEXT);
+            }
             if let Some(f) = d.fences.iter().find(|f| covers(&f.range)) {
                 let header = f.open.start >= start && f.open.start <= end;
                 let shown = f.holds(cur.caret, &cur.sel);
@@ -425,6 +437,7 @@ impl LineView {
             fence,
             syntax,
             crossing,
+            lead,
         };
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
