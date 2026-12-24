@@ -1131,6 +1131,7 @@ pub(crate) fn init_for_tests(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         if !cx.has_global::<gpui_kit::component::Theme>() {
             gpui_kit::init(cx);
+            crate::dialog_keys::bind_keys(cx);
         }
     });
 }

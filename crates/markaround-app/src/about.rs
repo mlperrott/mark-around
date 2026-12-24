@@ -440,6 +440,7 @@ mod tests {
         open_view, third_party, wrap, AboutView, Page, PageText, CRITTER_PATH, CRITTER_SVG,
         LICENSE, LINE_H, NOTICE, THIRD_PARTY_DEFLATED, WRAP,
     };
+    use crate::test_support::{dialog_open, press};
     use gpui_kit::AssetSource as _;
 
     #[test]
@@ -590,25 +591,6 @@ mod tests {
         let view = vcx.update(open_view).unwrap();
         vcx.run_until_parked();
         (view, vcx)
-    }
-
-    fn dialog_open(vcx: &mut gpui_kit::VisualTestContext) -> bool {
-        use gpui_kit::component::WindowExt as _;
-        vcx.update(|w, cx| w.has_active_dialog(cx))
-    }
-
-    /// A key pressed and released, as a keyboard would: a focused
-    /// button activates on the release.
-    fn press(vcx: &mut gpui_kit::VisualTestContext, key: &'static str) {
-        use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke};
-        let keystroke = Keystroke::parse(key).unwrap();
-        vcx.simulate_event(KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        vcx.simulate_event(KeyUpEvent { keystroke });
-        vcx.run_until_parked();
     }
 
     fn focus(

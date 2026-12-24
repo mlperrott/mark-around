@@ -455,7 +455,7 @@ impl Render for CompareView {
                 )
             })
             .child(
-                div()
+                crate::dialog_keys::buttons()
                     .flex()
                     .flex_wrap()
                     .justify_end()
@@ -633,5 +633,61 @@ mod tests {
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         assert!(!up(&mut vcx));
+    }
+
+    /// Enter on a focused choice makes it, as Space does, rather than
+    /// closing the dialog with nothing chosen; on the comparison it closes.
+    #[gpui_kit::test]
+    fn enter_presses_the_focused_choice(cx: &mut TestAppContext) {
+        use crate::test_support::{dialog_open, press};
+        cx.executor().allow_parking();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "one\n").unwrap();
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::bind_all_keys);
+        let (ws, mut vcx) = crate::test_support::open_workspace(cx, None, vec![p.clone()]);
+        let e = ws.read_with(&vcx, |ws, _| ws.active_editor().cloned().unwrap());
+        let compare = |vcx: &mut gpui_kit::VisualTestContext, text: &str| {
+            std::fs::write(&p, text).unwrap();
+            e.update(vcx, |e, cx| {
+                e.buffer.mark_unsaved();
+                assert!(e.check_disk());
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            let at = vcx.debug_bounds("compare").expect("banner").center();
+            vcx.simulate_click(at, Modifiers::none());
+            vcx.run_until_parked();
+            assert!(dialog_open(vcx));
+        };
+        // From the comparison: Reload, then Keep mine.
+        let tab = |vcx: &mut gpui_kit::VisualTestContext, n: usize| {
+            for _ in 0..n {
+                vcx.update(|w, cx| w.focus_next(cx));
+                vcx.run_until_parked();
+            }
+        };
+        compare(&mut vcx, "two\n");
+        tab(&mut vcx, 2);
+        press(&mut vcx, "enter");
+        assert!(!dialog_open(&mut vcx));
+        e.read_with(&vcx, |e, _| {
+            assert_eq!(e.external, None);
+            assert_eq!(e.buffer.text(), "one\n");
+        });
+        compare(&mut vcx, "three\n");
+        press(&mut vcx, "enter");
+        assert!(!dialog_open(&mut vcx));
+        assert!(e.read_with(&vcx, |e, _| e.external.is_some()));
+
+        compare(&mut vcx, "four\n");
+        tab(&mut vcx, 1);
+        press(&mut vcx, "enter");
+        assert!(!dialog_open(&mut vcx));
+        e.read_with(&vcx, |e, _| {
+            assert_eq!(e.external, None);
+            assert_eq!(e.buffer.text(), "four\n", "and Enter typed nothing");
+        });
     }
 }

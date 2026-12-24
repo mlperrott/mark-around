@@ -11,6 +11,8 @@
 
 use crate::live::GridTable;
 use crate::Editor;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use markaround_table::{Align, EditError, Structural, Table};
@@ -437,37 +439,56 @@ impl Editor {
             return;
         }
         let me = cx.entity().downgrade();
+        // The view that asked takes the answer, and the keyboard back.
+        let answer = move |drop: bool, window: &mut Window, cx: &mut App| {
+            let focus = me.update(cx, |e, cx| {
+                e.make_resident(view).then(|| {
+                    if drop {
+                        e.confirm_structural();
+                    } else {
+                        e.cancel_structural();
+                    }
+                    cx.notify();
+                    e.view.focus.clone()
+                })
+            });
+            if let Ok(Some(focus)) = focus {
+                window.focus(&focus, cx);
+            }
+        };
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (ok, cancel) = (me.clone(), me.clone());
+            let press = |drop: bool| {
+                let answer = answer.clone();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    window.close_dialog(cx);
+                    answer(drop, window, cx);
+                }
+            };
+            let (enter, escape) = (answer.clone(), answer.clone());
             alert
                 .title(title.clone())
                 .description(says.clone())
-                .show_cancel(true)
-                .ok_text("Drop and Change")
+                // The dialog opens on Cancel. Only the Drop button drops:
+                // Enter anywhere else is the dialog's own Confirm, which
+                // cancels too, as the cells it would lose do not show.
+                .footer(
+                    DialogFooter::new()
+                        .child(Button::new("cancel").label("Cancel").on_click(press(false)))
+                        .child(
+                            crate::dialog_keys::buttons().child(
+                                Button::new("drop")
+                                    .label("Drop and Change")
+                                    .primary()
+                                    .on_click(press(true)),
+                            ),
+                        ),
+                )
                 .on_ok(move |_, window, cx| {
-                    let focus = ok.update(cx, |e, cx| {
-                        e.make_resident(view).then(|| {
-                            e.confirm_structural();
-                            cx.notify();
-                            e.view.focus.clone()
-                        })
-                    });
-                    if let Ok(Some(focus)) = focus {
-                        window.focus(&focus, cx);
-                    }
+                    enter(false, window, cx);
                     true
                 })
                 .on_cancel(move |_, window, cx| {
-                    let focus = cancel.update(cx, |e, cx| {
-                        e.make_resident(view).then(|| {
-                            e.cancel_structural();
-                            cx.notify();
-                            e.view.focus.clone()
-                        })
-                    });
-                    if let Ok(Some(focus)) = focus {
-                        window.focus(&focus, cx);
-                    }
+                    escape(false, window, cx);
                     true
                 })
         });
@@ -1080,7 +1101,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn dropping_overflow_cells_asks_in_a_dialog(cx: &mut TestAppContext) {
+        use crate::test_support::{dialog_open, press, tab_to};
+        use gpui_kit::component::dialog::Confirm;
         use gpui_kit::component::WindowExt as _;
+        use gpui_kit::test::TestQueryExt as _;
         use gpui_kit::{AppContext as _, VisualTestContext};
         crate::ribbon::init_for_tests(cx);
         let doc = "| a | b |\n|---|---|\n| 1 | 2 | 3 |\n";
@@ -1151,10 +1175,29 @@ mod tests {
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+        // Enter cancels: the dialog opens on Cancel, and off the buttons
+        // Enter does not drop anything either.
+        ask(&mut vcx);
+        assert_eq!(
+            vcx.update(|w, _| w.find_by_label("Cancel").focused()),
+            Some(true)
+        );
+        press(&mut vcx, "enter");
+        ask(&mut vcx);
+        vcx.update(|window, cx| window.dispatch_action(Box::new(Confirm { secondary: false }), cx));
+        vcx.run_until_parked();
+        assert!(!dialog_open(&mut vcx));
+        e.read_with(&vcx, |e, _| {
+            assert_eq!(e.buffer.text(), doc);
+            assert!(e.view.pending_table.is_none());
+        });
+        assert!(vcx.update(|window, _| focus.is_focused(window)));
         // Confirming makes the edit, dropping the Overflow Cell.
         ask(&mut vcx);
-        vcx.simulate_keystrokes("enter");
-        vcx.run_until_parked();
+        tab_to(&mut vcx, "Drop and Change");
+        press(&mut vcx, "enter");
+        assert!(!dialog_open(&mut vcx));
+        assert!(vcx.update(|window, _| focus.is_focused(window)));
         e.update(&mut vcx, |e, _| {
             assert_eq!(
                 e.buffer.text(),
@@ -1203,8 +1246,8 @@ mod tests {
         });
         vcx.run_until_parked();
         assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
-        vcx.simulate_keystrokes("enter");
-        vcx.run_until_parked();
+        crate::test_support::tab_to(&mut vcx, "Drop and Change");
+        crate::test_support::press(&mut vcx, "enter");
         e.update(&mut vcx, |e, _| {
             assert_eq!(
                 e.buffer.text(),

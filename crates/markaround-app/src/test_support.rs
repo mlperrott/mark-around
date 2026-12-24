@@ -36,3 +36,36 @@ pub(crate) fn open_workspace(
     vcx.run_until_parked();
     (ws, vcx)
 }
+
+/// Whether a dialog is up.
+pub(crate) fn dialog_open(vcx: &mut VisualTestContext) -> bool {
+    use gpui_kit::component::WindowExt as _;
+    vcx.update(|w, cx| w.has_active_dialog(cx))
+}
+
+/// Tab until the button labelled `label` has the keyboard.
+pub(crate) fn tab_to(vcx: &mut VisualTestContext, label: &str) {
+    use gpui_kit::test::TestQueryExt as _;
+    for _ in 0..12 {
+        if vcx.update(|w, _| w.find_by_label(label).focused()) == Some(true) {
+            return;
+        }
+        vcx.update(|w, cx| w.focus_next(cx));
+        vcx.run_until_parked();
+    }
+    panic!("Tab never reached {label:?}");
+}
+
+/// A key pressed and released, as a keyboard would: a focused button
+/// activates on the release.
+pub(crate) fn press(vcx: &mut VisualTestContext, key: &'static str) {
+    use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke};
+    let keystroke = Keystroke::parse(key).unwrap();
+    vcx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    vcx.simulate_event(KeyUpEvent { keystroke });
+    vcx.run_until_parked();
+}

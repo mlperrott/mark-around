@@ -663,7 +663,7 @@ pub(crate) fn language_choices() -> impl Iterator<Item = (&'static str, &'static
 #[allow(clippy::string_slice)]
 mod tests {
     use super::{destination, fence_for, info_string, next_footnote, quote_prefix};
-    use crate::test_support::editor;
+    use crate::test_support::{dialog_open, editor, press, tab_to};
     use crate::Editor;
     use gpui_kit::TestAppContext;
     use markaround_text::Buffer;
@@ -1261,37 +1261,6 @@ mod tests {
         });
         let e = slot.borrow().clone().unwrap();
         (e, gpui_kit::VisualTestContext::from_window(w.into(), cx))
-    }
-
-    fn dialog_open(vcx: &mut gpui_kit::VisualTestContext) -> bool {
-        use gpui_kit::component::WindowExt as _;
-        vcx.update(|w, cx| w.has_active_dialog(cx))
-    }
-
-    /// Tab until the button labelled `label` has the keyboard.
-    fn tab_to(vcx: &mut gpui_kit::VisualTestContext, label: &str) {
-        use gpui_kit::test::TestQueryExt as _;
-        for _ in 0..12 {
-            if vcx.update(|w, _| w.find_by_label(label).focused()) == Some(true) {
-                return;
-            }
-            vcx.update(|w, cx| w.focus_next(cx));
-            vcx.run_until_parked();
-        }
-        panic!("Tab never reached {label:?}");
-    }
-
-    /// A key pressed and released, as a keyboard would.
-    fn press(vcx: &mut gpui_kit::VisualTestContext, key: &'static str) {
-        use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke};
-        let keystroke = Keystroke::parse(key).unwrap();
-        vcx.simulate_event(KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        vcx.simulate_event(KeyUpEvent { keystroke });
-        vcx.run_until_parked();
     }
 
     /// Enter on a focused dialog button does what that button does:
