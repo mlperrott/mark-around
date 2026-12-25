@@ -42,6 +42,7 @@ mod compare;
 mod context_menu;
 mod diagram_view;
 mod diagrams;
+mod dialog_keys;
 mod edit;
 mod find;
 mod find_bar;
@@ -1473,6 +1474,7 @@ fn bind_all_keys(cx: &mut App) {
     workspace::bind_keys(cx);
     ribbon::bind_keys(cx);
     settings::bind_keys(cx);
+    dialog_keys::bind_keys(cx);
 }
 
 /// Open the windows this launch named and the unsaved work left by the one

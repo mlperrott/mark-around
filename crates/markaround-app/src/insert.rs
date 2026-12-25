@@ -10,7 +10,7 @@
 
 use crate::Editor;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::{Cancel, Confirm, DialogClose, DialogFooter};
+use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
@@ -549,7 +549,7 @@ impl Editor {
                 .child(div().flex_1().child(row(&b)));
             if browse {
                 let (state, dir) = (b.1.clone(), dir.clone());
-                let pick = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                let pick = move |window: &mut Window, cx: &mut App| {
                     let state = state.clone();
                     let dir = dir.clone();
                     let chosen = cx.prompt_for_paths(PathPromptOptions {
@@ -572,21 +572,26 @@ impl Editor {
                             });
                         })
                         .detach();
-                });
-                let on_enter = pick.clone();
+                };
                 second = second.child(
-                    // Enter is the dialog's Confirm, which would insert: on
-                    // Browse… it opens the picker, as Space does.
-                    div()
-                        .on_action(move |_: &Confirm, window, cx| on_enter(window, cx))
-                        .child(
-                            Button::new("browse")
-                                .label("Browse…")
-                                .on_click(move |_, window, cx| pick(window, cx)),
-                        ),
+                    crate::dialog_keys::buttons().child(
+                        Button::new("browse")
+                            .label("Browse…")
+                            .on_click(move |_, window, cx| pick(window, cx)),
+                    ),
                 );
             }
             let (a2, b2, me) = (a.1.clone(), b.1.clone(), me.clone());
+            let insert = move |window: &mut Window, cx: &mut App| {
+                let (x, y) = (a2.read(cx).value(), b2.read(cx).value());
+                let _ = me.update(cx, |e, cx| {
+                    done(e, &x, &y);
+                    window.focus(&e.view.focus, cx);
+                    cx.notify();
+                });
+            };
+            let on_enter = insert.clone();
+            let (a3, b3) = (a.1.clone(), b.1.clone());
             dialog
                 .title(title)
                 .w(px(420.))
@@ -599,45 +604,39 @@ impl Editor {
                         .child(row(&a))
                         .child(second),
                 )
-                // A plain Dialog draws no buttons of its own: Insert
-                // confirms (runs `on_ok`), Cancel closes.
+                // A plain Dialog draws no buttons of its own.
                 .footer(
                     DialogFooter::new()
                         // Both fill their box: a fixed one keeps them
                         // button-sized at the end of the row.
                         .child(
-                            div()
+                            crate::dialog_keys::buttons()
                                 .w(px(88.))
-                                // Enter is the dialog's Confirm, bound on
-                                // key down before the button sees it: on
-                                // Cancel it cancels.
-                                .on_action(|_: &Confirm, window, cx| {
-                                    window.dispatch_action(Box::new(Cancel), cx)
-                                })
                                 .child(DialogClose::new().trigger(|b| b.label("Cancel"))),
                         )
                         .child(
-                            // The button itself confirms, so Space and
-                            // assistive technology press it too.
-                            div().w(px(88.)).child(
+                            // Not by the dialog's Confirm: that goes to what
+                            // has the keyboard, which a click on the button
+                            // does not move.
+                            crate::dialog_keys::buttons().w(px(88.)).child(
                                 Button::new("insert").label("Insert").primary().on_click(
-                                    |_, window, cx| {
-                                        window.dispatch_action(
-                                            Box::new(Confirm { secondary: false }),
-                                            cx,
-                                        )
+                                    move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        insert(window, cx);
                                     },
                                 ),
                             ),
                         ),
                 )
+                // Enter off those buttons: in a field it inserts, on the
+                // dialog's own × it only closes.
                 .on_ok(move |_, window, cx| {
-                    let (x, y) = (a2.read(cx).value(), b2.read(cx).value());
-                    let _ = me.update(cx, |e, cx| {
-                        done(e, &x, &y);
-                        window.focus(&e.view.focus, cx);
-                        cx.notify();
-                    });
+                    let in_field = [&a3, &b3]
+                        .iter()
+                        .any(|f| f.focus_handle(cx).is_focused(window));
+                    if in_field {
+                        on_enter(window, cx);
+                    }
                     true
                 })
         });
@@ -663,7 +662,7 @@ pub(crate) fn language_choices() -> impl Iterator<Item = (&'static str, &'static
 #[allow(clippy::string_slice)]
 mod tests {
     use super::{destination, fence_for, info_string, next_footnote, quote_prefix};
-    use crate::test_support::editor;
+    use crate::test_support::{dialog_open, editor, press, tab_to};
     use crate::Editor;
     use gpui_kit::TestAppContext;
     use markaround_text::Buffer;
@@ -1246,7 +1245,7 @@ mod tests {
         text: &'static str,
     ) -> (gpui_kit::Entity<Editor>, gpui_kit::VisualTestContext) {
         use gpui_kit::AppContext as _;
-        cx.update(gpui_kit::init);
+        crate::ribbon::init_for_tests(cx);
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = slot.clone();
         let w = cx.add_window(move |window, cx| {
@@ -1261,37 +1260,6 @@ mod tests {
         });
         let e = slot.borrow().clone().unwrap();
         (e, gpui_kit::VisualTestContext::from_window(w.into(), cx))
-    }
-
-    fn dialog_open(vcx: &mut gpui_kit::VisualTestContext) -> bool {
-        use gpui_kit::component::WindowExt as _;
-        vcx.update(|w, cx| w.has_active_dialog(cx))
-    }
-
-    /// Tab until the button labelled `label` has the keyboard.
-    fn tab_to(vcx: &mut gpui_kit::VisualTestContext, label: &str) {
-        use gpui_kit::test::TestQueryExt as _;
-        for _ in 0..12 {
-            if vcx.update(|w, _| w.find_by_label(label).focused()) == Some(true) {
-                return;
-            }
-            vcx.update(|w, cx| w.focus_next(cx));
-            vcx.run_until_parked();
-        }
-        panic!("Tab never reached {label:?}");
-    }
-
-    /// A key pressed and released, as a keyboard would.
-    fn press(vcx: &mut gpui_kit::VisualTestContext, key: &'static str) {
-        use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke};
-        let keystroke = Keystroke::parse(key).unwrap();
-        vcx.simulate_event(KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        vcx.simulate_event(KeyUpEvent { keystroke });
-        vcx.run_until_parked();
     }
 
     /// Enter on a focused dialog button does what that button does:
@@ -1325,6 +1293,62 @@ mod tests {
         assert!(!dialog_open(&mut vcx));
         let text = e.read_with(&vcx, |e, _| e.buffer.text());
         assert!(text.contains("](pic.png)"), "{text:?}");
+    }
+
+    /// Enter on the dialog's own × closes it, as Space does, and inserts
+    /// nothing. A click on a blank part of the dialog leaves the keyboard in
+    /// the field, where Enter still inserts.
+    #[gpui_kit::test]
+    fn enter_on_the_close_button_inserts_nothing(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let (e, mut vcx) = dialog_window(cx, "see\n");
+        let open = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.update(|window, cx| e.update(cx, |e, cx| e.open_link_dialog(window, cx)));
+            vcx.run_until_parked();
+            vcx.simulate_input("https://e.com");
+        };
+        open(&mut vcx);
+        tab_to(&mut vcx, "Close");
+        press(&mut vcx, "enter");
+        assert!(!dialog_open(&mut vcx));
+        assert_eq!(e.read_with(&vcx, |e, _| e.buffer.text()), "see\n");
+
+        open(&mut vcx);
+        // Left of the footer's buttons, which are at its end.
+        let cancel = vcx.update(|w, _| w.find_by_label("Cancel")).bounds();
+        let blank = gpui_kit::point(cancel.left() - gpui_kit::px(60.), cancel.center().y);
+        vcx.simulate_click(blank, gpui_kit::Modifiers::none());
+        vcx.run_until_parked();
+        press(&mut vcx, "enter");
+        assert!(!dialog_open(&mut vcx));
+        let text = e.read_with(&vcx, |e, _| e.buffer.text());
+        assert!(text.contains("](https://e.com)"), "{text:?}");
+    }
+
+    /// A click on Insert inserts whatever has the keyboard: a click does
+    /// not focus a button, so it can still be on Browse… or Cancel.
+    #[gpui_kit::test]
+    fn a_click_on_insert_inserts_from_any_focus(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let (e, mut vcx) = dialog_window(cx, "see\n");
+        for (focused, path) in [
+            ("Browse…", "one.png"),
+            ("Cancel", "two.png"),
+            ("Close", "three.png"),
+        ] {
+            vcx.update(|window, cx| e.update(cx, |e, cx| e.open_image_dialog(window, cx)));
+            vcx.run_until_parked();
+            vcx.simulate_input(path);
+            tab_to(&mut vcx, focused);
+            let insert = vcx.update(|w, _| w.find_by_label("Insert")).bounds();
+            vcx.simulate_click(insert.center(), gpui_kit::Modifiers::none());
+            vcx.run_until_parked();
+            assert!(!vcx.did_prompt_for_paths(), "from {focused}");
+            assert!(!dialog_open(&mut vcx), "from {focused}");
+            let text = e.read_with(&vcx, |e, _| e.buffer.text());
+            assert_eq!(text.matches(path).count(), 1, "from {focused}: {text:?}");
+            assert!(vcx.update(|w, cx| e.read(cx).view.focus.is_focused(w)));
+        }
     }
 
     /// Space on the focused Insert button presses it: the button itself

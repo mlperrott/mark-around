@@ -389,9 +389,13 @@ impl Render for DiagramView {
                 .outline()
                 // The view's keys (`key`), which are not bindings.
                 .tooltip(format!("{label} ({key})"))
-                .on_click(cx.listener(move |v, _, window, cx| {
+                .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
                     run(v);
-                    window.focus(&v.focus, cx);
+                    // Pressed by keyboard it keeps the focus, to be
+                    // pressed again: Enter in the view closes the dialog.
+                    if !ev.is_keyboard() {
+                        window.focus(&v.focus, cx);
+                    }
                     cx.notify();
                 }))
         };
@@ -407,7 +411,6 @@ impl Render for DiagramView {
             } else {
                 CursorStyle::OpenHand
             })
-            .on_key_down(cx.listener(Self::key))
             .on_scroll(cx.listener(Self::wheel))
             .on_pinch(cx.listener(Self::pinch))
             .on_mouse_down(
@@ -472,8 +475,10 @@ impl Render for DiagramView {
                 )
                 .size_full(),
             );
-        div().flex().flex_col().gap_2().child(view).child(
-            div()
+        // The keys work from the view and from the buttons.
+        let all = div().on_key_down(cx.listener(Self::key));
+        all.flex().flex_col().gap_2().child(view).child(
+            crate::dialog_keys::buttons()
                 .flex()
                 .flex_row()
                 .gap_1()
@@ -669,6 +674,50 @@ mod tests {
             height: h,
             kind: "flowchart",
         }
+    }
+
+    /// Enter on a focused zoom button presses it, as often as it is
+    /// pressed, rather than closing the dialog; the view's keys work from
+    /// there too.
+    #[gpui_kit::test]
+    fn enter_presses_the_focused_zoom_button(cx: &mut TestAppContext) {
+        use crate::test_support::{dialog_open, press, tab_to};
+        struct Blank;
+        impl Render for Blank {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        crate::ribbon::init_for_tests(cx);
+        let w = cx.add_window(|window, cx| {
+            let blank = cx.new(|_| Blank);
+            gpui_kit::base::Root::new(blank, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let view = vcx
+            .update(|window, cx| open(red_box(3000.0, 2000.0), window, cx))
+            .expect("opened");
+        vcx.run_until_parked();
+        let zoom = |vcx: &VisualTestContext| view.read_with(vcx, |v, _| v.zoom);
+        tab_to(&mut vcx, "Actual Size");
+        press(&mut vcx, "enter");
+        assert!(dialog_open(&mut vcx));
+        assert_eq!(zoom(&vcx), 1.0);
+        tab_to(&mut vcx, "Zoom In");
+        for key in ["enter", "enter", "space"] {
+            press(&mut vcx, key);
+            assert!(dialog_open(&mut vcx));
+        }
+        assert_eq!(zoom(&vcx), STEP * STEP * STEP);
+        let at = view.read_with(&vcx, |v, _| v.at);
+        press(&mut vcx, "right");
+        assert_ne!(view.read_with(&vcx, |v, _| v.at), at);
+        press(&mut vcx, "1");
+        assert_eq!(zoom(&vcx), 1.0);
+        // In the view, Enter is the dialog's.
+        vcx.update(|w, cx| view.read(cx).focus.clone().focus(w, cx));
+        press(&mut vcx, "enter");
+        assert!(!dialog_open(&mut vcx));
     }
 
     /// Open Diagram opens a dialog with the keyboard in its view, which
