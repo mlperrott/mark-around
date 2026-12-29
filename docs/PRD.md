@@ -79,7 +79,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - "Save changes?" on close.
   - A crash-recovery journal keeps unsaved work without touching the real file. Opening the file after a crash brings the work back as unsaved changes. If the file changed or was deleted in the meantime, the banner for external changes shows above them.
     - The next launch reopens every Document left with unsaved work, Untitled ones included, as tabs; a file named on the launch is the one shown. It leaves alone the work of another MarkAround still running. If the app ends while reopening the work, the next launch leaves it and says so, and the one after tries again.
-  - Autosave is an optional setting.
+  - Autosave as an optional setting is planned, not built.
 - **External changes:** a clean Document reloads silently. A Dirty Document shows a non-modal banner above it with *Reload / Keep mine / Compare*, which has no **×**: the user must choose. Its buttons are in the focus order, so Shift+Tab from the Document reaches them. *Compare* shows in a dialog, line by line, how the file and the Document's text differ, with the same two choices; if the file changes again meanwhile, choosing shows the new comparison first.
 - **Undo:**
   - Undo history survives saves within a session.
@@ -304,7 +304,7 @@ An Agent (Claude Code, Codex, Gemini CLI, Cursor and other coding harnesses) wor
   - The file's bytes are the Document. The editor edits text in place and never re-serializes from a tree.
 - **Structure ([ADR-0003](./adr/0003-pulldown-cmark-for-structure.md)):**
   - pulldown-cmark provides byte ranges.
-  - It reparses from the edited top-level block to the next stable boundary, and a full reparse runs in the background as a safety net.
+  - It reparses from the edited top-level block to the next stable boundary, or the whole text when an edit has no such bound. A property test holds the result to a full parse.
   - tree-sitter highlights code blocks only. The grammars are compiled into the binary; each language's parser and highlight configuration is built only the first time a block in that language is seen.
 - **Layout:**
   - Block layout is virtualized over a sum tree of line heights (a Fenwick tree). A line's height is its visual lines (soft wrapping) times its text's height. Off-screen lines use rows estimated from their length; only the lines in view are shaped and measured, so a resize costs the same in a long Document as in a short one. The line at the top of the view holds its place while lines above it change height; while typing, the caret's line does.
