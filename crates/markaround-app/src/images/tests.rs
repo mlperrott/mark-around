@@ -4,7 +4,7 @@
 use super::cache::DiskCache;
 use super::consent::ConsentStore;
 use super::fetch::Fetch;
-use super::store::tests::png;
+use super::store::tests::{png, PANICS};
 // Not a glob of `super`: GPUI's `test` macro would shadow the built-in one.
 use super::{
     label, ImageSource, ImageStore, Look, Scope, Size, Status, CHIP_H, CHIP_W, GAP, MAX_H,
@@ -479,9 +479,12 @@ fn a_decoder_that_panics_fails_its_image_only(cx: &mut TestAppContext) {
     struct Panics;
     impl Fetch for Panics {
         fn get(&self, url: &str) -> Result<Vec<u8>, String> {
-            assert!(super::contained());
-            assert!(url.ends_with("good.png"), "on purpose");
-            Ok(png(4, 4))
+            assert!(!super::contained(), "it holds connections");
+            Ok(if url.ends_with("good.png") {
+                png(4, 4)
+            } else {
+                PANICS.to_vec()
+            })
         }
     }
     let d = tempfile::tempdir().unwrap();

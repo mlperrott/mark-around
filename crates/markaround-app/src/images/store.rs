@@ -283,10 +283,10 @@ impl ImageStore {
         let work_src = src.clone();
         let task = self.bg.spawn(async move {
             if decode {
-                Work::Decoded(contain(|| load(&work_src, &disk, &*fetch)))
+                Work::Decoded(load(&work_src, &disk, &*fetch))
             } else {
                 Work::Sized(match &work_src {
-                    ImageSource::Local(p) => contain(|| sniff_file(p)),
+                    ImageSource::Local(p) => sniff_file(p),
                     _ => Err("not a local file".into()),
                 })
             }
@@ -419,14 +419,26 @@ pub(crate) fn sniff(bytes: &[u8]) -> Result<Size, String> {
     if is_svg(bytes) {
         return Ok(svg_size(&svg_tree(bytes)?));
     }
-    raster_size(bytes).map_err(describe)
+    contain(|| raster_size(bytes).map_err(describe))
+}
+
+/// A reader of the raster image `bytes`, if it is of a format shown. The
+/// other formats GPUI builds the decoders of are refused: OpenEXR's runs
+/// threads of its own, where `contain` can't catch a panic.
+fn raster(bytes: &[u8]) -> Result<image::ImageReader<Cursor<&[u8]>>, image::ImageError> {
+    use image::error::{ImageFormatHint, UnsupportedError};
+    use image::ImageFormat as F;
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    match reader.format() {
+        Some(F::Png | F::Jpeg | F::Gif | F::WebP | F::Bmp | F::Tiff | F::Ico) => Ok(reader),
+        other => Err(image::ImageError::Unsupported(UnsupportedError::from(
+            other.map_or(ImageFormatHint::Unknown, ImageFormatHint::Exact),
+        ))),
+    }
 }
 
 fn raster_size(bytes: &[u8]) -> Result<Size, image::ImageError> {
-    let (w, h) = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(image::ImageError::IoError)?
-        .into_dimensions()?;
+    let (w, h) = raster(bytes)?.into_dimensions()?;
     Ok(Size {
         w,
         h,
@@ -445,7 +457,7 @@ fn sniff_file(path: &Path) -> Result<Size, String> {
     if is_svg(&head) {
         return sniff(&read(path)?);
     }
-    match raster_size(&head) {
+    match contain(|| Ok(raster_size(&head)))? {
         Ok(s) => Ok(s),
         // More of the file cannot help: its format is not one we read, or
         // the head was all of it.
@@ -507,7 +519,9 @@ fn svg_tree(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
         image_href_resolver,
         ..Options::default()
     };
-    resvg::usvg::Tree::from_data(bytes, &options).map_err(|e| format!("cannot be read: {e}"))
+    contain(|| {
+        resvg::usvg::Tree::from_data(bytes, &options).map_err(|e| format!("cannot be read: {e}"))
+    })
 }
 
 fn svg_size(t: &resvg::usvg::Tree) -> Size {
@@ -536,7 +550,10 @@ fn load(
             // The file's size and time are in the key: an edited image is
             // not read from the cache.
             let key = format!("local:{}:{}:{stamp}", path.display(), m.len());
-            if let Some(done) = disk.get(&key).and_then(|c| cached_downsample(&c)) {
+            if let Some(done) = disk
+                .get(&key)
+                .and_then(|c| contain(|| Ok(cached_downsample(&c))).ok().flatten())
+            {
                 return Ok(done);
             }
             let bytes = read(path)?;
@@ -544,10 +561,12 @@ fn load(
             if shrunk {
                 // Keep the small copy, with the original size in front.
                 let mut png = Vec::new();
-                let ok = image::DynamicImage::ImageRgba8(rgba.clone())
-                    .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-                    .is_ok();
-                if ok {
+                let done = contain(|| {
+                    image::DynamicImage::ImageRgba8(rgba.clone())
+                        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+                        .map_err(|e| e.to_string())
+                });
+                if done.is_ok() {
                     let mut entry = Vec::with_capacity(png.len() + 8);
                     entry.extend_from_slice(&size.w.to_le_bytes());
                     entry.extend_from_slice(&size.h.to_le_bytes());
@@ -607,41 +626,49 @@ fn cached_limits() -> image::Limits {
 pub(crate) fn decode(bytes: &[u8]) -> Result<(image::RgbaImage, Size, bool), String> {
     if is_svg(bytes) {
         let tree = svg_tree(bytes)?;
-        let size = svg_size(&tree);
-        // Rasterized at 2x for sharp lines on high-density displays.
-        let scale = 2.0f32
-            .min(MAX_W as f32 / size.w as f32)
-            .min(MAX_H as f32 / size.h as f32);
-        let (w, h) = (
-            ((size.w as f32 * scale).round() as u32).max(1),
-            ((size.h as f32 * scale).round() as u32).max(1),
-        );
-        let mut pixmap =
-            resvg::tiny_skia::Pixmap::new(w, h).ok_or_else(|| "cannot be drawn".to_string())?;
-        let ts = resvg::tiny_skia::Transform::from_scale(
-            w as f32 / tree.size().width(),
-            h as f32 / tree.size().height(),
-        );
-        resvg::render(&tree, ts, &mut pixmap.as_mut());
-        let rgba = pixmap
-            .pixels()
-            .iter()
-            .flat_map(|p| {
-                let c = p.demultiply();
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            })
-            .collect();
-        let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("cannot be drawn")?;
-        return Ok((img, size, false));
+        return contain(|| draw_svg(&tree)).map(|(img, size)| (img, size, false));
     }
+    contain(|| decode_raster(bytes))
+}
+
+fn draw_svg(tree: &resvg::usvg::Tree) -> Result<(image::RgbaImage, Size), String> {
+    let size = svg_size(tree);
+    // Rasterized at 2x for sharp lines on high-density displays.
+    let scale = 2.0f32
+        .min(MAX_W as f32 / size.w as f32)
+        .min(MAX_H as f32 / size.h as f32);
+    let (w, h) = (
+        ((size.w as f32 * scale).round() as u32).max(1),
+        ((size.h as f32 * scale).round() as u32).max(1),
+    );
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(w, h).ok_or_else(|| "cannot be drawn".to_string())?;
+    let ts = resvg::tiny_skia::Transform::from_scale(
+        w as f32 / tree.size().width(),
+        h as f32 / tree.size().height(),
+    );
+    resvg::render(tree, ts, &mut pixmap.as_mut());
+    let rgba = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("cannot be drawn")?;
+    Ok((img, size))
+}
+
+fn decode_raster(bytes: &[u8]) -> Result<(image::RgbaImage, Size, bool), String> {
+    #[cfg(test)]
+    assert_ne!(bytes, tests::PANICS, "on purpose");
     // A huge image fails from its header instead of taking the memory.
     let head = raster_size(bytes).map_err(describe)?;
     if u64::from(head.w) * u64::from(head.h) * 4 > MAX_ALLOC {
         return Err(format!("too large to show ({} x {})", head.w, head.h));
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
+    let mut reader = raster(bytes).map_err(describe)?;
     reader.limits(decode_limits());
     let img = reader.decode().map_err(describe)?;
     let size = Size {
@@ -678,6 +705,19 @@ pub(crate) fn to_render(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// What decoding panics on.
+    pub(crate) const PANICS: &[u8] = b"a decoder that panics";
+
+    /// Neon: a decoder GPUI has built in, but this app does not ask for,
+    /// runs threads whose panics are not contained.
+    #[test]
+    fn only_formats_shown_are_decoded() {
+        let exr = b"\x76\x2f\x31\x01\x02\0\0\0 and more".as_slice();
+        let refused = "not a supported image format";
+        assert_eq!(sniff(exr), Err(refused.into()));
+        assert_eq!(decode(exr).map(|_| ()), Err(refused.into()));
+    }
 
     /// A PNG of `w` x `h` pixels.
     pub(crate) fn png(w: u32, h: u32) -> Vec<u8> {

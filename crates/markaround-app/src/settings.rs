@@ -355,6 +355,9 @@ mod tests {
         let (ws, mut cx) = crate::test_support::open_workspace(cx, None, vec![]);
         cx.update(|_, cx| DisplayMode::Hidden.choose(cx));
         cx.run_until_parked();
+        // Hidden again changes nothing, and says nothing over it.
+        cx.update(|_, cx| DisplayMode::Hidden.choose(cx));
+        cx.run_until_parked();
         let said = ws.read_with(&cx, |ws, _| ws.notice.text().map(str::to_owned));
         assert!(said.unwrap().contains("could not be saved"));
         cx.update(|_, cx| {
