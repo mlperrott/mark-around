@@ -1048,7 +1048,8 @@ mod tests {
     #[gpui_kit::test]
     fn slow_math_is_drawn_in_the_background(cx: &mut TestAppContext) {
         let store = cx.update(MathStore::global);
-        store.patience.set(Duration::ZERO);
+        // With its patience: another test may be using every thread there
+        // is, and then neither would have begun.
         store.held.set(true);
         let (w, mut vcx) = painted(cx, "a $x$ b\n\n$$y$$\n\nend\n");
         with(w, &mut vcx, |e, _| {

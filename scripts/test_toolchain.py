@@ -18,9 +18,11 @@ class Toolchain(unittest.TestCase):
         found = 0
         for p in sorted((ROOT / ".github/workflows").glob("*.yml")):
             text = p.read_text(encoding="utf-8")
-            for version in re.findall(r"^ *toolchain: *(\S+)$", text, re.M):
-                found += 1
-                self.assertEqual(version, pinned, p.name)
+            versions = re.findall(r"^ *toolchain: *([^\s#]+)", text, re.M)
+            # Without one, the action installs the newest stable.
+            steps = re.findall(r"uses: *dtolnay/rust-toolchain@", text)
+            self.assertEqual(versions, [pinned] * len(steps), p.name)
+            found += len(steps)
         self.assertGreater(found, 0)
 
 

@@ -21,6 +21,15 @@ def dependencies(lock):
     return graph
 
 
+def workspace_crates(lock):
+    """The packages of this workspace: those that come from nowhere else."""
+    return {
+        re.search(r'^name = "([^"]+)"', block, re.M).group(1)
+        for block in lock.split("[[package]]")[1:]
+        if not re.search(r"^source = ", block, re.M)
+    }
+
+
 def reaches_gpui(graph, crate):
     """A path from `crate` to a GPUI package, or None."""
     paths, seen = [[crate]], {crate}
@@ -37,9 +46,9 @@ def reaches_gpui(graph, crate):
 
 class CrateBoundaries(unittest.TestCase):
     def test_only_the_app_depends_on_gpui(self):
-        graph = dependencies((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
-        crates = {p.parent.name for p in ROOT.glob("crates/*/Cargo.toml")}
-        self.assertLessEqual(crates, graph.keys())
+        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        graph, crates = dependencies(lock), workspace_crates(lock)
+        self.assertIn("markaround-text", crates)
         # The app does: the check can see one.
         self.assertIsNotNone(reaches_gpui(graph, "markaround-app"))
         for crate in sorted(crates - {"markaround-app"}):
