@@ -4638,6 +4638,7 @@ dependencies = [
 name = "markaround-text"
 version = "0.1.8"
 dependencies = [
+ "libc",
  "proptest",
  "ropey 1.6.1",
  "tempfile",

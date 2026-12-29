@@ -5,6 +5,7 @@
 //! exactly when no edits were made.
 
 pub mod agent;
+pub mod files;
 pub mod journal;
 pub mod journal_writer;
 pub mod left_behind;

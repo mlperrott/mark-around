@@ -126,13 +126,16 @@ impl Journal {
     /// One write at a time: `JournalWriter` sees to that.
     pub fn write(&self, base_hash: u64, text: &Snapshot) -> io::Result<()> {
         if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
+            crate::files::private_dir(dir)?;
         }
         let tmp = self
             .path
             .with_extension(format!("{}.tmp", std::process::id()));
+        // Left by a crash of an earlier process with this id.
+        let _ = fs::remove_file(&tmp);
         let written = (|| {
-            let mut f = io::BufWriter::with_capacity(1 << 16, fs::File::create(&tmp)?);
+            let mut f =
+                io::BufWriter::with_capacity(1 << 16, crate::files::create_new(&tmp, true)?);
             f.write_all(MAGIC)?;
             f.write_all(&base_hash.to_le_bytes())?;
             // No path is that long: an empty one is as good as none.
@@ -243,6 +246,28 @@ mod tests {
 
     fn snapshot(bytes: &[u8]) -> Snapshot {
         crate::Buffer::open(bytes).unwrap().snapshot()
+    }
+
+    /// Unsaved text of a private file is not for others to read.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("state/journal");
+        let j = Journal::new(&dir, Path::new("/x/a.md"));
+        // As a crash leaves it: open to others, and in the way.
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let tmp = j
+            .path()
+            .with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&tmp, "x").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        j.write(0, &snapshot(b"secret")).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(j.path())), (0o700, 0o600));
+        assert_eq!(j.read().unwrap().unwrap().bytes, b"secret");
     }
 
     #[test]

@@ -893,28 +893,12 @@ impl Editor {
             return false;
         }
         let bytes = self.buffer.save_bytes();
-        // Write a sibling temp file, fsync, then rename over the original so a
-        // crash mid-save cannot truncate the user's file.
-        let tmp = target.with_extension(format!("mdsave.{}.tmp", std::process::id()));
-        let result = (|| -> std::io::Result<DiskStamp> {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            if let Ok(meta) = std::fs::metadata(&target) {
-                let _ = std::fs::set_permissions(&tmp, meta.permissions());
-            }
-            // Stamp our own write before the rename: a later write by
-            // someone else then always looks different.
-            let stamp = DiskStamp::from_meta(&f.metadata()?);
-            std::fs::rename(&tmp, &target)?;
-            Ok(stamp)
-        })();
+        let result = markaround_text::files::replace(&target, &bytes);
         match result {
-            Ok(stamp) => {
+            Ok(meta) => {
                 self.buffer.mark_saved();
                 self.base_hash = content_hash(&bytes);
-                self.disk = Some(stamp);
+                self.disk = Some(DiskStamp::from_meta(&meta));
                 self.external = None;
                 self.settle_status();
                 // Clears the old journal, and keys the new one by the
@@ -923,7 +907,6 @@ impl Editor {
                 true
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
                 self.status
                     .set(notice::Notice::error(format!("Save failed: {e}")));
                 false

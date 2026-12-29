@@ -68,7 +68,7 @@ impl Trial {
 /// looking for the work and sharing the hold, no other may look, or both
 /// would open it.
 pub fn take(dir: &Path) -> io::Result<(Hold, Found)> {
-    fs::create_dir_all(dir)?;
+    crate::files::private_dir(dir)?;
     let open = |name| {
         File::options()
             .create(true)
