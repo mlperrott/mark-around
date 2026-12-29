@@ -15,6 +15,7 @@ use crate::preview::{Cursor, LineView};
 use crate::tables::RowKind;
 use crate::{Editor, LINE_H};
 use markaround_syntax::decorate::{decorate_with, Decorations, FencedCode};
+use markaround_syntax::references::LinkDefs;
 use markaround_syntax::{BlockIndex, BlockKind};
 use markaround_text::{Buffer, Replaced, TextChange};
 use std::collections::HashMap;
@@ -86,6 +87,11 @@ pub(crate) struct LiveState {
     notes: Option<notes::Definitions>,
     /// Their labels when the widths of tables were last measured.
     note_labels: std::collections::BTreeSet<String>,
+    /// Where reference links lead, once asked for; dropped on every edit
+    /// but one within a paragraph or heading, which defines none.
+    links: Option<Rc<LinkDefs>>,
+    /// As they were when the widths of tables were last measured.
+    links_drawn: Rc<LinkDefs>,
     /// Fenced code blocks' syntax highlights (`highlight.rs`).
     pub(crate) code: crate::highlight::CodeHighlights,
     /// Lines of their own height (headings), from the block index.
@@ -204,6 +210,8 @@ impl LiveState {
             fenced: HashMap::new(),
             notes: None,
             note_labels: Default::default(),
+            links: None,
+            links_drawn: Default::default(),
             code: Default::default(),
             sized: vec![],
             tables: vec![],
@@ -303,6 +311,7 @@ impl LiveState {
         self.decos.clear();
         self.fenced.clear();
         self.notes = None;
+        self.links = None;
         self.code.edited();
         self.fresh = false;
     }
@@ -377,6 +386,7 @@ impl Editor {
                     self.move_notes(one);
                 } else {
                     self.live.notes = None;
+                    self.live.links = None;
                 }
                 if same_lines && drawing && !started {
                     return self.move_drawn(one);
@@ -386,6 +396,7 @@ impl Editor {
             Pending::Full => {
                 self.live.blocks = BlockIndex::parse(&buffer.text());
                 self.live.notes = None;
+                self.live.links = None;
             }
         }
         if !drawing {
@@ -506,7 +517,7 @@ impl Editor {
         let text = self.buffer.line_text(line);
         let t = text.trim();
         // Most lines are not: decorate only those that may be.
-        if !((t.starts_with("![") || t.starts_with("[![")) && t.ends_with(')')) {
+        if !((t.starts_with("![") || t.starts_with("[![")) && t.ends_with([')', ']'])) {
             return None;
         }
         let start = self.buffer.line_start(line);
@@ -696,6 +707,7 @@ impl Editor {
         }
         for r in ranges {
             if !self.live.decos.contains_key(&r.start) {
+                let defs = self.link_defs();
                 // Parse from the start of the block's first line: an
                 // indented code block's range begins after its indent.
                 let from = self.buffer.line_start(self.buffer.line_of(r.start));
@@ -705,7 +717,7 @@ impl Editor {
                     .map(|t| {
                         let notes = self.defined_notes(&t, r);
                         let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
-                        decorate_with(&t, from, &notes)
+                        decorate_with(&t, from, &notes, &defs)
                     })
                     .unwrap_or_default();
                 self.live.decos.insert(r.start, d);

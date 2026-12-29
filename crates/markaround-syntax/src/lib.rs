@@ -8,6 +8,7 @@ pub mod decorate;
 pub mod format;
 pub mod front_matter;
 pub mod outline;
+pub mod references;
 pub mod tree;
 
 pub use front_matter::{front_matter, FrontMatter, FrontMatterKind};

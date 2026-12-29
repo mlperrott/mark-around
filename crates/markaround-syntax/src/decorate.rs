@@ -3,8 +3,11 @@
 //! hide or dim until the caret reaches them. Everything comes from
 //! pulldown-cmark's offsets (ADR-0003); nothing here changes the text.
 
+use crate::references::LinkDefs;
 use crate::{dialect_options, front_matter, FrontMatter};
-use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    BlockQuoteKind, BrokenLink, CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd,
+};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,23 +366,23 @@ fn delimiter_runs(text: &str, r: &Range<usize>, c: char) -> (Range<usize>, Range
 /// the document. Returned ranges are document offsets.
 ///
 /// The block is parsed alone, so reference links defined elsewhere in the
-/// document render as plain text. At `base` 0, `text` starts the Document,
+/// Document are plain text: see [`decorate_with`]. At `base` 0, `text` starts the Document,
 /// so it may start with Front Matter.
 pub fn decorate(text: &str, base: usize) -> Decorations {
-    decorate_with(text, base, &[])
+    decorate_with(text, base, &[], &LinkDefs::default())
 }
 
 /// [`decorate`], told the labels of footnotes defined elsewhere in the
 /// Document: `[^1]` is a reference only if its footnote is defined, and is
 /// text otherwise, as on GitHub. Only the labels in `text` matter
-/// ([`note_labels`]).
-pub fn decorate_with(text: &str, base: usize, labels: &[&str]) -> Decorations {
+/// ([`note_labels`]). `defs` is where its reference links lead.
+pub fn decorate_with(text: &str, base: usize, labels: &[&str], defs: &LinkDefs) -> Decorations {
     let Some(fm) = front_matter(text).filter(|_| base == 0) else {
-        return decorate_fragment(text, base, labels);
+        return decorate_fragment(text, base, labels, defs);
     };
     let mut d = front_matter_decorations(text, &fm);
     let end = fm.range.end;
-    let rest = decorate_fragment(text.get(end..).unwrap_or_default(), end, labels);
+    let rest = decorate_fragment(text.get(end..).unwrap_or_default(), end, labels, defs);
     // The rest lies after the Front Matter, so each list stays sorted.
     d.spans.extend(rest.spans);
     d.marks.extend(rest.marks);
@@ -471,7 +474,7 @@ pub fn note_key(label: &str) -> String {
     label.to_lowercase()
 }
 
-fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
+fn decorate_fragment(text: &str, base: usize, labels: &[&str], defs: &LinkDefs) -> Decorations {
     let mut d = Decorations::default();
     if text.is_empty() {
         return d;
@@ -511,11 +514,33 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
     let line_mark = |d: &mut Decorations, range: Range<usize>, hide: bool| {
         push_split(text, d, range, Reveal::Line, hide);
     };
-    for (ev, r) in Parser::new_ext(parsed, dialect_options()).into_offset_iter() {
+    let mut elsewhere = |l: BrokenLink<'_>| {
+        let dest = defs.get(&l.reference)?.to_owned();
+        Some((dest.into(), "".into()))
+    };
+    // The first definition in the Document counts, over one in this block.
+    let first = |kind: LinkType, label: &str, dest: &str| {
+        let named = matches!(
+            kind,
+            LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+        );
+        let first = defs.get(label).filter(|_| named);
+        first.unwrap_or(dest).to_owned()
+    };
+    let parser =
+        Parser::new_with_broken_link_callback(parsed, dialect_options(), Some(&mut elsewhere));
+    for (ev, r) in parser.into_offset_iter() {
         if stack.is_empty() && r.start >= text.len() {
             break;
         }
-        let r = r.start.min(text.len())..r.end.min(text.len());
+        let mut r = r.start.min(text.len())..r.end.min(text.len());
+        // One defined elsewhere comes without the `[]` it ends in.
+        if let Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) = &ev {
+            let rest = text.get(r.end..).unwrap_or_default();
+            if *link_type == LinkType::CollapsedUnknown && rest.starts_with("[]") {
+                r.end += 2;
+            }
+        }
         // Every event widens its parent's child extent. An End event's
         // frame is its own, so it widens the frame below once popped.
         if !matches!(ev, Event::End(_)) {
@@ -562,22 +587,30 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
                 if let Tag::Link {
                     link_type,
                     dest_url,
+                    id,
                     ..
                 } = &tag
                 {
+                    let dest = first(*link_type, id, dest_url);
                     if *link_type != LinkType::Email {
                         d.links.push(Link {
                             range: r.clone(),
-                            dest: dest_url.to_string(),
+                            dest: dest.clone(),
                         });
                     }
-                    links.push((r.clone(), dest_url.to_string()));
+                    links.push((r.clone(), dest));
                 }
                 if let Tag::FootnoteDefinition(label) = &tag {
                     note_start(text, r.start, label, &mut d);
                 }
-                if let Tag::Image { dest_url, .. } = &tag {
-                    images.push((dest_url.to_string(), String::new()));
+                if let Tag::Image {
+                    link_type,
+                    dest_url,
+                    id,
+                    ..
+                } = &tag
+                {
+                    images.push((first(*link_type, id, dest_url), String::new()));
                 }
                 stack.push(Frame {
                     range: r,
@@ -776,7 +809,7 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str]) -> Decorations {
     }
     if defined.is_some() && d.fences.iter().any(|f| f.close.is_none()) {
         // An unclosed fence took in the definitions after the text.
-        let plain = decorate_fragment(text, 0, &[]);
+        let plain = decorate_fragment(text, 0, &[], defs);
         d.fences = plain.fences;
     }
     for s in &mut d.spans {
@@ -1145,7 +1178,7 @@ fn image_marks(
         text.get(lr.clone())
             .and_then(|l| l.strip_prefix('['))
             .and_then(|l| l.strip_prefix(img))
-            .is_some_and(|t| t.starts_with("]("))
+            .is_some_and(|t| t.starts_with("](") || t.starts_with("][") || t == "]")
     });
     let outer = link.map_or(r.clone(), |(lr, _)| lr.clone());
     // The whole of a top-level paragraph, on one line: the paragraph and,
@@ -2147,10 +2180,14 @@ mod tests {
     #[test]
     fn labels_not_used_change_nothing() {
         for t in ["* [ ]", "- [x]", "1. [ ]", "a [^1]\n\n* [ ]"] {
-            assert_eq!(decorate(t, 0), decorate_with(t, 0, &["zz"]), "{t:?}");
+            assert_eq!(
+                decorate(t, 0),
+                decorate_with(t, 0, &["zz"], &LinkDefs::default()),
+                "{t:?}"
+            );
         }
         // One used still counts, in any case.
-        let used = decorate_with("a [^N]", 0, &["n"]);
+        let used = decorate_with("a [^N]", 0, &["n"], &LinkDefs::default());
         assert_eq!(used.notes.len(), 1);
     }
 
@@ -2159,7 +2196,7 @@ mod tests {
         let t = "a[^1] b[^note] `[^1]` [^2]\n";
         assert!(decorate(t, 0).notes.is_empty());
         assert_eq!(note_labels(t).collect::<Vec<_>>(), ["1", "note", "1", "2"]);
-        let d = decorate_with(t, 10, &["1", "NOTE"]);
+        let d = decorate_with(t, 10, &["1", "NOTE"], &LinkDefs::default());
         let notes: Vec<_> = d
             .notes
             .iter()
@@ -2171,7 +2208,7 @@ mod tests {
         let escaped = decorate("[^a\\]:b]: text\n", 0).notes;
         assert_eq!(escaped[0].range, 0..9);
         // Front Matter alone, and nothing after it.
-        let front = decorate_with("---\na: \"[^1]\"\n---\n", 0, &["1"]);
+        let front = decorate_with("---\na: \"[^1]\"\n---\n", 0, &["1"], &LinkDefs::default());
         assert!(front.notes.is_empty() && front.spans.len() == 1);
         let marks: Vec<_> = d
             .marks
@@ -2202,7 +2239,7 @@ mod tests {
             .iter()
             .any(|m| m.reveal == Reveal::Line && &t[m.range.clone()] == "]:"));
         // In a quote, and escaped.
-        let d = decorate_with("> x[^1] \\[^1]\n", 0, &["1"]);
+        let d = decorate_with("> x[^1] \\[^1]\n", 0, &["1"], &LinkDefs::default());
         assert_eq!(d.notes.len(), 1);
     }
 
@@ -2214,8 +2251,8 @@ mod tests {
         fn decorations_stay_in_the_text(parts in prop::collection::vec(piece(), 0..30), base in 0usize..5) {
             let t: String = parts.concat();
             // A label that is not in the text changes nothing.
-            prop_assert_eq!(&decorate(&t, base), &decorate_with(&t, base, &["zz"]), "{:?}", &t);
-            let d = decorate_with(&t, base, &["1", "n"]);
+            prop_assert_eq!(&decorate(&t, base), &decorate_with(&t, base, &["zz"], &LinkDefs::default()), "{:?}", &t);
+            let d = decorate_with(&t, base, &["1", "n"], &LinkDefs::default());
             let ok = |r: &Range<usize>| {
                 r.start >= base && r.start <= r.end && r.end <= base + t.len()
                     && t.is_char_boundary(r.start - base) && t.is_char_boundary(r.end - base)

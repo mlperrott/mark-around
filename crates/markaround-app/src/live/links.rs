@@ -102,6 +102,29 @@ pub(crate) fn percent_decode(s: &str) -> String {
 }
 
 impl Editor {
+    /// Where the Document's reference links lead.
+    pub(super) fn link_defs(&mut self) -> Rc<LinkDefs> {
+        self.refresh_live();
+        if let Some(defs) = &self.live.links {
+            return defs.clone();
+        }
+        let buffer = &self.buffer;
+        let defs = Rc::new(LinkDefs::find(
+            self.live.blocks.blocks(),
+            buffer.len_bytes(),
+            buffer.positions_of(*b"]:"),
+            |r| buffer.slice(r),
+        ));
+        if defs != self.live.links_drawn {
+            // A reference is drawn narrower than its source.
+            self.live.links_drawn = defs.clone();
+            self.live.col_widths.clear();
+            self.live.row_widths.clear();
+        }
+        self.live.links = Some(defs.clone());
+        defs
+    }
+
     /// Where the link at `offset` points, in Live Preview or Reading Mode.
     pub(crate) fn link_at(&mut self, offset: usize) -> Option<String> {
         self.link_span_at(offset).map(|(_, dest)| dest)
