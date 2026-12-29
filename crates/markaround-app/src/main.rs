@@ -182,8 +182,7 @@ pub(crate) const FILE_READ_ONLY: &str = "File is read-only: opened read-only.";
 /// Whether the file at `path` exists and can't be written: read-only
 /// permissions, or ones that don't let this user write (another user's
 /// 0644 file), a locked file or a read-only file system. The rename that
-/// saves would replace it regardless. Opening it to write, without
-/// truncating, changes neither the file nor its modified time.
+/// saves would replace it regardless.
 pub(crate) fn cannot_write(path: &std::path::Path) -> bool {
     let Ok(m) = std::fs::metadata(path) else {
         return false;
@@ -195,13 +194,7 @@ pub(crate) fn cannot_write(path: &std::path::Path) -> bool {
     if !m.is_file() {
         return false;
     }
-    match std::fs::OpenOptions::new().write(true).open(path) {
-        Ok(_) => false,
-        Err(e) => matches!(
-            e.kind(),
-            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-        ),
-    }
+    markaround_text::files::refuses_writes(path)
 }
 
 /// Where saving to `path` writes: the file a symbolic link (or a chain of
@@ -893,28 +886,12 @@ impl Editor {
             return false;
         }
         let bytes = self.buffer.save_bytes();
-        // Write a sibling temp file, fsync, then rename over the original so a
-        // crash mid-save cannot truncate the user's file.
-        let tmp = target.with_extension(format!("mdsave.{}.tmp", std::process::id()));
-        let result = (|| -> std::io::Result<DiskStamp> {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            if let Ok(meta) = std::fs::metadata(&target) {
-                let _ = std::fs::set_permissions(&tmp, meta.permissions());
-            }
-            // Stamp our own write before the rename: a later write by
-            // someone else then always looks different.
-            let stamp = DiskStamp::from_meta(&f.metadata()?);
-            std::fs::rename(&tmp, &target)?;
-            Ok(stamp)
-        })();
+        let result = markaround_text::files::replace(&target, &bytes);
         match result {
-            Ok(stamp) => {
+            Ok(meta) => {
                 self.buffer.mark_saved();
                 self.base_hash = content_hash(&bytes);
-                self.disk = Some(stamp);
+                self.disk = Some(DiskStamp::from_meta(&meta));
                 self.external = None;
                 self.settle_status();
                 // Clears the old journal, and keys the new one by the
@@ -923,7 +900,6 @@ impl Editor {
                 true
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
                 self.status
                     .set(notice::Notice::error(format!("Save failed: {e}")));
                 false

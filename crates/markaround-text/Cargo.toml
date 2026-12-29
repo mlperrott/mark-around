@@ -12,6 +12,10 @@ ropey = { version = "1", default-features = false, features = ["cr_lines", "simd
 # Caret moves and Backspace/Delete step by extended grapheme cluster.
 unicode-segmentation = "1.13"
 
+# A saved file keeps its access list and extended attributes (files.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"

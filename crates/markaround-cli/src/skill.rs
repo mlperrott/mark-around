@@ -132,7 +132,11 @@ fn install_one(d: &Path) -> Result<PathBuf, (PathBuf, String)> {
         .map_err(|e| (tmp.clone(), e.to_string()))?;
     let written = io::Write::write_all(&mut out, SKILL_MD.as_bytes())
         .and_then(|()| out.sync_all())
-        .and_then(|()| std::fs::rename(&tmp, &f));
+        .and_then(|()| {
+            // Closed first: Windows may refuse to rename an open file.
+            drop(out);
+            std::fs::rename(&tmp, &f)
+        });
     if let Err(e) = written {
         std::fs::remove_file(&tmp).ok();
         return Err((f, e.to_string()));
