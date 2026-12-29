@@ -147,6 +147,9 @@ impl Editor {
     /// the block it is in may have gained or lost math.
     pub(super) fn move_maths(&mut self, edit: (usize, usize, usize)) {
         if !self.says_dollars() {
+            // Kept, they would not move with the edits until it says so again.
+            self.live.maths.clear();
+            self.live.math_spans.clear();
             return;
         }
         let (_, removed, len) = edit;

@@ -1169,3 +1169,30 @@ fn reading_mode_and_back_parse_nothing_again(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// Neon: when a Document's last `$$` went, where its math had been was kept
+/// as it was and no longer moved; once `$$` came back, the same math was
+/// there twice.
+#[gpui_kit::test]
+fn math_that_goes_and_comes_back_is_there_once(cx: &mut TestAppContext) {
+    let w = editor(cx, "hello\n\nr1\n$$x$$\nr3\n");
+    w.update(cx, |e, _, _| {
+        let lines =
+            |e: &mut Editor| -> Vec<_> { e.maths().iter().map(|m| m.lines.clone()).collect() };
+        let there = lines(e);
+        assert_eq!(there.len(), 1);
+        let edit = |e: &mut Editor, at: usize, gone: usize, with: &str| {
+            assert!(e.replace_range(at..at + gone, with, true));
+            lines(e)
+        };
+        // `$a$x$b$`: no `$$` left.
+        assert!(edit(e, 11, 0, "a").is_empty());
+        assert!(edit(e, 15, 0, "b").is_empty());
+        assert_eq!(e.buffer.text(), "hello\n\nr1\n$a$x$b$\nr3\n");
+        assert!(edit(e, 3, 0, "1234567890").is_empty());
+        edit(e, 25, 1, "");
+        assert_eq!(edit(e, 21, 1, ""), there);
+        assert_eq!(edit(e, 8, 0, "z"), there);
+    })
+    .unwrap();
+}
