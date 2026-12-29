@@ -8,11 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most names tried for a temporary file.
 const MAX_NAMES: usize = 100;
+/// The most bytes of a file's name in its temporary file's: most file
+/// systems take 255 in all.
+const MAX_STEM: usize = 100;
 
 /// Make `dir`, and what is missing above it, for the user alone (Unix;
 /// elsewhere it inherits who may read it). One made before, by a version
 /// that left it open to others, is closed to them.
 pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(()); // The current one, not made here.
+    }
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -40,7 +46,11 @@ pub fn refuses_writes(path: &Path) -> bool {
         .map_err(io::Error::from)
         .and_then(|p| {
             // SAFETY: `p` ends in a NUL.
-            match unsafe { libc::access(p.as_ptr(), libc::W_OK) } {
+            // As who would open it (`AT_EACCESS`).
+            let asked = unsafe {
+                libc::faccessat(libc::AT_FDCWD, p.as_ptr(), libc::W_OK, libc::AT_EACCESS)
+            };
+            match asked {
                 0 => Ok(()),
                 _ => Err(io::Error::last_os_error()),
             }
@@ -78,10 +88,11 @@ struct Temp {
 impl Temp {
     fn beside(target: &Path, private: bool) -> io::Result<(Self, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stem = target.file_name().unwrap_or_default().to_string_lossy();
+        let (stem, _) = stem.split_at(stem.floor_char_boundary(MAX_STEM));
         for _ in 0..MAX_NAMES {
-            let mut name = target.file_name().unwrap_or_default().to_os_string();
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            name.push(format!(".mdsave.{}.{n}.tmp", std::process::id()));
+            let name = format!("{stem}.mdsave.{}.{n}.tmp", std::process::id());
             let path = target.with_file_name(name);
             match create_new(&path, private) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -109,7 +120,9 @@ impl Drop for Temp {
 /// owner, permissions, access list and extended attributes `target` has.
 /// Where one can't be kept that way, or the file has another name (a hard
 /// link), it is written in place instead, and the temporary file, whole and
-/// synced, stays until that is done.
+/// synced, stays until that is done. On Windows only the bytes are kept so
+/// far: the file takes its folder's access list, and leaves its other names
+/// with the old text.
 pub fn replace(target: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
     let old = match fs::metadata(target) {
         Ok(m) => Some(m),
@@ -125,10 +138,14 @@ pub fn replace(target: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
         }
         _ => true,
     };
-    f.sync_all()?;
     if !keeps {
+        close_to_others(&f);
+        f.sync_all()?;
+        drop(f);
+        // If it can't be opened it is as it was, and the temporary file goes.
+        let over = File::options().write(true).open(target)?;
         sync_dir(target);
-        return write_in_place(target, bytes).map_err(|e| {
+        return write_over(over, bytes).map_err(|e| {
             tmp.keep = true;
             io::Error::new(
                 e.kind(),
@@ -136,6 +153,7 @@ pub fn replace(target: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
             )
         });
     }
+    f.sync_all()?;
     // Taken before the rename: a later write by someone else then always
     // looks different.
     let now = f.metadata()?;
@@ -146,12 +164,21 @@ pub fn replace(target: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
     Ok(now)
 }
 
-fn write_in_place(target: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
-    let mut f = File::options().write(true).open(target)?;
+/// Make `bytes` all there is in the open file `f`.
+fn write_over(mut f: File, bytes: &[u8]) -> io::Result<fs::Metadata> {
     f.write_all(bytes)?;
     f.set_len(bytes.len() as u64)?;
     f.sync_all()?;
     f.metadata()
+}
+
+/// Let only the user read `f`, which may have some of the permissions of the
+/// file it was to replace, but not all. Best effort.
+fn close_to_others(f: &File) {
+    #[cfg(unix)]
+    let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    #[cfg(not(unix))]
+    let _ = f;
 }
 
 /// Wait until the disk has the names in `file`'s directory: a rename is
@@ -198,29 +225,33 @@ mod attributes {
         if (made.uid(), made.gid()) != (m.uid(), m.gid()) {
             fchown(new, Some(m.uid()), Some(m.gid()))?;
         }
+        // Before the mode, which alone may let in someone the access list
+        // keeps out.
+        extended(&File::open(old)?, new)?;
         // After the owner, a change of which may clear some.
         let mode = m.mode() & 0o7777;
         if new.metadata()?.mode() & 0o7777 != mode {
             new.set_permissions(fs::Permissions::from_mode(mode))?;
         }
-        extended(&File::open(old)?, new)
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
     fn extended(old: &File, new: &File) -> io::Result<()> {
         use std::os::fd::AsRawFd as _;
-        // SAFETY: both descriptors are open for the call, and a null state
-        // is allowed.
-        let done = unsafe {
-            libc::fcopyfile(
-                old.as_raw_fd(),
-                new.as_raw_fd(),
-                std::ptr::null_mut(),
-                libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
-            )
-        };
-        if done < 0 {
-            return Err(io::Error::last_os_error());
+        for what in [libc::COPYFILE_ACL, libc::COPYFILE_XATTR] {
+            // SAFETY: both descriptors are open for the call, and a null
+            // state is allowed.
+            let done = unsafe {
+                libc::fcopyfile(old.as_raw_fd(), new.as_raw_fd(), std::ptr::null_mut(), what)
+            };
+            if done < 0 {
+                let e = io::Error::last_os_error();
+                // Else a file system without them: there is nothing to keep.
+                if e.raw_os_error() != Some(libc::ENOTSUP) {
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
@@ -299,7 +330,9 @@ mod attributes {
                     .filter_map(|n| CStr::from_bytes_with_nul(n).ok().map(CStr::to_owned))
                     .collect()),
                 // A file system without them.
-                Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(vec![]),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS)) => {
+                    Ok(vec![])
+                }
                 Err(e) => Err(e),
             }
         }
@@ -371,6 +404,22 @@ mod tests {
         assert_eq!(names(&p), ["kept"]);
     }
 
+    /// Neon: the temporary file's name was longer than the file's, and one
+    /// near the limit could not be saved.
+    #[test]
+    fn a_file_with_a_long_name_is_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["é".repeat(120) + ".md", "a".repeat(252) + ".md"] {
+            let p = d.path().join(&name);
+            // Counted in other units, or not taken at all, elsewhere.
+            if fs::write(&p, "old").is_err() {
+                continue;
+            }
+            replace(&p, b"new").unwrap();
+            assert_eq!(fs::read(&p).unwrap(), b"new");
+        }
+    }
+
     #[cfg(unix)]
     mod unix {
         use super::*;
@@ -403,6 +452,38 @@ mod tests {
             let d = tempfile::tempdir().unwrap();
             let (tmp, _f) = Temp::beside(&d.path().join("a.md"), true).unwrap();
             assert_eq!(mode(&tmp.path), 0o600);
+        }
+
+        /// Neon: the mode was given before the access list, and one that
+        /// could not be given left the text open to others.
+        #[test]
+        fn a_temporary_file_is_opened_to_others_last() {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("a.md");
+            fs::write(&p, "old").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            let m = fs::metadata(&p).unwrap();
+            let (tmp, f) = Temp::beside(&p, true).unwrap();
+            fs::remove_file(&p).unwrap();
+            assert!(attributes::keep(&p, &m, &f).is_err());
+            assert_eq!(mode(&tmp.path), 0o600);
+        }
+
+        /// Neon: a file that can't be written over is as it was, so no
+        /// second copy of the text is left beside it.
+        #[test]
+        fn a_file_not_written_over_leaves_no_copy() {
+            let d = tempfile::tempdir().unwrap();
+            let (p, other) = (d.path().join("a.md"), d.path().join("b.md"));
+            fs::write(&p, "old").unwrap();
+            fs::hard_link(&p, &other).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o400)).unwrap();
+            // Root may write it all the same.
+            if refuses_writes(&p) {
+                assert!(replace(&p, b"new").is_err());
+                assert_eq!(fs::read(&p).unwrap(), b"old");
+            }
+            assert_eq!(names(d.path()), ["a.md", "b.md"]);
         }
 
         #[test]
@@ -483,6 +564,7 @@ mod tests {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
             private_dir(&dir).unwrap();
             assert_eq!(mode(&dir), 0o700);
+            private_dir(Path::new("")).unwrap();
         }
     }
 }
