@@ -154,7 +154,7 @@ The idle-memory gate is `scripts/budget-memory`: it opens a Document with a fenc
   - In Reading Mode, a click follows the link.
   - Relative links to Markdown files open as tabs.
 - **Images:**
-  - Local relative images render automatically.
+  - Local relative images render automatically: PNG, JPEG, GIF, WebP, BMP, TIFF, ICO and SVG. A file of another format shows an error chip, whatever decoders GPUI builds in; a file that breaks its decoder fails alone.
   - **Remote images stay blocked** behind a "Load remote images" placeholder until the user allows them, once or always for that file or Folder. There is also a global setting.
   - While any are blocked, a one-row bar above the Document, in each Pane that shows it, offers the same answers: *Load*, *Always for this file*, *Always for this Folder* and *Always*. In a narrow Pane the answers at its end are cut off, never its **×**, which hides the bar for that Document until it is opened again; the images stay blocked and the placeholders still load them. *Block Remote Images* shows the bar again.
   - Images are cached on disk with a size cap.
