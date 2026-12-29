@@ -182,8 +182,7 @@ pub(crate) const FILE_READ_ONLY: &str = "File is read-only: opened read-only.";
 /// Whether the file at `path` exists and can't be written: read-only
 /// permissions, or ones that don't let this user write (another user's
 /// 0644 file), a locked file or a read-only file system. The rename that
-/// saves would replace it regardless. Opening it to write, without
-/// truncating, changes neither the file nor its modified time.
+/// saves would replace it regardless.
 pub(crate) fn cannot_write(path: &std::path::Path) -> bool {
     let Ok(m) = std::fs::metadata(path) else {
         return false;
@@ -195,13 +194,7 @@ pub(crate) fn cannot_write(path: &std::path::Path) -> bool {
     if !m.is_file() {
         return false;
     }
-    match std::fs::OpenOptions::new().write(true).open(path) {
-        Ok(_) => false,
-        Err(e) => matches!(
-            e.kind(),
-            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-        ),
-    }
+    markaround_text::files::refuses_writes(path)
 }
 
 /// Where saving to `path` writes: the file a symbolic link (or a chain of

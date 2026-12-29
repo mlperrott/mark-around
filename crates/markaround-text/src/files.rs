@@ -30,6 +30,31 @@ pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     b.create(dir)
 }
 
+/// Whether the file `path`, which is there, refuses to be written: its
+/// permissions, a lock on it or a read-only file system.
+pub fn refuses_writes(path: &Path) -> bool {
+    // Asked, not opened to write: closing it again would tell whoever
+    // watches the file that it was written.
+    #[cfg(unix)]
+    let writable = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+        .map_err(io::Error::from)
+        .and_then(|p| {
+            // SAFETY: `p` ends in a NUL.
+            match unsafe { libc::access(p.as_ptr(), libc::W_OK) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        });
+    #[cfg(not(unix))]
+    let writable = File::options().write(true).open(path).map(drop);
+    writable.is_err_and(|e| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        )
+    })
+}
+
 /// Create the file `path`, which must not exist (not as a link either): for
 /// the user alone if `private` (Unix).
 pub(crate) fn create_new(path: &Path, private: bool) -> io::Result<File> {
@@ -414,6 +439,39 @@ mod tests {
             let f = File::open(&p).unwrap();
             assert_eq!(xattr::get(&f, one).unwrap(), b"1");
             assert_eq!(xattr::get(&f, two).unwrap(), b"");
+        }
+
+        /// A file MarkAround only looks at is not reported as written to
+        /// whoever watches it.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn asking_whether_a_file_can_be_written_touches_nothing() {
+            use std::os::fd::{AsRawFd as _, FromRawFd as _};
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("a.md");
+            fs::write(&p, "x").unwrap();
+            let name = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+            // SAFETY: the descriptor is new and owned by `events` alone, and
+            // `name` ends in a NUL.
+            let mut events = unsafe {
+                let fd = libc::inotify_init1(libc::IN_NONBLOCK);
+                assert!(fd >= 0);
+                let events = File::from_raw_fd(fd);
+                assert!(
+                    libc::inotify_add_watch(events.as_raw_fd(), name.as_ptr(), libc::IN_ALL_EVENTS)
+                        >= 0
+                );
+                events
+            };
+            assert!(!refuses_writes(&p));
+            let got = io::Read::read(&mut events, &mut [0; 256]).unwrap_err();
+            assert_eq!(got.kind(), io::ErrorKind::WouldBlock);
+            // Root may write it all the same.
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o400)).unwrap();
+            assert_eq!(
+                refuses_writes(&p),
+                File::options().write(true).open(&p).is_err()
+            );
         }
 
         #[test]
