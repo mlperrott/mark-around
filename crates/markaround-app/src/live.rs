@@ -90,6 +90,8 @@ pub(crate) struct LiveState {
     /// Where reference links lead, once asked for; dropped on every edit
     /// but one within a paragraph or heading, which defines none.
     links: Option<Rc<LinkDefs>>,
+    /// What was read for them, kept across edits elsewhere.
+    link_parts: Vec<markaround_syntax::references::Part>,
     /// As they were when the widths of tables were last measured.
     links_drawn: Rc<LinkDefs>,
     /// Fenced code blocks' syntax highlights (`highlight.rs`).
@@ -211,6 +213,7 @@ impl LiveState {
             notes: None,
             note_labels: Default::default(),
             links: None,
+            link_parts: vec![],
             links_drawn: Default::default(),
             code: Default::default(),
             sized: vec![],
@@ -312,6 +315,7 @@ impl LiveState {
         self.fenced.clear();
         self.notes = None;
         self.links = None;
+        self.link_parts.clear();
         self.code.edited();
         self.fresh = false;
     }
@@ -382,6 +386,10 @@ impl Editor {
                     len,
                 );
                 let one = (start, removed.len(), len);
+                self.live.link_parts.retain_mut(|p| {
+                    let now = moved(&p.range, one);
+                    now.map(|r| p.range = r).is_some()
+                });
                 if same_lines {
                     self.move_notes(one);
                 } else {
@@ -397,6 +405,7 @@ impl Editor {
                 self.live.blocks = BlockIndex::parse(&buffer.text());
                 self.live.notes = None;
                 self.live.links = None;
+                self.live.link_parts.clear();
             }
         }
         if !drawing {

@@ -518,13 +518,16 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str], defs: &LinkDefs) 
         let dest = defs.get(&l.reference)?.to_owned();
         Some((dest.into(), "".into()))
     };
+    let room = std::cell::Cell::new(text.len().max(100_000));
     // The first definition in the Document counts, over one in this block.
     let first = |kind: LinkType, label: &str, dest: &str| {
         let named = matches!(
             kind,
             LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
         );
-        let first = defs.get(label).filter(|_| named);
+        // As much as the parser itself copies, however long `dest` is.
+        let first = defs.get(label).filter(|d| named && d.len() <= room.get());
+        room.set(room.get() - first.map_or(0, str::len));
         first.unwrap_or(dest).to_owned()
     };
     let parser =
@@ -534,10 +537,11 @@ fn decorate_fragment(text: &str, base: usize, labels: &[&str], defs: &LinkDefs) 
             break;
         }
         let mut r = r.start.min(text.len())..r.end.min(text.len());
-        // One defined elsewhere comes without the `[]` it ends in.
+        // It comes without the `[]` it ends in.
         if let Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) = &ev {
             let rest = text.get(r.end..).unwrap_or_default();
-            if *link_type == LinkType::CollapsedUnknown && rest.starts_with("[]") {
+            let collapsed = matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown);
+            if collapsed && rest.starts_with("[]") {
                 r.end += 2;
             }
         }

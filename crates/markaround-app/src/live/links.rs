@@ -114,6 +114,7 @@ impl Editor {
             buffer.len_bytes(),
             buffer.positions_of(*b"]:"),
             |r| buffer.slice(r),
+            &mut self.live.link_parts,
         ));
         if defs != self.live.links_drawn {
             // A reference is drawn narrower than its source.

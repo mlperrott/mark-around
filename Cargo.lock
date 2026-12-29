@@ -4622,6 +4622,7 @@ version = "0.1.8"
 dependencies = [
  "proptest",
  "pulldown-cmark",
+ "unicase",
 ]
 
 [[package]]
