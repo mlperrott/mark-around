@@ -312,22 +312,56 @@ pub(crate) fn get(cx: &App, key: &str) -> Option<String> {
 }
 
 /// Set `key` for the user, save the file and redraw every window. A
-/// failed save is reported; the choice still holds until the app quits.
+/// failed save is said in the window last used; the choice still holds
+/// until the app quits.
 pub(crate) fn set(cx: &mut App, key: &str, value: &str) {
     let s = cx.default_global::<UserSettings>();
     if s.settings.get(key) == Some(value) {
         return;
     }
     if let Err(e) = s.set_and_save(key, value) {
-        let at = s.path.as_deref().map(Path::display);
-        eprintln!("markaround: cannot save settings to {at:?}: {e}");
+        let at = s.path.as_deref().unwrap_or(Path::new(FILE)).display();
+        let text =
+            format!("The setting holds until MarkAround closes; {at} could not be saved: {e}");
+        // Once the window that asked can be updated.
+        cx.defer(move |cx| tell(text, cx));
     }
     cx.refresh_windows();
+}
+
+/// Say `text` in the window last used, or on stderr with none open.
+fn tell(text: String, cx: &mut App) {
+    match crate::agents::windows_by_use(cx).into_iter().next() {
+        Some((_, ws)) => ws.update(cx, |ws, cx| ws.tell(text, cx)),
+        None => eprintln!("markaround: {text}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Settings, UserSettings};
+
+    /// The setting still holds, and the user hears that it will not last.
+    #[gpui_kit::test]
+    fn a_setting_that_can_not_be_saved_is_said(cx: &mut gpui_kit::TestAppContext) {
+        use crate::ribbon::DisplayMode;
+        let d = tempfile::tempdir().unwrap();
+        // A file where its folder should be.
+        std::fs::write(d.path().join("config"), "").unwrap();
+        let path = d.path().join("config/settings.conf");
+        crate::ribbon::init_for_tests(cx);
+        cx.update(crate::bind_all_keys);
+        cx.update(|cx| cx.set_global(UserSettings::load(Some(path))));
+        let (ws, mut cx) = crate::test_support::open_workspace(cx, None, vec![]);
+        cx.update(|_, cx| DisplayMode::Hidden.choose(cx));
+        cx.run_until_parked();
+        let said = ws.read_with(&cx, |ws, _| ws.notice.text().map(str::to_owned));
+        assert!(said.unwrap().contains("could not be saved"));
+        cx.update(|_, cx| {
+            assert_eq!(DisplayMode::current(cx), DisplayMode::Hidden);
+            DisplayMode::Classic.choose(cx);
+        });
+    }
 
     /// *Settings…* opens the file in Source Mode, made with its guide if
     /// there is none, once; what the file held stays in use. Saving it

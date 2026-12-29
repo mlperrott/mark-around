@@ -17,6 +17,7 @@
 
 use super::cache::DiskCache;
 use super::consent::ConsentStore;
+use super::contain::contain;
 use super::fetch::Fetch;
 use super::source::ImageSource;
 use gpui_kit::{App, AsyncApp, BackgroundExecutor, ForegroundExecutor, Global, RenderImage};
@@ -282,10 +283,10 @@ impl ImageStore {
         let work_src = src.clone();
         let task = self.bg.spawn(async move {
             if decode {
-                Work::Decoded(load(&work_src, &disk, &*fetch))
+                Work::Decoded(contain(|| load(&work_src, &disk, &*fetch)))
             } else {
                 Work::Sized(match &work_src {
-                    ImageSource::Local(p) => sniff_file(p),
+                    ImageSource::Local(p) => contain(|| sniff_file(p)),
                     _ => Err("not a local file".into()),
                 })
             }
@@ -579,13 +580,25 @@ fn load(
 fn cached_downsample(entry: &[u8]) -> Option<(Arc<RenderImage>, Size)> {
     let w = u32::from_le_bytes(entry.get(0..4)?.try_into().ok()?);
     let h = u32::from_le_bytes(entry.get(4..8)?.try_into().ok()?);
-    let img = image::load_from_memory_with_format(entry.get(8..)?, image::ImageFormat::Png).ok()?;
+    let png = Cursor::new(entry.get(8..)?);
+    let mut reader = image::ImageReader::with_format(png, image::ImageFormat::Png);
+    reader.limits(cached_limits());
+    let img = reader.decode().ok()?;
     let size = Size {
         w,
         h,
         vector: false,
     };
     Some((to_render(img.into_rgba8()), size))
+}
+
+/// The limits for a copy this app made: no larger than it makes them, or
+/// what is in the cache is not one.
+fn cached_limits() -> image::Limits {
+    let mut limits = decode_limits();
+    limits.max_image_width = Some(MAX_W);
+    limits.max_image_height = Some(MAX_H);
+    limits
 }
 
 /// Decode an image (a GIF's or WebP's first frame), downsampled to fit
@@ -871,6 +884,19 @@ pub(crate) mod tests {
         let ok = Answer(png(3, 2));
         assert!(load(&src("https://e.com/b.png"), &disk, &ok).is_ok());
         assert!(disk.get("remote:https://e.com/b.png").is_some());
+    }
+
+    /// A cache entry larger than any copy made is not decoded.
+    #[test]
+    fn a_cached_copy_is_held_to_its_size() {
+        let entry = |w, h| [&[9, 0, 0, 0, 7, 0, 0, 0][..], &png(w, h)].concat();
+        let (image, size) = cached_downsample(&entry(MAX_W, 3)).unwrap();
+        assert_eq!(
+            (image.size(0).width.0, size.w, size.h),
+            (MAX_W as i32, 9, 7)
+        );
+        assert!(cached_downsample(&entry(MAX_W + 1, 3)).is_none());
+        assert!(cached_downsample(&entry(3, MAX_H + 1)).is_none());
     }
 
     #[test]

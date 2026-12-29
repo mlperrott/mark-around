@@ -139,11 +139,12 @@ impl DisplayMode {
 
     /// Make `self` the user's mode: saved, and shown in every window.
     pub(crate) fn choose(self, cx: &mut App) {
-        settings::set(cx, SETTING, self.key());
         if self == DisplayMode::Hidden {
-            // Once the window that asked can be updated.
+            // Once the window that asked can be updated. Before the setting
+            // is saved: that it could not be is the Notice to keep.
             cx.defer(tell_hidden);
         }
+        settings::set(cx, SETTING, self.key());
     }
 }
 
