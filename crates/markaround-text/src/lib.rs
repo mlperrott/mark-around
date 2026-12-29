@@ -687,6 +687,26 @@ impl Buffer {
         self.rope.bytes_at(offset.min(self.rope.len_bytes()))
     }
 
+    /// Where the text says `pair`, two different ASCII characters, in
+    /// order.
+    pub fn positions_of(&self, pair: [u8; 2]) -> impl Iterator<Item = usize> + '_ {
+        let mut base = 0;
+        // The chunk before ended in the first of the two.
+        let mut open = false;
+        self.rope.chunks().flat_map(move |c| {
+            let (at, b) = (base, c.as_bytes());
+            let across = (open && b.first() == Some(&pair[1])).then(|| at - 1);
+            if let Some(last) = b.last() {
+                open = *last == pair[0];
+            }
+            base += b.len();
+            let first = char::from(pair[0]);
+            let within = c.match_indices(first).map(|(i, _)| i);
+            let within = within.filter(move |i| b.get(i + 1) == Some(&pair[1]));
+            across.into_iter().chain(within.map(move |i| at + i))
+        })
+    }
+
     /// Close the current undo group (word boundary, ~300 ms pause, a caret
     /// move, a save, or a table edit). Each group is one undo step.
     pub fn commit_group(&mut self) {
@@ -1295,6 +1315,25 @@ fn grapheme_class(g: &str) -> u8 {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_pair_is_found_also_across_chunks() {
+        let mut text = String::new();
+        for i in 0..4000 {
+            text.push_str(["]:", "]", ":", "é]]:", "x"][i * 7 % 5]);
+        }
+        let mut b = Buffer::open(text.as_bytes()).unwrap();
+        for at in (0..text.len()).step_by(97) {
+            if b.is_caret_boundary(at) {
+                b.replace(at..at, "]").unwrap();
+            }
+        }
+        let text = b.text();
+        assert!(b.rope.chunks().count() > 4);
+        let found: Vec<usize> = b.positions_of(*b"]:").collect();
+        let all: Vec<usize> = text.match_indices("]:").map(|(i, _)| i).collect();
+        assert_eq!(found, all);
+    }
 
     #[test]
     fn a_snapshot_keeps_the_text_it_was_taken_with() {

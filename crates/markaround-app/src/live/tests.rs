@@ -1196,3 +1196,86 @@ fn math_that_goes_and_comes_back_is_there_once(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// A reference link is drawn and followed as an inline one, wherever it is
+/// defined, and follows its definition as that is edited.
+#[gpui_kit::test]
+fn reference_links_follow_their_definition(cx: &mut TestAppContext) {
+    let doc =
+        "See [the guide][g] and [G][].\n\n> [g]\n\n![pic][p]\n\nend\n\n[g]: one.md\n[p]: a.png\n";
+    let w = editor(cx, doc);
+    w.update(cx, |e, _, _| {
+        e.move_to(doc.find("end").unwrap(), false, false);
+        assert_eq!(e.line_view(0).display, "See the guide and G.");
+        let quoted = doc.find("> [g]").unwrap() + 3;
+        assert_eq!(e.link_at(6).as_deref(), Some("one.md"));
+        assert_eq!(e.link_at(quoted).as_deref(), Some("one.md"));
+        let image = e.block_image_at(4).expect("a block image");
+        assert_eq!((image.dest.as_str(), image.alt.as_str()), ("a.png", "pic"));
+
+        // Typing in a paragraph keeps what is known; the definition's own
+        // edits, and its going and coming back, are followed.
+        assert!(e.replace_range(0..3, "Look at", true));
+        assert_eq!(e.link_at(12).as_deref(), Some("one.md"));
+        let at = |e: &Editor, s: &str| e.buffer.text().find(s).unwrap();
+        let one = at(e, "one.md");
+        assert!(e.replace_range(one..one + 3, "two", true));
+        assert_eq!(e.link_at(12).as_deref(), Some("two.md"));
+        let def = at(e, "[g]: two");
+        assert!(e.replace_range(def..def + 1, "", true));
+        assert_eq!(e.link_at(12), None);
+        assert!(e.line_view(0).display.contains("[the guide][g]"));
+        assert!(e.replace_range(def..def, "[", true));
+        assert_eq!(e.link_at(12).as_deref(), Some("two.md"));
+        // The first of two counts.
+        assert!(e.replace_range(0..0, "[g]: zero.md\n\n", true));
+        let link = at(e, "the guide");
+        assert_eq!(e.link_at(link).as_deref(), Some("zero.md"));
+        // In Source Mode the text is as it is.
+        e.set_view_mode(ViewMode::Source);
+        assert!(e.line_view(2).display.contains("[the guide][g]"));
+    })
+    .unwrap();
+}
+
+/// Neon: the definitions were all read again on most edits. What is kept of
+/// them across edits is what reading everything finds.
+#[gpui_kit::test]
+fn link_definitions_kept_across_edits_are_the_documents(cx: &mut TestAppContext) {
+    let doc = "[a]: 1\n\n- [b]: 2\n- x\n\ntext [a] [b]\n\n> [c]: 3\n>\n> [a]: 4\n\n\
+        ```\n[d]: 5\n```\n\n[^n]: note\n\n    [e]: 6\n\n[f]: 7\nend\n";
+    let w = editor(cx, doc);
+    w.update(cx, |e, _, _| {
+        let pieces = [
+            "", "x", "\n", "\n\n", "]:", "[a]: 8\n", "> ", "- ", "    ", "```\n", "é", "]", ":",
+        ];
+        // Any edits will do, the same each time.
+        let mut seed = 1u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % n
+        };
+        for i in 0..3000 {
+            if i % 40 == 39 {
+                while e.buffer.undo().is_some() {}
+                e.live.reset();
+            }
+            let text = e.buffer.text();
+            let snap = |at: usize| (0..=at).rev().find(|&i| text.is_char_boundary(i)).unwrap();
+            let start = snap(next(text.len() + 1));
+            let end = snap((start + next(4)).min(text.len())).max(start);
+            e.replace_range(start..end, pieces[next(pieces.len())], true);
+            let kept = e.link_defs();
+            let text = e.buffer.text();
+            let fresh = markaround_syntax::references::LinkDefs::find(
+                markaround_syntax::BlockIndex::parse(&text).blocks(),
+                text.len(),
+                text.match_indices("]:").map(|(at, _)| at),
+                |r| text.get(r).map(str::to_owned),
+                &mut vec![],
+            );
+            assert_eq!(*kept, fresh, "{text:?}");
+        }
+    })
+    .unwrap();
+}

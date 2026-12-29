@@ -8,6 +8,8 @@ authors.workspace = true
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false }
+# How pulldown-cmark matches the labels of link definitions.
+unicase = "2.10"
 
 [dev-dependencies]
 proptest = "1"
