@@ -3883,7 +3883,6 @@ Used by:
   - openssl-probe 0.2.2
   - rustc-demangle 0.1.28
   - scoped-tls 1.0.1
-  - socket2 0.6.7
 
 Copyright (c) 2014 Alex Crichton
 
@@ -7378,10 +7377,10 @@ SOFTWARE.
 MIT License
 
 Used by:
-  - zbus 5.19.0
-  - zbus 6.6.0
-  - zbus_macros 5.19.0
-  - zbus_macros 6.6.0
+  - zbus 5.19.1
+  - zbus 6.9.0
+  - zbus_macros 5.19.2
+  - zbus_macros 6.9.0
   - zbus_names 4.3.5
   - zbus_utils 6.2.0
   - zbus_xml 5.2.1
