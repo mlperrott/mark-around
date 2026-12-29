@@ -32,6 +32,7 @@
 
 mod cache;
 mod consent;
+mod contain;
 mod fetch;
 mod source;
 mod store;
@@ -47,6 +48,7 @@ actions!(
     ]
 );
 
+pub(crate) use contain::{contain, contained};
 #[cfg(all(test, unix))]
 pub(crate) use source::resolve;
 pub(crate) use source::ImageSource;

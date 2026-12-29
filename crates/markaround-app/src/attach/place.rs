@@ -169,7 +169,8 @@ pub(super) fn place_bytes(img: &Image, stamp: &str, plan: &Plan) -> Result<Place
         .ok_or_else(|| why("the Document is Untitled".into()))?;
     // Everything that can fail without touching the disk, first: nothing
     // is made for a paste that is refused.
-    let bytes = pasted_bytes(img, crate::images::MAX_FILE).map_err(why)?;
+    let bytes =
+        crate::images::contain(|| pasted_bytes(img, crate::images::MAX_FILE)).map_err(why)?;
     let doc_dir = std::fs::canonicalize(doc_dir).map_err(io)?;
     let dir = plan.attachments.as_ref().unwrap_or(&doc_dir);
     let name = |n: u32| {

@@ -4,9 +4,11 @@
 use super::cache::DiskCache;
 use super::consent::ConsentStore;
 use super::fetch::Fetch;
-use super::store::tests::png;
+use super::store::tests::{png, PANICS};
 // Not a glob of `super`: GPUI's `test` macro would shadow the built-in one.
-use super::{label, ImageStore, Look, Scope, Size, CHIP_H, CHIP_W, GAP, MAX_H};
+use super::{
+    label, ImageSource, ImageStore, Look, Scope, Size, Status, CHIP_H, CHIP_W, GAP, MAX_H,
+};
 use crate::{Editor, LINE_H};
 use gpui_kit::{TestAppContext, VisualTestContext, WindowHandle};
 use std::path::{Path, PathBuf};
@@ -469,4 +471,37 @@ fn an_image_is_an_image_node_named_by_its_alt_text(cx: &mut TestAppContext) {
         assert_eq!(crate::a11y::block_node(images[1]).label(), Some("cat"));
     })
     .unwrap();
+}
+
+/// A decoder that panics fails its image; the others still load.
+#[gpui_kit::test]
+fn a_decoder_that_panics_fails_its_image_only(cx: &mut TestAppContext) {
+    struct Panics;
+    impl Fetch for Panics {
+        fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+            assert!(!super::contained(), "it holds connections");
+            Ok(if url.ends_with("good.png") {
+                png(4, 4)
+            } else {
+                PANICS.to_vec()
+            })
+        }
+    }
+    let d = tempfile::tempdir().unwrap();
+    let disk = DiskCache::new(d.path().join("cache"), 1 << 20);
+    let (consent, _) = ConsentStore::load(d.path().join("consent"));
+    let store = cx.update(|cx| ImageStore::install(disk, Arc::new(Panics), consent, cx));
+    // More than decode at once: a panic gives its turn back.
+    let bad: Vec<_> = (0..5)
+        .map(|i| ImageSource::Remote(format!("https://e.com/{i}.png")))
+        .collect();
+    let good = ImageSource::Remote("https://e.com/good.png".into());
+    for src in bad.iter().chain([&good]) {
+        store.status(src, true);
+    }
+    cx.run_until_parked();
+    for src in &bad {
+        assert!(matches!(store.status(src, true), Status::Failed(why) if why.contains("decoder")));
+    }
+    assert!(matches!(store.status(&good, true), Status::Ready { .. }));
 }

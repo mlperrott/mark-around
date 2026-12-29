@@ -253,7 +253,7 @@ impl Workspace {
     }
 
     /// Show `text` under the tabs until it is dismissed.
-    pub(crate) fn tell(&mut self, text: &'static str, cx: &mut Context<Self>) {
+    pub(crate) fn tell(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.notice.set(crate::notice::Notice::error(text));
         cx.notify();
     }

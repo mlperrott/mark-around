@@ -1544,13 +1544,16 @@ fn quit_unless_a_window_opens(cx: &mut App) {
 
 /// End the app on a panic, once it is reported: carrying on with state half
 /// changed could harm the user's file, and the recovery journal has their
-/// edits. Only a panic while drawing a Diagram or math is let through, to
-/// become its error (ADR-0005, ADR-0006): it holds none of the app's state.
+/// edits. Only a panic while drawing a Diagram or math, or decoding an image,
+/// is let through, to become its error (ADR-0005, ADR-0006): it holds none
+/// of the app's state.
 fn abort_on_panic() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         report(info);
-        if !markaround_mermaid::contained() && !markaround_math::contained() {
+        let contained =
+            markaround_mermaid::contained() || markaround_math::contained() || images::contained();
+        if !contained {
             journal_writer::finish_all(LAST_WRITES);
             std::process::abort();
         }
