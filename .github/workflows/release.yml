@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
-          toolchain: stable
+          toolchain: 1.100.0
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - name: Cache cargo-bundle
         id: cargo-bundle
@@ -101,7 +101,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
-          toolchain: stable
+          toolchain: 1.100.0
       # Not every windows-latest image has NSIS. choco installs it in
       # Program Files (x86)\NSIS without touching PATH, which is where
       # package-windows.ps1 looks next.

@@ -48,7 +48,7 @@ if (-not $makeappx) { throw 'package-msix: makeappx.exe not found: install the W
 # aws-lc (TLS for remote images) from its bundled source, never a system
 # AWS-LC the build host happens to have.
 $env:AWS_LC_SYS_USE_SYSTEM = '0'
-cargo build --profile dist -p markaround-app -p markaround-cli
+cargo build --locked --profile dist -p markaround-app -p markaround-cli
 if ($LASTEXITCODE -ne 0) { throw 'package-msix: cargo build failed' }
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
 $exe = Join-Path $targetDir 'dist\markaround-app.exe'

@@ -95,7 +95,7 @@ On macOS, Homebrew links `markaround` onto your `PATH` automatically; if you ins
 
 ### Prerequisites
 
-- A stable [Rust](https://rustup.rs/) toolchain.
+- [Rust](https://rustup.rs/): rustup installs the version in `rust-toolchain.toml`.
 - **Linux (Debian/Ubuntu):** install the system libraries GPUI requires:
   ```sh
   ./scripts/setup-linux-dev.sh

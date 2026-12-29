@@ -73,7 +73,7 @@ jobs:
         run: scripts/setup-linux-dev.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
-          toolchain: stable
+          toolchain: 1.100.0
       # The dist profile shares nothing with ci.yml's debug build, so its own
       # cache, shared with weekly.yml's budget-size job (which keeps it warm).
       # Saved from main only: PR branches read it but would otherwise fill

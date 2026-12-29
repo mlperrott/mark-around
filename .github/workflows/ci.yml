@@ -37,7 +37,7 @@ jobs:
         run: scripts/setup-linux-dev.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
-          toolchain: stable
+          toolchain: 1.100.0
           components: clippy, rustfmt
       # Caches are saved from main only: PR branches read them but would
       # otherwise fill the 10 GB cache quota with one-off copies.

@@ -1,0 +1,7 @@
+# One version everywhere, so a new Rust release's lints can't fail a PR that
+# has nothing to do with them. To move to a newer one, change it here and in
+# .github/workflows (`toolchain:`); a script test holds them together.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
