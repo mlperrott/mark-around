@@ -143,6 +143,10 @@ pub(crate) struct MathStore {
     /// Pictures drawn (for tests of the cache).
     #[cfg(test)]
     runs: Cell<usize>,
+    /// While set, no drawing is seen to be done, however fast it was: so
+    /// tests of slow math don't race its thread.
+    #[cfg(test)]
+    held: Rc<Cell<bool>>,
 }
 
 struct StoreGlobal(Rc<MathStore>);
@@ -164,6 +168,8 @@ impl MathStore {
             app: cx.to_async(),
             #[cfg(test)]
             runs: Default::default(),
+            #[cfg(test)]
+            held: Default::default(),
         });
         cx.set_global(StoreGlobal(store.clone()));
         store
@@ -228,7 +234,16 @@ impl MathStore {
             }
             std::thread::sleep(Duration::from_micros(200));
         };
-        let done = drawing.wait(patience.saturating_sub(now.elapsed()));
+        // Not looked at while held: its result can be taken only once.
+        #[cfg(test)]
+        let patience = if self.held.get() {
+            None
+        } else {
+            Some(patience)
+        };
+        #[cfg(not(test))]
+        let patience = Some(patience);
+        let done = patience.and_then(|p| drawing.wait(p.saturating_sub(now.elapsed())));
         inner.waited += now.elapsed();
         if let Some(done) = done {
             drop(inner);
@@ -250,10 +265,16 @@ impl MathStore {
     /// Look at `drawing` until it is done.
     fn wait_for(self: &Rc<Self>, key: Key, drawing: Drawing) {
         let (me, bg) = (Rc::downgrade(self), self.bg.clone());
+        #[cfg(test)]
+        let held = self.held.clone();
         self.fg
             .spawn(async move {
                 let done = loop {
                     bg.timer(POLL).await;
+                    #[cfg(test)]
+                    if held.get() {
+                        continue;
+                    }
                     if let Some(done) = drawing.wait(Duration::ZERO) {
                         break done;
                     }
@@ -1027,11 +1048,14 @@ mod tests {
     #[gpui_kit::test]
     fn slow_math_is_drawn_in_the_background(cx: &mut TestAppContext) {
         let store = cx.update(MathStore::global);
-        store.patience.set(Duration::ZERO);
+        // With its patience: another test may be using every thread there
+        // is, and then neither would have begun.
+        store.held.set(true);
         let (w, mut vcx) = painted(cx, "a $x$ b\n\n$$y$$\n\nend\n");
         with(w, &mut vcx, |e, _| {
             assert_eq!(e.line_view(0).display, "a $x$ b");
         });
+        store.held.set(false);
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(5));
             vcx.executor().advance_clock(POLL * 2);

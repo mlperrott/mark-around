@@ -175,6 +175,7 @@ screencapturekit-sys 0.2.8
 serde_spanned 1.1.3
 shlex 2.0.1
 simd_helpers 0.1.1
+socket2 0.6.7
 string_cache_codegen 0.11.2
 string_cache_codegen 0.5.4
 sync_wrapper 1.0.3

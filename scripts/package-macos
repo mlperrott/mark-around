@@ -72,7 +72,7 @@ iconutil --convert iconset --output "$tmp/check.iconset" packaging/icons/markaro
 #    runs from the repository root.
 if $native; then
   arch=$(uname -m)
-  cargo build --profile dist -p markaround-app -p markaround-cli
+  cargo build --locked --profile dist -p markaround-app -p markaround-cli
   cp "$target_dir/dist/markaround-app" "$tmp/markaround-app"
   cp "$target_dir/dist/markaround" "$tmp/markaround"
 else
@@ -81,7 +81,7 @@ else
     rustup target add aarch64-apple-darwin x86_64-apple-darwin
   fi
   for triple in aarch64-apple-darwin x86_64-apple-darwin; do
-    cargo build --profile dist -p markaround-app -p markaround-cli --target "$triple"
+    cargo build --locked --profile dist -p markaround-app -p markaround-cli --target "$triple"
   done
   for bin in markaround-app markaround; do
     lipo -create -output "$tmp/$bin" \
